@@ -869,7 +869,7 @@ success: if some events fail, the rest are still processed. Each result's
   "rejected": 1,
   "results": [
     { "index": 0, "event_id": "550e8400-...", "status": "accepted", "mitigation_id": "660e8400-..." },
-    { "index": 1, "event_id": "00000000-...", "status": "rejected", "error": "invalid prefix: not-an-ip: destination must be an IPv4 or IPv6 address or CIDR" }
+    { "index": 1, "event_id": "00000000-...", "status": "rejected", "code": "validation_failed", "error": "invalid prefix: destination must be an IPv4 or IPv6 address or CIDR" }
   ]
 }
 ```
@@ -880,6 +880,16 @@ success: if some events fail, the rest are still processed. Each result's
 | 207 | At least one event was rejected, also when its ban failed on the database; that item is marked `rejected` and can be sent again |
 | 400 | Empty batch or exceeds 100 event limit |
 | 401 | Authentication required |
+
+Rejected batch items include `code` beside `error`. Rejected entries in an
+item's `rules` list include `code` beside `reason`; they have no `error` field.
+A malformed item uses `invalid_body`, and its `error` names the JSON path and
+the decode category, such as ``missing field `victim_ip` `` or
+`bps: invalid type or value`, without the submitted value. An invalid field
+uses `validation_failed`; admission failures carry the same cause as
+`POST /v1/events`. Item codes in batch, signal and bulk envelopes carry no HTTP
+status of their own: the item code identifies the cause, and the aggregate
+status stays `200`, `202`, `207` or `503` as documented for each route.
 
 A result whose event created or extended several rules also lists them in
 `mitigation_ids` (omitted when empty). An `awaiting_corroboration` item counts
@@ -1313,9 +1323,11 @@ metrics and rate limiting still apply.
 | 400 | `refused` | Invalid destination, action, rate, protocol, source prefix or TTL policy; blackholes unsupported |
 | 409 | `refused` | Stored ownership, pending withdrawal or target conflict |
 | 422 | `refused` | Guardrail, configured safelist or quota refusal |
-| 503 | `unavailable` | A required safety read could not complete; diagnostics are sanitized |
+| 503 | `unavailable` | `lookup_unavailable`: a required safety read could not complete; diagnostics are sanitized |
 
-`failed_check` identifies `input`, `target`, `ownership`, `safelist`,
+Refusals include the creation error `code`, such as `validation_failed` (400),
+`conflict_speaker_target` (409), `safelisted` or `quota_exceeded` (422).
+Admissible responses omit `code`. `failed_check` identifies `input`, `target`, `ownership`, `safelist`,
 `guardrails`, `creation_rate`, `capability`, `lifetime` or `timeout`; `reason`
 gives safe detail. A safelisted target is a guardrail refusal (`422`,
 `failed_check: "guardrails"`); `safelist` appears only when the safelist read
@@ -1988,9 +2000,15 @@ speaker text.
 |---|---|---|
 | Completed | `200` | Deletion completion was committed; the body is the terminal mitigation response. Only this outcome is done. |
 | Pending | `202` | Withdrawal intent is saved, but completion is unconfirmed and may already have happened. The body gives the last known status and the original immutable request metadata. |
-| Not saved | `4xx` or `503` (stored-data decode failures keep `500`), with `"withdrawal": "not_saved"` | This attempt saved no withdrawal and sent no delete. It does not promise that the rule is still installed or that no earlier request exists. A non-active mitigation uses code `not_active`. |
-| Unknown | `503` or `500`, with `"code": "withdrawal_unknown"` and `"withdrawal": "unknown"` | The initial COMMIT reply was lost (`503`), or the session layer failed and may have replaced the handler's answer (`500`). Check the mitigation detail's `withdrawal_pending`, terminal status and audit entries before retrying. Never recreate the rule. |
+| Not saved | `4xx` or `503` (stored-data decode failures keep `500`), with `"withdrawal": "not_saved"` | This attempt saved no withdrawal and sent no delete. It does not promise that the rule is still installed or that no earlier request exists. A non-active mitigation uses code `mitigation_not_active`. |
+| Unknown | `503` (`withdrawal_unknown`) or `500` (`mutation_outcome_unknown`), with `"withdrawal": "unknown"` | The initial COMMIT reply was lost (`503`), or the session layer failed and may have replaced the handler's answer (`500`). Check the mitigation detail's `withdrawal_pending`, terminal status and audit entries before retrying. Never recreate the rule. |
 
+Single and bulk refusals use `invalid_reason` (400), `not_found` (404),
+`conflict_wrong_pop` or another specific conflict (409), `standby`, `fence_lost`
+or `storage_unavailable` (503), or `internal_error` for stored-data failures
+(500). Authentication and body errors use the [standard codes](#error-codes).
+A refusal that carries no typed cause falls back to the generic code for its
+status, such as `conflict` (409) or `unavailable` (503).
 On error, scripts must read `withdrawal`, not infer the outcome from HTTP
 status. A `429` includes `retry_after_seconds`.
 
@@ -2074,7 +2092,7 @@ Content-Type: application/json
     {
       "mitigation_id": "b3c4d5e6-...",
       "status": "not_saved",
-      "code": "not_active",
+      "code": "mitigation_not_active",
       "error": "Mitigation is not active. No withdrawal saved."
     }
   ]
@@ -2093,7 +2111,7 @@ Each result carries a `mitigation_id`. Its `status` is one of four values:
 |---|---|
 | `withdrawn` | Completion was committed. Detector event processing and bulk withdrawal keep this legacy success label even when the terminal status is `expired`. |
 | `pending` | The intent was saved and completion is unconfirmed. Top-level `operation_id`, `requested_at`, `actor` and `reason` are the immutable original request metadata; `mitigation_status` is the last known `active` or `escalated` status and can be out of date. A repeat request while the withdrawal is pending returns the same metadata and sends no second speaker RPC from that request; reconciliation retries. |
-| `not_saved` | This attempt saved nothing and sent no delete; it does not promise the rule remains installed or that no earlier request exists. The item has an allowlisted `error` and stable `code`, such as `not_active` for a mitigation that is not active. |
+| `not_saved` | This attempt saved nothing and sent no delete; it does not promise the rule remains installed or that no earlier request exists. The item has an allowlisted `error` and stable `code`, such as `mitigation_not_active` for a mitigation that is not active. |
 | `unknown` | The initial COMMIT reply was lost. The item has an allowlisted `error` and `code: "withdrawal_unknown"`. Check the mitigation detail's `withdrawal_pending`, terminal status and audit before retrying; never recreate the rule. |
 
 A bulk request itself can still fail with one of the single-route error bodies
@@ -2144,6 +2162,8 @@ Content-Type: application/json
 
 Acknowledging marks a mitigation as reviewed by a human without changing its status. Re-acknowledging an already-acknowledged mitigation returns an error. A stored legacy `rejected` row cannot be acknowledged.
 
+A failed item includes `error` and `code: "acknowledgment_rejected"`.
+The result does not distinguish missing from ineligible IDs.
 Results preserve request order, including duplicate IDs. `acknowledged` and
 `failed` count request entries, matching the corresponding result statuses.
 A fresh ID repeated within one request produces a successful result for each
@@ -2381,7 +2401,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
-| `error` | Processing failed for this alert (see `error` field), and it counts in `failed` |
+| `error` | Processing failed for this alert (see `code` and `error`), and it counts in `failed` |
 
 An `awaiting_corroboration` alert is included in `processed`, not `failed`, and
 does not by itself change the response from `200`; a retryable sibling still
@@ -2643,7 +2663,13 @@ the sender resends. The body includes every item. Configure `fields.source_id`
 to supply a stable event ID: resending then deduplicates admitted bans and
 retries unapplied ones. A ban without an ID has no replay identity and is
 evaluated as a new event on every resend. Client and policy refusals keep the
-existing `200` aggregate response with per-item errors.
+existing `200` aggregate response with per-item errors. Both webhook and Alertmanager
+items with `status: "error"` include `code`, for example `validation_failed`,
+`safelisted`, `storage_unavailable` or `withdrawal_incomplete`. A mapping
+configuration error uses `config_invalid`. An item code carries no HTTP status
+of its own: a `config_invalid` item sits inside the `200` envelope (or `503`
+when another item hit a server error), not a `422`. FastNetMon and corroborator
+requests return a single [standard error](#error-responses) on failure.
 
 **Response:**
 
@@ -3546,8 +3572,8 @@ or partial inventory returns no routes, rather than presenting it as empty.
 | Status | Meaning |
 | --- | --- |
 | 401 | Authentication required |
-| 501 | Local FlowSpec observation is unsupported by this speaker |
-| 502 | Local FlowSpec observation failed or the speaker did not answer within 3 s; inventory is unavailable |
+| 501 | `speaker_observation_unsupported`: local FlowSpec observation is unsupported by this speaker |
+| 502 | `speaker_observation_failed`: local FlowSpec observation failed or the speaker did not answer within 3 s; inventory is unavailable |
 
 One 3-second deadline covers the whole read, every address family included.
 When it passes, the response is `502` and its `error` says the speaker did not
@@ -3593,7 +3619,8 @@ GET /v1/ready
 Public readiness for load balancers and detector routing. No authentication is
 required, and it does not query the database or speaker or read a session
 cookie. The response is
-`{"status": "<status>"}`; the first matching row applies:
+`{"status": "ready"}` on success. A `503` adds `code` (`standby` for
+`standby`, `shutting_down` for `draining`); the first matching row applies:
 
 | Status | HTTP | Meaning |
 |--------|------|---------|
@@ -3679,7 +3706,7 @@ bytes without NUL, or the answer is `400`. Any other field, such as `pop`, gets
 
 A change writes a `pause_automation` or `resume_automation` audit entry in the
 same transaction, with the POP as its target. A repeat that changes nothing
-writes no entry. `state` is `unknown`, with `503`
+writes no entry. `state` is `unknown`, with `503` and `code: "automation_state_unavailable"`
 from `GET /v1/automation`, when the database cannot answer; detector bans then
 also get `503` and store nothing. `paused_by` and `reason` need the Operator
 role. There is no end time. The requests take no `pop`: each controller pauses
@@ -3712,7 +3739,7 @@ and response below illustrate an API token in credentials mode, which a session
 cookie can replace; native mTLS requires a client certificate. `none` requires
 no credentials. An ingest token gets 403.
 
-In credentials mode, an unreadable token store returns `503` with
+In credentials mode, an unreadable token store returns `503` (`lookup_unavailable`) with
 `credential store unavailable; retry`, without operational details. A
 corrupt token record, such as a value that will not decode, returns `500`.
 A token
@@ -3723,7 +3750,7 @@ paths return `404` without loading a session.
 
 The controller waits at most **5 seconds** for health detail, including
 authentication and session storage. If that deadline expires it returns `503`
-without operational details. After authentication, peer, database and scrubber
+(`lookup_unavailable`) without operational details. After authentication, peer, database and scrubber
 reads run concurrently with a three-second limit alongside the two-second
 daemon probe. A timed-out observation degrades an active controller.
 `active_mitigations` is `null` if the database read fails or times out. Only
@@ -4344,12 +4371,17 @@ guardrails. Warnings do not change the response; see
 
 ```json
 {
-  "errors": ["playbook[0] (\"bad\") step[0]: action 'police' requires rate_bps > 0"]
+  "code": "validation_failed",
+  "error": "validation failed",
+  "details": { "errors": ["playbook[0] (\"bad\") step[0]: action 'police' requires rate_bps > 0"] }
 }
 ```
 
 A body that does not decode, such as an unknown key at any level of a
-playbook, also returns `400` with the decoder's reason as the only entry in `errors`. The
+playbook, also returns `400` with one sanitized entry in `details.errors`:
+the JSON path and `unknown field`, `missing field` or `duplicate field` with
+the key, such as ``playbooks[0]: unknown field `source` ``, or
+`<path>: invalid type or value`. Submitted values are never echoed. The
 dashboard's playbook editors show these entries verbatim.
 
 ### Alerting Config
@@ -4391,7 +4423,7 @@ not secret; their values are never returned. See
 
 **Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
 
-**Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `{"errors": ["..."]}`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
+**Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `validation_failed` and `details.errors`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
 ### Update Alerting Config
 
@@ -4431,7 +4463,9 @@ Content-Type: application/json
 
 ```json
 {
-  "errors": ["destination[0] (slack): webhook_url is required"]
+  "code": "validation_failed",
+  "error": "validation failed",
+  "details": { "errors": ["destination[0] (slack): webhook_url is required"] }
 }
 ```
 
@@ -4558,7 +4592,9 @@ Validation rules (rejected with 400 on failure):
 
 ```json
 {
-  "errors": ["source 'router-cpu': match_dimensions must be non-empty when mode=corroborating"]
+  "code": "validation_failed",
+  "error": "validation failed",
+  "details": { "errors": ["source 'router-cpu': match_dimensions must be non-empty when mode=corroborating"] }
 }
 ```
 
@@ -5137,10 +5173,11 @@ The response body is a markdown document suitable for pasting into Slack, email,
 | Status | Meaning |
 |--------|---------|
 | 200 | Report generated |
-| 400 | Missing or invalid parameters (must provide exactly one of mitigation_id or ip), or the mitigation is source-only and has no destination target |
-| 401 | Authentication required |
-| 404 | Mitigation not found (when using mitigation_id) |
-| 500 | Report data could not be loaded or decoded |
+| 400 | `validation_failed`: supply exactly one of mitigation_id or ip and a destination target |
+| 401 | `authentication_required`: authentication required |
+| 403 | `forbidden`: insufficient privileges |
+| 404 | `not_found`: no such mitigation |
+| 500 | `internal_error`: report data could not be loaded or decoded |
 
 ---
 
@@ -5161,17 +5198,25 @@ table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
 optional bounded context. Boundary rejections include `details.reason`, a
 control-stripped, 200-character-bounded framework message for JSON, query, path
-and body rejections; `details.field` is reserved for a later slice. `retry_after_seconds`
+and body rejections; `details.field` is reserved for a later slice. A request
+body that does not decode names the JSON path and decode category, such as
+`ttl_seconds: invalid type or value`, never the submitted value, and a syntax
+error keeps only its position. Detector events, single or per
+batch item, corroborator signals and the Alertmanager, FastNetMon and generic
+webhook payloads refuse a repeated object key at any depth with
+`duplicate field`, instead of reading the last one. That includes
+`raw_details`, unknown members and vendor fields no mapping reads; in a batch
+only the item with the duplicate is rejected. `retry_after_seconds`
 is present for rate limiting and `event_outcome` for a duplicate ban.
 `retry_after_seconds` and `Allow` headers are preserved on boundary rewrites.
-The withdrawal routes keep their own `code` values (`not_active`, `wrong_pop`,
-`conflict`, `unavailable`, `standby`) until their migration; they also carry
-`withdrawal` and retain their documented body. Route-specific shapes documented
-on other endpoints (for example batch-item results, config validation lists,
-the scrubber API and admission previews) keep their fields until their own
-migration. Scrubber API errors keep their `error` field and add the standard
-`code`. Every empty or non-JSON error response on `/v1` is rewritten to this
-standard shape while keeping its status and headers.
+Withdrawal errors also carry `withdrawal`; always read that field before
+retrying. Configuration and notification preference validation lists appear
+in `details.errors` with `code: "validation_failed"`. Failed batch, signal and
+bulk items carry their own `code` alongside `error`. The table lists the HTTP
+status for the individual cause, not the status of a mixed result. Readiness,
+automation and preview failures keep their status or outcome fields and add
+`code`. Empty or non-JSON errors on `/v1` use the standard shape without
+changing status or headers.
 
 When the database could not complete a request, `error` is the fixed message:
 
@@ -5194,15 +5239,14 @@ controller. A status-only route that does not have a typed cause yet uses a
 generic code for its status: `validation_failed` (any other `4xx`),
 `authentication_required` (401), `forbidden` (403), `not_found` (404),
 `conflict` (409), `rate_limited` (429), `unavailable` (503) or `internal_error`
-(any other `5xx`). The fallback never guesses a specific cause. Codes marked **reserved** are not
-emitted in the standard `ErrorResponse` by this slice; the legacy withdrawal
-envelope keeps its own codes until slice 2.
+(any other `5xx`). The fallback never guesses a specific cause. Codes marked
+**reserved** are not yet emitted.
 
 | Code | HTTP | Meaning |
 |------|------|---------|
 | `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value; also the fallback for a status-only `4xx` route with no specific code, which keeps its own status |
-| `invalid_reason` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps this legacy string in its own shape until slice 2. Reason is blank, contains NUL or exceeds 1,024 bytes |
-| `mitigation_not_active` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps its legacy `not_active` string until slice 2. Withdrawal targeted a mitigation that is not active |
+| `invalid_reason` | 400 | Invalid withdrawal reason |
+| `mitigation_not_active` | 400 | Withdrawal targeted an inactive mitigation |
 | `malformed_json` | 400 | Request body is not valid JSON |
 | `invalid_body` | 422 | JSON body does not match the schema or has missing/unknown fields |
 | `config_invalid` | 422 | Configuration reload file is missing or invalid |
@@ -5257,7 +5301,7 @@ envelope keeps its own codes until slice 2.
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
-| `mutation_outcome_unknown` | 500 | **reserved** in standard `ErrorResponse` until slice 2; mutation may have committed; refresh before retrying |
+| `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
@@ -5290,11 +5334,10 @@ envelope keeps its own codes until slice 2.
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
+| `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 
 OIDC browser routes return `303` redirects with `sso_error` values rather than
-a JSON error body. Batch, adapter and withdrawal result envelopes keep their
-documented per-item fields; withdrawal routes also retain their legacy `code`
-values until slice 2, while the migrations and consumer updates follow.
+a JSON error body.
 
 ### Request body timeout
 
@@ -5494,7 +5537,7 @@ Updates the current operator's notification preferences. `muted_events` contains
 **Validation:**
 - `quiet_hours_start` and `quiet_hours_end` must both be present or both be `null` (no half-configured state)
 - `quiet_hours_start`/`quiet_hours_end` must be 0-23 if present
-- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `operations.degraded`, `operations.recovered`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
+- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `operations.degraded`, `operations.recovered`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `validation_failed` and `details.errors` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
 
 ---
 
@@ -5621,14 +5664,14 @@ them. A later request still needs a valid reason, which is not recorded.
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Invalid host, match, lifetime or reason, an unowned destination, or a confirmation that does not match preview |
+| `400` | `invalid_reason` for a blank or overlong withdrawal reason; `validation_failed` for an invalid host, match, lifetime or reason, an unowned destination, or a confirmation that does not match preview |
 | `401` | Missing or invalid credentials, on every endpoint above |
 | `403` | Arm, preview, create or withdraw without the Admin role |
 | `404` | Unknown profile, or unknown diversion in this POP |
-| `409` | Scrubbers disabled, profile not ready and armed, stale readiness, revision changed, victim held by other intent, or a diversion from another POP |
+| `409` | `conflict_scrubber_state` or another specific conflict such as `conflict_wrong_pop`: scrubbers disabled, profile not ready and armed, stale readiness, revision changed, victim held by other intent, or a diversion from another POP |
 | `422` | Guardrail or quota rejection, or a malformed body, including an arbitrary `target` or `owner` |
-| `503` | Controller in standby |
-| `500` | Durable or speaker outcome could not be confirmed; the body says only that |
+| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, or `storage_unavailable` when the database could not complete it |
+| `500` | `mutation_outcome_unknown` on arm, create or withdraw; `internal_error` on reads |
 
 See the [workflow and payloads](../how-to/scrubber-diversion.md).
 

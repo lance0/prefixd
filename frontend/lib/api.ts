@@ -967,7 +967,7 @@ function parseWithdrawalErrorBody(
 
   if (withdrawal !== "not_saved" && withdrawal !== "unknown") return null
 
-  if (withdrawal === "not_saved" && code === "withdrawal_unknown") return null
+  if (withdrawal === "not_saved" && (code === "withdrawal_unknown" || code === "mutation_outcome_unknown")) return null
 
   if (!nonEmptyString(error) || !nonEmptyString(code)) return null
 
@@ -1455,7 +1455,7 @@ function parseBulkResult(id: string, entry: { [key: string]: JsonValue }): BulkW
       const error = entry.error
       const code = entry.code
 
-      if (!nonEmptyString(error) || !nonEmptyString(code) || code === "withdrawal_unknown") return null
+      if (!nonEmptyString(error) || !nonEmptyString(code) || code === "withdrawal_unknown" || code === "mutation_outcome_unknown") return null
 
       return { mitigation_id: id, status: "not_saved", error, code }
     }
@@ -1785,8 +1785,9 @@ export const reloadStatusClass: Record<ReloadStatus["tone"], string> = {
 }
 
 /**
- * The controller's reasons from a failed request, verbatim: the `errors` list a playbook PUT
- * returns, an `error` message, or the raw failure text.
+ * The controller's reasons from a failed request, verbatim: the `details.errors` list a
+ * configuration PUT returns,
+ * an `error` message, or the raw failure text.
  */
 export function serverErrors(message: string): string[] {
   const body = message.replace(/^API error \d+: /, "")
@@ -1800,9 +1801,9 @@ export function serverErrors(message: string): string[] {
   }
 
   if (parsed instanceof Object && !Array.isArray(parsed)) {
-    const list = parsed.errors
+    const detailErrors = isRecord(parsed.details) ? parsed.details.errors : undefined
 
-    if (Array.isArray(list) && list.length > 0) return list.map(String)
+    if (Array.isArray(detailErrors) && detailErrors.length > 0) return detailErrors.map(String)
 
     if (parsed.error != null) return [String(parsed.error)]
   }

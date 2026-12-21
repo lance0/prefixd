@@ -223,7 +223,7 @@ async fn exactly_one_controller_is_active_and_the_standby_sends_no_mutation() {
         standby.readiness().await,
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({"status": "standby"})
+            serde_json::json!({"status": "standby", "code": "standby"})
         )
     );
 

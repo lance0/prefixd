@@ -97,6 +97,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tower::Service;
 
+    use crate::api::listener::tests::within_a_wall_clock_minute;
+
     /// Only stops a test that would otherwise hang.
     const HUNG: Duration = Duration::from_secs(60);
 
@@ -198,12 +200,14 @@ mod tests {
                 self.0.read_exact(&mut vec![0; length]).await.unwrap();
                 (head[9..12].parse().unwrap(), header("connection"))
             };
-            tokio::time::timeout(HUNG, read).await.expect("no response")
+            within_a_wall_clock_minute(read, "no response").await
         }
 
         async fn closed(&mut self) {
-            let read = tokio::time::timeout(HUNG, self.0.read(&mut [0])).await;
-            assert_eq!(read.expect("the connection stayed open").unwrap(), 0);
+            let mut byte = [0];
+            let read = self.0.read(&mut byte);
+            let read = within_a_wall_clock_minute(read, "the connection stayed open").await;
+            assert_eq!(read.unwrap(), 0);
         }
     }
 

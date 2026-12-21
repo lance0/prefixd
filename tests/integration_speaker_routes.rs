@@ -225,11 +225,20 @@ async fn route_inventory_distinguishes_unsupported_failed_empty_and_populated() 
             }
             2 | 3 => {
                 assert!(json.get("routes").is_none());
+                assert_eq!(
+                    json["code"],
+                    if mode == 3 {
+                        "speaker_observation_unsupported"
+                    } else {
+                        "speaker_observation_failed"
+                    }
+                );
                 assert!(json["error"].as_str().unwrap().contains(if mode == 3 {
                     "unsupported"
                 } else {
                     "failed"
                 }));
+                assert!(!json.to_string().contains("upstream-secret-diagnostic"));
             }
             _ => unreachable!(),
         }
@@ -260,6 +269,7 @@ async fn a_speaker_that_never_answers_fails_the_read_within_the_interactive_dead
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let json = body(response).await;
     assert!(json.get("routes").is_none(), "{json}");
+    assert_eq!(json["code"], "speaker_observation_failed");
     let error = json["error"].as_str().unwrap();
     assert!(error.contains("failed"), "{error}");
     assert!(error.contains("did not answer within 3 s"), "{error}");

@@ -40,8 +40,14 @@ pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
 
 /// Returns the backend running a statement like `query` once it waits for a lock.
 pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
+    // Also bound by the wall clock: a test may freeze Tokio's clock.
+    let started = std::time::Instant::now();
     let waiting = async {
         loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the writer waits for the lock"
+            );
             let waiter: Option<i32> = sqlx::query_scalar(
                 "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid() LIMIT 1",
             )

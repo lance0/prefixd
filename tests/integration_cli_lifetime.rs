@@ -1116,7 +1116,7 @@ async fn cli_withdraw_prints_json_answer_and_preserves_exit_codes() {
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({
                 "withdrawal": "not_saved",
-                "code": "withdrawal_not_saved",
+                "code": "storage_unavailable",
                 "error": "Withdrawal not saved. No deletion was sent.",
                 "untrusted": "raw-server-detail"
             }),

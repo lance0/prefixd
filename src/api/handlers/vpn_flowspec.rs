@@ -1,7 +1,7 @@
 //! VPN-specific routes keep old controllers from ignoring a scope selector.
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},

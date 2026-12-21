@@ -2,6 +2,7 @@
 //! one fence turn per bulk request, and no speaker delete after exhaustion.
 use super::*;
 use crate::api::auth::{AuthPrincipal, Credential, Principal};
+use crate::api::handlers::withdrawal::WithdrawalJson;
 use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
 use crate::db::turn_tests::{lock_waiter, postgres};
@@ -120,17 +121,42 @@ async fn seed(f: &Fixture, host: u8) -> (Mitigation, FlowSpecRule) {
     (mitigation, rule)
 }
 
-async fn withdraw_call(
+async fn withdraw_call_with_reason(
     state: Arc<AppState>,
     id: Uuid,
+    reason: &str,
 ) -> Result<axum::response::Response, StatusCode> {
     withdraw_mitigation(
         State(state),
         operator(),
         Path(id),
-        Json(WithdrawRequest {
+        WithdrawalJson(WithdrawRequest {
             operator_id: String::new(),
-            reason: REASON.into(),
+            reason: reason.into(),
+        }),
+    )
+    .await
+}
+
+async fn withdraw_call(
+    state: Arc<AppState>,
+    id: Uuid,
+) -> Result<axum::response::Response, StatusCode> {
+    withdraw_call_with_reason(state, id, REASON).await
+}
+
+async fn bulk_call_with_reason(
+    state: Arc<AppState>,
+    mitigation_ids: Vec<Uuid>,
+    reason: &str,
+) -> Result<axum::response::Response, StatusCode> {
+    bulk_withdraw_mitigations(
+        State(state),
+        operator(),
+        WithdrawalJson(BulkWithdrawRequest {
+            mitigation_ids,
+            operator_id: String::new(),
+            reason: reason.into(),
         }),
     )
     .await
@@ -140,16 +166,7 @@ async fn bulk_call(
     state: Arc<AppState>,
     mitigation_ids: Vec<Uuid>,
 ) -> Result<axum::response::Response, StatusCode> {
-    bulk_withdraw_mitigations(
-        State(state),
-        operator(),
-        Json(BulkWithdrawRequest {
-            mitigation_ids,
-            operator_id: String::new(),
-            reason: REASON.into(),
-        }),
-    )
-    .await
+    bulk_call_with_reason(state, mitigation_ids, REASON).await
 }
 
 fn result_status(result: Result<axum::response::Response, StatusCode>) -> StatusCode {
@@ -171,6 +188,75 @@ async fn bulk_result(
     assert_eq!(body["withdrawn"], 1);
     assert_eq!(body["failed"], 1);
     body
+}
+
+#[tokio::test]
+async fn operator_withdrawal_outcomes_pin_typed_codes() {
+    let (_container, pool) = postgres().await;
+    let f = fixture(&pool).await;
+    let missing = Uuid::new_v4();
+
+    let response = withdraw_call_with_reason(f.state.clone(), missing, "")
+        .await
+        .unwrap();
+    let body = answer_body(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["code"], "invalid_reason");
+    assert_eq!(body["withdrawal"], "not_saved");
+
+    let response = bulk_call_with_reason(f.state.clone(), vec![missing], "")
+        .await
+        .unwrap();
+    let body = answer_body(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["code"], "invalid_reason");
+    assert_eq!(body["withdrawal"], "not_saved");
+
+    let response = withdraw_call(f.state.clone(), missing).await.unwrap();
+    let body = answer_body(response, StatusCode::NOT_FOUND).await;
+    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["withdrawal"], "not_saved");
+
+    let mut foreign = row(&f, 10);
+    foreign.pop = "other-pop".into();
+    f.repo.insert_mitigation(&foreign).await.unwrap();
+    let response = withdraw_call(f.state.clone(), foreign.mitigation_id)
+        .await
+        .unwrap();
+    let body = answer_body(response, StatusCode::CONFLICT).await;
+    assert_eq!(body["code"], "conflict_wrong_pop");
+    assert_eq!(body["withdrawal"], "not_saved");
+
+    let mut inactive = row(&f, 11);
+    inactive.status = crate::domain::MitigationStatus::Pending;
+    f.repo.insert_mitigation(&inactive).await.unwrap();
+    let response = withdraw_call(f.state.clone(), inactive.mitigation_id)
+        .await
+        .unwrap();
+    let body = answer_body(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["code"], "mitigation_not_active");
+    assert_eq!(body["withdrawal"], "not_saved");
+
+    let response = bulk_call(
+        f.state.clone(),
+        vec![missing, foreign.mitigation_id, inactive.mitigation_id],
+    )
+    .await
+    .unwrap();
+    let body = answer_body(response, StatusCode::OK).await;
+    assert_eq!(body["withdrawn"], 0);
+    assert_eq!(body["failed"], 3);
+    assert_eq!(body["pending"], 0);
+    assert_eq!(body["unknown"], 0);
+    for (index, code) in ["not_found", "conflict_wrong_pop", "mitigation_not_active"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(body["results"][index]["status"], "not_saved", "{body}");
+        assert_eq!(body["results"][index]["code"], code, "{body}");
+    }
+    assert_eq!(withdrawal_count(&pool, missing).await, 0);
+    assert_eq!(withdrawal_count(&pool, foreign.mitigation_id).await, 0);
+    assert_eq!(withdrawal_count(&pool, inactive.mitigation_id).await, 0);
+    assert_eq!(f.speaker.all_deletes(), 0);
 }
 
 async fn speaker_has_rule(f: &Fixture, rule: &FlowSpecRule) -> bool {
@@ -338,6 +424,7 @@ async fn lookup_then_blocked_begin_exhaustion_records_no_intent() {
         panic!("begin ran into the completion reserve")
     };
     let body = answer_body(result.unwrap(), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(body["code"], "storage_unavailable");
     assert_eq!(body["withdrawal"], "not_saved");
     assert!(f.state.mitigation_lock.try_lock().is_ok());
     row_blocker.rollback().await.unwrap();
@@ -463,7 +550,7 @@ async fn bulk_exhaustion_is_independent_per_locked_id() {
     hold.rollback().await.unwrap();
     let body = bulk_result(&mut bulk).await;
     assert_eq!(body["results"][0]["status"], "not_saved");
-    assert_eq!(body["results"][0]["code"], "withdrawal_not_saved");
+    assert_eq!(body["results"][0]["code"], "storage_unavailable");
     assert_eq!(body["results"][1]["status"], "withdrawn");
 
     wait_no_lock_waiters(&pool).await;
@@ -521,7 +608,7 @@ async fn bulk_fence_transfer_between_items_blocks_the_second_write() {
     let body = bulk_result(&mut bulk).await;
     assert_eq!(body["results"][0]["status"], "withdrawn");
     assert_eq!(body["results"][1]["status"], "not_saved");
-    assert_eq!(body["results"][1]["code"], "standby");
+    assert_eq!(body["results"][1]["code"], "fence_lost");
 
     let first_row = f
         .repo
@@ -891,23 +978,35 @@ fn capture_withdrawals() -> (
 async fn withdrawal_logs_preparation_and_completion_causes_without_returning_them() {
     let (_container, pool) = postgres().await;
     let f = fixture(&pool).await;
-    for (host, sql, status, message, cause) in [
+    for (host, sql, status, message, cause, code) in [
         (1, "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
                BEGIN RAISE EXCEPTION 'audit insert refused'; END $$;
              CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_audit();",
-             StatusCode::ACCEPTED, "withdrawal completion unconfirmed", "audit insert refused"),
+             StatusCode::ACCEPTED, "withdrawal completion unconfirmed", "audit insert refused", None),
         (2, "CREATE FUNCTION skip_intent() RETURNS trigger LANGUAGE plpgsql AS $$
                BEGIN RETURN NULL; END $$;
              CREATE TRIGGER skip_intent BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION skip_intent();",
-             StatusCode::CONFLICT, "withdrawal refused", "mitigation changed before withdrawal was persisted"),
+             StatusCode::CONFLICT, "withdrawal refused", "mitigation changed before withdrawal was persisted",
+             Some("conflict_withdrawal_state")),
         (3, "UPDATE mitigations SET match_json = '{' WHERE victim_ip = '192.0.2.3'",
-             StatusCode::INTERNAL_SERVER_ERROR, "withdrawal failed", "invalid match_json"),
+             StatusCode::INTERNAL_SERVER_ERROR, "withdrawal failed", "invalid match_json",
+             Some("internal_error")),
     ] {
         let (m, _) = seed(&f, host).await;
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
         let (logs, _capture) = capture_withdrawals();
         let response = withdraw_call(f.state.clone(), m.mitigation_id).await.unwrap();
         let body = answer_body(response, status).await;
+        match code {
+            Some(code) => {
+                assert_eq!(body["code"], code, "{body}");
+                assert_eq!(body["withdrawal"], "not_saved", "{body}");
+            }
+            None => {
+                assert_eq!(body["withdrawal"], "pending", "{body}");
+                assert!(body.get("code").is_none(), "{body}");
+            }
+        }
         assert!(!body.to_string().contains(cause), "{body}");
         let text = logs.text();
         assert!(text.lines().any(|line| line.contains(message)
