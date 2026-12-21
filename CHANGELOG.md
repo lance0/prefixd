@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Export warnings are one summary line per pass.** Reconciliation no longer
+  logs `export read failed; export unknown` or `last complete export
+  observation has no committed Established peer` for each rule. A pass with
+  any export warning or read error logs one `export observation summary`
+  instead, with counts by kind and reason; a clean pass logs nothing. A rule's
+  `prefix` and `error` text no longer appear in logs: read them from
+  `export_evidence` in `GET /v1/mitigations/{id}`, health detail
+  `speaker.blackhole_exports` and `speaker.flowspec_exports`, or
+  `prefixdctl doctor`. Update log alerts that match the old messages. See
+  [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
+  [summary fields](docs/reference/speaker-backends.md#export-evidence).
 - **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
   list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
   newer CLI fails against an older controller.
@@ -261,9 +272,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
-  blackhole walks share the same 10-second budget. Log parsers should use the
+  blackhole walks share the same 10-second budget, and each walk is sized to
+  one 1,000-row page from the configured peer count, so a large peer roster
+  still refreshes evidence every pass. Log parsers should use the
   [export summary fields](docs/reference/speaker-backends.md#export-evidence)
-  instead of per-rule `prefix`, `kind`, `reason` and `error` fields.
+  instead of per-rule `prefix`, `kind`, `reason` and `error` fields. A failed
+  walk's `export_evidence.error` now names `BatchListPathExportDispositions`
+  or `BatchListFlowSpecExportDispositions` and applies to every key of that
+  walk, up to 1,000.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
   timeouts.** When the lifecycle deadline expires during connection checkout,
   the log now reports `cause=client_deadline`. A timeout from the pool still
@@ -427,9 +443,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **One export warning per pass when no peer is Established.** The summary
-  replaces a warning for each rule. Mitigation detail and health still show
-  which rules have no committed export.
+- **One export warning per pass with export warnings or read errors.** The
+  summary replaces a warning for each rule, and two batch reads replace one
+  read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known
+  limitation about per-rule export reads and logs with no peer Established.
+  Mitigation detail and health still show which rules have no committed
+  export.
 - **Doctor keeps a current-tenure export inventory failure as a failed check.**
   After a fence regain it no longer reports the failure as historical while
   retaining routes from the earlier tenure; an earlier tenure's failure stays

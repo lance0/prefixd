@@ -1000,12 +1000,23 @@ changing modes. Scrubber scope checks remain separate.
 
 Both kinds share one rotating order and a 10-second budget per pass. The
 earliest unread mitigation in that order chooses the next batch's kind.
-Each walk requests up to 1,000 distinct keys, with up to 1,000 entries per
-page. A peer row costs one entry, as does a key with no rows. A key's peers
-can span pages. Even when `ListNeighbors` shows no Established peer, the
-batch reads still check local presence and export membership. With one
-configured peer and 1,050 distinct FlowSpec rules, that takes two RPCs
-without retries. More configured peers can require more pages.
+Each page holds up to 1,000 entries. A found key costs one entry per listed
+peer, and a key that is absent, rejected or has no peers costs one. A key's
+peers can span pages. Even when `ListNeighbors` shows no Established peer, the
+batch reads still check local presence and export membership.
+
+prefixd sizes each walk to fit one page. With `R` rows per key, a walk takes
+`max(1, floor(1000 / R))` distinct keys, never more than 1,000. `R` is the
+larger of the pass's `ListNeighbors` peer count and the longest peer list a
+complete walk earlier in the same pass returned for a found key. Until either
+is known, for example when the session read failed, the walk takes one key.
+So a walk is one page while `R` covers the roster, or one key across
+`ceil(R / 1000)` pages when more than 1,000 peers are listed. A walk is never
+published in part. A pass with `N` keys takes about `ceil(N / keys per walk)`
+RPCs; with one configured peer and 1,050 distinct FlowSpec rules, that is two
+RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
+rules take 20 RPCs. When the budget ends first, the walks that finished are
+published and the next pass starts at the first unread mitigation.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's
@@ -1069,15 +1080,23 @@ walk can report `found=false` without a key error as `no_local_route`.
 A key error fails that key alone. A found key with no peer rows is an
 observed empty result. GoBGP reports `unsupported`.
 
-When a pass finds unexported rules or read errors, one `export observation
-summary` warning replaces per-rule warnings with `prefix`, `kind`, `reason`
-or `error`. `rules` counts both kinds. `blackhole_reasons` and
-`flowspec_reasons` count current warnings by reason; `blackhole_errors` and
-`flowspec_errors` count failed keys, including cutoffs. `budget_exhausted`
-flags a cutoff. `all_down` describes the pass's separate session sample:
-true if no FSM was Established, omitted if the read failed or was unsupported.
-A peer can come up between reads. Inspect the individual export rows for
-dispositions, even when they differ from that sample.
+When a published pass has any warning or read error, it logs one `export
+observation summary` warning in place of per-rule warnings with `prefix`,
+`kind`, `reason` or `error`. Its fields:
+
+| Field | Value |
+|---|---|
+| `mitigations` | Blackholes and FlowSpec rules observed in the pass |
+| `committed` | Of those, how many a complete read showed committed to at least one peer |
+| `all_down` | `true` if the pass's session read found no Established FSM; omitted if that read failed or was unsupported |
+| `blackhole_reasons`, `flowspec_reasons` | A JSON object of warning reason to count, keys sorted, as a string; `{}` when none. For example `{"no_established_peer":1050}` |
+| `blackhole_errors`, `flowspec_errors` | Keys whose read failed, including cutoffs |
+| `budget_exhausted` | `true` if the budget ended the pass |
+
+A clean pass logs nothing. A pass whose fence epoch changed is not published
+and logs nothing either. `all_down` comes from a separate session read, so a
+peer can come up between reads: `all_down=true` with a nonzero `committed`
+means the export rows saw that peer. The export rows decide dispositions.
 
 An observed blackhole committed to no Established peer, because every listed
 peer is withheld or pending or none is Established, is exported to no router.

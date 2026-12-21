@@ -649,6 +649,11 @@ pub struct PeerExport {
 /// Maximum number of input keys in one rustbgpd export walk.
 pub const MAX_EXPORT_KEYS: usize = 1_000;
 
+/// Rows in one rustbgpd export page: one per peer of a found key, or one for a
+/// key that is absent, rejected or has no peers. prefixd requests this many,
+/// which is also rustbgpd's cap.
+pub const EXPORT_PAGE_ROWS: usize = 1_000;
+
 /// Per-key result of a complete walk: absent, present (possibly no peers), or rejected.
 pub type ExportRead = Result<Option<Vec<PeerExport>>>;
 

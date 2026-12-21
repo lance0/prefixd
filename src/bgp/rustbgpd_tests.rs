@@ -4652,6 +4652,7 @@ const BATCH_FOUND_CHANGED: usize = 10;
 const BATCH_FALSE_WITH_PEERS: usize = 11;
 const BATCH_ABORT_FIRST: usize = 12;
 const BATCH_ERROR_MALFORMED: usize = 13;
+const BATCH_KEY_SPLIT_IN_PAGE: usize = 14;
 
 #[derive(Clone)]
 struct BatchFlat<K> {
@@ -4781,6 +4782,14 @@ fn batch_page<K: Clone + PartialEq>(
             if let Some(group) = groups.iter_mut().find(|group| group.error.is_some()) {
                 group.found = true;
                 group.peers.push(pb::PathExportDispositionEntry::default());
+            }
+        }
+        // Two adjacent groups for one key with disjoint peers on one page.
+        BATCH_KEY_SPLIT_IN_PAGE => {
+            if let Some(index) = groups.iter().position(|group| group.peers.len() >= 2) {
+                let mut tail = groups[index].clone();
+                tail.peers = groups[index].peers.split_off(1);
+                groups.insert(index + 1, tail);
             }
         }
         _ => {}
@@ -5293,10 +5302,15 @@ async fn batch_export_blackholes_dedup_and_fan_out() {
     let v4_host: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
     let v6: ipnet::IpNet = "2001:db8::1/128".parse().unwrap();
     let v4_duplicate: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
-    let keys = vec![v4_host, v6, absent, v4_duplicate];
+    // Admission stores host routes only, so host bits never reach a real
+    // pass. rustbgpd masks them, though, and refuses a batch naming one key
+    // twice: these two must encode as one network key.
+    let network: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+    let host_bits: ipnet::IpNet = "198.51.100.5/24".parse().unwrap();
+    let keys = vec![v4_host, v6, absent, v4_duplicate, network, host_bits];
     let reads = speaker.blackhole_export_batch(&keys).await.unwrap();
-    assert_eq!(reads.len(), 4);
-    for index in [0, 1, 3] {
+    assert_eq!(reads.len(), 6);
+    for index in [0, 1, 3, 4, 5] {
         assert_eq!(
             reads[index].as_ref().unwrap().as_ref().unwrap(),
             &expected,
@@ -5310,13 +5324,18 @@ async fn batch_export_blackholes_dedup_and_fan_out() {
         "duplicate keys fan out"
     );
     assert_eq!(fake.calls(BatchRpc::Path), 1);
-    fake.assert_walk_requests(BatchRpc::Path, 3);
+    fake.assert_walk_requests(BatchRpc::Path, 4);
     let requests = fake.path_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].page_token.is_empty());
     assert_eq!(
         requests[0].keys,
-        vec![batch_path_key(&v4_host), batch_path_key(&v6), absent_key,]
+        vec![
+            batch_path_key(&v4_host),
+            batch_path_key(&v6),
+            absent_key,
+            batch_path_key(&network),
+        ]
     );
     assert_eq!(
         requests[0].keys[0],
@@ -5672,6 +5691,15 @@ async fn batch_export_malformed_pages_fail_whole_walk_for_both_rpcs() {
         );
         assert_eq!(fake.calls(kind), 1, "{kind:?} malformed key error");
 
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+        fake.mode.store(BATCH_KEY_SPLIT_IN_PAGE, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} key repeated within one page"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} key repeated within one page");
+
         let duplicate_row = export_row("192.0.2.1", pb::PathExportDisposition::Committed, "", "");
         let duplicate_rows = vec![duplicate_row.clone(), duplicate_row];
         fake.reset();
@@ -5794,7 +5822,12 @@ async fn batch_export_per_key_errors_and_empty_absent_states_for_both_rpcs() {
         let reads = call_batch(&speaker, kind, 3).await.unwrap();
         assert_eq!(reads.len(), 3);
         assert_eq!(reads[0].as_ref().unwrap().as_ref().unwrap(), &expected);
-        assert!(reads[1].is_err(), "{kind:?} per-key error");
+        // Stable across passes: no batch position, no daemon free text.
+        assert_eq!(
+            reads[1].as_ref().unwrap_err().to_string(),
+            "internal error: rustbgpd rejected export key: invalid_key",
+            "{kind:?} per-key error"
+        );
         assert_eq!(reads[2].as_ref().unwrap().as_ref().unwrap(), &expected);
         fake.assert_walk_requests(kind, 3);
 

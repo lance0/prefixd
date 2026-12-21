@@ -216,6 +216,15 @@ If you parse [shutdown logs](../reference/configuration.md#shutdown), treat a
 missing `active_mitigations` field as unknown. The controller omits the count
 when the database read fails or the drain is too short to take a sample.
 
+If you alert on export logs, match the one `export observation summary`
+warning per reconciliation pass instead of `export read failed; export
+unknown` or `last complete export observation has no committed Established
+peer`, which the controller no longer logs for each rule. The summary carries
+counts by kind and reason, not a rule's `prefix` or `error`. Read those from
+`export_evidence` in the mitigation detail, health detail
+`speaker.*_exports` or `prefixdctl doctor`. See
+[export evidence](../reference/speaker-backends.md#export-evidence).
+
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
 POP and speaker target, shared by its active and standby controllers. See
 [availability alerts](grafana.md#availability-alerts) before replacing the rules.

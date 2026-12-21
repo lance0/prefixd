@@ -1,6 +1,9 @@
 use super::*;
-use crate::bgp::{ExportDisposition, ExportRead, MAX_EXPORT_KEYS, PeerExport, SessionState};
+use crate::bgp::{
+    EXPORT_PAGE_ROWS, ExportDisposition, ExportRead, MAX_EXPORT_KEYS, PeerExport, SessionState,
+};
 use crate::domain::{ExportObservation, FlowSpecNlri};
+use std::collections::HashSet;
 use std::sync::{Mutex, atomic::AtomicBool};
 use tokio::sync::Notify;
 
@@ -11,6 +14,10 @@ struct CountingSpeaker {
     pause_second: bool,
     started: Notify,
     proceed: Notify,
+    /// Configured peers listed for every found key; 0 means one.
+    peers: usize,
+    /// Time per page of EXPORT_PAGE_ROWS rows, as rustbgpd pages a walk.
+    page: Duration,
 }
 
 impl CountingSpeaker {
@@ -24,18 +31,28 @@ impl CountingSpeaker {
     }
 
     fn row(&self) -> ExportRead {
-        Ok(Some(vec![PeerExport {
-            peer_address: "192.0.2.10".into(),
-            disposition: if self.up.load(SeqCst) {
-                ExportDisposition::Committed
-            } else {
-                ExportDisposition::NotEstablished
-            },
-            reason: String::new(),
-            explain_code: String::new(),
-            detail: String::new(),
-            advertised_path_id: 0,
-        }]))
+        Ok(Some(
+            (0..self.peers.max(1))
+                .map(|peer| PeerExport {
+                    peer_address: format!("192.0.2.{}", 10 + peer),
+                    disposition: if self.up.load(SeqCst) {
+                        ExportDisposition::Committed
+                    } else {
+                        ExportDisposition::NotEstablished
+                    },
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Walk time: one page per EXPORT_PAGE_ROWS rows, every key found.
+    async fn walk(&self, keys: usize) {
+        let pages = (keys * self.peers.max(1)).div_ceil(EXPORT_PAGE_ROWS);
+        tokio::time::sleep(self.page * pages as u32).await;
     }
 }
 
@@ -87,6 +104,7 @@ impl ExportObserver for CountingSpeaker {
             self.started.notify_one();
             self.proceed.notified().await;
         }
+        self.walk(keys.len()).await;
         Ok(keys.iter().map(|_| self.row()).collect())
     }
 }
@@ -107,13 +125,39 @@ fn rules() -> Vec<(uuid::Uuid, FlowSpecNlri)> {
         .collect()
 }
 
+fn sessions(count: usize, state: SessionState) -> Result<Vec<PeerStatus>> {
+    Ok((0..count)
+        .map(|peer| PeerStatus {
+            name: format!("192.0.2.{}", 10 + peer),
+            address: format!("192.0.2.{}", 10 + peer),
+            state,
+            ..Default::default()
+        })
+        .collect())
+}
+
 fn idle() -> Result<Vec<PeerStatus>> {
-    Ok(vec![PeerStatus {
-        name: "192.0.2.10".into(),
-        address: "192.0.2.10".into(),
-        state: SessionState::Idle,
-        ..Default::default()
-    }])
+    sessions(1, SessionState::Idle)
+}
+
+fn json_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    let logs = CapturedLogs::default();
+    let guard = capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    (logs, guard)
+}
+
+/// The structured fields of each captured line, as `log_format: json` emits them.
+fn fields(logs: &CapturedLogs) -> Vec<serde_json::Value> {
+    logs.text()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+        .collect()
 }
 
 #[tokio::test]
@@ -121,14 +165,7 @@ async fn idle_pass_keeps_every_rule_with_two_reads_and_one_warning() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = Arc::new(CountingSpeaker::default());
     let reconciler = speaker.reconciler();
-    let logs = CapturedLogs::default();
-    let _capture = capture(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish(),
-    );
+    let (logs, _capture) = json_logs();
     reconciler
         .observe_exports(None, Some(rules()), Some(&idle()), Some(0))
         .await;
@@ -144,18 +181,88 @@ async fn idle_pass_keeps_every_rule_with_two_reads_and_one_warning() {
             Some("idle")
         );
     }
-    let text = logs.text();
-    assert_eq!(
-        (speaker.reads.lock().unwrap().len(), text.lines().count()),
-        (2, 1)
-    );
     assert_eq!(*speaker.reads.lock().unwrap(), [1000, 50]);
-    assert!(
-        text.contains("1050")
-            && text.contains("no_established_peer")
-            && text.contains("all_down=true"),
-        "{text}"
+    assert_eq!(
+        fields(&logs),
+        [serde_json::json!({
+            "message": "export observation summary",
+            "mitigations": 1050,
+            "committed": 0,
+            "all_down": true,
+            "blackhole_reasons": "{}",
+            "flowspec_reasons": r#"{"no_established_peer":1050}"#,
+            "blackhole_errors": 0,
+            "flowspec_errors": 0,
+            "budget_exhausted": false,
+        })]
     );
+}
+
+#[tokio::test]
+async fn clean_committed_pass_logs_no_summary() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = Arc::new(CountingSpeaker::default());
+    speaker.up.store(true, SeqCst);
+    let reconciler = speaker.reconciler();
+    let (logs, _capture) = json_logs();
+    reconciler
+        .observe_exports(
+            None,
+            Some(rules()),
+            Some(&sessions(1, SessionState::Established)),
+            Some(0),
+        )
+        .await;
+    let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+    assert_eq!(store.summary(Some(0)).counts.committed, 1050);
+    assert_eq!(logs.text(), "");
+}
+
+/// 1,000 rules × 20 configured peers: a 1,000-key walk is 20 pages, 30 s at
+/// 1.5 s a page, so it can never finish inside the 10 s budget. Batches sized
+/// to one page still refresh 300 rules a pass and cover every rule in four.
+#[tokio::test(start_paused = true)]
+async fn large_roster_batches_fit_one_page_and_refresh_every_pass() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = Arc::new(CountingSpeaker {
+        peers: 20,
+        page: Duration::from_millis(1500),
+        ..Default::default()
+    });
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+    let mut refreshed = HashSet::new();
+    for pass in 1..=4 {
+        reconciler
+            .observe_exports(None, Some(rules.clone()), Some(&roster), Some(0))
+            .await;
+        let observed: Vec<_> = rules
+            .iter()
+            .map(|(id, _)| (*id, store.get(*id, Some(0)).unwrap()))
+            .filter(|(_, row)| row.status == ExportObservation::Observed)
+            .collect();
+        assert_eq!(observed.len(), 300, "pass {pass}");
+        for (_, row) in &observed {
+            // Complete walks only: every configured peer is listed.
+            assert_eq!(row.not_established_peers.as_ref().unwrap().len(), 20);
+        }
+        refreshed.extend(observed.into_iter().map(|(id, _)| id));
+        assert_eq!(reconciler.export_cursor.load(SeqCst), 300 * pass);
+    }
+    assert_eq!(refreshed.len(), 1000, "the rotation covers every rule");
+    let reads = std::mem::take(&mut *speaker.reads.lock().unwrap());
+    assert_eq!(reads.len(), 4 * 7, "six walks and one cutoff per pass");
+    assert!(reads.iter().all(|&keys| keys == 50), "{reads:?}");
+
+    // Without a session read the first walk probes one key, then sizes from
+    // the roster that walk listed.
+    reconciler
+        .observe_exports(None, Some(rules.clone()), None, Some(0))
+        .await;
+    let reads = speaker.reads.lock().unwrap();
+    assert_eq!(reads[..2], [1, 50], "{reads:?}");
 }
 
 #[tokio::test]
@@ -163,14 +270,7 @@ async fn failed_or_unsupported_sessions_cannot_establish_all_down() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = Arc::new(CountingSpeaker::default());
     let reconciler = speaker.reconciler();
-    let logs = CapturedLogs::default();
-    let _capture = capture(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish(),
-    );
+    let (logs, _capture) = json_logs();
     for sessions in [
         None,
         Some(Err(PrefixdError::Internal("unavailable".into()))),
@@ -187,10 +287,13 @@ async fn failed_or_unsupported_sessions_cannot_establish_all_down() {
             )
             .await;
     }
-    assert_eq!(*speaker.reads.lock().unwrap(), [2, 2]);
-    let text = logs.text();
-    assert_eq!(text.lines().count(), 2);
-    assert!(!text.contains("all_down=true"), "{text}");
+    // An unknown roster probes one key before sizing the next walk.
+    assert_eq!(*speaker.reads.lock().unwrap(), [1, 1, 1, 1]);
+    let lines = fields(&logs);
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        assert!(line.get("all_down").is_none(), "{line}");
+    }
 }
 
 fn paused() -> Arc<CountingSpeaker> {
@@ -205,12 +308,27 @@ async fn batch_at_deadline_is_unknown_and_gets_the_next_turn() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = paused();
     let reconciler = speaker.reconciler();
+    let (logs, _capture) = json_logs();
     reconciler
-        .observe_exports(None, Some(rules()), None, Some(0))
+        .observe_exports(None, Some(rules()), Some(&idle()), Some(0))
         .await;
     let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
     let summary = store.summary(Some(0));
     assert_eq!((summary.unexported.len(), summary.errors), (1000, 50));
+    assert_eq!(
+        fields(&logs),
+        [serde_json::json!({
+            "message": "export observation summary",
+            "mitigations": 1050,
+            "committed": 0,
+            "all_down": true,
+            "blackhole_reasons": "{}",
+            "flowspec_reasons": r#"{"no_established_peer":1000}"#,
+            "blackhole_errors": 0,
+            "flowspec_errors": 50,
+            "budget_exhausted": true,
+        })]
+    );
     let last = uuid::Uuid::from_u128(1050);
     assert!(store.get(last, Some(0)).unwrap().budget_exhausted());
     assert_eq!(reconciler.export_cursor.load(SeqCst), 1000);
@@ -229,6 +347,7 @@ async fn epoch_change_between_batches_discards_both() {
     let speaker = paused();
     let reconciler = speaker.reconciler();
     let state = reconciler.state.as_ref().unwrap();
+    let (logs, _capture) = json_logs();
     tokio::join!(
         reconciler.observe_exports(None, Some(rules()), None, Some(0)),
         async {
@@ -243,6 +362,10 @@ async fn epoch_change_between_batches_discards_both() {
         0
     );
     assert_eq!(reconciler.export_cursor.load(SeqCst), 0);
+    assert!(
+        !logs.text().contains("export observation summary"),
+        "an unpublished pass logs no summary"
+    );
 }
 
 #[tokio::test(start_paused = true)]

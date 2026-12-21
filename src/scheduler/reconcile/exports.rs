@@ -1,7 +1,7 @@
 //! Export diagnostics are independent of the inventories used for repair.
 use super::{EXPORT_OBSERVATION_BUDGET, ReconciliationLoop};
 use crate::{
-    bgp::{ExportObserver, ExportRead, MAX_EXPORT_KEYS, PeerStatus},
+    bgp::{EXPORT_PAGE_ROWS, ExportObserver, ExportRead, MAX_EXPORT_KEYS, PeerStatus},
     domain::{
         BlackholeExportEvidence, ExportEvidenceStore, ExportObservation, ExportReadCause,
         FlowSpecNlri,
@@ -28,6 +28,7 @@ struct Snapshot {
     routes: HashMap<Uuid, (String, BlackholeExportEvidence)>,
     reasons: BTreeMap<&'static str, usize>,
     errors: usize,
+    committed: usize,
 }
 
 struct Pass<'a> {
@@ -41,6 +42,7 @@ struct Pass<'a> {
 impl Pass<'_> {
     /// The batch result is atomic. A missing key must not shift the rest of
     /// the answers to different mitigation IDs, or publish a partial walk.
+    /// Returns the longest peer roster a complete walk listed for a found key.
     async fn observe(
         &mut self,
         start: usize,
@@ -49,7 +51,7 @@ impl Pass<'_> {
         store: &ExportEvidenceStore,
         snapshot: &mut Snapshot,
         flowspec: bool,
-    ) {
+    ) -> Option<usize> {
         let result = if self.cutoff.is_some() || Instant::now() >= self.deadline {
             None
         } else {
@@ -66,6 +68,12 @@ impl Pass<'_> {
                 ))
             }
         };
+        let roster = walk.as_ref().ok().and_then(|values| {
+            values
+                .iter()
+                .filter_map(|read| Some(read.as_ref().ok()?.as_ref()?.len()))
+                .max()
+        });
         // Borrow the same failure for each affected key without changing its cause.
         let walk = walk.map_err(Err);
         for (index, (id, prefix)) in rows.enumerate() {
@@ -94,8 +102,12 @@ impl Pass<'_> {
             } else if let Some(warning) = &evidence.warning {
                 *snapshot.reasons.entry(warning.reason).or_default() += 1;
             }
+            if evidence.counts.committed > 0 {
+                snapshot.committed += 1;
+            }
             snapshot.routes.insert(id, (prefix, evidence));
         }
+        roster
     }
 }
 
@@ -159,6 +171,16 @@ impl ReconciliationLoop {
         let mut path_keys = Vec::new();
         let mut rule_keys = Vec::new();
         let mut ids = Vec::new();
+        // Size each batch to one page: keys × rows per key ≤ EXPORT_PAGE_ROWS.
+        // rustbgpd lists every configured peer for each found key, so a key
+        // costs at most this pass's session count or the longest roster a
+        // complete walk returned. Until one is known, a batch is one key.
+        let mut roster = pass.sessions.map(<[_]>::len);
+        let keys = |roster: Option<usize>, observer: &dyn ExportObserver| {
+            roster.map_or(1, |rows| {
+                (EXPORT_PAGE_ROWS / rows.max(1)).clamp(1, batch_size(observer))
+            })
+        };
         loop {
             let path = path_rows.peek().map_or(count, |row| row.0);
             let rule = rule_rows.peek().map_or(count, |row| row.0);
@@ -168,36 +190,40 @@ impl ReconciliationLoop {
             if path < rule {
                 let (_, observer) = paths.as_ref().expect("path candidate");
                 path_keys.clear();
-                for (_, id, prefix) in path_rows.by_ref().take(batch_size(*observer)) {
+                for (_, id, prefix) in path_rows.by_ref().take(keys(roster, *observer)) {
                     ids.push((id, prefix.to_string()));
                     path_keys.push(prefix);
                 }
-                pass.observe(
-                    path,
-                    ids.drain(..),
-                    observer.blackhole_export_batch(&path_keys),
-                    &state.export_evidence,
-                    &mut path_snapshot,
-                    false,
-                )
-                .await;
+                let listed = pass
+                    .observe(
+                        path,
+                        ids.drain(..),
+                        observer.blackhole_export_batch(&path_keys),
+                        &state.export_evidence,
+                        &mut path_snapshot,
+                        false,
+                    )
+                    .await;
+                roster = roster.max(listed);
             } else {
                 let (rows, observer) = rules.as_ref().expect("FlowSpec candidate");
                 rule_keys.clear();
-                for (_, id, index) in rule_rows.by_ref().take(batch_size(*observer)) {
+                for (_, id, index) in rule_rows.by_ref().take(keys(roster, *observer)) {
                     let nlri = &rows[index].1;
                     ids.push((id, nlri.dst_prefix.clone()));
                     rule_keys.push(nlri);
                 }
-                pass.observe(
-                    rule,
-                    ids.drain(..),
-                    observer.flowspec_export_batch(&rule_keys),
-                    &state.flowspec_export_evidence,
-                    &mut rule_snapshot,
-                    true,
-                )
-                .await;
+                let listed = pass
+                    .observe(
+                        rule,
+                        ids.drain(..),
+                        observer.flowspec_export_batch(&rule_keys),
+                        &state.flowspec_export_evidence,
+                        &mut rule_snapshot,
+                        true,
+                    )
+                    .await;
+                roster = roster.max(listed);
             }
         }
         let published = state.fence.with_observation_epoch(|current| {
@@ -227,10 +253,11 @@ impl ReconciliationLoop {
                 || !rule_snapshot.reasons.is_empty())
         {
             tracing::warn!(
-                rules = count,
+                mitigations = count,
+                committed = path_snapshot.committed + rule_snapshot.committed,
                 all_down = pass.sessions.map(|peers| !peers.iter().any(|p| p.state.is_established())),
-                blackhole_reasons = ?path_snapshot.reasons,
-                flowspec_reasons = ?rule_snapshot.reasons,
+                blackhole_reasons = %reason_counts(&path_snapshot.reasons),
+                flowspec_reasons = %reason_counts(&rule_snapshot.reasons),
                 blackhole_errors = path_snapshot.errors,
                 flowspec_errors = rule_snapshot.errors,
                 budget_exhausted = pass.cutoff.is_some(),
@@ -242,4 +269,9 @@ impl ReconciliationLoop {
 
 fn batch_size(observer: &dyn ExportObserver) -> usize {
     observer.export_batch_size().clamp(1, MAX_EXPORT_KEYS)
+}
+
+/// A JSON object of reason to count, keys sorted; `{}` when there are none.
+fn reason_counts(reasons: &BTreeMap<&'static str, usize>) -> String {
+    serde_json::to_string(reasons).unwrap_or_default()
 }

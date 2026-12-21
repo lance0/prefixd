@@ -5,11 +5,13 @@ use prost::Message;
 use tonic::Code;
 
 use super::{RustBgpdAnnouncer, decode_export, encode_components, failed, invalid};
-use crate::bgp::{ExportRead, FlowSpecWriter, MAX_EXPORT_KEYS, PeerExport, rustbgpd_pb as pb};
+use crate::bgp::{
+    EXPORT_PAGE_ROWS, ExportRead, FlowSpecWriter, MAX_EXPORT_KEYS, PeerExport, rustbgpd_pb as pb,
+};
 use crate::domain::FlowSpecNlri;
 use crate::error::{PrefixdError, Result};
 
-const PAGE_SIZE: u32 = 1000;
+const PAGE_SIZE: u32 = EXPORT_PAGE_ROWS as u32;
 
 struct Entry<K> {
     key: Option<K>,
@@ -32,7 +34,9 @@ struct Walk {
 impl Walk {
     fn append<K: PartialEq>(&mut self, keys: &[K], entries: Vec<Entry<K>>) -> Result<()> {
         let mut cost = 0;
-        for entry in entries {
+        // rustbgpd lists each key once per page; only a page's first entry
+        // may continue the key the previous page split.
+        for (position, entry) in entries.into_iter().enumerate() {
             cost += entry.peers.len().max(1);
             if cost > PAGE_SIZE as usize {
                 return Err(invalid("oversized export page"));
@@ -46,7 +50,7 @@ impl Walk {
                         return Err(invalid("malformed export key error"));
                     }
                     self.outcomes
-                        .push(Err(format!("rustbgpd rejected export key {next}: {code}")));
+                        .push(Err(format!("rustbgpd rejected export key: {code}")));
                     continue;
                 }
                 if !entry.found {
@@ -58,7 +62,8 @@ impl Walk {
                 }
                 self.outcomes
                     .push(Ok(Some(Vec::with_capacity(entry.peers.len()))));
-            } else if next == 0
+            } else if position > 0
+                || next == 0
                 || keys[next - 1] != key
                 || !entry.found
                 || entry.error_code.is_some()
@@ -184,9 +189,11 @@ pub(super) async fn blackhole_batch(
     prefixes: &[ipnet::IpNet],
 ) -> Result<Vec<ExportRead>> {
     const OP: &str = "BatchListPathExportDispositions";
+    // rustbgpd masks host bits, so encode the network address: two inputs
+    // it treats as one key must deduplicate here, or it refuses the batch.
     let inputs = prefixes.iter().map(|prefix| {
         Ok(pb::LeasedPathKey {
-            prefix: prefix.addr().to_string(),
+            prefix: prefix.network().to_string(),
             prefix_length: prefix.prefix_len().into(),
             path_id: 0,
         })
