@@ -4,7 +4,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import { healthReceiptAge } from "@/hooks/use-api"
-import type { HealthResponse, PeerSessionsResponse } from "@/lib/api"
+import { getPeerSessions, type HealthResponse, type PeerSessionsResponse } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -90,6 +90,54 @@ const peerCases: PeerCase[] = [
 
 // Full-page integration budget on throttled runners; see CONTRIBUTING.md.
 describe("speaker observation UI", { timeout: 10_000 }, () => {
+  it("accepts every peer state and admin state the server can send", async () => {
+    const states = ["idle", "connect", "active", "opensent", "openconfirm", "established"] as const
+
+    const adminStates = [
+      "enabled", "unspecified", "admin_disabled", "operator_disabled", "config_admin_down",
+      "max_prefix_latched", "session_crash_latched", "pfx_ct", "unknown",
+    ] as const
+
+    const peers = adminStates.map((admin_state, index) => {
+      const peer = index === 0 ? "2001:db8::1" : index === 1 ? "interface:eth0" : `192.0.2.${index + 1}`
+
+      const row = {
+        peer,
+        address: index === 1 ? "fe80::1%eth0" : peer,
+        state: states[index % states.length],
+        admin_state,
+        future_peer_field: { accepted: true },
+      }
+
+      if (index === 1) return row
+
+      return { ...row, session_age_seconds: index === 2 ? 0 : index === 3 ? 90.5 : 12 }
+    })
+
+    controller.route("GET", "/v1/health/peers", () => json({
+      status: "observed",
+      observed_at: "2026-10-18T12:00:00.123456789Z",
+      peers,
+      future_top_level: "accepted",
+    }))
+
+    const result = await getPeerSessions()
+
+    expect(result.status).toBe("observed")
+    expect(result.observed_at).toBe("2026-10-18T12:00:00.123456789Z")
+    expect(result.peers).toHaveLength(adminStates.length)
+    expect(new Set(result.peers?.map(peer => peer.state))).toEqual(new Set(states))
+    expect(new Set(result.peers?.map(peer => peer.admin_state))).toEqual(new Set(adminStates))
+    expect(result.peers?.find(peer => peer.peer === "2001:db8::1")).toMatchObject({
+      address: "2001:db8::1", state: "idle", admin_state: "enabled",
+    })
+    expect(result.peers?.find(peer => peer.peer === "interface:eth0")).toMatchObject({
+      address: "fe80::1%eth0", state: "connect", admin_state: "unspecified",
+    })
+    expect(result.peers?.[1]?.session_age_seconds).toBeUndefined()
+    expect(result.peers?.[2]?.session_age_seconds).toBe(0)
+    expect(result.peers?.[3]?.session_age_seconds).toBe(90.5)
+  })
   it.each(peerCases)("renders $status with $peers peers distinctly in both views", async ({ status, peers, badge, detail }) => {
     // Older servers omit additive speaker metadata.
     served = health(status, peers)
