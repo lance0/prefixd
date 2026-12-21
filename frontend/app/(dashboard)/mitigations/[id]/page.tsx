@@ -76,10 +76,10 @@ function BlackholeRouteCard({ mitigation }: { mitigation: Mitigation }) {
   )
 }
 
-function RefreshFailureNotice() {
+function RefreshFailureNotice({ message = "Could not refresh. This information may be out of date." }: { message?: string }) {
   return (
     <p role="alert" className="text-sm text-destructive">
-      Could not refresh. This information may be out of date.
+      {message}
     </p>
   )
 }
@@ -342,30 +342,36 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
             </Card>
             )}
 
-            {(siblings.length > 0 || (victimMitigationsError && victimMitigations)) && (
+            {(siblings.length > 0 || Boolean(victimMitigationsError)) && (
               <Card data-testid="sibling-rules">
                 <CardHeader>
                   <CardTitle>Other rules from this event</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  {victimMitigationsError && victimMitigations && (
-                    <div className="mb-3">
-                      <RefreshFailureNotice />
+                  {victimMitigationsError && (
+                    <div className={siblings.length > 0 ? "mb-3" : undefined}>
+                      <RefreshFailureNotice
+                        message={victimMitigations ? undefined : "Could not load the other rules from this event."}
+                      />
                     </div>
                   )}
-                  <ul className="space-y-2">
-                    {siblings.map((sibling) => (
-                      <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-2 text-sm">
-                        <StatusBadge status={sibling.status} />
-                        <WithdrawalPendingPill pending={sibling.withdrawal_pending} now={now} />
-                        <ActionBadge actionType={sibling.action_type} rateBps={sibling.rate_bps} dscp={sibling.dscp} />
-                        <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 break-words rounded-sm hover:underline">
-                          {describeMatch(sibling)}
-                        </Link>
-                      </li>
-                    ))}
-                  </ul>
-                  <p className="mt-3 text-xs text-muted-foreground">Each rule is withdrawn on its own.</p>
+                  {siblings.length > 0 && (
+                    <>
+                      <ul className="space-y-2">
+                        {siblings.map((sibling) => (
+                          <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-2 text-sm">
+                            <StatusBadge status={sibling.status} />
+                            <WithdrawalPendingPill pending={sibling.withdrawal_pending} now={now} />
+                            <ActionBadge actionType={sibling.action_type} rateBps={sibling.rate_bps} dscp={sibling.dscp} />
+                            <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 break-words rounded-sm hover:underline">
+                              {describeMatch(sibling)}
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                      <p className="mt-3 text-xs text-muted-foreground">Each rule is withdrawn on its own.</p>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             )}
