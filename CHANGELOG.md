@@ -70,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Distinguish split rules in the dashboard.** The overview and mitigation
   list show the first three destination ports and the number of remaining
-  ports. Open a mitigation for the full list.
+  ports. Open a mitigation for the full list. The mitigation CSV export adds
+  `dst_ports` and `src_ports` columns at the end.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

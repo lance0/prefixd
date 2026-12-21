@@ -325,11 +325,12 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
     try {
       const matching = await getAllMitigations(filters)
-      const headers = ["mitigation_id", "status", "victim_ip", "dst_prefix", "src_prefix", "vector", "action_type", "customer_id", "created_at", "expires_at", "routing_scope", "dscp"]
+      const headers = ["mitigation_id", "status", "victim_ip", "dst_prefix", "src_prefix", "vector", "action_type", "customer_id", "created_at", "expires_at", "routing_scope", "dscp", "dst_ports", "src_ports"]
 
       const rows = matching.map((m) => [
         m.mitigation_id, m.status, m.victim_ip, m.dst_prefix, m.src_prefix ?? "", m.vector, m.action_type,
         m.customer_id ?? "", m.created_at, m.expires_at, formatRoutingScope(m.vpn_scope), m.dscp?.toString() ?? "",
+        m.dst_ports.join(" "), m.src_ports?.join(" ") ?? "",
       ])
 
       downloadCsv(`mitigations-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
