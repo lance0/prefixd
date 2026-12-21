@@ -589,8 +589,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Canceled authentication reads no longer tie up connections behind table
   locks.** PostgreSQL now limits session, operator, directory grant and API
   token lookups even after a client disconnects. `GET /v1/scrubbers` returns
-  `503` if it cannot read the profile snapshot within three seconds. A burst
-  of requests with one API token now writes one `last_used_at` stamp at a
+  `503` if it cannot read the profile snapshot within three seconds. A
+  lookup that finds every connection busy waits for one within its three
+  seconds, behind any queued write, and answers `503` only if none frees. A
+  burst of requests with one API token now writes one `last_used_at` stamp at a
   time, and a stamp is skipped rather than waiting for a connection, so
   `last_used_at` can lag under load.
 - **Other rules from an event say when they could not be loaded.** If the

@@ -15,13 +15,15 @@ operator, directory grant or API token, including ingest tokens. At most
 nine credential lookups hold or wait for the ten pool connections at once.
 More lookups wait for a turn, then for a connection, within their three
 seconds. A lookup that gets the last free connection, because other work
-holds the rest, returns it and answers `503` without running a query. A
-waiting lookup can get a released connection before a writer that waited
-less; it returns that connection at once if the pool is still full. A
-connection that other work is still returning counts as busy. A canceled
-lookup can hold its connection until PostgreSQL ends the query, within the
-three seconds. Other work, including session writes and cleanup, shares the
-pool. This limit does not reserve a connection for a particular writer.
+holds the rest, returns it without running a query and waits for another
+connection. It answers `503` only if no connection is spare within its three
+seconds. A waiting lookup can get a released connection before a writer that
+waited less; it hands that connection back at once if the pool is still full,
+so the writer goes first. A connection that other work is still returning
+counts as busy. A canceled lookup can hold its connection until PostgreSQL
+ends the query, within the three seconds. Other work, including session
+writes and cleanup, shares the pool. This limit does not reserve a connection
+for a particular writer.
 
 A failed lookup or a full pool returns `503` with code
 `lookup_unavailable`. A corrupt operator or
