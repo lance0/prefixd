@@ -744,7 +744,8 @@ impl<'de> serde::Deserialize<'de> for DetectorEventRequest {
 }
 
 impl DetectorEventRequest {
-    fn decode(value: serde_json::Value) -> Result<Self, &'static str> {
+    /// Errors name the field and serde category, never a submitted value.
+    fn decode(value: serde_json::Value) -> Result<Self, String> {
         if let Some(object) = value.as_object()
             && [
                 "scope",
@@ -758,11 +759,11 @@ impl DetectorEventRequest {
             .iter()
             .any(|field| object.contains_key(*field))
         {
-            return Err("detectors cannot select routing scope");
+            return Err("detectors cannot select routing scope".into());
         }
-        serde_json::from_value(value)
+        serde_path_to_error::deserialize(value)
             .map(Self)
-            .map_err(|_| "invalid event body")
+            .map_err(|error| crate::api::error::decode_failure(&error))
     }
 }
 
@@ -4427,7 +4428,7 @@ pub async fn bulk_acknowledge_mitigations(
             results.push(BulkAcknowledgeResult {
                 mitigation_id: *id,
                 status: "error".to_string(),
-                code: Some(ApiErrorCode::AcknowledgementRejected),
+                code: Some(ApiErrorCode::AcknowledgmentRejected),
                 error: Some("not found, already acknowledged, or rejected".to_string()),
             });
         }
@@ -4573,7 +4574,7 @@ pub async fn ingest_events_batch(
                 results.push(BatchEventResult::rejected(
                     index,
                     ApiErrorCode::InvalidBody,
-                    error.to_string(),
+                    error,
                 ));
                 continue;
             }

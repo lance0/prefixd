@@ -109,7 +109,7 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictLastAdmin,
-    AcknowledgementRejected,
+    AcknowledgmentRejected,
     ConfigInvalid,
     InvalidAction,
     TtlRequired,
@@ -205,7 +205,7 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictLastAdmin,
-        Self::AcknowledgementRejected,
+        Self::AcknowledgmentRejected,
         Self::ConfigInvalid,
         Self::InvalidAction,
         Self::TtlRequired,
@@ -341,7 +341,7 @@ impl ApiErrorCode {
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
             | Self::ConflictLastAdmin
-            | Self::AcknowledgementRejected => StatusCode::CONFLICT,
+            | Self::AcknowledgmentRejected => StatusCode::CONFLICT,
         }
     }
 }
@@ -1077,8 +1077,8 @@ mod tests {
                     ("conflict_resource_exists", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
-                ApiErrorCode::AcknowledgementRejected => {
-                    ("acknowledgement_rejected", StatusCode::CONFLICT)
+                ApiErrorCode::AcknowledgmentRejected => {
+                    ("acknowledgment_rejected", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConfigInvalid => ("config_invalid", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::InvalidAction => ("invalid_action", StatusCode::UNPROCESSABLE_ENTITY),

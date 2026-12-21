@@ -249,27 +249,14 @@ pub async fn get_config_playbooks(
     }))
 }
 
-// Serde includes submitted values in type and enum errors. Keep the field
-// path and diagnostic key for editors, never the value or raw decoder text.
+// Keep the field path and diagnostic key for editors, never the value or raw
+// decoder text.
 fn playbook_rejection(rejection: &axum::extract::rejection::JsonRejection) -> String {
     use std::error::Error;
     let mut cause = rejection.source();
     while let Some(error) = cause {
         if let Some(error) = error.downcast_ref::<serde_path_to_error::Error<serde_json::Error>>() {
-            let reason = error.inner().to_string();
-            let path = error.path();
-            for prefix in ["unknown field", "missing field", "duplicate field"] {
-                if let Some((key, _)) = reason
-                    .strip_prefix(prefix)
-                    .and_then(|s| s.strip_prefix(" `"))
-                    .and_then(|s| s.split_once('`'))
-                    && key.len() <= 64
-                    && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                {
-                    return format!("{path}: {prefix} `{key}`");
-                }
-            }
-            return format!("{path}: invalid type or value");
+            return crate::api::error::decode_failure(error);
         }
         cause = error.source();
     }

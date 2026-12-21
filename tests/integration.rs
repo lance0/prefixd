@@ -4068,7 +4068,7 @@ async fn test_bulk_acknowledge_mitigations() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["acknowledged"], 2);
     assert_eq!(json["failed"], 1);
-    assert_eq!(json["results"][2]["code"], "acknowledgement_rejected");
+    assert_eq!(json["results"][2]["code"], "acknowledgment_rejected");
     assert!(json["results"][0].get("code").is_none());
 
     // Verify acknowledged filter: acknowledged=true

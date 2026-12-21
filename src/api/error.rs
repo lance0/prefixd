@@ -33,6 +33,38 @@ fn bounded_reason(text: &str) -> Option<String> {
     (!reason.is_empty()).then(|| reason.to_owned())
 }
 
+/// Describe a body that parsed as JSON but did not decode. Serde includes
+/// submitted values in type and enum errors, so keep only the JSON path and
+/// the error category: `missing field`, `unknown field` and `duplicate field`
+/// name the key, anything else is `invalid type or value`. A root error has no
+/// path prefix; a path holding a non-identifier map key is reported as `?`.
+pub(crate) fn decode_failure(error: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    let reason = error.inner().to_string();
+    let detail = ["unknown field", "missing field", "duplicate field"]
+        .into_iter()
+        .find_map(|prefix| {
+            let (key, _) = reason
+                .strip_prefix(prefix)?
+                .strip_prefix(" `")?
+                .split_once('`')?;
+            (key.len() <= 64 && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                .then(|| format!("{prefix} `{key}`"))
+        })
+        .unwrap_or_else(|| "invalid type or value".into());
+    let path = error.path().to_string();
+    if path == "." {
+        detail
+    } else if path.len() <= 128
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.[]".contains(&c))
+    {
+        format!("{path}: {detail}")
+    } else {
+        format!("?: {detail}")
+    }
+}
+
 /// The generic code for a status-only response. It never guesses a specific
 /// cause: a typed error supplies that. Any other 5xx falls back to
 /// `internal_error` and any other 4xx to `validation_failed`; the response
@@ -269,6 +301,97 @@ mod tests {
         assert_eq!(body["code"], "invalid_body", "{body}");
         let reason = body["details"]["reason"].as_str().unwrap_or_default();
         assert!(reason.contains("missing field `protocol`"), "{body}");
+    }
+
+    /// A detector body that is JSON but does not decode names the field and
+    /// the serde category on every ingest path, and never echoes the value.
+    #[tokio::test]
+    async fn detector_decode_errors_name_the_field_not_the_value() {
+        const CANARY: &str = "canary-5e1f";
+        let (app, _) = app();
+        let event = serde_json::json!({"timestamp":"2026-11-08T00:00:00Z",
+            "source":"fastnetmon", "victim_ip":"203.0.113.1", "vector":"udp_flood"});
+        let mut missing = event.clone();
+        missing.as_object_mut().unwrap().remove("victim_ip");
+        let mut wrong_type = event.clone();
+        wrong_type["bps"] = CANARY.into();
+        let mut bad_variant = event.clone();
+        bad_variant["vector"] = CANARY.into();
+        let cases = [
+            (missing, "missing field `victim_ip`"),
+            (wrong_type, "bps: invalid type or value"),
+            (bad_variant, "vector: invalid type or value"),
+        ];
+
+        for (body, expected) in &cases {
+            let (status, response) = send(
+                &app,
+                Method::POST,
+                "/v1/events",
+                Body::from(body.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{response}");
+            assert_eq!(response["code"], "invalid_body", "{response}");
+            let reason = response["details"]["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains(expected), "{expected}: {response}");
+            assert!(!response.to_string().contains(CANARY), "{response}");
+        }
+
+        let batch = serde_json::json!({"events": cases.iter().map(|(b, _)| b).collect::<Vec<_>>()});
+        let (_, response) = send(
+            &app,
+            Method::POST,
+            "/v1/events/batch",
+            Body::from(batch.to_string()),
+        )
+        .await;
+        assert!(!response.to_string().contains(CANARY), "{response}");
+        for (index, (_, expected)) in cases.iter().enumerate() {
+            let item = &response["results"][index];
+            assert_eq!(item["code"], "invalid_body", "{response}");
+            assert_eq!(item["error"], *expected, "{response}");
+        }
+
+        let (status, response) = send(
+            &app,
+            Method::POST,
+            "/v1/signals/fastnetmon",
+            Body::from(
+                serde_json::json!({"action":"ban","ip":"203.0.113.1",
+                "attack_details":{"incoming_udp_pps":CANARY}})
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.ends_with("malformed FastNetMon payload: attack_details.incoming_udp_pps: invalid type or value")),
+            "{response}"
+        );
+        assert!(!response.to_string().contains(CANARY), "{response}");
+
+        let (status, response) = send(
+            &app,
+            Method::POST,
+            "/v1/signals/alertmanager",
+            Body::from(
+                serde_json::json!({"version":CANARY,"alerts":[{"labels":{"x":7}}]}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .is_some_and(|error| error.ends_with(
+                    "malformed Alertmanager payload: alerts[0].labels.x: invalid type or value"
+                )),
+            "{response}"
+        );
+        assert!(!response.to_string().contains(CANARY), "{response}");
     }
 
     /// A status-only response gets the one generic code for its status, never

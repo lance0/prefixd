@@ -408,12 +408,15 @@ async fn ingest_alertmanager_inner(
     let grant = authorize_ingest(&principal, "alertmanager").map_err(AppError)?;
 
     // Parse body as JSON — return 400 for malformed payloads
-    let payload: AlertmanagerWebhookPayload = serde_json::from_slice(&body).map_err(|e| {
+    let malformed = |reason: String| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed Alertmanager payload: {}",
-            e
+            "malformed Alertmanager payload: {reason}"
         )))
-    })?;
+    };
+    let raw: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|error| malformed(error.to_string()))?;
+    let payload: AlertmanagerWebhookPayload = serde_path_to_error::deserialize(raw)
+        .map_err(|error| malformed(crate::api::error::decode_failure(&error)))?;
 
     // Validate version
     if payload.version != "4" {
@@ -884,13 +887,15 @@ async fn ingest_fastnetmon_inner(
     // Keep the payload as sent for `raw_details`: the typed parse drops every
     // field the adapter does not model. The body is the detector's JSON only,
     // under the request body cap; headers, and so credentials, are not in it.
-    let malformed = |e: serde_json::Error| {
+    let malformed = |reason: String| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed FastNetMon payload: {e}"
+            "malformed FastNetMon payload: {reason}"
         )))
     };
-    let raw: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-    let payload: FastNetMonPayload = FastNetMonPayload::deserialize(&raw).map_err(malformed)?;
+    let raw: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|error| malformed(error.to_string()))?;
+    let payload: FastNetMonPayload = serde_path_to_error::deserialize(&raw)
+        .map_err(|error| malformed(crate::api::error::decode_failure(&error)))?;
     // A host alert is `fastnetmon`; any other scope is a hostgroup alert,
     // which has its own source so prefix authority stays separate (ADR 034 §12).
     let claimed = match payload.alert_scope.as_deref() {

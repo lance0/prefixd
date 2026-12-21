@@ -206,6 +206,26 @@ fn withdrawal_refusal(
             "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
         );
     }
+    // Every other 503 here becomes `not_saved`, so it must come from a gate
+    // that runs before any withdrawal write: the fence, standby, draining,
+    // binding, auth lookups or storage before the handler. A code that means
+    // the withdrawal was possibly saved must never be mapped to `not_saved`;
+    // classify it in `failure` or above instead.
+    debug_assert!(
+        status != StatusCode::SERVICE_UNAVAILABLE
+            || matches!(
+                embedded,
+                None | Some(
+                    ApiErrorCode::Unavailable
+                        | ApiErrorCode::Standby
+                        | ApiErrorCode::FenceLost
+                        | ApiErrorCode::ShuttingDown
+                        | ApiErrorCode::LookupUnavailable
+                        | ApiErrorCode::StorageUnavailable
+                )
+            ),
+        "unclassified withdrawal 503 code {embedded:?} could mean possibly saved"
+    );
     let message = match status {
         StatusCode::UNAUTHORIZED => "Authentication required. No withdrawal saved.",
         StatusCode::FORBIDDEN => "Withdrawal not permitted. No withdrawal saved.",
@@ -577,6 +597,19 @@ mod tests {
                 outcome,
             );
         }
+    }
+
+    /// A 503 whose code may mean the withdrawal was saved never reaches the
+    /// `not_saved` fallback silently.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "could mean possibly saved")]
+    fn withdrawal_refusal_rejects_unclassified_possibly_saved_503() {
+        withdrawal_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ApiErrorCode::WithdrawalIncomplete),
+            None,
+        );
     }
 
     async fn json_body(response: Response) -> Value {
