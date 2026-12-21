@@ -1,5 +1,5 @@
-import { cleanup, render, screen, within } from "@testing-library/react"
-import { afterEach, describe, expect, it } from "vitest"
+import { act, cleanup, render, screen, within } from "@testing-library/react"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { EvidenceLadder, mitigationRouterNote, routeTargetKey, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
 import type { BlackholeExportEvidence, LocalFlowSpecRule, Mitigation, SpeakerRoutesResponse } from "@/lib/api"
 
@@ -390,5 +390,42 @@ describe("evidence ladder rungs", () => {
     expect(within(ladder).queryByText("Sent to the router")).not.toBeInTheDocument()
     expect(within(ladder).getByText("Not confirmed by the router")).toBeInTheDocument()
     expect(within(ladder).getByText("Sent to speaker (RPC accepted): Active intent; RPC acceptance is not recorded.")).toHaveClass("sr-only")
+  })
+
+  it("compact rungs expose their explanation to keyboard users through a focusable trigger", async () => {
+    // Radix positions the tooltip with ResizeObserver, which jsdom lacks.
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    render(<EvidenceLadder mitigation={base} speaker={{ state: "error" }} controllerPop="iad1" compact />)
+    const seen = document.querySelector<HTMLElement>('[data-rung="observed"]')!
+    const trigger = within(seen).getByRole("button", { name: /Seen:\s*Unknown/ })
+    expect(trigger).not.toHaveAttribute("tabindex", "-1")
+    expect(trigger).toHaveClass("focus-visible:ring-2")
+
+    await act(async () => { trigger.focus() })
+    expect(trigger).toHaveFocus()
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Seen in speaker RIB: Local speaker inventory read failed; route state is unknown.")
+    expect(trigger).toHaveAccessibleDescription("Seen in speaker RIB: Local speaker inventory read failed; route state is unknown.")
+  })
+
+  it("marks a retained pending export Unknown after a failed refresh, but keeps a dry run Not yet", () => {
+    const pending = { ...base, export_evidence: evidence({ status: "observed", counts: { committed: 0, withheld: 0, pending: 1 } }) }
+    expect(renderLadder(pending)("exported")).toHaveAttribute("data-state", "not_yet")
+    cleanup()
+
+    render(<EvidenceLadder mitigation={pending} controllerPop="iad1" refreshFailed />)
+    const exported = document.querySelector<HTMLElement>('[data-rung="exported"]')!
+    expect(exported).toHaveAttribute("data-state", "unknown")
+    expect(exported).toHaveTextContent("The last refresh failed; this retained observation is not current.")
+    expect(exported).not.toHaveTextContent("pending toward Established peers")
+    cleanup()
+
+    const notObserved = { ...base, action_type: "blackhole" as const, export_evidence: evidence({ status: "not_observed", observed_at: null }) }
+    render(<EvidenceLadder mitigation={notObserved} speaker={{ state: "error" }} controllerPop="iad1" refreshFailed />)
+    expect(document.querySelector('[data-rung="observed"]')).toHaveAttribute("data-state", "unknown")
+    cleanup()
+
+    render(<EvidenceLadder mitigation={{ ...base, origin_mode: "dry-run" }} controllerPop="iad1" refreshFailed />)
+    expect(document.querySelector('[data-rung="exported"]')).toHaveAttribute("data-state", "not_yet")
   })
 })

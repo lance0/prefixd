@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { StatusPill, type StatusTone } from "./status-pill"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
 import type {
   BlackholeExportEvidence,
@@ -20,6 +21,8 @@ export interface EvidenceRung {
   state: EvidenceState
   stateLabel?: string
   detail: string
+  /** Derived from the row's own retained observation, so a failed row refresh makes it stale. */
+  retained?: boolean
 }
 
 export type SpeakerInventoryEvidence =
@@ -399,6 +402,10 @@ function sentRung(mitigation: Mitigation): EvidenceRung {
 }
 
 function exportLocalRung(evidence: BlackholeExportEvidence): EvidenceRung {
+  return { ...exportLocalState(evidence), retained: true }
+}
+
+function exportLocalState(evidence: BlackholeExportEvidence): EvidenceRung {
   const base = { id: "observed" as const, label: "Seen in speaker RIB", shortLabel: "Seen" }
 
   if (evidence.status === "error") {
@@ -476,6 +483,12 @@ function observedRung(
 }
 
 function exportedRung(mitigation: Mitigation): EvidenceRung {
+  const rung = exportedState(mitigation)
+
+  return mitigation.export_evidence ? { ...rung, retained: true } : rung
+}
+
+function exportedState(mitigation: Mitigation): EvidenceRung {
   const base = { id: "exported" as const, label: "Exported to peer", shortLabel: "Exported" }
   const evidence = mitigation.export_evidence
 
@@ -543,7 +556,10 @@ function enforcedRung(): EvidenceRung {
 
 /** After a failed refresh, a retained observation proves nothing about the current state. */
 function retainedAfterFailedRefresh(rung: EvidenceRung, refreshFailed: boolean | undefined): EvidenceRung {
-  if (!refreshFailed || (rung.state !== "confirmed" && rung.state !== "failed")) return rung
+  // Not yet stays only for static states such as a dry run; a recorded pending export is a stale observation.
+  const observed = rung.state === "confirmed" || rung.state === "failed" || (rung.retained && rung.state === "not_yet")
+
+  if (!refreshFailed || !observed) return rung
 
   return { ...rung, state: "unknown", stateLabel: undefined, detail: "The last refresh failed; this retained observation is not current." }
 }
@@ -586,9 +602,19 @@ export function EvidenceLadder({
     return (
       <ol aria-label={`Evidence ladder for ${mitigation.victim_ip}`} className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
         {rungs.map((rung) => (
-          <li key={rung.id} data-rung={rung.id} data-state={rung.state} title={`${rung.label}: ${displayState(rung)} — ${rung.detail}`} className="inline-flex items-center gap-1">
-            <span className="text-muted-foreground">{rung.shortLabel}:</span>
-            <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
+          <li key={rung.id} data-rung={rung.id} data-state={rung.state}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
+                >
+                  <span className="text-muted-foreground">{rung.shortLabel}:</span>
+                  <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs text-pretty">{`${rung.label}: ${rung.detail}`}</TooltipContent>
+            </Tooltip>
             <span className="sr-only">{`${rung.label}: ${rung.detail}`}</span>
           </li>
         ))}
