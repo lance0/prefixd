@@ -71,7 +71,7 @@ impl Held {
     }
 }
 
-/// Everything the three writes can change.
+/// Everything the access writes can change.
 async fn access(w: &World) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT 'operator ' || username || ' ' || password_hash FROM operators \
@@ -197,6 +197,12 @@ issuer_test!(an_ended_session_cannot_create_lasting_access, |env| {
                 "POST",
                 "/v1/tokens".to_owned(),
                 json!({"name": format!("token-{index}"), "scope": "admin"}),
+                StatusCode::CREATED,
+            ),
+            (
+                "POST",
+                "/v1/tokens/token-0/rotate".to_owned(),
+                json!({"name": format!("replacement-{index}"), "expires_at": null}),
                 StatusCode::CREATED,
             ),
         ];
