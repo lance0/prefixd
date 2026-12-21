@@ -231,6 +231,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the table ignores the creator filter. The table refreshes every minute, and a
   failed refresh marks the list stale. See
   [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
+- **The Overview health strip expands per-peer BGP session state for every
+  operator role.** The new authenticated `GET /v1/health/peers` projection
+  reports peer address, FSM state, administrative state and optional session age,
+  while keeping observation unsupported, observation error, a successful empty
+  list and stale data distinct. Peer session health is not mitigation
+  enforcement evidence. See
+  [peer sessions](docs/reference/api.md#peer-sessions-authenticated).
 - **The dashboard shows why the policy engine chose an action.** Hover over
   or focus **View mitigation details** in the list for the reason. The
   **Decision** card shows the selected playbook, step, rule, fallback and

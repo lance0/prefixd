@@ -33,6 +33,20 @@ export function formatPps(pps: number | null | undefined): string {
   return isReported(pps) ? scaled(pps, PPS_UNITS) : MISSING
 }
 
+export function formatControllerUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "unavailable"
+  const minutes = Math.floor(seconds / 60)
+
+  if (minutes === 0) return `${Math.floor(seconds)}s`
+
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+
+  if (hours < 24) return `${hours}h ${minutes % 60}m`
+
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`
+}
+
 // JavaScriptCore lists UTC in supportedValuesOf; V8 does not. Keep exactly one, first.
 export const DISPLAY_TIME_ZONES = ["UTC", ...Intl.supportedValuesOf("timeZone").filter(zone => zone !== "UTC")]
 const supportedTimeZones = new Set(DISPLAY_TIME_ZONES)
