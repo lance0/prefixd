@@ -68,21 +68,24 @@ fn required_claims(event: &str, reference: &str, commit: &str) -> [(&'static str
     ]
 }
 
-fn claims(cmd: &mut Command, event: &str, reference: &str, commit: &str) {
+/// The `cosign verify-blob` command `verify` runs for one accepted trigger.
+fn verify_blob(
+    home: &Path,
+    [bundle, root, manifest]: [&Path; 3],
+    event: &str,
+    reference: &str,
+    commit: &str,
+) -> Command {
+    let mut cmd = cosign(home);
+    cmd.args(["verify-blob", "--bundle"])
+        .arg(bundle)
+        .arg("--trusted-root")
+        .arg(root);
     for (flag, value) in required_claims(event, reference, commit) {
         cmd.args([flag, &value]);
     }
-}
-
-/// Check a parsed certificate claim set against the required release claims.
-#[cfg(test)]
-fn claims_match(
-    claims: &std::collections::BTreeMap<String, String>,
-    required: &[(&'static str, String); 7],
-) -> bool {
-    required
-        .iter()
-        .all(|(flag, expected)| claims.get(*flag) == Some(expected))
+    cmd.arg(manifest);
+    cmd
 }
 
 fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
@@ -171,13 +174,7 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
         ("workflow_run", "refs/heads/main"),
         ("push", &format!("refs/tags/{tag}")),
     ] {
-        let mut cmd = cosign(&home);
-        cmd.args(["verify-blob", "--bundle"])
-            .arg(&bundle)
-            .arg("--trusted-root")
-            .arg(&root);
-        claims(&mut cmd, event, reference, commit);
-        cmd.arg(&manifest);
+        let cmd = verify_blob(&home, [&bundle, &root, &manifest], event, reference, commit);
         match capture(cmd).await {
             Ok(_) => return Ok(()),
             Err(CommandError::Exited(1)) => continue,
@@ -254,24 +251,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_each_required_claim_is_refused() {
-        let required = required_claims(
+    fn cosign_gets_exactly_the_seven_release_claims() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let cmd = verify_blob(
+            Path::new("/home"),
+            [Path::new("b"), Path::new("r"), Path::new("m")],
             "workflow_run",
             "refs/heads/main",
-            "0123456789abcdef0123456789abcdef01234567",
+            commit,
         );
-        let complete: std::collections::BTreeMap<String, String> = required
-            .iter()
-            .map(|(flag, value)| ((*flag).to_string(), value.clone()))
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
             .collect();
-        assert!(claims_match(&complete, &required));
-        for (flag, _) in &required {
-            let flag = *flag;
-            let mut missing = complete.clone();
-            assert!(missing.remove(flag).is_some());
-            assert!(!claims_match(&missing, &required), "{flag}");
-        }
-        assert!(!claims_match(&std::collections::BTreeMap::new(), &required));
+        assert_eq!(
+            args,
+            [
+                "verify-blob",
+                "--bundle",
+                "b",
+                "--trusted-root",
+                "r",
+                "--certificate-oidc-issuer",
+                "https://token.actions.githubusercontent.com",
+                "--certificate-github-workflow-repository",
+                "lance0/prefixd",
+                "--certificate-github-workflow-name",
+                "Release",
+                "--certificate-github-workflow-sha",
+                commit,
+                "--certificate-github-workflow-trigger",
+                "workflow_run",
+                "--certificate-github-workflow-ref",
+                "refs/heads/main",
+                "--certificate-identity",
+                "https://github.com/lance0/prefixd/.github/workflows/release.yml@refs/heads/main",
+                "m",
+            ]
+        );
     }
 
     #[test]
@@ -294,33 +312,28 @@ mod tests {
         let signed = super::super::policy::parse(&fs::read(&manifest).unwrap(), "v0.30.0").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let mut flags = cosign(home);
-        claims(
-            &mut flags,
+        let root = fixtures.join("update-trust/trusted-root.json");
+        let bundle = release.join(BUNDLE);
+        let real = verify_blob(
+            home,
+            [&bundle, &root, &manifest],
             "workflow_run",
             "refs/heads/main",
             &signed.release.commit,
         );
         let verify = |wrong: &str| {
             let mut cmd = cosign(home);
-            cmd.args(["verify-blob", "--bundle"])
-                .arg(release.join(BUNDLE))
-                .arg("--trusted-root")
-                .arg(fixtures.join("update-trust/trusted-root.json"));
             let mut replaced = wrong.is_empty();
-            let mut args = flags.as_std().get_args();
-            while let Some(flag) = args.next() {
-                let value = args.next().unwrap();
-                cmd.arg(flag);
-                if flag == wrong {
+            let mut args = real.as_std().get_args();
+            while let Some(arg) = args.next() {
+                cmd.arg(arg);
+                if arg == wrong {
+                    args.next().unwrap();
                     cmd.arg("mismatched");
                     replaced = true;
-                } else {
-                    cmd.arg(value);
                 }
             }
             assert!(replaced, "required claim omitted: {wrong}");
-            cmd.arg(&manifest);
             capture(cmd)
         };
         verify("").await.unwrap();

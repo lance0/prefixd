@@ -319,9 +319,9 @@ including a custom mirror set there.
   host/context and database password. A different layout needs manual review.
   The controller must use the image entrypoint or exactly `["prefixd"]`.
   Each running container must still run as the user its service sets, and
-  its mounts (volume or bind source and target) and network mode must match
-  the rendered config. A bind mount that shadows `/usr/local/bin/prefixd` is
-  drift.
+  its mounts (volume or bind source, target and read-only mode) and network
+  mode must match the rendered config. Bind sources compare by physical host
+  path. A bind mount that shadows `/usr/local/bin/prefixd` is drift.
 - The host check covers the rendered Compose config and the running
   containers' images, users, mounts and network mode. It does not check which
   database the controller uses; the report says so. Re-run the verifier after
