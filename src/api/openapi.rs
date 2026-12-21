@@ -136,6 +136,7 @@ use crate::error::ApiErrorCode;
             super::handlers::SsoAccountListResponse,
             crate::domain::SsoAccount,
             HealthResponse,
+            crate::BuildIdentity,
             crate::doctor::DoctorReport,
             crate::doctor::DoctorCheck,
             crate::doctor::DoctorState,
@@ -645,13 +646,27 @@ mod tests {
     }
 
     #[test]
-    fn schema_observation_is_required_only_in_detail() {
+    fn schema_and_build_are_required_only_in_detail() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let schemas = &doc["components"]["schemas"];
         for name in ["PublicHealthResponse", "ReadinessResponse"] {
             assert!(schemas[name]["properties"].get("schema").is_none());
+            assert!(schemas[name]["properties"].get("build").is_none());
         }
         let detail = &schemas["HealthResponse"];
+        assert_eq!(
+            detail["properties"]["build"]["$ref"],
+            "#/components/schemas/BuildIdentity"
+        );
+        let build = &schemas["BuildIdentity"];
+        for field in ["channel", "commit", "dirty"] {
+            assert!(
+                build["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&field.into())
+            );
+        }
         assert!(
             detail["required"]
                 .as_array()
