@@ -89,9 +89,19 @@ deadline; health does not perform a second peer RPC for it). It reports `status`
 `observed`, `no_peers`, `unknown` or `error`, configured/disabled/established
 counts (absent for `unknown`/`error`), and a sorted bounded `down` list of
 enabled peers that are not Established or are held down with their state and
-optional description. rustbgpd decodes `NeighborState.admin_state` and
+optional description.
+
+`router_sessions.admin_state` covers every key in `bgp_sessions`, even
+when the `down` list reaches its cap. An empty successful read returns `{}`;
+an unsupported or failed read omits the map. Doctor uses the same
+[administrative states](api.md#health-detail-authenticated) on `peer` checks.
+The dashboard distinguishes disabled peers from latched peers.
+`prefixd_bgp_session_up` still reports only the FSM, without an admin label.
+
+rustbgpd decodes `NeighborState.admin_state` and
 `NeighborConfig.description`/`uptime_seconds`; `OPERATOR_DISABLED` and
-`CONFIG_ADMIN_DOWN` are administratively disabled, while `MAX_PREFIX_LATCHED`
+`CONFIG_ADMIN_DOWN` appear as `operator_disabled` and `config_admin_down`.
+Both are administratively disabled, while `MAX_PREFIX_LATCHED`
 and `SESSION_CRASH_LATCHED` are enabled down states named in `down.state`, even
 while the FSM reports Established. GoBGP decodes
 `PeerConf.admin_down`/`PeerState.admin_state` (`ADMIN_STATE_DOWN` is disabled;

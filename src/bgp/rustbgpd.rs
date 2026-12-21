@@ -2123,7 +2123,8 @@ fn decode_peer_status(peer: pb::NeighborState) -> Result<PeerStatus> {
     let admin_state = match peer.admin_state {
         0 => PeerAdminState::Unspecified,
         1 => PeerAdminState::Enabled,
-        2 | 3 => PeerAdminState::AdminDisabled,
+        2 => PeerAdminState::OperatorDisabled,
+        3 => PeerAdminState::ConfigAdminDown,
         4 => PeerAdminState::MaxPrefixLatched,
         5 => PeerAdminState::SessionCrashLatched,
         _ => PeerAdminState::AdminStateUnknown,
