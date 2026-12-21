@@ -25,14 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
   [summary fields](docs/reference/speaker-backends.md#export-evidence).
 - **Review database timeout alerts and log filters.** A client deadline on a
-  write, idle or backlog path now reports `cause=client_deadline` in lifecycle
-  logs, so an alert that filters on `cause=pool_timeout` misses it. The same
+  write or idle path now reports `cause=client_deadline` in lifecycle logs,
+  so an alert that filters on `cause=pool_timeout` misses it. The same
   deadline outside a lifecycle phase now logs `error=database work timed out
   before commit` instead of the SQLx pool timeout text, without `operation`,
   `phase` or `cause`. This affects the backlog health, hostgroup and detector
   unban, API token lookup and incident evaluation warnings, and the
-  `prefixdctl token verify` error. The text names the client deadline; it does
-  not mean a commit was skipped. See
+  `prefixdctl tokens verify` error. The text names the client deadline; it
+  does not mean a commit was skipped. See
   [Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize

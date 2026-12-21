@@ -71,7 +71,7 @@ waiting for an open connection`. These lines carry no `operation`, `phase` or
 - `API token lookup failed`
 - `operations incident evaluation failed`
 
-`prefixdctl token verify` reports the same text. Update alerts that match the
+`prefixdctl tokens verify` reports the same text. Update alerts that match the
 SQLx text. A filter on `database work timed out before commit` now also
 matches these lines, so select lifecycle timeouts by `operation` or `cause`.
 The message names the client deadline, not the commit boundary: a credential

@@ -239,9 +239,9 @@ Classify a client timer or exhausted statement allowance as
 immediate refusal to take a reserved pool slot. A lifecycle phase records
 the cause before returning the common budget error. Credential lookups treat
 both timers as storage outages. The post-checkout refusal in
-`credential_read` is a credential-store error, not `PoolTimedOut`. This changes neither the deadlines nor the
-commit boundary. In particular, a session write deadline includes commit and
-does not establish rollback.
+`credential_read` is a credential-store error, not `PoolTimedOut`. This
+changes neither the deadlines nor the commit boundary. In particular, a
+session write deadline includes commit and does not establish rollback.
 
 ## Consequences
 
