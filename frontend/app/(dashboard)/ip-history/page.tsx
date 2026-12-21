@@ -18,7 +18,7 @@ import { formatBps } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import type { Mitigation } from "@/lib/api"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
-import { getIncidentReport } from "@/lib/api"
+import { apiErrorCode, apiErrorStatus, getIncidentReport } from "@/lib/api"
 
 type TimelineEntry =
   | { type: "event"; timestamp: string; data: { event_id: string; source: string; vector: string; bps: number | null; pps: number | null; confidence: number | null } }
@@ -149,7 +149,7 @@ export default function IpHistoryPage() {
           <div className="rounded-md border bg-card">
             <ErrorState
               title={`Unable to load history for ${activeIp}`}
-              detail={error instanceof Error && error.message.includes("400")
+              detail={apiErrorCode(error) === "validation_failed" && error instanceof Error && apiErrorStatus(error) === 400
                 ? "Enter a valid IP address and try again."
                 : "Retry, or check that the controller API is reachable."}
             />

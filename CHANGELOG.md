@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Reinstall the FastNetMon script after upgrading the controller.**
+  The new script needs error codes to retry HTTP failures and recognize
+  recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
 - **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
   list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
   newer CLI fails against an older controller.
@@ -260,6 +263,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The dashboard, CLI and FastNetMon script use API error codes.** The
+  dashboard shows readable errors instead of raw responses. The CLI keeps its
+  exit codes. The CLI and dashboard report a withdrawal as not saved only for
+  the controller's confirmed refusal codes, now including
+  `conflict_active_mitigation`; any other code is an unknown outcome. The
+  controller sends `withdrawal: "unknown"` for a refusal code outside that
+  set. A refused admission preview keeps its check and reason for any coded
+  client refusal. A failed diversion withdrawal with no clear answer shows an
+  unknown outcome, and a `fence_lost` or `conflict_scrubber_state` answer warns
+  that the withdrawal may already be saved and in progress. `prefixdctl doctor`
+  gives the credential hint only for a bare 401 or 403 or a matching
+  authentication code, and still never prints the response body. FastNetMon
+  retries `rate_limited` with a wait capped at 15 seconds by default and stops
+  on HTTP errors without a recognized retry code.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
   timeouts.** When the lifecycle deadline expires during connection checkout,
   the log now reports `cause=client_deadline`. A timeout from the pool still
@@ -410,6 +427,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **rustbgpd replies must confirm the result.** Blackhole adds without an
   outcome remain unconfirmed. A missing page version or inconsistent row
   count fails the entire blackhole inventory read.
+- **A FlowSpec export inventory failure applies only to the controller tenure
+  that recorded it.** After the controller loses and regains the fence, an
+  earlier tenure's failure no longer counts in health
+  `speaker.flowspec_exports.errors` or raises the `flowspec_export_error`
+  degraded reason; `flowspec_export_historical` still fires while that
+  tenure's evidence remains. `/v1/mitigations/{id}` shows the stored
+  `export_evidence.status` with `historical: true` instead of `error`. On a
+  standby, `prefixd_flowspec_export_read_errors` no longer stays at 1 or more
+  because of an inventory failure; a stored route whose own read failed still
+  counts.
 
 ### Fixed
 
@@ -424,6 +451,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
   startup refusal.
+- **Doctor keeps a current-tenure export inventory failure as a failed check.**
+  After a fence regain it no longer reports the failure as historical while
+  retaining routes from the earlier tenure; an earlier tenure's failure stays
+  historical.
+- **`prefixdctl` human output escapes invisible format characters.** Besides
+  control characters, table and text output now escapes line and paragraph
+  separators, bidirectional controls, zero-width characters other than the
+  joiners U+200C and U+200D, the byte order mark and tag characters as
+  `\u{...}`, so a server-supplied value such as a peer name cannot reorder or
+  hide terminal text. Doctor escapes every text field of its table, including
+  peer names. Combining marks and other visible Unicode, including the joiners
+  that Persian, Indic and emoji text need, print unchanged. OIDC display names drop the same set, which now also covers the
+  soft hyphen, invisible operators, deprecated format controls and tag
+  characters.
+- **Bounded reads cut by the client statement limit log `database request
+  failed` with `sqlstate="57014"`.** The API status, code and public message are
+  unchanged. The error's message no longer includes the driver text, so no
+  log line that prints it does.
 - **Sign-in failures show readable messages instead of raw JSON.** `401` and
   the `400 validation_failed` the controller returns for a malformed username or
   an empty or over-long password show "Invalid username or password"; a `401`

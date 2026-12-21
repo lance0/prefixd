@@ -318,6 +318,11 @@ issuer_test!(missing_null_and_empty_names_fall_back, |env| {
             json!("ann"),
         ),
         (
+            json!("a\u{200c}n\u{200d}n"),
+            json!(null),
+            json!("a\u{200c}n\u{200d}n"),
+        ),
+        (
             json!("\u{e9}".repeat(200)),
             json!(null),
             json!("\u{e9}".repeat(128)),

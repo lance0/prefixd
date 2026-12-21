@@ -83,7 +83,7 @@ export function WebhookAdaptersEditor() {
 
         return null
       } catch (e) {
-        return serverErrors(e instanceof Error ? e.message : String(e))
+        return e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"]
       }
     },
     [config, adapters, mutate],

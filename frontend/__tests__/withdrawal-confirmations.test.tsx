@@ -722,7 +722,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
   })
 
   it.each(["list", "detail"] as const)("blocks an open confirmation after not_saved when a poll shows a pending withdrawal on the %s", async (view) => {
-    withdrawals(() => json({ error: "not saved", code: "storage_unavailable", withdrawal: "not_saved" }, 400))
+    withdrawals(() => json({ error: "not saved", code: "storage_unavailable", withdrawal: "not_saved" }, 503))
     await renderView(view)
     const pendingRow: Mitigation = { ...targets[0], withdrawal_pending: pendingMeta }
 

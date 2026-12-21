@@ -3,6 +3,8 @@
 
 use argon2::{Argon2, PasswordHasher};
 use clap::{Parser, Subcommand};
+use prefixd::error::ApiErrorCode;
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
@@ -534,11 +536,12 @@ fn live_intent_marker(note: Option<&str>) -> &'static str {
     }
 }
 
-/// Escape control characters for terminal output while keeping normal Unicode.
+/// Escape control, separator and invisible format characters for terminal
+/// output while keeping normal Unicode.
 fn human_text(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_control() {
+        if prefixd::observability::is_unsafe_display_char(ch) {
             escaped.extend(ch.escape_default());
         } else {
             escaped.push(ch);
@@ -954,9 +957,44 @@ struct AddSafelistResponse {
     withdrawal_error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ErrorResponse {
-    error: String,
+/// Status controls the process exit. Only a matching API code establishes
+/// the cause. A bare HTTP response has no controller envelope to interpret.
+struct HttpFailure {
+    status: StatusCode,
+    code: Option<ApiErrorCode>,
+    bare: bool,
+}
+
+impl HttpFailure {
+    fn new(status: StatusCode, body: &serde_json::Value) -> Self {
+        Self {
+            status,
+            code: body
+                .get("code")
+                .filter(|value| value.is_string())
+                .and_then(|value| ApiErrorCode::deserialize(value).ok())
+                .filter(|code| code.allows_status(status)),
+            bare: body.is_null(),
+        }
+    }
+
+    fn auth_refusal(&self) -> bool {
+        let cause = self
+            .code
+            .map(ApiErrorCode::status)
+            .or_else(|| self.bare.then_some(self.status));
+        matches!(
+            cause,
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        )
+    }
+
+    /// The server's own list decides; an unknown or mismatched code is an
+    /// unknown outcome.
+    fn confirms_refusal(&self) -> bool {
+        self.code
+            .is_some_and(|code| code.confirms_withdrawal_refusal(self.status))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1044,28 +1082,30 @@ fn http_error_category(status: reqwest::StatusCode) -> ExitCategory {
 /// request sent, if anything.
 async fn response_error(resp: reqwest::Response, credential: Option<&str>) -> CliError {
     let status = resp.status();
-    let message = resp.json::<ErrorResponse>().await.ok().map(|e| e.error);
-    format_http_error(status, message, credential)
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    let message = body["error"].as_str().map(human_text);
+    format_http_error(HttpFailure::new(status, &body), message, credential)
 }
 
-/// A 401 always says what to do next, whatever the body: send a credential
-/// when none was sent, or replace the one the controller rejected.
+/// Don't advise replacing credentials for an unrelated refusal.
 fn format_http_error(
-    status: reqwest::StatusCode,
+    failure: HttpFailure,
     message: Option<String>,
     credential: Option<&str>,
 ) -> CliError {
+    let status = failure.status;
+    let auth = failure.auth_refusal();
     let message = message.unwrap_or_else(|| {
         match status {
-            reqwest::StatusCode::UNAUTHORIZED => "authentication failed",
-            reqwest::StatusCode::FORBIDDEN => {
+            StatusCode::UNAUTHORIZED if auth => "authentication failed",
+            StatusCode::FORBIDDEN if auth => {
                 "permission denied: the authenticated identity's role does not allow this request"
             }
             _ => "unknown error",
         }
         .to_string()
     });
-    let message = if status != reqwest::StatusCode::UNAUTHORIZED {
+    let message = if !auth || status != StatusCode::UNAUTHORIZED {
         format!("{status}: {message}")
     } else {
         match credential {
@@ -1906,26 +1946,36 @@ async fn cmd_manual_mitigation(
         .await?;
     let preview_status = preview_resp.status();
     if !preview_status.is_success() {
-        let message = preview_resp
+        let body = preview_resp
             .json::<serde_json::Value>()
             .await
-            .ok()
-            .and_then(|body| {
-                if body["failed_check"].is_string()
-                    || matches!(body["outcome"].as_str(), Some("refused" | "unavailable"))
-                {
-                    Some(preview_refusal(&body))
-                } else {
-                    body["error"].as_str().map(human_text)
-                }
-            });
-        return Err(format_http_error(
-            preview_status,
-            message,
-            client.credential(),
-        ));
+            .unwrap_or_default();
+        let failure = HttpFailure::new(preview_status, &body);
+        let message = match (failure.code, body["outcome"].as_str()) {
+            (Some(ApiErrorCode::LookupUnavailable), Some("unavailable")) => {
+                Some(preview_refusal(&body))
+            }
+            // A coded client refusal carries the preview's check and reason.
+            // A malformed request or broken config has no preview to show.
+            (Some(code), Some("refused"))
+                if code.status().is_client_error()
+                    && !matches!(
+                        code,
+                        ApiErrorCode::InvalidBody
+                            | ApiErrorCode::MalformedJson
+                            | ApiErrorCode::ConfigInvalid
+                    ) =>
+            {
+                Some(preview_refusal(&body))
+            }
+            _ => body["error"].as_str().map(human_text),
+        };
+        return Err(format_http_error(failure, message, client.credential()));
     }
     let preview: serde_json::Value = response_json(preview_resp).await?;
+    if preview["outcome"] == "admissible" && !preview["code"].is_null() {
+        return Err("admission preview returned a contradictory error code".into());
+    }
     let value = if create {
         require_manual_preview(&rule, &preview)?;
         if let Some(warning) = manual_preview_warning(&preview) {
@@ -2188,31 +2238,20 @@ async fn cmd_withdraw_mitigation(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        let failure = HttpFailure::new(status, &body);
         let detail = body["error"].as_str().map(human_text);
         let message = match body["withdrawal"].as_str() {
-            Some("not_saved")
-                if body["code"].is_string()
-                    && body["code"] != "withdrawal_unknown"
-                    && body["code"] != "mutation_outcome_unknown" =>
-            {
-                Some(format!(
-                    "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
-                    detail.as_deref().unwrap_or_default()
-                ))
-            }
-            None if matches!(
-                status,
-                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-            ) =>
-            {
-                detail
-            }
+            Some("not_saved") if failure.confirms_refusal() => Some(format!(
+                "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
+                detail.as_deref().unwrap_or_default()
+            )),
+            None if failure.auth_refusal() => detail,
             _ => Some(format!(
                 "withdrawal outcome unknown: {} Check pending withdrawals and audit before retrying; do not recreate the rule.",
                 detail.as_deref().unwrap_or_default()
             )),
         };
-        return Err(format_http_error(status, message, client.credential()));
+        return Err(format_http_error(failure, message, client.credential()));
     }
     let answer: serde_json::Value = response_json(resp)
         .await
@@ -2996,6 +3035,16 @@ mod tests {
         assert!(escaped.contains("\\u{1b}[31m"));
         assert!(escaped.contains("\\nnext"));
         assert!(escaped.contains("\"quoted\""));
+
+        // Bidi isolates, zero-width characters and the byte order mark are
+        // escaped; combining marks stay raw.
+        assert_eq!(
+            human_text("a\u{2066}b\u{2069}c\u{feff}d\u{202e}e\u{200b}f"),
+            "a\\u{2066}b\\u{2069}c\\u{feff}d\\u{202e}e\\u{200b}f"
+        );
+        assert_eq!(human_text("e\u{301}"), "e\u{301}");
+        // Joiners that Persian, Indic and emoji text need stay raw.
+        assert_eq!(human_text("a\u{200c}b\u{200d}c"), "a\u{200c}b\u{200d}c");
     }
 
     #[test]
@@ -3640,7 +3689,10 @@ mod tests {
         // A server-supplied message is kept; other bare statuses stay generic.
         assert_eq!(
             format_http_error(
-                reqwest::StatusCode::FORBIDDEN,
+                HttpFailure::new(
+                    StatusCode::FORBIDDEN,
+                    &serde_json::json!({"code":"forbidden"})
+                ),
                 Some("operator role required".into()),
                 Some("API token")
             )
@@ -3648,7 +3700,12 @@ mod tests {
             "403 Forbidden: operator role required"
         );
         assert_eq!(
-            format_http_error(reqwest::StatusCode::BAD_GATEWAY, None, None).to_string(),
+            format_http_error(
+                HttpFailure::new(StatusCode::BAD_GATEWAY, &serde_json::Value::Null),
+                None,
+                None
+            )
+            .to_string(),
             "502 Bad Gateway: unknown error"
         );
     }
@@ -3685,7 +3742,7 @@ mod tests {
                     (
                         axum::http::StatusCode::UNAUTHORIZED,
                         axum::Json(serde_json::json!({
-                            "error": "unauthorized: authentication required"
+                            "code": "authentication_required", "error": "unauthorized: authentication required"
                         })),
                     )
                 }),
@@ -3728,8 +3785,12 @@ mod tests {
         server.abort();
         let _ = server.await;
         for message in [Some("unauthorized: authentication required".into()), None] {
-            let err =
-                format_http_error(reqwest::StatusCode::UNAUTHORIZED, message, None).to_string();
+            let err = format_http_error(
+                HttpFailure::new(StatusCode::UNAUTHORIZED, &serde_json::Value::Null),
+                message,
+                None,
+            )
+            .to_string();
             assert!(err.contains(HINT), "{err}");
         }
     }
@@ -3774,7 +3835,10 @@ mod tests {
         }
         assert_eq!(
             format_http_error(
-                reqwest::StatusCode::NOT_FOUND,
+                HttpFailure::new(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({"code":"not_found"})
+                ),
                 Some("401 Unauthorized: could not connect".into()),
                 None,
             )
@@ -3783,7 +3847,10 @@ mod tests {
         );
         assert_eq!(
             format_http_error(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                HttpFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({"code":"internal_error"})
+                ),
                 Some("not found".into()),
                 None,
             )
@@ -4425,7 +4492,7 @@ mod tests {
         })
     }
 
-    async fn one_response_server(
+    pub(super) async fn one_response_server(
         status: reqwest::StatusCode,
         body: serde_json::Value,
     ) -> (
@@ -4482,6 +4549,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_error_credential_guidance_requires_an_auth_code() {
+        for (code, hint) in [
+            (Some("token_revoked"), true),
+            (Some("validation_failed"), false),
+            (Some("standby"), false),
+            (None, false),
+        ] {
+            let mut body = serde_json::json!({"error": "same message"});
+            if let Some(code) = code {
+                body["code"] = code.into();
+            }
+            let (base, _, server) =
+                one_response_server(reqwest::StatusCode::UNAUTHORIZED, body).await;
+            let client = Client::new(base, None).unwrap();
+            let error = client
+                .get::<serde_json::Value>("/v1/events")
+                .await
+                .unwrap_err();
+            server.abort();
+            assert_eq!(error.code(), 4);
+            assert_eq!(
+                error.to_string().contains("set PREFIXD_TOKEN"),
+                hint,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_error_preview_does_not_infer_a_lookup_failure_from_503() {
+        for (status, outcome, code, exit, show) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                Some("lookup_unavailable"),
+                1,
+                true,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                Some("standby"),
+                1,
+                false,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                None,
+                1,
+                false,
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                Some("quota_exceeded"),
+                6,
+                true,
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                Some("invalid_body"),
+                6,
+                false,
+            ),
+            (
+                StatusCode::CONFLICT,
+                "refused",
+                Some("conflict_lifetime_state"),
+                1,
+                true,
+            ),
+            (StatusCode::NOT_FOUND, "refused", Some("not_found"), 5, true),
+            (
+                StatusCode::BAD_REQUEST,
+                "refused",
+                Some("malformed_json"),
+                6,
+                false,
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                Some("config_invalid"),
+                6,
+                false,
+            ),
+            // A code whose status does not match the response is no code.
+            (
+                StatusCode::CONFLICT,
+                "refused",
+                Some("quota_exceeded"),
+                1,
+                false,
+            ),
+            (StatusCode::OK, "admissible", Some("standby"), 1, false),
+        ] {
+            let mut body = serde_json::json!({"outcome":outcome,"failed_check":"timeout","reason":"check timed out"});
+            if let Some(code) = code {
+                body["code"] = code.into();
+            }
+            let (base, requests, server) = one_response_server(status, body).await;
+            let client = Client::new(base, None).unwrap();
+            let (shape, path) = SHAPES[0];
+            let rule = manual_args(&shape.split_whitespace().collect::<Vec<_>>());
+            let result = cmd_manual_mitigation(&client, rule, true, true).await;
+            server.abort();
+            let message = cli_error(result, exit);
+            assert_eq!(message.contains("check timed out"), show, "{code:?}");
+            assert_eq!(*requests.lock().unwrap(), [format!("POST {path}")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_error_withdrawal_requires_a_compatible_refusal_code() {
+        for code in [
+            Some("fence_lost"),
+            Some("withdrawal_incomplete"),
+            Some("invalid_reason"),
+            Some("withdrawal_not_saved"),
+            None,
+        ] {
+            let mut body = serde_json::json!({"withdrawal":"not_saved","error":"same detail"});
+            if let Some(code) = code {
+                body["code"] = code.into();
+            }
+            let (result, _) =
+                run_mitigation_withdraw(reqwest::StatusCode::SERVICE_UNAVAILABLE, body).await;
+            let message = cli_error(result, 1);
+            assert_eq!(
+                message.contains("withdrawal not saved"),
+                code == Some("fence_lost"),
+                "{code:?}"
+            );
+            assert_eq!(
+                message.contains("outcome unknown"),
+                code != Some("fence_lost"),
+                "{code:?}"
+            );
+        }
+    }
+
+    /// Walks the server's `not_saved` set end to end, then every other code at
+    /// every status a withdrawal can answer with.
+    #[tokio::test]
+    async fn withdrawal_refusals_match_the_server_not_saved_set() {
+        use reqwest::StatusCode;
+        for &code in ApiErrorCode::WITHDRAWAL_NOT_SAVED {
+            let status = code.status();
+            let body =
+                serde_json::json!({"withdrawal":"not_saved","code":code,"error":"server detail"});
+            let (result, _) = run_mitigation_withdraw(status, body).await;
+            let message = cli_error(result, http_error_category(status).code());
+            assert!(
+                message.contains("withdrawal not saved") && !message.contains("outcome unknown"),
+                "{code:?}: {message}"
+            );
+        }
+        let statuses = [400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504];
+        for &code in ApiErrorCode::ALL {
+            for status in statuses.map(|status| StatusCode::from_u16(status).unwrap()) {
+                let body = serde_json::json!({"withdrawal":"not_saved","code":code});
+                let failure = HttpFailure::new(status, &body);
+                let listed = ApiErrorCode::WITHDRAWAL_NOT_SAVED.contains(&code)
+                    && code.allows_status(status)
+                    && (code != ApiErrorCode::InternalError
+                        || status == StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(failure.confirms_refusal(), listed, "{code:?} at {status}");
+            }
+        }
+        let failure = HttpFailure::new(
+            StatusCode::CONFLICT,
+            &serde_json::json!({"withdrawal":"not_saved","code":"conflict_from_a_newer_server"}),
+        );
+        assert!(!failure.confirms_refusal());
+    }
+
+    #[tokio::test]
     async fn manual_preview_refusals_show_check_and_reason_without_creating() {
         use reqwest::StatusCode;
         for (shape, path) in SHAPES {
@@ -4504,6 +4750,12 @@ mod tests {
                 ] {
                     let body = serde_json::json!({
                         "outcome": if status == StatusCode::SERVICE_UNAVAILABLE {"unavailable"} else {"refused"},
+                        "code": match status {
+                            StatusCode::BAD_REQUEST => "validation_failed",
+                            StatusCode::CONFLICT => "conflict_active_mitigation",
+                            StatusCode::SERVICE_UNAVAILABLE => "lookup_unavailable",
+                            _ => "unsupported_flowspec_scope",
+                        },
                         "failed_check": check, "reason": reason, "error": "private diagnostics"
                     });
                     let (base, requests, server) = one_response_server(status, body).await;

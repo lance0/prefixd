@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import { StatusPill, type StatusTone } from "./status-pill"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
+import { apiErrorCode } from "@/lib/api"
 import type {
   BlackholeExportEvidence,
   LocalFlowSpecRule,
@@ -74,7 +75,7 @@ export function speakerInventoryFromQuery(
   covers: (mitigation: Mitigation) => boolean,
 ): SpeakerInventoryEvidence {
   if (query.error) {
-    return query.error.message.startsWith("API error 501:") ? { state: "unsupported" } : { state: "error" }
+    return apiErrorCode(query.error) === "speaker_observation_unsupported" ? { state: "unsupported" } : { state: "error" }
   }
 
   if (!query.data) return { state: "loading" }

@@ -2,6 +2,23 @@
 
 ## After 0.30.0
 
+### Update the API clients
+
+Upgrade the controller first, then update `prefixdctl` and the dashboard and
+[reinstall the bundled script](detectors/fastnetmon.md#installation) on each
+FastNetMon host. Keep `curl` and `jq` installed. Older controllers and proxies
+that strip the JSON `code` field can prevent HTTP retries and leave withdrawal
+outcomes unknown. The CLI's numeric exit codes have not changed. A dashboard
+running against an older controller does not redirect to sign-in when the
+session expires, so upgrade the controller first.
+
+The script resends the same event ID on transport failures and recognized
+retryable errors. For `rate_limited`, it waits `retry_after_seconds` up to
+`EVENT_RETRY_AFTER_MAX_SECONDS` (default 15). Set that cap to fit the notify
+hook's time budget. A retried ban needs `duplicate_event` and the recorded
+outcome to confirm prior intent. If you parse retry or error logs, account for
+the new `code=` field.
+
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
@@ -309,7 +326,7 @@ preparation, including correlation, so a slow database can fail a ban sooner.
 COMMIT is not limited and can hold the lifecycle lock longer. A ban that fails
 on the database now answers `503` on every route; `/v1/events` and
 `/v1/signals/fastnetmon` used to answer `500`. Detectors should resend the same
-event ID on `503`. The bundled FastNetMon script already does; check any script
+event ID on `503` with `storage_unavailable`. The updated FastNetMon script does; check any script
 of your own that expects `500`. If some rules were created and another one
 failed with a server error, the `202` answer has a new `warning` field. The
 stored `outcome_reason` says the same if that write succeeds. The missing rules
