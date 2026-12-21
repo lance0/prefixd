@@ -144,6 +144,21 @@ frontend tooling work.
 Start with the [local-stack walkthrough](../tutorials/quickstart.md), then use the
 procedures below for authentication, peers, TLS and production deployment.
 
+## Check FlowSpec bring-up
+
+Use the [authentication setup](#authentication-setup) below, then run
+`prefixdctl doctor --expect-peer 192.0.2.1=ipv4_flowspec` with your router's
+address and family. Repeat the option for each required path. Check the
+fence, lease, session and negotiation separately. An Established session can
+lack FlowSpec. On rustbgpd, set `required_families` on FlowSpec neighbors to
+refuse such sessions. Use `rbgp doctor` for daemon diagnostics.
+
+[Doctor](../reference/cli.md#doctor) sends no test route. Without an eligible
+rule, export stays unobserved. For an existing rule, check receipt, route-target
+import and VRF resolution on the router. On Juniper MX inspect hidden routes
+and RFC 9117 validation. On Cisco IOS XR check `local-install` and programmed
+filters. Verify enforcement with traffic and counters.
+
 ## Authentication Setup
 
 ### Create Operators

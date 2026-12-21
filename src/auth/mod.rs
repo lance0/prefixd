@@ -5,7 +5,7 @@ mod lookup_tests;
 pub mod oidc;
 mod sessions;
 pub use sessions::BoundedSessionStore;
-pub(crate) use sessions::{signing_in, with_session_status};
+pub(crate) use sessions::{inspecting, inspection, signing_in, with_session_status};
 pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
@@ -153,16 +153,30 @@ impl SessionCookie {
 /// applies both.
 #[derive(Clone)]
 pub struct AuthLayer<S: SessionStore + Clone> {
-    pub(crate) auth: AuthManagerLayer<AuthBackend, S>,
+    store: S,
+    backend: AuthBackend,
     pub(crate) cookie: SessionCookie,
 }
 
 impl<S: SessionStore + Clone> AuthLayer<S> {
     pub fn new(store: S, backend: AuthBackend, cookie: SessionCookie) -> Self {
         Self {
-            auth: AuthManagerLayerBuilder::new(backend, cookie.layer(store)).build(),
+            store,
+            backend,
             cookie,
         }
+    }
+
+    pub(crate) fn manager(self) -> AuthManagerLayer<AuthBackend, S> {
+        AuthManagerLayerBuilder::new(self.backend, self.cookie.layer(self.store)).build()
+    }
+
+    pub(crate) fn read_only(self) -> AuthManagerLayer<AuthBackend, sessions::InspectionStore<S>> {
+        AuthManagerLayerBuilder::new(
+            self.backend,
+            self.cookie.layer(sessions::InspectionStore(self.store)),
+        )
+        .build()
     }
 }
 

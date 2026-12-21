@@ -29,6 +29,8 @@ mod rustbgpd;
 pub use rustbgpd::RustBgpdAnnouncer;
 #[cfg(all(test, feature = "test-utils", feature = "bgp-rustbgpd"))]
 pub(crate) use rustbgpd::leased_repair_speaker;
+#[cfg(feature = "bgp-rustbgpd")]
+pub(crate) use rustbgpd::{MINIMUM_DAEMON_VERSION, parse_version};
 
 pub async fn speaker_factory(
     config: &crate::config::BgpConfig,

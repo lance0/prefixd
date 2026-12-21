@@ -48,6 +48,6 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [038](038-lifecycle-database-budget.md) | Share one database budget across a lifecycle turn | Accepted (partially implemented) | 2026-12-20 |
 | [039](039-pause-automated-mitigations.md) | Pause automated mitigations per POP | Accepted (first PR built) | 2026-12-20 |
 | [040](040-api-error-codes.md) | Machine-readable API error codes | Accepted (first slice built) | 2026-12-20 |
-| [041](041-doctor.md) | Check FlowSpec bring-up with `prefixdctl doctor` | Proposed | 2026-12-21 |
+| [041](041-doctor.md) | Check FlowSpec bring-up with `prefixdctl doctor` | Accepted | 2026-12-21 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.
