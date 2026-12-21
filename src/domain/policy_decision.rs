@@ -63,8 +63,8 @@ pub enum AdmissionCorrelation {
         /// `MAX_RECORDED_SOURCES`; `source_count` counts them all.
         contributing_sources: Vec<String>,
         explanation: String,
-        /// Playbook whose correlation override set the gate; null means the
-        /// global thresholds. The gate uses the playbook matching the event's
+        /// Playbook whose correlation override sets `min_sources` or
+        /// `confidence_threshold`; null when both thresholds are global. The gate uses the playbook matching the event's
         /// original vector, which can differ from the selection after a fallback.
         #[schema(required = true)]
         #[serde(deserialize_with = "present_nullable")]

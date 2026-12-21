@@ -2977,7 +2977,10 @@ async fn admit_ban(
             source_count,
             contributing_sources: unique_sources,
             explanation: explanation.explanation,
+            // Named only when the override sets a threshold; a decay-only
+            // or empty override leaves both gate thresholds global.
             gate_playbook: playbook_override
+                .filter(|o| o.min_sources.is_some() || o.confidence_threshold.is_some())
                 .and(matching_playbook)
                 .map(|playbook| playbook.name.clone()),
         };
@@ -9292,7 +9295,39 @@ playbooks:
         };
         type Tweak = Box<dyn FnOnce(&mut Playbooks)>;
         type Gate = (u32, f32, Option<&'static str>);
-        let cases: [(&str, Tweak, Gate); 3] = [
+        let only = |o: PlaybookCorrelationOverride| -> Tweak {
+            Box::new(move |books: &mut Playbooks| books.playbooks[1].correlation = Some(o))
+        };
+        let cases: [(&str, Tweak, Gate); 7] = [
+            (
+                "empty-override",
+                only(PlaybookCorrelationOverride::default()),
+                (1, 0.5, None),
+            ),
+            (
+                "decay-only-override",
+                only(PlaybookCorrelationOverride {
+                    confidence_decay_half_life_seconds: Some(60),
+                    ..Default::default()
+                }),
+                (1, 0.5, None),
+            ),
+            (
+                "min-sources-only",
+                only(PlaybookCorrelationOverride {
+                    min_sources: Some(1),
+                    ..Default::default()
+                }),
+                (1, 0.5, Some("udp_amplification")),
+            ),
+            (
+                "threshold-only",
+                only(PlaybookCorrelationOverride {
+                    confidence_threshold: Some(0.6),
+                    ..Default::default()
+                }),
+                (1, 0.6, Some("udp_amplification")),
+            ),
             (
                 "no-reflector-ports",
                 Box::new({
