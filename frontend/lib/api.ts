@@ -2319,6 +2319,16 @@ export async function createApiToken(request: NewApiToken): Promise<CreatedApiTo
   return fetchApi<CreatedApiToken>("/v1/tokens", { method: "POST", body: JSON.stringify(request) })
 }
 
+/** A one-time receipt, never an SWR value. Only the controller supplies the binding. */
+export async function rotateApiToken(original: string, request: { name: string; expires_at: string | null }): Promise<CreatedApiToken> {
+  return fetchApi<CreatedApiToken>(`/v1/tokens/${encodeURIComponent(original)}/rotate`, {
+    method: "POST",
+    body: JSON.stringify(request),
+    cache: "no-store",
+    redirect: "error",
+  })
+}
+
 export async function revokeApiToken(name: string): Promise<ApiToken> {
   return fetchApi<ApiToken>(`/v1/tokens/${encodeURIComponent(name)}/revoke`, { method: "POST" })
 }

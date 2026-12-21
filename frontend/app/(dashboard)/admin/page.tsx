@@ -803,7 +803,7 @@ export default function AdminPage() {
 
         {permissions.canManageIdentity && (
           <TabsContent value="tokens" className="mt-4">
-            <ApiTokensPanel />
+            <ApiTokensPanel key={operator?.id} />
           </TabsContent>
         )}
       </Tabs>

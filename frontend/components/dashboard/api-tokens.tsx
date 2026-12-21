@@ -23,7 +23,7 @@ import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/stat
 import { StatusPill, Tag } from "@/components/dashboard/status-pill"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useApiTokens, useCorrelationConfig } from "@/hooks/use-api"
-import { apiErrorMessage, createApiToken, revokeApiToken, type ApiToken, type NewApiToken, type TokenScope } from "@/lib/api"
+import { ApiError, apiErrorMessage, createApiToken, isText, revokeApiToken, rotateApiToken, type ApiToken, type TokenScope } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { MISSING, formatRelative } from "@/lib/format"
 
@@ -251,7 +251,8 @@ export function ApiTokensPanel() {
   const { formatTime, timeZone } = useTimeFormat()
   const { tokens, receivedAt, now, isLoading, isStale, mutate } = useApiTokens()
   const { data: correlation } = useCorrelationConfig()
-  const [createOpen, setCreateOpen] = useState(false)
+  const [issue, setIssue] = useState<"create" | ApiToken | null>(null)
+  const opener = useRef<HTMLButtonElement | null>(null)
   const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null)
   const [revokeError, setRevokeError] = useState<string | null>(null)
   const [isRevoking, setIsRevoking] = useState(false)
@@ -306,7 +307,7 @@ export function ApiTokensPanel() {
             Named credentials for detectors and automation. An ingest token posts events only as its
             source; operator and admin tokens act as those roles. Revoking takes effect on the next request.
           </CardDescription>
-          <Button ref={createButton} size="sm" onClick={() => setCreateOpen(true)}>
+          <Button ref={createButton} size="sm" onClick={() => { opener.current = createButton.current; setIssue("create") }}>
             <Plus className="size-4" aria-hidden="true" />
             Create token
           </Button>
@@ -390,7 +391,7 @@ export function ApiTokensPanel() {
                   <th className="h-9 px-2 font-medium">POP</th>
                   <th className="h-9 px-2 font-medium">Created by</th>
                   <th className="h-9 px-2 font-medium">Created ({timeZone})</th>
-                  <th className="w-10"><span className="sr-only">Actions</span></th>
+                  <th className="sticky right-0 w-px bg-card"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -399,8 +400,10 @@ export function ApiTokensPanel() {
 
                   return (
                     <tr key={token.token_id} className="border-b border-border/50">
-                      <td className="whitespace-nowrap px-2 py-2 font-mono">{token.name}</td>
-                      <td className="px-2 py-2"><TokenStatePill row={row} stale={isStale} /></td>
+                      <td className="px-2 py-2 font-mono max-sm:min-w-22 max-sm:max-w-22 max-sm:break-all sm:whitespace-nowrap">{token.name}</td>
+                      <td className="px-2 py-2 max-sm:min-w-28 max-sm:[&>span]:max-w-24 max-sm:[&>span]:whitespace-normal max-sm:[&>span]:[overflow-wrap:anywhere]">
+                        <TokenStatePill row={row} stale={isStale} />
+                      </td>
                       <td className="whitespace-nowrap px-2 py-2 text-xs tabular-nums text-muted-foreground">
                         {token.expires_at ? <time dateTime={token.expires_at}>{formatTime(token.expires_at, now)}</time> : "never"}
                       </td>
@@ -417,17 +420,25 @@ export function ApiTokensPanel() {
                       <td className="px-2 py-2 font-mono">{token.pop ?? "any"}</td>
                       <td className="px-2 py-2 text-muted-foreground">{token.created_by}</td>
                       <td className="px-2 py-2 text-xs tabular-nums text-muted-foreground"><time dateTime={token.created_at}>{formatTime(token.created_at)}</time></td>
-                      <td className="px-2 py-2">
+                      <td className="sticky right-0 bg-card px-1 py-2">
                         {state !== "revoked" && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="size-8 p-0 text-muted-foreground hover:text-destructive"
-                            aria-label={`Revoke ${token.name}`}
-                            onClick={() => { setRevokeError(null); setRevokeTarget(token) }}
-                          >
-                            <Ban className="size-4" aria-hidden="true" />
-                          </Button>
+                          <div className="flex items-center gap-1">
+                            <Button variant="outline" size="sm" aria-label={`Rotate ${token.name}`} onClick={(event) => {
+                              opener.current = event.currentTarget
+                              setIssue(token)
+                            }}>
+                              Rotate
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="size-8 p-0 text-muted-foreground hover:text-destructive"
+                              aria-label={`Revoke ${token.name}`}
+                              onClick={() => { setRevokeError(null); setRevokeTarget(token) }}
+                            >
+                              <Ban className="size-4" aria-hidden="true" />
+                            </Button>
+                          </div>
                         )}
                       </td>
                     </tr>
@@ -451,13 +462,18 @@ export function ApiTokensPanel() {
         )}
       </CardContent>
 
-      <CreateTokenDialog
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        sources={sourceSuggestions}
-        bearerAdapters={bearerAdapters}
-        onCreated={() => { void mutate() }}
-      />
+      {issue && (
+        <IssueTokenDialog
+          original={issue === "create" ? null : issue}
+          tokens={tokens ?? []}
+          now={now}
+          onClose={() => setIssue(null)}
+          restoreFocus={() => (opener.current?.isConnected ? opener.current : createButton.current)?.focus()}
+          sources={sourceSuggestions}
+          bearerAdapters={bearerAdapters}
+          refresh={() => { void mutate().catch(() => { /* The panel reports stale metadata. */ }) }}
+        />
+      )}
 
       <AlertDialog open={revokeTarget !== null} onOpenChange={(open) => { if (!open && !isRevoking) setRevokeTarget(null) }}>
         <AlertDialogContent onCloseAutoFocus={(event) => {
@@ -503,19 +519,54 @@ interface CreatedSecret {
   token: string
 }
 
-function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCreated }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
+function replacementName(original: string, tokens: ApiToken[]) {
+  const used = new Set(tokens.map((token) => token.name))
+  const suffix = /-r(\d+)$/.exec(original)
+  const stem = suffix ? original.slice(0, suffix.index) : original
+  let next = suffix ? BigInt(suffix[1]) + BigInt(1) : BigInt(1)
+
+  for (;;) {
+    const ending = `-r${next}`
+
+    // A carry out of the longest possible suffix leaves no room for a stem.
+    if (ending.length >= 58) {
+      next = BigInt(1)
+      continue
+    }
+
+    const candidate = stem.slice(0, 58 - ending.length) + ending
+
+    if (!used.has(candidate)) return candidate
+    next++
+  }
+}
+
+function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, sources, bearerAdapters, refresh }: {
+  original: ApiToken | null
+  tokens: ApiToken[]
+  now: number
+  onClose: () => void
+  restoreFocus: () => void
   sources: string[]
   bearerAdapters: string[]
-  onCreated: () => void
+  refresh: () => void
 }) {
   const id = useId()
-  const [name, setName] = useState("")
+  const { formatTime } = useTimeFormat()
+  const current = original && tokens.find((token) => token.token_id === original.token_id)
+  const unavailable = original && (!current || current.revoked_at !== null)
+  const expired = original?.expires_at && Date.parse(original.expires_at) <= now
+  const [name, setName] = useState(() => original ? replacementName(original.name, tokens) : "")
   const [scope, setScope] = useState<TokenScope>("ingest")
   const [source, setSource] = useState("")
   const [pop, setPop] = useState("")
-  const [expiry, setExpiry] = useState<(typeof EXPIRY_DAYS)[number]>("never")
+  const [expiry, setExpiry] = useState<(typeof EXPIRY_DAYS)[number] | "">(original?.expires_at ? "" : "never")
+  const [confirmedNever, setConfirmedNever] = useState(false)
+  const needsConfirmation = original?.expires_at && expiry === "never"
+  const [uncertain, setUncertain] = useState<{ name: string; expires_at: string | null } | null>(null)
+  const [collision, setCollision] = useState(false)
+  const form = useRef<HTMLFormElement>(null)
+  const pending = useRef(false)
   const [submitted, setSubmitted] = useState(false)
   const [isCreating, setIsCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -526,29 +577,11 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
   const [apiBase, setApiBase] = useState(initialApiBase)
 
   const nameError = !NAME_PATTERN.test(name) ? "Lowercase letters, digits and hyphens, starting with a letter or digit; at most 58 characters." : null
-  const sourceError = scope === "ingest" && !SOURCE_PATTERN.test(source) ? "An ingest token needs a source: lowercase letters, digits, hyphens and underscores." : null
+  const sourceError = !original && scope === "ingest" && !SOURCE_PATTERN.test(source) ? "An ingest token needs a source: lowercase letters, digits, hyphens and underscores." : null
   const popError = pop !== "" && !/^[!-~]{1,64}$/.test(pop) ? "1 to 64 printable characters without spaces." : null
 
-  const reset = () => {
-    setName("")
-    setScope("ingest")
-    setSource("")
-    setPop("")
-    setExpiry("never")
-    setSubmitted(false)
-    setError(null)
-    setCreated(null)
-    setCopied(false)
-    setConfirmDiscard(false)
-  }
-
-  const close = () => {
-    reset()
-    onOpenChange(false)
-  }
-
   const requestClose = () => {
-    if (isCreating) return
+    if (pending.current) return
 
     // Closing before the secret is copied loses it for good: ask once.
     if (created && !copied && !confirmDiscard) {
@@ -557,34 +590,64 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
       return
     }
 
-    close()
+    onClose()
   }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
     setSubmitted(true)
 
-    if (nameError || sourceError || popError || isCreating) return
+    if (pending.current || collision || unavailable || nameError || sourceError || popError || !expiry || (needsConfirmation && !confirmedNever)) return
+    pending.current = true
     setIsCreating(true)
     setError(null)
 
-    const request: NewApiToken = { name, scope }
-
-    if (scope === "ingest") request.source = source
-
-    if (pop) request.pop = pop
-
-    if (expiry !== "never") request.expires_at = new Date(Date.now() + Number(expiry) * 86_400_000).toISOString()
+    // Freeze the absolute deadline as well as the name across an ambiguous reply.
+    const request = uncertain ?? {
+      name,
+      expires_at: expiry === "never" ? null : new Date(Date.now() + Number(expiry) * 86_400_000).toISOString(),
+    }
 
     try {
-      const response = await createApiToken(request)
+      const response = original ? await rotateApiToken(original.name, request) : await createApiToken({
+        name,
+        scope,
+        ...(scope === "ingest" && { source }),
+        ...(pop && { pop }),
+        ...(request.expires_at && { expires_at: request.expires_at }),
+      })
 
-      setCreated({ name: response.name, scope: response.scope, source: response.source, token: response.token })
-      // Refetch the list; the create response, which holds the secret, never enters the cache.
-      onCreated()
+      // Losing the tab, role or identity unmounts this form. Never pass a late receipt to another dialog.
+      if (!form.current) return
+
+      if (response?.name !== name || !isText(response.token) || !/^prefixd_[A-Za-z0-9_-]{43}$/.test(response.token)
+        || (original && (response.scope !== original.scope || response.source !== original.source || response.pop !== original.pop))) {
+        throw new Error("Missing or inconsistent token receipt")
+      }
+
+      setCreated({ name, scope: response.scope, source: response.source, token: response.token })
+      refresh()
     } catch (e) {
-      setError(e instanceof Error ? apiErrorMessage(e) : "Failed to create the token")
+      if (!form.current) return
+
+      if (!original) {
+        setError(e instanceof Error ? apiErrorMessage(e) : "Failed to create the token")
+
+        return
+      }
+
+      if (e instanceof ApiError && e.status === 409) {
+        setCollision(true)
+        setError("This name is already used. Check the creator and rotation audit before choosing another name. Never revoke an unrelated token.")
+      } else if (e instanceof ApiError && [400, 401, 403, 404, 422].includes(e.status)) {
+        setError("Rotation refused. Check the original, your Admin session, the name and the expiry. The controller must support rotation.")
+      } else {
+        setUncertain(request)
+      }
+
+      refresh()
     } finally {
+      pending.current = false
       setIsCreating(false)
     }
   }
@@ -602,17 +665,26 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
   const snippets = created ? tokenSnippets(created, apiBase.trim().replace(/\/+$/, ""), bearerAdapters) : []
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (next) onOpenChange(true); else requestClose() }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl">
+    <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl" onCloseAutoFocus={(event) => {
+        event.preventDefault()
+        restoreFocus()
+      }}>
         {created ? (
           // min-w-0 lets the snippets scroll inside the dialog instead of widening it.
           <div className="grid min-w-0 gap-4 [&>*]:min-w-0">
             <DialogHeader>
-              <DialogTitle className="text-sm">Token {created.name} created</DialogTitle>
+              <DialogTitle className="break-all pr-5 text-sm">Token {created.name} created</DialogTitle>
               <DialogDescription className="text-pretty text-xs">
                 Copy the token now. It is shown only once: prefixd stores only its hash, and closing this dialog clears it.
               </DialogDescription>
             </DialogHeader>
+            {original && (
+              <p className="rounded-md border bg-muted/40 p-3 text-sm [overflow-wrap:anywhere]">
+                Install the new token on every client, reload each one and confirm delivery.
+                Then revoke <strong>{original.name}</strong> separately. Rotation did not revoke it or extend its expiry.
+              </p>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor={`${id}-secret`}>Token</Label>
               <div className="flex gap-2">
@@ -653,9 +725,9 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
             {confirmDiscard && (
               <div role="alert" className="space-y-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-xs">
                 <p>The token has not been copied. Once this dialog closes it cannot be shown again; you would have to create another token.</p>
-                <div className="flex gap-2">
-                  <Button type="button" size="sm" variant="outline" onClick={() => setConfirmDiscard(false)}>Keep it open</Button>
-                  <Button type="button" size="sm" variant="destructive" onClick={close}>Close without copying</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button autoFocus type="button" size="sm" variant="outline" onClick={() => setConfirmDiscard(false)}>Keep it open</Button>
+                  <Button type="button" size="sm" variant="destructive" onClick={onClose}>Close without copying</Button>
                 </div>
               </div>
             )}
@@ -664,23 +736,44 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
             </DialogFooter>
           </div>
         ) : (
-          <form onSubmit={handleSubmit} noValidate className="grid min-w-0 gap-4">
-            <DialogHeader>
+          <form ref={form} onSubmit={handleSubmit} noValidate className="grid min-w-0 gap-4 [&>*]:min-w-0">
+            {original ? (
+              <>
+                <DialogHeader>
+                  <DialogTitle className="pr-5 text-sm [overflow-wrap:anywhere]">Rotate {original.name}</DialogTitle>
+                  <DialogDescription className="text-xs">
+                    {expired ? "Recovery only: this token has expired. There is no overlap." : "The original keeps working until it expires or you revoke it."}
+                    {" "}The replacement keeps these bindings.
+                  </DialogDescription>
+                </DialogHeader>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-md border bg-muted/40 p-3 text-xs [overflow-wrap:anywhere] [&>dt]:text-muted-foreground">
+                  <dt>Scope</dt><dd>{original.scope}</dd>
+                  <dt>Source</dt><dd>{original.source ?? MISSING}</dd>
+                  <dt>POP</dt><dd>{original.pop ?? "any POP"}</dd>
+                  <dt>Expires</dt><dd>{original.expires_at ? formatTime(original.expires_at, now) : "never"}</dd>
+                  <dt>Last used</dt><dd>{current?.last_used_at ? formatTime(current.last_used_at, now) : "not recorded"}</dd>
+                </dl>
+              </>
+            ) : <DialogHeader>
               <DialogTitle className="text-sm">Create API token</DialogTitle>
               <DialogDescription className="text-pretty text-xs">
                 Use one token per detector or automation, so each can be revoked on its own and audited as{" "}
                 <span className="font-mono">token:&lt;name&gt;</span>.
               </DialogDescription>
-            </DialogHeader>
+            </DialogHeader>}
             <div className="space-y-1.5">
-              <Label htmlFor={`${id}-name`}>Name</Label>
-              <Input id={`${id}-name`} value={name} onChange={(event) => setName(event.target.value)} placeholder="fnm-pop1" className="h-9 font-mono" spellCheck={false} autoComplete="off"
+              <Label htmlFor={`${id}-name`}>{original ? "Replacement name" : "Name"}</Label>
+              <Input id={`${id}-name`} value={name} disabled={isCreating || !!uncertain} onChange={(event) => {
+                setName(event.target.value)
+                setCollision(false)
+                setError(null)
+              }} placeholder="fnm-pop1" className="h-9 font-mono" spellCheck={false} autoComplete="off"
                 aria-invalid={submitted && Boolean(nameError)} aria-describedby={`${id}-name-help`} />
               <p id={`${id}-name-help`} className={submitted && nameError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                 {submitted && nameError ? nameError : "Unique forever: a revoked name is never reused."}
               </p>
             </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {!original && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor={`${id}-scope`}>Scope</Label>
                 <Select value={scope} onValueChange={(value) => { if (value === "ingest" || value === "operator" || value === "admin") setScope(value) }}>
@@ -705,27 +798,30 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
                   </p>
                 </div>
               )}
-            </div>
-            {scope !== "ingest" && (
+            </div>}
+            {!original && scope !== "ingest" && (
               <p className="text-xs text-muted-foreground">
                 {scope === "admin" ? "An admin token reaches every Admin route except tokens, operator accounts and passwords." : "An operator token reaches what the Operator role reaches, except the ingest routes."}
               </p>
             )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
+              {!original && <div className="space-y-1.5">
                 <Label htmlFor={`${id}-pop`}>POP (optional)</Label>
                 <Input id={`${id}-pop`} value={pop} onChange={(event) => setPop(event.target.value)} placeholder="any POP" className="h-9 font-mono" spellCheck={false} autoComplete="off"
                   aria-invalid={submitted && Boolean(popError)} aria-describedby={`${id}-pop-help`} />
                 <p id={`${id}-pop-help`} className={submitted && popError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                   {submitted && popError ? popError : "Accepted only by controllers with this POP. Empty means every POP on this database."}
                 </p>
-              </div>
+              </div>}
               <div className="space-y-1.5">
-                <Label htmlFor={`${id}-expiry`}>Expiry</Label>
-                <Select value={expiry} onValueChange={(value) => { const match = EXPIRY_DAYS.find((days) => days === value)
+                <Label htmlFor={`${id}-expiry`}>{original ? "Replacement expiry" : "Expiry"}</Label>
+                <Select disabled={isCreating || !!uncertain} value={expiry} onValueChange={(value) => {
+                  const match = EXPIRY_DAYS.find((days) => days === value)
 
-                  if (match) setExpiry(match) }}>
-                  <SelectTrigger id={`${id}-expiry`} className="h-9" aria-describedby={`${id}-expiry-help`}><SelectValue /></SelectTrigger>
+                  if (match) setExpiry(match)
+                  setConfirmedNever(false)
+                }}>
+                  <SelectTrigger id={`${id}-expiry`} className="h-9" aria-describedby={`${id}-expiry-help`}><SelectValue placeholder="Choose an expiry" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="never">Never</SelectItem>
                     <SelectItem value="30">30 days</SelectItem>
@@ -733,15 +829,31 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
                     <SelectItem value="365">365 days</SelectItem>
                   </SelectContent>
                 </Select>
-                <p id={`${id}-expiry-help`} className="text-xs text-muted-foreground">A detector token that expires during an attack leaves it unmitigated.</p>
+                <p id={`${id}-expiry-help`} className="text-xs text-muted-foreground">
+                  {(original?.scope ?? scope) === "ingest" ? "After expiry, the detector cannot deliver events with this token." : "After expiry, clients must use a different token."}
+                </p>
               </div>
             </div>
+            {needsConfirmation && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={confirmedNever} disabled={isCreating || !!uncertain} onChange={(event) => setConfirmedNever(event.target.checked)} />
+                I understand the replacement will never expire.
+              </label>
+            )}
+            {uncertain && (
+              <p role="alert" className="rounded-md border border-warning/60 bg-warning/10 p-3 text-sm [overflow-wrap:anywhere]">
+                Outcome unknown for <strong>{uncertain.name}</strong>. Check the token list, creator and rotation audit.
+                An absent token may still be in flight. Retry only the identical request. If the secret was lost,
+                revoke only the confirmed replacement before issuing under a fresh name.
+              </p>
+            )}
+            {unavailable && <p role="alert" className="text-sm text-destructive">The original is revoked or no longer listed. Rotation is unavailable.</p>}
             {error && <p role="alert" className="break-words rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">{error}</p>}
             <DialogFooter>
               <Button type="button" variant="outline" size="sm" onClick={requestClose} disabled={isCreating}>Cancel</Button>
-              <Button type="submit" size="sm" disabled={isCreating}>
+              <Button type="submit" size="sm" disabled={isCreating || collision || !!unavailable || !expiry || (!!needsConfirmation && !confirmedNever)}>
                 {isCreating ? <RefreshCw className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
-                Create token
+                {uncertain ? "Retry same request" : original ? "Issue replacement" : "Create token"}
               </Button>
             </DialogFooter>
           </form>
