@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Handle `503` during sign-in and session restoration.** Keep the session
+  cookie and check PostgreSQL before asking the operator to sign in again.
+  See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -25,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generic `500`), and `500` `internal_error` when the delete fails for
   another reason. In both cases the session
   stays valid; treat it as still signed in and retry. A store failure while
-  loading the session, before logout runs, is answered by the session layer
-  and is currently a `500`. See [Logout](docs/reference/api.md#logout).
+  loading the session or its user, before logout runs, is now also `503`,
+  with no cookie change. See [Logout](docs/reference/api.md#logout).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -333,6 +336,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A session check outage keeps you signed in.** A signed-in operator is
+  never signed out by a 5xx or an unreachable session check; 401, 403 and
+  other client errors still sign out. Retries use bounded exponential backoff
+  (1 s up to 30 s) until the check succeeds or the session is rejected. At
+  first load, the dashboard shows an accessible "Can't confirm your session
+  with the controller. Retrying automatically." state with a "Retry now"
+  button instead of redirecting to sign-in. The header's controller health
+  banner covers an outage after sign-in. OIDC deployments behave the same.
+- **Canceled authentication reads no longer tie up connections behind table
+  locks.** PostgreSQL now limits session, operator, directory grant and API
+  token lookups even after a client disconnects. `GET /v1/scrubbers` returns
+  `503` if it cannot read the profile snapshot within three seconds. A burst
+  of requests with one API token now writes one `last_used_at` stamp at a
+  time, and a stamp is skipped rather than waiting for a connection, so
+  `last_used_at` can lag under load.
 - **Other rules from an event say when they could not be loaded.** If the
   first lookup for a mitigation's sibling rules fails, the "Other rules from
   this event" card now shows a short error and no list instead of disappearing

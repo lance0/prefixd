@@ -9522,9 +9522,17 @@ mod api_tokens {
         for request in 0..10 {
             let (status, body) = get(&app, &secret).await;
             assert_eq!(status, StatusCode::OK, "request {request}: {body}");
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
+            // At most one stamp runs per token, and it skips the locked row.
+            // Wait for it and the handler's own connections to come back, so
+            // the next token read does not find the three-slot pool full of
+            // connections still being returned.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while pool.num_idle() < pool.size() as usize {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("a stamp kept its connection");
         }
         // An unrelated read on the same pool still gets a connection.
         tokio::time::timeout(
@@ -9594,7 +9602,8 @@ mod api_tokens {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // A corrupt row is not an outage: retrying will not fix it.
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     async fn cli(ctx: &TestContext, args: &[&str]) -> std::process::Output {

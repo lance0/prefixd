@@ -175,7 +175,7 @@ impl AuthUser for SessionUser {
 impl AuthnBackend for AuthBackend {
     type User = SessionUser;
     type Credentials = Credentials;
-    type Error = std::convert::Infallible;
+    type Error = crate::error::PrefixdError;
 
     async fn authenticate(
         &self,
@@ -196,10 +196,7 @@ impl AuthnBackend for AuthBackend {
                 }
                 return Ok(None);
             }
-            Err(e) => {
-                tracing::error!(error = %e, "failed to lookup operator");
-                return Ok(None);
-            }
+            Err(e) => return Err(unavailable(e)),
         };
 
         // Verify password with argon2
@@ -257,12 +254,23 @@ impl AuthnBackend for AuthBackend {
         // No user refuses the session but keeps it. A different auth hash would
         // delete it, which would let one controller end a session that only
         // another controller's configuration accepts.
-        match user {
-            Ok(user) => Ok(user),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to load the session's user");
-                Ok(None)
-            }
+        // mTLS authenticates by certificate. A leftover session still names
+        // its user for `/v1/auth/me`, but failing to read that user must not
+        // refuse a verified client.
+        if matches!(self.mode, AuthMode::Mtls) {
+            return Ok(user.unwrap_or_default());
         }
+        user.map_err(unavailable)
+    }
+}
+
+/// A failed read is an outage. A corrupt row, such as an unknown role or a
+/// column that will not decode, is not: retrying will not fix it, so it stays
+/// an internal error.
+fn unavailable(error: crate::error::PrefixdError) -> crate::error::PrefixdError {
+    if super::sessions::is_outage(&error) {
+        super::sessions::lookup_failed()
+    } else {
+        error
     }
 }
