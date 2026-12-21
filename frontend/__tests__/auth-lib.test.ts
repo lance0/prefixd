@@ -72,6 +72,21 @@ describe("auth API responses", () => {
     await expect(getCurrentUser()).rejects.toThrow("Failed to reach the controller")
   })
 
+  it("returns null for malformed JSON in a successful response", async () => {
+    globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("{not-json", { status: 200 }))
+
+    await expect(getCurrentUser()).resolves.toBeNull()
+  })
+
+  it("throws when reading a successful response body fails", async () => {
+    const response = new Response("{}", { status: 200 })
+
+    Object.defineProperty(response, "json", { value: () => Promise.reject(new TypeError("network error")) })
+    globalThis.fetch = vi.fn<typeof fetch>(async () => response)
+
+    await expect(getCurrentUser()).rejects.toThrow("Failed to reach the controller")
+  })
+
   it("returns null when the operator payload is not the documented shape", async () => {
     mockFetch({ username: "admin", role: "admin" }, 200)
 

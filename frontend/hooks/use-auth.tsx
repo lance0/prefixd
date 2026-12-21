@@ -23,6 +23,8 @@ interface AuthContextValue {
   login: (credentials: LoginRequest) => Promise<void>
   logout: () => Promise<void>
   refresh: () => Promise<void>
+  /** Retry immediately and reset the backoff sequence. */
+  retryNow: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -85,6 +87,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
   }, [clearRetry, scheduleRetry])
+
+  const retryNow = useCallback(async () => {
+    retryAttempt.current = 0
+    clearRetry()
+    await refreshRef.current()
+  }, [clearRetry])
 
   useEffect(() => {
     refreshRef.current = refresh
@@ -149,8 +157,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       login,
       logout,
       refresh,
+      retryNow,
     }),
-    [operator, isLoading, isRetrying, login, logout, refresh]
+    [operator, isLoading, isRetrying, login, logout, refresh, retryNow]
   )
 
   return (

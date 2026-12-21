@@ -80,9 +80,8 @@ export async function getCurrentUser(): Promise<Operator | null> {
     throw new Error("Failed to reach the controller", { cause: error })
   }
 
-  // 401 and 403 both leave the dashboard without an operator; only server
-  // failures are retryable, so callers never interpret an unavailable session
-  // check as a signed-out user.
+  // 401, 403 and other client errors leave the dashboard without an operator;
+  // 5xx responses are retryable so a slow controller is not treated as sign-out.
   if (!res.ok) {
     if (res.status >= 500) {
       throw new Error(`API error ${res.status}: failed to get current user`)
@@ -95,8 +94,10 @@ export async function getCurrentUser(): Promise<Operator | null> {
 
   try {
     data = await res.json()
-  } catch {
-    return null
+  } catch (error) {
+    if (error instanceof SyntaxError) return null
+
+    throw new Error("Failed to reach the controller", { cause: error })
   }
 
   if (!data?.operator_id) {

@@ -1,10 +1,10 @@
 import { act } from "react"
 import { describe, expect, it, vi } from "vitest"
-import { screen } from "@testing-library/react"
+import { fireEvent, screen, within } from "@testing-library/react"
 import { RequireAuth } from "@/components/require-auth"
 import { AUTH_RETRYING_MESSAGE } from "@/components/auth-retrying-notice"
 import { useAuth } from "@/hooks/use-auth"
-import { failure, json, operatorResponse, renderApp, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -44,7 +44,7 @@ async function withFakeTimers(run: () => Promise<void>) {
   }
 }
 
-function renderProtected(oidc = false) {
+function renderProtected(oidc = false, options: { reactStrictMode?: boolean } = {}) {
   health(oidc)
 
   return renderApp(
@@ -54,6 +54,7 @@ function renderProtected(oidc = false) {
         <div>Protected</div>
       </RequireAuth>
     </>,
+    { reactStrictMode: options.reactStrictMode },
   )
 }
 
@@ -62,10 +63,17 @@ const unavailable = [
   ["network error", () => Promise.reject(new TypeError("Failed to fetch"))],
 ] as const
 
+function bodyReadFailure(error: Error): Response {
+  const response = new Response("{}", { status: 200 })
+
+  Object.defineProperty(response, "json", { value: () => Promise.reject(error) })
+
+  return response
+}
+
 describe("auth check retry behavior", () => {
   it("sends a first-load 401 to /login without retrying", async () => {
     await withFakeTimers(async () => {
-      health()
       controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
       const { router } = renderProtected()
 
@@ -83,25 +91,16 @@ describe("auth check retry behavior", () => {
 
   it.each(unavailable)("first-load %s shows retrying, backs off, loads on 200, then redirects on 401", async (_label, fail) => {
     await withFakeTimers(async () => {
-      health()
       let calls = 0
       controller.route("GET", "/v1/auth/me", () => {
         calls += 1
 
         return calls <= 2 ? fail() : json(operatorResponse("admin", "alice"))
       })
-
-      const { router } = renderApp(
-        <>
-          <AuthProbe />
-          <RequireAuth>
-            <div>Protected</div>
-          </RequireAuth>
-        </>,
-      )
+      const { router } = renderProtected()
 
       await flush()
-      expect(screen.getByText(AUTH_RETRYING_MESSAGE)).toBeInTheDocument()
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
       expect(router.push).not.toHaveBeenCalled()
       expect(screen.queryByText("Protected")).not.toBeInTheDocument()
       expect(calls).toBe(1)
@@ -110,7 +109,7 @@ describe("auth check retry behavior", () => {
       expect(calls).toBe(1)
       await flush(1)
       expect(calls).toBe(2)
-      expect(screen.getByText(AUTH_RETRYING_MESSAGE)).toBeInTheDocument()
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
       expect(router.push).not.toHaveBeenCalled()
 
       await flush(1_999)
@@ -133,18 +132,16 @@ describe("auth check retry behavior", () => {
 
   it("redirects when a first-load retry later answers 401", async () => {
     await withFakeTimers(async () => {
-      health()
       let calls = 0
       controller.route("GET", "/v1/auth/me", () => {
         calls += 1
 
         return calls === 1 ? failure(503, "session lookup timed out") : failure(401, "unauthorized")
       })
-
       const { router } = renderProtected()
 
       await flush()
-      expect(screen.getByText(AUTH_RETRYING_MESSAGE)).toBeInTheDocument()
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
       expect(router.push).not.toHaveBeenCalled()
 
       await flush(1_000)
@@ -156,20 +153,38 @@ describe("auth check retry behavior", () => {
     })
   })
 
+  it("retries immediately and resets backoff when Retry now is pressed", async () => {
+    await withFakeTimers(async () => {
+      let calls = 0
+      controller.route("GET", "/v1/auth/me", () => {
+        calls += 1
+
+        return calls <= 2 ? failure(503, "session lookup timed out") : json(operatorResponse("admin", "alice"))
+      })
+      renderProtected()
+      await flush()
+      expect(calls).toBe(1)
+
+      const status = screen.getByRole("status")
+      expect(status).toHaveTextContent(AUTH_RETRYING_MESSAGE)
+      fireEvent.click(within(status).getByRole("button", { name: "Retry now" }))
+      await flush()
+
+      expect(calls).toBe(2)
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
+      await flush(999)
+      expect(calls).toBe(2)
+      await flush(1)
+      expect(calls).toBe(3)
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+    })
+  })
+
   it.each(unavailable)("after sign-in %s keeps the operator and retries, then recovers", async (_label, fail) => {
     await withFakeTimers(async () => {
-      health()
       controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
       controller.route("POST", "/v1/auth/login", () => json(operatorResponse("operator", "alice")))
-
-      const { router } = renderApp(
-        <>
-          <AuthProbe />
-          <RequireAuth>
-            <div>Protected</div>
-          </RequireAuth>
-        </>,
-      )
+      const { router } = renderProtected()
 
       await flush()
       router.push.mockClear()
@@ -188,7 +203,7 @@ describe("auth check retry behavior", () => {
       await flush()
 
       expect(screen.getByText("Protected")).toBeInTheDocument()
-      expect(screen.getByText(AUTH_RETRYING_MESSAGE)).toBeInTheDocument()
+      expect(screen.queryByText(AUTH_RETRYING_MESSAGE)).not.toBeInTheDocument()
       expect(probe.auth!.isAuthenticated).toBe(true)
       expect(probe.auth!.isRetrying).toBe(true)
       expect(router.push).not.toHaveBeenCalled()
@@ -202,20 +217,62 @@ describe("auth check retry behavior", () => {
     })
   })
 
-  it("after sign-in 401 clears the operator and redirects without retrying", async () => {
+  it("after sign-in a 200 body-read network failure retries and keeps the operator", async () => {
     await withFakeTimers(async () => {
-      health()
       controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
       controller.route("POST", "/v1/auth/login", () => json(operatorResponse("operator", "alice")))
+      const { router } = renderProtected()
 
-      const { router } = renderApp(
-        <>
-          <AuthProbe />
-          <RequireAuth>
-            <div>Protected</div>
-          </RequireAuth>
-        </>,
-      )
+      await flush()
+      router.push.mockClear()
+      await act(async () => { await probe.auth!.login({ username: "alice", password: "pass" }) })
+      await flush()
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+
+      let calls = 0
+      controller.route("GET", "/v1/auth/me", () => {
+        calls += 1
+
+        return calls === 1 ? bodyReadFailure(new TypeError("network error")) : json(operatorResponse("operator", "alice"))
+      })
+      await act(async () => { await probe.auth!.refresh() })
+      await flush()
+
+      expect(calls).toBe(1)
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+      expect(probe.auth!.isAuthenticated).toBe(true)
+      expect(probe.auth!.isRetrying).toBe(true)
+      expect(router.push).not.toHaveBeenCalled()
+
+      await flush(1_000)
+      expect(calls).toBe(2)
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+      expect(probe.auth!.isRetrying).toBe(false)
+      expect(router.push).not.toHaveBeenCalled()
+    })
+  })
+
+  it("signs out when a 200 contains malformed JSON", async () => {
+    await withFakeTimers(async () => {
+      controller.route("GET", "/v1/auth/me", () => new Response("{not-json", { status: 200 }))
+      const { router } = renderProtected()
+
+      await flush()
+
+      expect(router.push).toHaveBeenCalledWith("/login")
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+      expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1)
+
+      await flush(3_000)
+      expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1)
+    })
+  })
+
+  it("after sign-in 401 clears the operator and redirects without retrying", async () => {
+    await withFakeTimers(async () => {
+      controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
+      controller.route("POST", "/v1/auth/login", () => json(operatorResponse("operator", "alice")))
+      const { router } = renderProtected()
 
       await flush()
       router.push.mockClear()
@@ -241,7 +298,6 @@ describe("auth check retry behavior", () => {
 
   it("caps backoff at 30 seconds and stops retrying after unmount", async () => {
     await withFakeTimers(async () => {
-      health()
       controller.route("GET", "/v1/auth/me", () => failure(503, "session lookup timed out"))
       const { unmount } = renderProtected()
 
@@ -265,19 +321,10 @@ describe("auth check retry behavior", () => {
 
   it("keeps no-SSO sign-in, sign-out and expired-session behavior", async () => {
     await withFakeTimers(async () => {
-      health()
       controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
       controller.route("POST", "/v1/auth/login", () => json(operatorResponse("operator", "alice")))
       controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
-
-      const { router } = renderApp(
-        <>
-          <AuthProbe />
-          <RequireAuth>
-            <div>Protected</div>
-          </RequireAuth>
-        </>,
-      )
+      const { router } = renderProtected()
 
       await flush()
       expect(router.push).toHaveBeenCalledWith("/login")
@@ -308,25 +355,16 @@ describe("auth check retry behavior", () => {
 
   it("uses the same retry and 401 rules when OIDC is enabled", async () => {
     await withFakeTimers(async () => {
-      health(true)
       let calls = 0
       controller.route("GET", "/v1/auth/me", () => {
         calls += 1
 
         return calls === 1 ? failure(503, "session lookup timed out") : json(operatorResponse("admin", "alice"))
       })
-
-      const { router } = renderApp(
-        <>
-          <AuthProbe />
-          <RequireAuth>
-            <div>Protected</div>
-          </RequireAuth>
-        </>,
-      )
+      const { router } = renderProtected(true)
 
       await flush()
-      expect(screen.getByText(AUTH_RETRYING_MESSAGE)).toBeInTheDocument()
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
       expect(router.push).not.toHaveBeenCalled()
 
       await flush(1_000)
@@ -337,6 +375,81 @@ describe("auth check retry behavior", () => {
       await act(async () => { await probe.auth!.refresh() })
       await flush()
       expect(router.push).toHaveBeenCalledWith("/login")
+    })
+  })
+
+  it("ignores a late 200 after sign-out", async () => {
+    await withFakeTimers(async () => {
+      controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "alice")))
+      controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
+      const { router } = renderProtected()
+      await flush()
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+
+      const late = deferred<Response>()
+      controller.route("GET", "/v1/auth/me", () => late.promise)
+      let pending!: Promise<void>
+      act(() => { pending = probe.auth!.refresh() })
+      await flush()
+      await act(async () => { await probe.auth!.logout() })
+      await flush()
+      expect(probe.auth!.operator).toBeNull()
+
+      late.resolve(json(operatorResponse("admin", "alice")))
+      await act(async () => { await pending })
+      await flush()
+      expect(probe.auth!.operator).toBeNull()
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+      expect(router.push).toHaveBeenCalledWith("/login")
+    })
+  })
+
+  it("ignores a late 200 after auth-expired during a retry", async () => {
+    await withFakeTimers(async () => {
+      controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "alice")))
+      const { router } = renderProtected()
+      await flush()
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+
+      controller.route("GET", "/v1/auth/me", () => failure(503, "session lookup timed out"))
+      await act(async () => { await probe.auth!.refresh() })
+      await flush()
+      expect(probe.auth!.isRetrying).toBe(true)
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+
+      const late = deferred<Response>()
+      controller.route("GET", "/v1/auth/me", () => late.promise)
+      await flush(1_000)
+      const before = controller.calls("GET", "/v1/auth/me").length
+      act(() => { window.dispatchEvent(new Event("prefixd:auth-expired")) })
+      await flush()
+      late.resolve(json(operatorResponse("admin", "alice")))
+      await flush(120_000)
+
+      expect(probe.auth!.operator).toBeNull()
+      expect(probe.auth!.isRetrying).toBe(false)
+      expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(before)
+      expect(router.push).toHaveBeenCalledWith("/login")
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+    })
+  })
+
+  it("StrictMode first-load 503 shows only the retrying notice and one timer per retry", async () => {
+    await withFakeTimers(async () => {
+      controller.route("GET", "/v1/auth/me", () => failure(503, "session lookup timed out"))
+      renderProtected(false, { reactStrictMode: true })
+      await flush()
+      const initial = controller.calls("GET", "/v1/auth/me").length
+      expect(screen.getByRole("status")).toHaveTextContent(AUTH_RETRYING_MESSAGE)
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+
+      await flush(1_000)
+      expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(initial + 1)
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+
+      await flush(2_000)
+      expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(initial + 2)
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
     })
   })
 })

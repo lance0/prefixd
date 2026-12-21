@@ -12,9 +12,11 @@ interface RequireAuthProps {
 }
 
 export function RequireAuth({ children }: RequireAuthProps) {
-  const { isAuthenticated, isLoading, isRetrying } = useAuth()
+  const { isAuthenticated, isLoading, isRetrying, retryNow } = useAuth()
   const { settled, authDisabled } = usePermissions()
   const router = useRouter()
+  const retrying = isRetrying && !isAuthenticated && !authDisabled
+  const waiting = isLoading || !settled
 
   useEffect(() => {
     // A controller outage keeps the current session and must not redirect to /login.
@@ -23,27 +25,18 @@ export function RequireAuth({ children }: RequireAuthProps) {
     }
   }, [settled, authDisabled, isAuthenticated, isRetrying, router])
 
-  if (isLoading) {
-    return (
-      <div className="min-h-dvh flex items-center justify-center">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
-      </div>
-    )
-  }
-
-  if (isRetrying && !isAuthenticated && !authDisabled) {
+  // Keep the live region mounted across loading and retrying; only its content changes.
+  if (waiting || retrying) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-background p-4">
-        <AuthRetryingNotice className="w-full max-w-md rounded-md border" />
-      </div>
-    )
-  }
-
-  // Still resolving auth or health state
-  if (!settled) {
-    return (
-      <div className="min-h-dvh flex items-center justify-center">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
+        {waiting ? (
+          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
+        ) : null}
+        <AuthRetryingNotice
+          retrying={retrying}
+          onRetry={() => { void retryNow() }}
+          className="w-full max-w-md rounded-md border"
+        />
       </div>
     )
   }
@@ -57,10 +50,5 @@ export function RequireAuth({ children }: RequireAuthProps) {
     return null
   }
 
-  return (
-    <>
-      {isRetrying ? <AuthRetryingNotice className="border-b" /> : null}
-      {children}
-    </>
-  )
+  return <>{children}</>
 }
