@@ -1,12 +1,8 @@
 //! API token management (ADR 034 §9). Every route needs an Admin session: no
 //! token, admin tokens included, can mint, list or revoke tokens.
 
-use crate::api::error::Json;
-use axum::{
-    extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
-};
+use crate::api::error::{Json, Path};
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
