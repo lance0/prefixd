@@ -1156,8 +1156,8 @@ observation summary` warning in place of per-rule warnings with `prefix`,
 
 | Field | Value |
 |---|---|
-| `mitigations` | Blackholes and FlowSpec rules observed in the pass |
-| `committed` | Of those, how many a complete read showed committed to at least one peer |
+| `mitigations` | Blackholes and FlowSpec rules chosen for the pass, including keys a cutoff left unread. This is the candidate count, not the number observed, so do not read it as coverage |
+| `committed` | Keys a complete read showed committed to at least one peer |
 | `all_down` | `true` if the pass's session read found no Established FSM; omitted if that read failed or was unsupported |
 | `blackhole_reasons`, `flowspec_reasons` | A JSON object of warning reason to count, keys sorted, as a string; `{}` when none. For example `{"no_established_peer":1050}`. Counts every warning the published evidence holds, including one kept from the last complete read when this pass's read failed or was cut off, so a key can count in both its reason and its errors |
 | `blackhole_errors`, `flowspec_errors` | Keys whose read failed, including cutoffs |

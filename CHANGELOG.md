@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   observation has no committed Established peer` for each rule. A pass with
   any export warning or read error logs one `export observation summary`
   instead, with counts by kind and reason; a clean pass logs nothing. A rule's
-  `prefix` and `error` text no longer appear in logs: read them from
-  `export_evidence` in `GET /v1/mitigations/{id}`. Health detail
+  `prefix` and `error` text no longer appear in logs: in
+  `GET /v1/mitigations/{id}`, read the top-level `dst_prefix` and
+  `export_evidence.error`. Health detail
   `speaker.blackhole_exports` and `speaker.flowspec_exports` count read errors
   and `prefixdctl doctor` reports reasons, but neither returns the error text.
   Update log alerts that match the old messages. See

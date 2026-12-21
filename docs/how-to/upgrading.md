@@ -271,8 +271,9 @@ If you alert on export logs, match the one `export observation summary`
 warning per reconciliation pass instead of `export read failed; export
 unknown` or `last complete export observation has no committed Established
 peer`, which the controller no longer logs for each rule. The summary carries
-counts by kind and reason, not a rule's `prefix` or `error`. Read those from
-`export_evidence` in `GET /v1/mitigations/{id}`. Health detail
+counts by kind and reason, not a rule's `prefix` or `error`. In
+`GET /v1/mitigations/{id}`, read the prefix from the top-level `dst_prefix`
+and the read error from `export_evidence.error`. Health detail
 `speaker.*_exports` counts read errors and `prefixdctl doctor` reports
 reasons, but neither returns the error text. See
 [export evidence](../reference/speaker-backends.md#export-evidence).
