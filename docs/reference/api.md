@@ -3078,10 +3078,13 @@ A request with no session has nothing to delete and answers `200` in every mode.
 
 | Status | Meaning |
 | --- | --- |
-| `503` | The session store is unavailable. The session stays valid; retry. |
+| `503` | Deleting the session failed because the session store is unavailable. The session stays valid; retry. |
 | `500` | The session could not be deleted for another reason. The session stays valid. |
 
 On an error the cookie is not cleared, and the response has no body.
+
+The session layer loads the session before logout runs. If the store fails
+during that load, the session layer answers, and that is currently a `500`.
 
 ### Current User
 
