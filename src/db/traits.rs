@@ -629,9 +629,10 @@ pub trait RepositoryTrait: Send + Sync {
         added_by: &str,
         reason: Option<&str>,
     ) -> Result<()>;
-    /// Record a safelist addition in a prepared transaction and check `fence`
-    /// immediately before COMMIT. Used by the operator API so a stopped
-    /// controller stores nothing and a lost reply is reported as unknown.
+    /// Record a safelist addition and its audit entry in one prepared
+    /// transaction and check `fence` immediately before COMMIT. Used by the
+    /// operator API so a stopped controller stores nothing and a lost reply is
+    /// reported as unknown.
     async fn insert_safelist_fenced(
         &self,
         prefix: &str,
@@ -639,7 +640,15 @@ pub trait RepositoryTrait: Send + Sync {
         reason: Option<&str>,
         fence: crate::fence::HeldEpoch<'_>,
     ) -> Result<()>;
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool>;
+    /// Remove a safelist entry and write its audit record in one prepared
+    /// transaction, checking `fence` immediately before COMMIT. The delete API
+    /// has no reason field, so the audit reason is null.
+    async fn remove_safelist_fenced(
+        &self,
+        prefix: &str,
+        operator_id: &str,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<bool>;
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>>;
     /// Whether an IP or destination prefix overlaps any protected prefix.
     /// Broader candidates also protect entries contained inside them.

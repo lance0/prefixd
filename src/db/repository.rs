@@ -3149,6 +3149,8 @@ impl RepositoryTrait for Repository {
                 async |db| {
                     let mut tx = db.write_transaction(5000, 5000).await?;
                     Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
+                    let audit = AuditEntry::safelist_added(prefix, added_by, reason);
+                    Self::insert_audit_on(&mut tx, &audit).await?;
                     Ok::<_, PrefixdError>(tx)
                 },
             )
@@ -3162,12 +3164,40 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM safelist WHERE prefix = $1")
-            .bind(prefix)
-            .execute(&self.pool)
+    async fn remove_safelist_fenced(
+        &self,
+        prefix: &str,
+        operator_id: &str,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<bool> {
+        let (tx, removed) = self
+            .prepare_write(
+                "remove_safelist",
+                false,
+                "safelist remove timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let result = sqlx::query("DELETE FROM safelist WHERE prefix = $1")
+                        .bind(prefix)
+                        .execute(&mut *tx)
+                        .await?;
+                    let removed = result.rows_affected() > 0;
+                    if removed {
+                        let audit = AuditEntry::safelist_removed(prefix, operator_id, None);
+                        Self::insert_audit_on(&mut tx, &audit).await?;
+                    }
+                    Ok::<_, PrefixdError>((tx, removed))
+                },
+            )
             .await?;
-        Ok(result.rows_affected() > 0)
+        self.commit_prepared(
+            "remove_safelist",
+            CommitContext::Prefix(prefix),
+            tx,
+            Some(fence),
+        )
+        .await?;
+        Ok(removed)
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
