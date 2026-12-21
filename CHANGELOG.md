@@ -333,13 +333,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **A session check outage keeps you signed in.** A 5xx or an unreachable
-  controller keeps the operator signed in and retries; 401, 403 and other
-  client errors still sign out. Retries use bounded exponential backoff (1 s up
-  to 30 s) until the check succeeds or the session is rejected. The dashboard
-  shows an accessible "Can't confirm your session with the controller.
-  Retrying automatically." state with a "Retry now" button. This applies at
-  first load and after sign-in, including OIDC deployments.
+- **A session check outage keeps you signed in.** A signed-in operator is
+  never signed out by a 5xx or an unreachable session check; 401, 403 and
+  other client errors still sign out. Retries use bounded exponential backoff
+  (1 s up to 30 s) until the check succeeds or the session is rejected. At
+  first load, the dashboard shows an accessible "Can't confirm your session
+  with the controller. Retrying automatically." state with a "Retry now"
+  button instead of redirecting to sign-in. The header's controller health
+  banner covers an outage after sign-in. OIDC deployments behave the same.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a
