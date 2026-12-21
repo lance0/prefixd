@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
+  Authenticated health detail and `prefixdctl status` report the applied and
+  expected migration versions, including on standby. A mismatch or unknown
+  applied version degrades active health without changing readiness.
 - **Warn when a manual rule protects an unowned address.** Manual FlowSpec
   previews, global and VPN-scoped, add an optional `warning` when a single
   destination address belongs to no customer; creation still succeeds and its

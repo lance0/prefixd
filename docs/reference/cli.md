@@ -171,6 +171,7 @@ prefixdctl status
 #
 # Components:
 #   ● Database: connected
+#   Schema: applied 28, expected 28
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
 #
@@ -188,6 +189,12 @@ stderr, and still reports the health it read; the exit code follows the
 health request alone. When the controller's withdrawal backlog read fails,
 status prints `Pending withdrawals: unknown`, never zero; an observed empty
 queue prints `0 (oldest: none)`.
+
+`Schema` compares the highest migration recorded in PostgreSQL with the
+version the running controller expects, not the CLI's version. If the
+controller cannot confirm the applied version, `status` prints `applied
+unknown` and JSON keeps `schema.applied: null`. Older controllers omit
+`schema`, so their output has no schema line.
 
 If the active count is unknown, `status` prints `Active Mitigations: unavailable`
 and JSON reports `active_mitigations: null`.

@@ -152,6 +152,17 @@ describe("controller health banner", () => {
     expect(screen.getByRole("status")).not.toHaveTextContent("see database")
   })
 
+  it.each([
+    ["schema_mismatch", "Database and controller schema versions differ."],
+    ["schema_unavailable", "The applied database schema version could not be read."],
+  ])("shows plain text for %s", async (code, text) => {
+    served!.status = "degraded"
+    served!.reasons = [{ code, message: "see schema_migrations" }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(text)
+    expect(screen.getByRole("status")).not.toHaveTextContent("schema_migrations")
+  })
+
   it("allows an enforced controller without leases", async () => {
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()

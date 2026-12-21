@@ -514,6 +514,8 @@ struct HealthResponse {
     bgp_sessions: std::collections::HashMap<String, String>,
     active_mitigations: Option<u32>,
     database: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<SchemaHealth>,
     gobgp: ComponentHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speaker: Option<SpeakerHealth>,
@@ -529,6 +531,12 @@ struct HealthResponse {
     /// Router session summary; absent from older controllers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     router_sessions: Option<RouterSessionsHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SchemaHealth {
+    applied: Option<i32>,
+    expected: i32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1631,6 +1639,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "○"
             };
             println!("  {} Database: {}", db_indicator, health.database);
+            if let Some(schema) = &health.schema {
+                let applied = schema
+                    .applied
+                    .map_or_else(|| "unknown".into(), |v| v.to_string());
+                println!("  Schema: applied {applied}, expected {}", schema.expected);
+            }
             let peer_indicator = if health.gobgp.status == "connected" {
                 "●"
             } else {
