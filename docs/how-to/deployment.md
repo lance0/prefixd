@@ -253,6 +253,31 @@ the token, its source and its last use. The tab needs a signed-in Admin
 session; it is not shown to other roles, mTLS clients or `none` mode, and the
 controller refuses them.
 
+**Rotate** issues a replacement with the same scope, source and POP. Check
+the proposed name and choose the replacement expiry. If the original has an
+expiry, switching to **Never** requires confirmation. You can recover an
+expired token's bindings, but not restore service with the expired secret.
+You cannot rotate a revoked token.
+
+Copy the new secret before closing. Install it on every client, reload each
+client and confirm delivery. Then **Revoke** the original separately. Until
+then, its original expiry still applies. Last use cannot prove that every
+client switched.
+
+If the outcome is unknown, check the proposed name, creator and
+`api_token.create` audit entry (`rotated_from`). A missing row might still
+be in flight. **Retry same request** resends the same name and deadline.
+A definite refusal — controller standby, lost fence, shutting down, rate
+limiting, or another 4xx response — shows the controller's reason and leaves
+the name and expiry editable; that request issued no token.
+If a retry after an unknown outcome returns a name conflict, the earlier
+request probably succeeded and its secret is lost: confirm the token's creator
+and `api_token.create` audit entry, revoke it if it is yours, then issue under
+a new name. Any other refused retry keeps a note that the earlier name's
+outcome is still unknown until it is checked. If the secret was lost, revoke
+only the confirmed replacement before issuing another. See
+[rotation recovery](../reference/api.md#rotate-api-token).
+
 ### Auth Modes
 
 Configure in `prefixd.yaml`:

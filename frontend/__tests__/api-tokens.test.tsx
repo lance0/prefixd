@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
+import { useAuth } from "@/hooks/use-auth"
 import { SWRProvider } from "@/components/swr-provider"
 import { tokenExpiry, tokenSnippets } from "@/components/dashboard/api-tokens"
 import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
@@ -8,7 +9,7 @@ import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type ApiToken } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
-const SECRET = "prefixd_SEEDEDsecretSEEDEDsecretSEEDEDsecret0"
+const SECRET = `prefixd_${"seed".repeat(10)}abc`
 const created = "2026-11-16T08:00:00Z"
 
 function token(name: string, overrides: Partial<ApiToken> = {}): ApiToken {
@@ -273,6 +274,314 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     expect(alert).not.toHaveTextContent(STANDBY_MESSAGE)
     expect(alert).not.toHaveTextContent("submitted value")
     expect(alert).not.toHaveTextContent('"error"')
+  })
+})
+
+describe("token rotation", { timeout: 10_000 }, () => {
+  const path = "/v1/tokens/fnm-pop1/rotate"
+  const receipt = () => json({ ...token("fnm-pop1-r1", { pop: "pop1" }), token: SECRET }, 201)
+  const issue = () => screen.getByRole("button", { name: "Issue replacement" })
+
+  async function openRotation(name = "fnm-pop1") {
+    const opener = await screen.findByRole("button", { name: `Rotate ${name}` })
+
+    opener.focus()
+    fireEvent.click(opener)
+    await screen.findByRole("dialog", { name: `Rotate ${name}` })
+
+    return opener
+  }
+
+  it("uses all creators and revoked names when incrementing a 58-character name", async () => {
+    const stem = "a".repeat(55)
+    const original = `${stem}-r9`
+
+    tokens = [token(original), token(`${stem.slice(0, 54)}-r10`, { created_by: "bob", revoked_at: created })]
+    await renderAdmin("credentials", "admin")
+    expect(screen.getAllByRole("button", { name: /^Rotate / })).toHaveLength(1)
+    await choose(screen.getByRole("combobox", { name: "Created by" }), "alice")
+    await openRotation(original)
+    expect(screen.getByLabelText("Replacement name")).toHaveValue(`${stem.slice(0, 54)}-r11`)
+    expect(screen.getByText("any POP")).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText("Replacement name"), { target: { value: "Bad Name" } })
+    fireEvent.click(issue())
+    expect(screen.getByLabelText("Replacement name")).toBeInvalid()
+    expect(controller.requests.filter((call) => call.method === "POST")).toHaveLength(0)
+  })
+
+  it("requires a lifetime and an explicit switch to never for expired recovery", async () => {
+    tokens = [token("fnm-pop1", { expires_at: "2000-01-01T00:00:00Z", pop: "pop1" })]
+    controller.route("POST", path, receipt)
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    const dialog = within(screen.getByRole("dialog"))
+
+    expect(dialog.getByText(/no overlap/)).toBeInTheDocument()
+
+    for (const text of ["ingest", "fastnetmon", "pop1", "not recorded"]) expect(dialog.getByText(text)).toBeInTheDocument()
+    expect(dialog.getAllByRole("textbox")).toHaveLength(1)
+    expect(issue()).toBeDisabled()
+    await choose(dialog.getByRole("combobox"), "Never")
+    expect(issue()).toBeDisabled()
+    fireEvent.click(dialog.getByRole("checkbox"))
+    fireEvent.click(issue())
+    await screen.findByLabelText("Token")
+    expect(JSON.parse(controller.calls("POST", path)[0].body ?? "")).toEqual({ name: "fnm-pop1-r1", expires_at: null })
+  })
+
+  it("submits once, keeps the receipt across failed refresh and forgets it on close", async () => {
+    const reply = deferred<Response>()
+    const writeText = vi.fn(async () => {})
+
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } })
+    vi.stubGlobal("isSecureContext", true)
+    controller.route("POST", path, () => reply.promise)
+    await renderAdmin("credentials", "admin")
+    const opener = await openRotation()
+
+    controller.route("GET", "/v1/tokens", () => failure(503))
+    const form = screen.getByLabelText<HTMLInputElement>("Replacement name").form
+
+    if (!form) throw new Error("Missing form")
+    act(() => {
+      fireEvent.submit(form)
+      fireEvent.submit(form)
+    })
+    expect(issue()).toBeDisabled()
+    expect(controller.calls("POST", path)).toHaveLength(1)
+    reply.resolve(receipt())
+    const copy = await screen.findByRole("button", { name: "Copy token" })
+
+    await settle()
+    expect(screen.getByLabelText("Token")).toHaveValue(SECRET)
+    expect(screen.getByText(/confirm delivery/)).toHaveTextContent(/Then revoke fnm-pop1 separately/)
+    expect(writeText).not.toHaveBeenCalled()
+    expect(controller.requests.filter((call) => call.method === "POST")).toHaveLength(1)
+    fireEvent.click(copy)
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(SECRET))
+    await settle()
+    fireEvent.keyDown(copy, { key: "Escape" })
+    await waitFor(() => expect(opener).toHaveFocus())
+    expect(screen.getByText(/token list is stale/)).toBeInTheDocument()
+    await openRotation()
+    expect(screen.getByLabelText("Replacement name")).toHaveValue("fnm-pop1-r1")
+    expect(secretVisible()).toBe(false)
+    expect([...Object.values(localStorage), ...Object.values(sessionStorage), window.location.href].join(" ")).not.toContain(SECRET)
+  })
+
+  it("asks before discarding an uncopied replacement and restores focus", async () => {
+    controller.route("POST", path, receipt)
+    await renderAdmin("credentials", "admin")
+    const opener = await openRotation()
+
+    fireEvent.click(issue())
+    fireEvent.keyDown(await screen.findByLabelText("Token"), { key: "Escape" })
+    expect(screen.getByRole("alert")).toHaveTextContent(/not been copied/)
+    fireEvent.click(screen.getByRole("button", { name: "Close without copying" }))
+    await waitFor(() => expect(opener).toHaveFocus())
+    expect(secretVisible()).toBe(false)
+  })
+
+  it.each(["503", "storage unavailable", "gateway", "lost reply", "timeout", "unreadable", "missing secret", "bad token"] as const)("never retries automatically after %s; explicit retry preserves the absolute deadline", async (fault) => {
+    controller.route("POST", path, () => {
+      if (fault === "lost reply") throw new TypeError(SECRET)
+
+      if (fault === "timeout") throw new DOMException("The operation timed out.", "TimeoutError")
+
+      if (fault === "unreadable") return new Response("{", { status: 201 })
+
+      if (fault === "missing secret") return json(token("fnm-pop1-r1"), 201)
+
+      if (fault === "bad token") return json({ ...token("fnm-pop1-r1"), token: "bad" }, 201)
+
+      if (fault === "storage unavailable") return json({ code: "storage_unavailable", error: "storage unavailable" }, 503)
+
+      if (fault === "gateway") return failure(502, SECRET)
+
+      return failure(503, SECRET)
+    })
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    await choose(screen.getByRole("combobox", { name: "Replacement expiry" }), "30 days")
+    fireEvent.click(issue())
+    const unknown = await screen.findByRole("alert")
+    expect(unknown).toHaveTextContent(/Outcome unknown for fnm-pop1-r1/)
+    expect(unknown).not.toHaveTextContent(/standby|fence|shutting/i)
+    await settle()
+    expect(controller.calls("POST", path)).toHaveLength(1)
+    expect(controller.calls("POST", "/v1/tokens")).toHaveLength(0)
+    expect(secretVisible()).toBe(false)
+    expect(screen.getByLabelText("Replacement name")).toBeDisabled()
+    const first = controller.calls("POST", path)[0].body
+
+    expect(JSON.parse(first ?? "")).toEqual({ name: "fnm-pop1-r1", expires_at: expect.stringMatching(/Z$/) })
+    controller.route("POST", path, () => failure(409, SECRET))
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await screen.findByText(/probably succeeded/)
+    const conflict = screen.getByRole("alert")
+    expect(conflict).toHaveTextContent(/probably succeeded/)
+    expect(conflict).toHaveTextContent(/fnm-pop1-r1/)
+    expect(conflict).toHaveTextContent(/creator and rotation audit/)
+    expect(conflict).toHaveTextContent(/revoke it if it is yours/)
+    expect(controller.calls("POST", path).map((call) => call.body)).toEqual([first, first])
+    expect(secretVisible()).toBe(false)
+    expect(screen.getByLabelText("Replacement name")).not.toBeDisabled()
+    expect(screen.getByRole("combobox", { name: "Replacement expiry" })).not.toBeDisabled()
+    expect(issue()).toBeDisabled()
+    expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+  })
+
+  it("lets a retry conflict edit and issue a new name while keeping the lost-request note", async () => {
+    let attempts = 0
+
+    controller.route("POST", path, () => {
+      attempts += 1
+
+      if (attempts === 1) return failure(503)
+
+      if (attempts === 2) return failure(409, SECRET)
+
+      return json({ ...token("fnm-pop1-r2", { pop: "pop1" }), token: SECRET }, 201)
+    })
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    await choose(screen.getByRole("combobox", { name: "Replacement expiry" }), "30 days")
+    fireEvent.click(issue())
+    await screen.findByText(/Outcome unknown/)
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await screen.findByText(/probably succeeded/)
+    expect(screen.getByRole("alert")).toHaveTextContent(/probably succeeded/)
+    const name = screen.getByLabelText("Replacement name")
+    fireEvent.change(name, { target: { value: "fnm-pop1-r2" } })
+    expect(issue()).toBeEnabled()
+    fireEvent.click(issue())
+    await screen.findByLabelText("Token")
+    expect(screen.getByRole("alert")).toHaveTextContent(/probably succeeded/)
+    expect(screen.getByRole("alert")).toHaveTextContent(/fnm-pop1-r1/)
+    const bodies = controller.calls("POST", path).map((call) => JSON.parse(call.body ?? ""))
+    expect(bodies.slice(0, 2)).toEqual([bodies[0], bodies[0]])
+    expect(bodies[2]).toMatchObject({ name: "fnm-pop1-r2", expires_at: expect.stringMatching(/Z$/) })
+  })
+
+  it.each([
+    ["standby", 503, "standby", "controller is in standby", STANDBY_MESSAGE],
+    ["fence lost", 503, "fence_lost", "controller lost the fence", FENCE_LOST_MESSAGE],
+    ["shutting down", 503, "shutting_down", "controller is shutting down", /controller is shutting down/],
+    ["rate limited", 429, "rate_limited", "slow down", /Too many requests\. Retry after 5 seconds\./],
+    ["controller refusal", 400, "validation_failed", "cannot rotate a revoked token", /cannot rotate a revoked token/],
+    ["forbidden", 403, "session_required", "identity management requires a signed-in session", /signed-in session/],
+    ["not found", 404, "not_found", "token not found", /token not found/],
+    ["bad body", 422, "invalid_body", "expected an object with only name and expires_at", /expected an object/],
+  ] as const)("shows a definite %s refusal and leaves the form editable", async (_label, status, code, message, expected) => {
+    controller.route("POST", path, () => {
+      const body = { code, error: message }
+
+      return json(status === 429 ? { ...body, retry_after_seconds: 5 } : body, status)
+    })
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    await choose(screen.getByRole("combobox", { name: "Replacement expiry" }), "30 days")
+    fireEvent.click(issue())
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent(expected)
+    expect(alert).not.toHaveTextContent(/Outcome unknown/)
+    expect(screen.getByLabelText("Replacement name")).not.toBeDisabled()
+    expect(screen.getByRole("combobox", { name: "Replacement expiry" })).not.toBeDisabled()
+    expect(issue()).toBeEnabled()
+    expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+    expect(controller.calls("POST", path)).toHaveLength(1)
+  })
+
+  it("unlocks a refused retry, shows its reason, and keeps the first attempt's note through a new issue", async () => {
+    let attempts = 0
+
+    controller.route("POST", path, () => {
+      attempts += 1
+
+      if (attempts === 1) return failure(503)
+
+      if (attempts === 2) return json({ code: "validation_failed", error: "cannot rotate a revoked token" }, 400)
+
+      return json({ ...token("fnm-pop1-r2", { pop: "pop1" }), token: SECRET }, 201)
+    })
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    await choose(screen.getByRole("combobox", { name: "Replacement expiry" }), "30 days")
+    fireEvent.click(issue())
+    await screen.findByText(/Outcome unknown/)
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }))
+    await screen.findByText("cannot rotate a revoked token")
+    const alerts = screen.getAllByRole("alert").map((node) => node.textContent ?? "")
+    expect(alerts.join(" ")).toMatch(/still unknown until it is checked/)
+    expect(alerts.join(" ")).toMatch(/fnm-pop1-r1/)
+    expect(screen.getByLabelText("Replacement name")).not.toBeDisabled()
+    expect(screen.getByRole("combobox", { name: "Replacement expiry" })).not.toBeDisabled()
+    expect(issue()).toBeEnabled()
+    expect(screen.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText("Replacement name"), { target: { value: "fnm-pop1-r2" } })
+    expect(screen.getAllByRole("alert").map((node) => node.textContent ?? "").join(" ")).toMatch(/still unknown until it is checked/)
+    fireEvent.click(issue())
+    await screen.findByLabelText("Token")
+    expect(screen.getAllByRole("alert").map((node) => node.textContent ?? "").join(" ")).toMatch(/still unknown until it is checked/)
+    expect(screen.getAllByRole("alert").map((node) => node.textContent ?? "").join(" ")).toMatch(/fnm-pop1-r1/)
+  })
+
+  it("keeps an edited name after a collision and offers no fallback creation", async () => {
+    controller.route("POST", path, () => failure(409, SECRET))
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    const name = screen.getByLabelText("Replacement name")
+
+    fireEvent.change(name, { target: { value: "custom" } })
+    fireEvent.click(issue())
+    expect(await screen.findByRole("alert")).toHaveTextContent(/already used/)
+    expect(name).toHaveValue("custom")
+    expect(issue()).toBeDisabled()
+    expect(secretVisible()).toBe(false)
+    expect(controller.calls("POST", "/v1/tokens")).toHaveLength(0)
+    fireEvent.change(name, { target: { value: "different" } })
+    expect(issue()).toBeEnabled()
+  })
+
+  it("blocks rotation when the original is revoked during the dialog", async () => {
+    signIn(controller, "credentials", operatorResponse("admin"))
+    const app = renderApp(<AdminPage />, { url: "/admin?tab=tokens" })
+
+    await openRotation()
+    tokens = [token("fnm-pop1", { revoked_at: created })]
+    await act(async () => { await app.mutate()("api-tokens") })
+    expect(screen.getByRole("alert")).toHaveTextContent(/revoked/)
+    expect(issue()).toBeDisabled()
+  })
+
+  it.each(["viewer", "admin"] as const)("drops a late receipt after changing to another %s", async (role) => {
+    const pending = deferred<Response>()
+
+    interface AuthProbe { current?: ReturnType<typeof useAuth> }
+
+    const auth: AuthProbe = {}
+
+    function Probe() {
+      auth.current = useAuth()
+
+      return null
+    }
+
+    signIn(controller, "credentials", operatorResponse("admin"))
+    controller.route("POST", path, () => pending.promise)
+    renderApp(<><Probe /><AdminPage /></>, { url: "/admin?tab=tokens" })
+    await openRotation()
+    fireEvent.click(issue())
+    signIn(controller, "credentials", operatorResponse(role, "bob"))
+    await act(async () => { await auth.current?.refresh() })
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    pending.resolve(receipt())
+    await settle()
+    expect(secretVisible()).toBe(false)
+
+    if (role === "viewer") expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
+    else await openRotation()
+    expect(secretVisible()).toBe(false)
   })
 })
 
