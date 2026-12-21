@@ -33,6 +33,7 @@ export interface AuthState {
 }
 
 const UNREACHABLE = "Can't reach the controller. Check your connection and try again."
+const INVALID_CREDENTIALS = "Invalid username or password"
 
 /** The parsed body, or undefined when it is not JSON. */
 function parseJson(text: string): JsonValue | undefined {
@@ -48,7 +49,6 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
   let res: Response
   let text: string
 
-  // The body read is transport too: the connection can drop after the headers arrive.
   try {
     res = await fetch(`${API_BASE}/v1/auth/login`, {
       method: "POST",
@@ -57,6 +57,17 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
       body: JSON.stringify(credentials),
       signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
     })
+  } catch (cause) {
+    throw new Error(UNREACHABLE, { cause })
+  }
+
+  // The controller already refused the credentials; a stalled or broken body must not hide that.
+  if (res.status === 401) {
+    throw new Error(INVALID_CREDENTIALS)
+  }
+
+  // The body read is transport too: the connection can drop after the headers arrive.
+  try {
     text = await res.text()
   } catch (cause) {
     throw new Error(UNREACHABLE, { cause })
@@ -66,11 +77,13 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
   const fallback = `Sign-in failed (HTTP ${res.status}). Try again.`
 
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new Error("Invalid username or password")
-    }
-
     const code = isRecord(body) && isText(body.code) ? body.code : undefined
+
+    // The controller refuses a malformed or reserved username, or an empty or
+    // over-long password, before lookup; the same input can never succeed.
+    if (code === "validation_failed") {
+      throw new Error(INVALID_CREDENTIALS)
+    }
 
     if (code === "rate_limited") {
       throw new Error("Too many sign-in attempts. Wait a moment, then try again.")

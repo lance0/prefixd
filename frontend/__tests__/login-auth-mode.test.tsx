@@ -130,6 +130,21 @@ describe("login authentication mode", () => {
       expected: "Invalid username or password",
     },
     {
+      label: "a username or password the controller refuses before lookup",
+      respond: () => json({ error: "seed-server-detail", code: "validation_failed" }, 400),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "a 401 whose body stream errors",
+      respond: () => new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("seed-network-detail")) }), { status: 401 }),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "a 401 whose body never arrives",
+      respond: () => new Response(new ReadableStream(), { status: 401 }),
+      expected: "Invalid username or password",
+    },
+    {
       label: "rate limiting",
       respond: () => json({ error: "seed-server-detail", code: "rate_limited", retry_after_seconds: 7 }, 429),
       expected: "Too many sign-in attempts. Wait a moment, then try again.",
