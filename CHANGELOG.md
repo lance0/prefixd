@@ -468,8 +468,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`prefixdctl status` explains degraded health and escapes reason text.**
   Human output already prints each stable health reason; it now also prints
   the bounded export reason from the existing speaker summary for
-  unexported FlowSpec rules and blackholes, such as `no_established_peer`, and
-  runs all reason and export text through terminal-safe escaping. JSON status
+  unexported FlowSpec rules and blackholes, such as `no_established_peer`, at
+  most 32 lines per list followed by `and N more`, and runs all reason and
+  export text through terminal-safe escaping. An unreadable export summary
+  is skipped rather than failing status. JSON status
   keeps its established shape, and exit codes are unchanged. In dry-run mode
   simulated mitigations are excluded from export evidence, so one fresh
   dry-run mitigation shows `Status: healthy` with no reason lines unless

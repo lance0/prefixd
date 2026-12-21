@@ -1495,7 +1495,21 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
 
 #[tokio::test]
 async fn dry_run_mitigation_health_is_healthy_without_export_reason() {
-    let app = setup_app().await;
+    use prefixd::bgp::{ExportDisposition, PeerExport};
+    use prefixd::scheduler::ReconciliationLoop;
+
+    let repo: Arc<dyn RepositoryTrait> = Arc::new(MockRepository::new());
+    let announcer = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        test_settings(),
+        test_inventory(),
+        test_playbooks(),
+        repo.clone(),
+        announcer.clone(),
+        std::path::PathBuf::from("."),
+    )
+    .expect("failed to create app state");
+    let app = create_test_router(state.clone());
     let body = serde_json::json!({
         "reason": "manual mitigation",
         "victim_ip": "203.0.113.10",
@@ -1517,6 +1531,33 @@ async fn dry_run_mitigation_health_is_healthy_without_export_reason() {
         .await
         .unwrap();
     assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let mitigation = repo.get_mitigation(id).await.unwrap().unwrap();
+    // Were the simulation observed, the speaker would report its rule unexported
+    // because no peer is Established.
+    announcer.set_flowspec_exports(
+        &prefixd::domain::mitigation_rule(&mitigation).unwrap().nlri,
+        Ok(vec![PeerExport {
+            peer_address: "192.0.2.10".into(),
+            disposition: ExportDisposition::NotEstablished,
+            reason: String::new(),
+            explain_code: String::new(),
+            detail: String::new(),
+            advertised_path_id: 0,
+        }]),
+    );
+    // One full pass, export observation included.
+    ReconciliationLoop::new(repo, announcer, 30, true, state.fence.clone())
+        .with_app_state(state)
+        .reconcile()
+        .await
+        .unwrap();
 
     let response = app
         .oneshot(
@@ -1536,7 +1577,7 @@ async fn dry_run_mitigation_health_is_healthy_without_export_reason() {
     assert_eq!(json["active_mitigations"], 1);
     assert_eq!(json["status"], "healthy", "{json}");
     assert_eq!(json["reasons"], serde_json::json!([]));
-    assert_eq!(json["speaker"]["flowspec_exports"]["rules"], 0);
+    assert_eq!(json["speaker"]["flowspec_exports"]["rules"], 0, "{json}");
     assert_eq!(
         json["speaker"]["flowspec_exports"]["unexported"],
         serde_json::json!([])

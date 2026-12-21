@@ -210,6 +210,7 @@ prefixdctl status
 # Status: degraded
 # Reason: flowspec_export_unexported: An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.
 #   FlowSpec unexported 203.0.113.10/32: no_established_peer - No peer session is Established, so no router is sent the route.
+# Reason: router_session_down: An enabled router session is not Established; active rules are not applied there. See router_sessions.
 # Mode: enforced
 # ...
 ```
@@ -250,10 +251,11 @@ for each entry in the health response's stable `reasons` list (for example
 `blackhole_export_unexported`, status also prints one indented line for each
 entry in the existing `speaker.flowspec_exports.unexported` or
 `speaker.blackhole_exports.unexported` list, with its prefix, bounded export
-reason and message (for example `no_established_peer`). All reason and export
-text uses the same terminal-safe escaping as peer names. `router_sessions`
-prints enabled/disabled/established counts and each down
-enabled peer's name or description and state, including latch states such as
+reason and message (for example `no_established_peer`). It prints at most 32
+of these lines per list, then `and N more` for the rest; the full list stays
+in `/v1/health/detail`. All reason and export text uses the same
+terminal-safe escaping as peer names. `router_sessions` prints
+enabled/disabled/established counts and each down enabled peer's name or description and state, including latch states such as
 `max_prefix_latched`, `session_crash_latched` and `pfx_ct`. When enabled peers
 exist but none is Established, status prints `No router session established`.
 `unknown` and `error` router-session reads print distinct unavailable/unknown

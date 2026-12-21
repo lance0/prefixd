@@ -707,10 +707,11 @@ struct SpeakerHealth {
     #[serde(default)]
     daemon: Option<DaemonHealthObservation>,
     /// Existing health-detail exports, read for human reason detail only;
-    /// status JSON keeps its established shape.
-    #[serde(default, skip_serializing)]
+    /// status JSON keeps its established shape. An unreadable summary reads as
+    /// absent, so status still shows the health that loaded.
+    #[serde(default, deserialize_with = "lenient", skip_serializing)]
     blackhole_exports: Option<ExportSummary>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, deserialize_with = "lenient", skip_serializing)]
     flowspec_exports: Option<ExportSummary>,
 }
 
@@ -1774,6 +1775,9 @@ async fn cmd_withdraw_diversion(
 /// How long `status` waits for the operation mode, response body included.
 const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Most per-item detail lines `status` prints under one heading.
+const STATUS_DETAIL_LINES: usize = 32;
+
 /// Human lines for degraded health reasons, including the bounded export reason
 /// from the existing speaker summary when an unexported condition is reported.
 fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
@@ -1804,13 +1808,18 @@ fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
         let Some(exports) = exports else {
             continue;
         };
-        for rule in &exports.unexported {
+        // The health list is unbounded; cap it like the down-router lines.
+        for rule in exports.unexported.iter().take(STATUS_DETAIL_LINES) {
             lines.push(format!(
                 "  {kind} unexported {}: {} - {}",
                 human_text(&rule.prefix),
                 human_text(&rule.reason),
                 human_text(&rule.message),
             ));
+        }
+        let more = exports.unexported.len().saturating_sub(STATUS_DETAIL_LINES);
+        if more > 0 {
+            lines.push(format!("  and {more} more"));
         }
     }
     lines
@@ -1841,7 +1850,9 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
                     human_text(&down.state)
                 ));
             }
-            let more = enabled.saturating_sub(established).saturating_sub(32);
+            let more = enabled
+                .saturating_sub(established)
+                .saturating_sub(STATUS_DETAIL_LINES);
             if more > 0 {
                 lines.push(format!("  and {more} more"));
             }
@@ -3385,6 +3396,81 @@ mod tests {
         }))
         .unwrap();
         assert!(status_reason_lines(&dry_run).is_empty());
+    }
+
+    #[test]
+    fn status_reason_lines_cap_unexported_rules() {
+        let unexported: Vec<_> = (0..40)
+            .map(|index| {
+                serde_json::json!({
+                    "prefix": format!("203.0.113.{index}/32"),
+                    "reason": "no_established_peer",
+                    "message": "No peer session is Established."
+                })
+            })
+            .collect();
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 40,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 40, "unexported": unexported }
+            },
+            "reasons": [{
+                "code": "flowspec_export_unexported",
+                "message": "An active FlowSpec rule is committed to no Established peer."
+            }]
+        }))
+        .unwrap();
+        let lines = status_reason_lines(&health);
+        // One reason, 32 rule lines and the remainder.
+        assert_eq!(lines.len(), 34, "{lines:#?}");
+        assert_eq!(
+            lines[32],
+            "  FlowSpec unexported 203.0.113.31/32: no_established_peer - No peer session is Established."
+        );
+        assert_eq!(lines[33], "  and 8 more");
+    }
+
+    #[test]
+    fn status_reads_a_malformed_export_summary_as_absent() {
+        for exports in [
+            serde_json::json!(null),
+            serde_json::json!("unreadable"),
+            serde_json::json!({ "unexported": "unreadable" }),
+            serde_json::json!({ "unexported": [{ "prefix": 5 }] }),
+        ] {
+            let health: HealthResponse = serde_json::from_value(serde_json::json!({
+                "status": "degraded",
+                "bgp_sessions": {},
+                "active_mitigations": 1,
+                "database": "connected",
+                "gobgp": { "status": "connected" },
+                "speaker": {
+                    "backend": "rustbgpd",
+                    "capabilities": { "rule_reader": true, "peer_observer": true },
+                    "flowspec_exports": exports,
+                    "blackhole_exports": exports
+                },
+                "reasons": [
+                    { "code": "flowspec_export_unexported", "message": "FlowSpec." },
+                    { "code": "blackhole_export_unexported", "message": "Blackhole." }
+                ]
+            }))
+            .unwrap_or_else(|error| panic!("{exports}: {error}"));
+            assert_eq!(
+                status_reason_lines(&health),
+                vec![
+                    "Reason: flowspec_export_unexported: FlowSpec.".to_string(),
+                    "Reason: blackhole_export_unexported: Blackhole.".to_string(),
+                ],
+                "{exports}"
+            );
+        }
     }
 
     #[test]
