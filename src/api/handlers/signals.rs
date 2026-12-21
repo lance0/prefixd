@@ -1370,7 +1370,14 @@ async fn ingest_webhook_inner(
                         });
                     }
                 },
-                _ => match handle_ban(state.clone(), &grant, input).await {
+                _ => match super::handle_ban_with_adapter(
+                    state.clone(),
+                    &grant,
+                    input,
+                    Some(&compiled),
+                )
+                .await
+                {
                     Ok((_status, Json(resp))) => {
                         processed += 1;
                         results.push(WebhookEventResult {

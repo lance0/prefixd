@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
-  Startup and reload now reject `min_sources: 0` and non-finite or out-of-range
-  `confidence_threshold` values. Use a finite score from 0.0 through 1.0.
+  Startup, reload and `PUT /v1/config/playbooks` reject `min_sources: 0` and
+  non-finite or out-of-range `confidence_threshold` values. Use a finite score
+  from 0.0 through 1.0.
 - **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
   Active enforced controllers with active non-dry-run mitigations now report
   `degraded` when any enabled router peer is not Established. Health detail
@@ -123,7 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stops after ownership is known says admission checks could not finish.
 - **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
   The new `reason` gives the group's value and minimum for each unmet threshold
-  and says when the detector sent no confidence. HTTP codes have not changed.
+  and says when the detector sent no confidence or a generic webhook mapped a
+  score prefixd could not use. HTTP codes have not changed.
 - **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
   scheduler excludes retention-only neighbor rows from its peer observation,
   matching health.
