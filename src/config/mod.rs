@@ -1185,6 +1185,53 @@ mod tests {
         }
     }
 
+    /// The operational event names are refused in `events`, in
+    /// `alerting.yaml` and inline, by `prefixd --check` and startup, with the
+    /// opt-in to use instead; `operations: true` passes.
+    #[test]
+    fn operations_events_are_refused_in_filters_by_check_and_startup() {
+        let directory = fixture();
+        let alerting_path = directory.path().join("alerting.yaml");
+        std::fs::write(
+            &alerting_path,
+            "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    \
+             events:\n      - operations.recovered\n",
+        )
+        .unwrap();
+        let check = AppConfig::check(directory.path());
+        let joined = check.errors.join("\n");
+        assert!(
+            joined.contains("alerting.yaml: destinations[0].events[0]:"),
+            "{joined}"
+        );
+        assert!(joined.contains("set `operations: true`"), "{joined}");
+        let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
+        assert!(error.contains("set `operations: true`"), "{error}");
+
+        std::fs::write(
+            &alerting_path,
+            "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    \
+             operations: true\n",
+        )
+        .unwrap();
+        let check = AppConfig::check(directory.path());
+        assert!(check.is_ok(), "{:?}", check.errors);
+        std::fs::remove_file(&alerting_path).unwrap();
+
+        let prefixd_path = directory.path().join("prefixd.yaml");
+        let mut document: serde_json::Value =
+            parse_yaml(&std::fs::read_to_string(&prefixd_path).unwrap()).unwrap();
+        document["alerting"] = serde_json::json!({"events": ["operations.degraded"]});
+        std::fs::write(&prefixd_path, serde_saphyr::to_string(&document).unwrap()).unwrap();
+        let check = AppConfig::check(directory.path());
+        let joined = check.errors.join("\n");
+        assert!(
+            joined.contains("prefixd.yaml: alerting.events[0]:"),
+            "{joined}"
+        );
+        assert!(joined.contains("set `operations: true`"), "{joined}");
+    }
+
     /// A file that fails to load does not hide the settings checks: an
     /// invalid inventory and the removed `bearer` mode are both reported.
     #[test]

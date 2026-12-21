@@ -60,6 +60,8 @@ fn destination_limits(destination_count: usize) -> Vec<Arc<Semaphore>> {
 /// notification mutes, and omitted when stored preferences are read.
 pub(crate) const REMOVED_ESCALATED_EVENT: &str = "mitigation.escalated";
 
+const OPERATIONS_FILTER_ERROR: &str = "operational incidents are not filter events; remove it from `events` and set `operations: true` on each destination that should receive `operations.degraded` and `operations.recovered`";
+
 const REMOVED_ESCALATED_FILTER_ERROR: &str = "`mitigation.escalated` was removed; list the events to keep or remove the destination. An empty destination list inherits the global filter; an empty global list matches all events";
 
 /// Guidance when a saved notification preference still mutes the removed
@@ -89,6 +91,13 @@ pub enum AlertEventType {
     // filter that matches no real event and silently mutes the destination.
     #[serde(rename = "test", skip_deserializing)]
     Test,
+    // Operational incidents. A destination receives them only with
+    // `operations: true`; they never deserialize, so listing them in `events`
+    // is refused with guidance instead of acting as a second opt-in.
+    #[serde(rename = "operations.degraded", skip_deserializing)]
+    OperationsDegraded,
+    #[serde(rename = "operations.recovered", skip_deserializing)]
+    OperationsRecovered,
 }
 
 impl AlertEventType {
@@ -122,6 +131,8 @@ impl std::fmt::Display for AlertEventType {
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
+            Self::OperationsDegraded => write!(f, "{}", crate::domain::OPERATIONS_DEGRADED),
+            Self::OperationsRecovered => write!(f, "{}", crate::domain::OPERATIONS_RECOVERED),
         }
     }
 }
@@ -186,6 +197,20 @@ pub struct Alert {
     /// announced, so every consumer can tell simulation from enforcement.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dry_run: bool,
+    /// The operational incident's ID, which pairs its degraded and recovered
+    /// alerts. Absent on lifecycle alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_id: Option<String>,
+    /// Operational cause codes, such as `withdrawal_pending`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<String>,
+    /// Each cause in plain words, in the order of `causes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes_text: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -211,6 +236,7 @@ impl Alert {
             action_type: Some(m.action_type.to_string()),
             pop: Some(m.pop.clone()),
             dry_run: false,
+            ..Self::empty()
         }
         .mark_dry_run(m.is_dry_run_origin())
     }
@@ -230,6 +256,7 @@ impl Alert {
             action_type: Some(m.action_type.to_string()),
             pop: Some(m.pop.clone()),
             dry_run: false,
+            ..Self::empty()
         }
         .mark_dry_run(m.is_dry_run_origin())
     }
@@ -249,6 +276,7 @@ impl Alert {
             action_type: Some(m.action_type.to_string()),
             pop: Some(m.pop.clone()),
             dry_run: false,
+            ..Self::empty()
         }
         .mark_dry_run(m.is_dry_run_origin())
     }
@@ -280,7 +308,90 @@ impl Alert {
             action_type: Some("discard".into()),
             pop: Some("test".into()),
             dry_run: false,
+            ..Self::empty()
         }
+    }
+
+    fn empty() -> Self {
+        Self {
+            event_type: AlertEventType::Test,
+            severity: AlertSeverity::Info,
+            title: String::new(),
+            message: String::new(),
+            source: "prefixd".into(),
+            timestamp: chrono::Utc::now(),
+            mitigation_id: None,
+            victim_ip: None,
+            customer_id: None,
+            vector: None,
+            action_type: None,
+            pop: None,
+            dry_run: false,
+            incident_id: None,
+            causes: Vec::new(),
+            causes_text: Vec::new(),
+            opened_at: None,
+            resolved_at: None,
+        }
+    }
+
+    /// `operations.degraded` for an open incident (warning), or
+    /// `operations.recovered` for a resolved one (info).
+    pub fn operations_incident(incident: &crate::domain::OperationsIncident) -> Self {
+        let causes_text: Vec<String> = incident
+            .causes
+            .iter()
+            .map(|cause| crate::domain::operations_cause_text(cause).to_string())
+            .collect();
+        let (event_type, severity, title, message) = match incident.resolved_at {
+            None => (
+                AlertEventType::OperationsDegraded,
+                AlertSeverity::Warning,
+                "Operations Degraded",
+                format!(
+                    "Operations degraded at {}: {}",
+                    incident.pop,
+                    causes_text.join(", ")
+                ),
+            ),
+            Some(_) => (
+                AlertEventType::OperationsRecovered,
+                AlertSeverity::Info,
+                "Operations Recovered",
+                format!("Operations recovered at {}", incident.pop),
+            ),
+        };
+        Self {
+            event_type,
+            severity,
+            title: title.into(),
+            message,
+            pop: Some(incident.pop.clone()),
+            incident_id: Some(incident.incident_id.to_string()),
+            causes: incident.causes.clone(),
+            causes_text,
+            opened_at: Some(incident.opened_at),
+            resolved_at: incident.resolved_at,
+            ..Self::empty()
+        }
+    }
+
+    /// The identity PagerDuty and Opsgenie use to pair a trigger with its
+    /// resolve: the operational incident ID, else the mitigation ID.
+    fn incident_key(&self) -> Option<&str> {
+        self.incident_id
+            .as_deref()
+            .or(self.mitigation_id.as_deref())
+    }
+
+    /// Whether this alert closes the provider incident its trigger opened.
+    fn resolves(&self) -> bool {
+        matches!(
+            self.event_type,
+            AlertEventType::MitigationWithdrawn
+                | AlertEventType::MitigationExpired
+                | AlertEventType::OperationsRecovered
+        )
     }
 }
 
@@ -342,6 +453,9 @@ pub enum DestinationConfig {
         channel: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Discord {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -350,6 +464,9 @@ pub enum DestinationConfig {
         webhook_url_env: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Teams {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -358,6 +475,9 @@ pub enum DestinationConfig {
         webhook_url_env: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Telegram {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -367,6 +487,9 @@ pub enum DestinationConfig {
         chat_id: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Pagerduty {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -377,6 +500,9 @@ pub enum DestinationConfig {
         events_url: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Opsgenie {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -387,6 +513,9 @@ pub enum DestinationConfig {
         region: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
     Generic {
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -401,6 +530,9 @@ pub enum DestinationConfig {
         headers: HashMap<String, String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<AlertEventType>,
+        /// Receive `operations.degraded` and `operations.recovered`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        operations: bool,
     },
 }
 
@@ -418,19 +550,46 @@ impl std::fmt::Debug for DestinationConfig {
 const DESTINATION_KEYS: [(&str, &[&str]); 7] = [
     (
         "slack",
-        &["webhook_url", "webhook_url_env", "channel", "events"],
+        &[
+            "webhook_url",
+            "webhook_url_env",
+            "channel",
+            "events",
+            "operations",
+        ],
     ),
-    ("discord", &["webhook_url", "webhook_url_env", "events"]),
-    ("teams", &["webhook_url", "webhook_url_env", "events"]),
+    (
+        "discord",
+        &["webhook_url", "webhook_url_env", "events", "operations"],
+    ),
+    (
+        "teams",
+        &["webhook_url", "webhook_url_env", "events", "operations"],
+    ),
     (
         "telegram",
-        &["bot_token", "bot_token_env", "chat_id", "events"],
+        &[
+            "bot_token",
+            "bot_token_env",
+            "chat_id",
+            "events",
+            "operations",
+        ],
     ),
     (
         "pagerduty",
-        &["routing_key", "routing_key_env", "events_url", "events"],
+        &[
+            "routing_key",
+            "routing_key_env",
+            "events_url",
+            "events",
+            "operations",
+        ],
     ),
-    ("opsgenie", &["api_key", "api_key_env", "region", "events"]),
+    (
+        "opsgenie",
+        &["api_key", "api_key_env", "region", "events", "operations"],
+    ),
     (
         "generic",
         &[
@@ -440,6 +599,7 @@ const DESTINATION_KEYS: [(&str, &[&str]); 7] = [
             "secret_env",
             "headers",
             "events",
+            "operations",
         ],
     ),
 ];
@@ -512,6 +672,19 @@ impl DestinationConfig {
             | Self::Pagerduty { events, .. }
             | Self::Opsgenie { events, .. }
             | Self::Generic { events, .. } => events,
+        }
+    }
+
+    /// Whether this destination opted in to operational incident alerts.
+    pub fn operations(&self) -> bool {
+        match self {
+            Self::Slack { operations, .. }
+            | Self::Discord { operations, .. }
+            | Self::Teams { operations, .. }
+            | Self::Telegram { operations, .. }
+            | Self::Pagerduty { operations, .. }
+            | Self::Opsgenie { operations, .. }
+            | Self::Generic { operations, .. } => *operations,
         }
     }
 
@@ -733,6 +906,9 @@ impl DestinationConfig {
         if !events.is_empty() {
             obj["events"] = events_value;
         }
+        if self.operations() {
+            obj["operations"] = true.into();
+        }
         obj
     }
 }
@@ -773,7 +949,7 @@ impl AlertingConfig {
                 // field path; recover the actionable path without echoing
                 // values, and otherwise preserve the secret-redacted error.
                 if let Ok(document) = crate::config::parse_yaml::<serde_json::Value>(content) {
-                    let errors = Self::removed_escalated_event_errors(&document);
+                    let errors = Self::refused_event_errors(&document);
                     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
                 }
                 return Err(error);
@@ -823,27 +999,30 @@ impl AlertingConfig {
         errors
     }
 
-    /// Key paths of removed `mitigation.escalated` entries in a parsed alerting
-    /// document, top level or per destination. Paths only; values are never
-    /// echoed.
-    pub(crate) fn removed_escalated_event_errors(value: &serde_json::Value) -> Vec<String> {
-        Self::removed_escalated_event_errors_at(value, "")
+    /// Key paths of refused filter entries in a parsed alerting document, top
+    /// level or per destination: the removed `mitigation.escalated` and the
+    /// operational events, which `operations: true` selects instead. Paths
+    /// only; values are never echoed.
+    pub(crate) fn refused_event_errors(value: &serde_json::Value) -> Vec<String> {
+        Self::refused_event_errors_at(value, "")
     }
 
-    /// [`Self::removed_escalated_event_errors`] with a path prefix for the
+    /// [`Self::refused_event_errors`] with a path prefix for the
     /// inline `alerting` section of `prefixd.yaml`.
-    pub(crate) fn removed_escalated_event_errors_at(
-        value: &serde_json::Value,
-        prefix: &str,
-    ) -> Vec<String> {
+    pub(crate) fn refused_event_errors_at(value: &serde_json::Value, prefix: &str) -> Vec<String> {
         fn scan(path: &str, events: Option<&serde_json::Value>, errors: &mut Vec<String>) {
             let Some(events) = events.and_then(serde_json::Value::as_array) else {
                 return;
             };
             for (index, event) in events.iter().enumerate() {
-                if event.as_str() == Some(REMOVED_ESCALATED_EVENT) {
-                    errors.push(format!("{path}[{index}]: {REMOVED_ESCALATED_FILTER_ERROR}"));
-                }
+                let error = match event.as_str() {
+                    Some(REMOVED_ESCALATED_EVENT) => REMOVED_ESCALATED_FILTER_ERROR,
+                    Some(
+                        crate::domain::OPERATIONS_DEGRADED | crate::domain::OPERATIONS_RECOVERED,
+                    ) => OPERATIONS_FILTER_ERROR,
+                    _ => continue,
+                };
+                errors.push(format!("{path}[{index}]: {error}"));
             }
         }
 
@@ -1472,6 +1651,9 @@ pub struct AlertingService {
     orders: Mutex<HashMap<(usize, String), Arc<IncidentOrder>>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
+    /// Every alert passed to `notify`, in call order.
+    #[cfg(test)]
+    pub(crate) notified: Mutex<Vec<Alert>>,
 }
 
 impl AlertingService {
@@ -1495,7 +1677,16 @@ impl AlertingService {
             orders: Mutex::new(HashMap::new()),
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            notified: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_notified(&self) -> std::sync::MutexGuard<'_, Vec<Alert>> {
+        self.notified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_orders(
@@ -1547,6 +1738,8 @@ impl AlertingService {
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
     pub fn notify(self: &Arc<Self>, alert: Alert) {
+        #[cfg(test)]
+        self.lock_notified().push(alert.clone());
         let resolve = is_resolve_alert(&alert);
         if resolve {
             for (index, dest) in self.config.destinations.iter().enumerate() {
@@ -1672,6 +1865,14 @@ impl AlertingService {
         // destination whatever its filter, so the editor can check them all.
         if matches!(event_type, AlertEventType::Test) {
             return true;
+        }
+        // Operational incidents go only where `operations: true` opts in;
+        // lifecycle filters, empty or not, never select them.
+        if matches!(
+            event_type,
+            AlertEventType::OperationsDegraded | AlertEventType::OperationsRecovered
+        ) {
+            return dest.operations();
         }
         let dest_events = dest.events();
         if !dest_events.is_empty() {
@@ -1855,19 +2056,36 @@ impl Default for AlertingService {
             orders: Mutex::new(HashMap::new()),
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            notified: Mutex::default(),
         }
     }
 }
 
 fn is_resolve_alert(alert: &Alert) -> bool {
-    matches!(
-        alert.event_type,
-        AlertEventType::MitigationWithdrawn | AlertEventType::MitigationExpired
-    )
+    alert.resolves()
+}
+
+/// The operational incident fields a provider's detail map carries.
+fn operations_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json::Value)) {
+    let Some(incident_id) = &alert.incident_id else {
+        return;
+    };
+    put("incident_id", incident_id.as_str().into());
+    if !alert.causes_text.is_empty() {
+        put("causes", alert.causes_text.join(", ").into());
+    }
+    if let Some(opened_at) = alert.opened_at {
+        put("opened_at", opened_at.to_rfc3339().into());
+    }
+    if let Some(resolved_at) = alert.resolved_at {
+        put("resolved_at", resolved_at.to_rfc3339().into());
+    }
 }
 
 /// PagerDuty and Opsgenie identify an incident across its trigger and resolve.
-/// The key stays a plain string so operational incident keys can share it.
+/// Operational incidents use their incident ID, lifecycle alerts their
+/// mitigation ID.
 fn incident_order_key(dest: &DestinationConfig, alert: &Alert) -> Option<String> {
     if alert.event_type == AlertEventType::Test {
         return None;
@@ -1878,7 +2096,7 @@ fn incident_order_key(dest: &DestinationConfig, alert: &Alert) -> Option<String>
     ) {
         return None;
     }
-    alert.mitigation_id.clone()
+    alert.incident_key().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -1942,34 +2160,40 @@ mod tests {
                 webhook_url_env: Some("SLACK_WEBHOOK_URL".into()),
                 channel: Some("#alerts".into()),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Discord {
                 webhook_url: "https://example.invalid/hook".into(),
                 webhook_url_env: Some("DISCORD_WEBHOOK_URL".into()),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Teams {
                 webhook_url: "https://example.invalid/hook".into(),
                 webhook_url_env: Some("TEAMS_WEBHOOK_URL".into()),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Telegram {
                 bot_token: "00123".into(),
                 bot_token_env: Some("TELEGRAM_BOT_TOKEN".into()),
                 chat_id: "-100123".into(),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Pagerduty {
                 routing_key: "00123".into(),
                 routing_key_env: Some("PAGERDUTY_ROUTING_KEY".into()),
                 events_url: "https://events.pagerduty.com/v2/enqueue".into(),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Opsgenie {
                 api_key: "00123".into(),
                 api_key_env: Some("OPSGENIE_API_KEY".into()),
                 region: "us".into(),
                 events: events.clone(),
+                operations: true,
             },
             DestinationConfig::Generic {
                 url: "https://example.invalid/hook".into(),
@@ -1981,6 +2205,7 @@ mod tests {
                     "1".to_string(),
                 )]),
                 events: events.clone(),
+                operations: true,
             },
         ];
         // Exhaustive, with no wildcard: a new variant fails to compile here
@@ -2104,13 +2329,13 @@ mod tests {
                 "destinations[0].events[0]",
             ),
         ] {
-            let errors = AlertingConfig::removed_escalated_event_errors(&value);
+            let errors = AlertingConfig::refused_event_errors(&value);
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(errors[0].starts_with(&format!("{path}: ")), "{errors:?}");
             assert!(errors[0].contains(REMOVED_ESCALATED_FILTER_ERROR));
         }
         assert!(
-            AlertingConfig::removed_escalated_event_errors(&serde_json::json!({
+            AlertingConfig::refused_event_errors(&serde_json::json!({
                 "destinations": [{"type": "generic", "events": ["mitigation.created"]}],
                 "events": ["mitigation.created"],
             }))
@@ -2124,6 +2349,7 @@ mod tests {
             webhook_url_env: None,
             channel: None,
             events: vec![],
+            operations: false,
         }
     }
 
@@ -2146,6 +2372,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -2167,6 +2394,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         // Dest overrides global: only withdrawn
         let dest = DestinationConfig::Slack {
@@ -2174,6 +2402,7 @@ mod tests {
             webhook_url_env: None,
             channel: None,
             events: vec![AlertEventType::MitigationWithdrawn],
+            operations: false,
         };
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(svc.should_send(&dest, &AlertEventType::MitigationWithdrawn));
@@ -2192,6 +2421,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -2226,6 +2456,7 @@ mod tests {
             destination_in_flight: destination_limits(destination_count),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         });
         let failed = || {
             kinds
@@ -2271,6 +2502,7 @@ mod tests {
             webhook_url_env: None,
             channel: Some("#alerts".into()),
             events: vec![],
+            operations: false,
         };
         let redacted = dest.redacted();
         assert_eq!(redacted["webhook_url"], "***");
@@ -2301,6 +2533,7 @@ mod tests {
             webhook_url_env: None,
             channel: None,
             events: vec![AlertEventType::MitigationWithdrawn],
+            operations: false,
         };
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(svc.should_send(&dest, &AlertEventType::Test));
@@ -2415,6 +2648,7 @@ mod tests {
                 webhook_url_env: None,
                 channel: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2430,6 +2664,7 @@ mod tests {
                 webhook_url: "***".into(),
                 webhook_url_env: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2445,6 +2680,7 @@ mod tests {
                 bot_token_env: None,
                 chat_id: "".into(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2460,6 +2696,7 @@ mod tests {
                 api_key_env: None,
                 region: "ap".into(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2475,6 +2712,7 @@ mod tests {
                 webhook_url_env: None,
                 channel: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2492,6 +2730,7 @@ mod tests {
                 secret_env: None,
                 headers: HashMap::new(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2615,6 +2854,7 @@ mod tests {
                 webhook_url_env: None,
                 channel: Some("#alerts".into()),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2624,6 +2864,7 @@ mod tests {
                 webhook_url_env: None,
                 channel: Some("#new-channel".into()),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2650,6 +2891,7 @@ mod tests {
                 webhook_url: "***".into(),
                 webhook_url_env: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2668,6 +2910,7 @@ mod tests {
                 secret_env: None,
                 headers: HashMap::new(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2679,6 +2922,7 @@ mod tests {
                 secret_env: None,
                 headers: HashMap::new(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2697,11 +2941,13 @@ mod tests {
                     webhook_url: "https://discord.com/api/webhooks/one".into(),
                     webhook_url_env: None,
                     events: vec![],
+                    operations: false,
                 },
                 DestinationConfig::Discord {
                     webhook_url: "https://discord.com/api/webhooks/two".into(),
                     webhook_url_env: None,
                     events: vec![],
+                    operations: false,
                 },
             ],
             events: vec![],
@@ -2711,6 +2957,7 @@ mod tests {
                 webhook_url: "***".into(),
                 webhook_url_env: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -2727,6 +2974,7 @@ mod tests {
                     webhook_url_env: None,
                     channel: Some("#test".into()),
                     events: vec![],
+                    operations: false,
                 },
                 DestinationConfig::Generic {
                     url: "https://example.com".into(),
@@ -2735,6 +2983,7 @@ mod tests {
                     secret_env: None,
                     headers: HashMap::new(),
                     events: vec![],
+                    operations: false,
                 },
             ],
             events: vec![AlertEventType::MitigationCreated],
@@ -2763,6 +3012,7 @@ mod tests {
             secret_env: None,
             headers,
             events: vec![],
+            operations: false,
         };
 
         let redacted = dest.redacted();
@@ -3006,6 +3256,7 @@ mod tests {
                 routing_key_env: Some(PRESENT_ENV.into()),
                 events_url: default_pagerduty_url(),
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         };
@@ -3184,6 +3435,7 @@ mod tests {
                     secret_env: None,
                     headers: HashMap::new(),
                     events: vec![],
+                    operations: false,
                 }],
                 events: vec![],
             };
@@ -3323,34 +3575,40 @@ mod tests {
                 webhook_url_env: missing.clone(),
                 channel: None,
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Discord {
                 webhook_url: String::new(),
                 webhook_url_env: missing.clone(),
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Teams {
                 webhook_url: String::new(),
                 webhook_url_env: missing.clone(),
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Telegram {
                 bot_token: String::new(),
                 bot_token_env: missing.clone(),
                 chat_id: "chat".into(),
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Pagerduty {
                 routing_key: String::new(),
                 routing_key_env: missing.clone(),
                 events_url: default_pagerduty_url(),
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Opsgenie {
                 api_key: String::new(),
                 api_key_env: missing.clone(),
                 region: default_opsgenie_region(),
                 events: vec![],
+                operations: false,
             },
             DestinationConfig::Generic {
                 url: "https://hooks.example.com/x".into(),
@@ -3359,6 +3617,7 @@ mod tests {
                 secret_env: missing.clone(),
                 headers: HashMap::new(),
                 events: vec![],
+                operations: false,
             },
         ];
         for dest in &destinations {
@@ -3593,6 +3852,7 @@ mod tests {
                     webhook_url_env: None,
                     channel: Some(CHANNEL_NAME.into()),
                     events: vec![],
+                    operations: false,
                 },
                 DestinationConfig::Generic {
                     url: healthy_url,
@@ -3601,6 +3861,7 @@ mod tests {
                     secret_env: None,
                     headers: HashMap::new(),
                     events: vec![],
+                    operations: false,
                 },
             ],
             events: vec![],
@@ -3677,6 +3938,7 @@ mod tests {
             secret_env: None,
             headers: HashMap::new(),
             events,
+            operations: false,
         }
     }
 
@@ -3724,6 +3986,7 @@ mod tests {
                     // Neither destination lists `test`, and both list an event
                     // the test alert is not: the explicit request still arrives.
                     events: vec![AlertEventType::MitigationWithdrawn],
+                    operations: false,
                 },
                 generic_dest(
                     format!("{base}/generic"),
@@ -3888,6 +4151,7 @@ mod tests {
             routing_key_env: None,
             events_url,
             events: vec![],
+            operations: false,
         }
     }
 
@@ -3906,12 +4170,14 @@ mod tests {
                 routing_key_env: None,
                 events_url: format!("{base}/events"),
                 events,
+                operations: false,
             },
             MockProvider::Opsgenie => DestinationConfig::Opsgenie {
                 api_key: "api-key".into(),
                 api_key_env: None,
                 region: "us".into(),
                 events,
+                operations: false,
             },
         };
         let mut service = AlertingService::new(AlertingConfig {
@@ -4297,6 +4563,7 @@ mod tests {
                 webhook_url_env: None,
                 channel: None,
                 events: vec![],
+                operations: false,
             }],
             events: vec![],
         });
@@ -4388,5 +4655,370 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
+        let opened_at = chrono::Utc::now();
+        crate::domain::OperationsIncident {
+            incident_id: uuid::Uuid::new_v4(),
+            pop: "pop-a".into(),
+            causes: vec![
+                crate::domain::CAUSE_SPEAKER_OBSERVATION.into(),
+                crate::domain::CAUSE_WITHDRAWAL_PENDING.into(),
+            ],
+            opened_at,
+            updated_at: opened_at,
+            resolved_at: resolved.then(chrono::Utc::now),
+        }
+    }
+
+    fn opted_in(mut destination: DestinationConfig) -> DestinationConfig {
+        match &mut destination {
+            DestinationConfig::Slack { operations, .. }
+            | DestinationConfig::Discord { operations, .. }
+            | DestinationConfig::Teams { operations, .. }
+            | DestinationConfig::Telegram { operations, .. }
+            | DestinationConfig::Pagerduty { operations, .. }
+            | DestinationConfig::Opsgenie { operations, .. }
+            | DestinationConfig::Generic { operations, .. } => *operations = true,
+        }
+        destination
+    }
+
+    /// `operations: true` is the only switch: a wildcard destination receives
+    /// no operational event, and an opted-in destination receives both even
+    /// when its own and the global filters list only lifecycle events.
+    #[tokio::test]
+    async fn operations_events_reach_only_destinations_that_opt_in() {
+        let ops = [
+            AlertEventType::OperationsDegraded,
+            AlertEventType::OperationsRecovered,
+        ];
+        let wildcard = AlertingService::new(AlertingConfig::default());
+        let dest = generic_dest("https://example.invalid/hook".into(), vec![]);
+        for event in ops {
+            assert!(!wildcard.should_send(&dest, &event), "{event}");
+            assert!(
+                wildcard.should_send(&opted_in(dest.clone()), &event),
+                "{event}"
+            );
+        }
+        assert!(wildcard.should_send(&dest, &AlertEventType::MitigationCreated));
+        assert!(wildcard.should_send(&dest, &AlertEventType::Test));
+        let filtered = AlertingService::new(AlertingConfig {
+            destinations: vec![],
+            events: vec![AlertEventType::MitigationCreated],
+        });
+        let filtered_dest = opted_in(generic_dest(
+            "https://example.invalid/hook".into(),
+            vec![AlertEventType::MitigationCreated],
+        ));
+        for event in ops {
+            assert!(filtered.should_send(&filtered_dest, &event), "{event}");
+        }
+        assert!(!filtered.should_send(&filtered_dest, &AlertEventType::MitigationExpired));
+
+        // End to end: only the opted-in destination is called.
+        let (base, recorded) = capture_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                generic_dest(format!("{base}/wildcard"), vec![]),
+                opted_in(generic_dest(format!("{base}/opted"), vec![])),
+            ],
+            events: vec![],
+        });
+        let incident = operations_incident(false);
+        let results = service
+            .dispatch(&Alert::operations_incident(&incident))
+            .await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].0, 1);
+        let recorded = recorded.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].path, "/opted");
+        let body = &recorded[0].body;
+        assert_eq!(body["event_type"], "operations.degraded");
+        assert_eq!(body["severity"], "warning");
+        assert_eq!(body["incident_id"], incident.incident_id.to_string());
+        assert_eq!(body["pop"], "pop-a");
+        assert_eq!(
+            body["causes"],
+            serde_json::json!(["speaker_observation", "withdrawal_pending"])
+        );
+        assert_eq!(
+            body["causes_text"],
+            serde_json::json!(["speaker session state unreadable", "pending withdrawals"])
+        );
+        assert_eq!(
+            body["message"],
+            "Operations degraded at pop-a: speaker session state unreadable, pending withdrawals"
+        );
+        assert!(body["opened_at"].is_string());
+        assert!(body.get("resolved_at").is_none());
+        assert!(body.get("mitigation_id").is_none());
+    }
+
+    #[test]
+    fn operations_alerts_map_severity_and_text() {
+        let degraded = Alert::operations_incident(&operations_incident(false));
+        assert_eq!(degraded.event_type, AlertEventType::OperationsDegraded);
+        assert_eq!(degraded.severity.label(), "warning");
+        assert!(!degraded.resolves());
+        let incident = operations_incident(true);
+        let recovered = Alert::operations_incident(&incident);
+        assert_eq!(recovered.event_type, AlertEventType::OperationsRecovered);
+        assert_eq!(recovered.severity.label(), "info");
+        assert_eq!(recovered.message, "Operations recovered at pop-a");
+        assert_eq!(recovered.resolved_at, incident.resolved_at);
+        assert!(recovered.resolves());
+        // Every chat format names the incident.
+        let id = incident.incident_id.to_string();
+        for text in [
+            slack::build_payload(&recovered, None).to_string(),
+            discord::build_payload(&recovered).to_string(),
+            teams::build_payload(&recovered).to_string(),
+            telegram::build_message(&recovered),
+        ] {
+            assert!(text.contains(&id), "{text}");
+            assert!(text.contains("Operations recovered at pop-a"), "{text}");
+        }
+        // Lifecycle payloads carry no operational fields.
+        let lifecycle = serde_json::to_value(Alert::test_alert()).unwrap();
+        for key in [
+            "incident_id",
+            "causes",
+            "causes_text",
+            "opened_at",
+            "resolved_at",
+        ] {
+            assert!(lifecycle.get(key).is_none(), "{key}");
+        }
+    }
+
+    /// The incident ID pairs degraded with recovered: the PagerDuty
+    /// `dedup_key` and the Opsgenie alias, on the trigger and the resolve.
+    #[tokio::test(start_paused = true)]
+    async fn operations_incident_pairs_by_incident_id_at_pagerduty_and_opsgenie() {
+        let degraded_incident = operations_incident(false);
+        let recovered_incident = crate::domain::OperationsIncident {
+            resolved_at: Some(chrono::Utc::now()),
+            ..degraded_incident.clone()
+        };
+        let id = degraded_incident.incident_id.to_string();
+        let degraded = Alert::operations_incident(&degraded_incident);
+        let recovered = Alert::operations_incident(&recovered_incident);
+
+        let trigger = pagerduty::build_payload(&degraded, "key");
+        assert_eq!(trigger["event_action"], "trigger");
+        assert_eq!(trigger["dedup_key"], id.as_str());
+        assert_eq!(trigger["payload"]["severity"], "warning");
+        let details = &trigger["payload"]["custom_details"];
+        assert_eq!(details["event_type"], "operations.degraded");
+        assert_eq!(details["incident_id"], id.as_str());
+        assert_eq!(details["pop"], "pop-a");
+        assert_eq!(
+            details["causes"],
+            "speaker session state unreadable, pending withdrawals"
+        );
+        let resolve = pagerduty::build_payload(&recovered, "key");
+        assert_eq!(resolve["event_action"], "resolve");
+        assert_eq!(resolve["dedup_key"], id.as_str());
+        assert_eq!(resolve["payload"]["severity"], "info");
+        assert!(resolve["payload"]["custom_details"]["resolved_at"].is_string());
+
+        let create = opsgenie::build_requests(&degraded, "us");
+        assert_eq!(create.len(), 1);
+        assert_eq!(create[0].action, opsgenie::Action::Create);
+        assert_eq!(create[0].payload["alias"], id.as_str());
+        assert_eq!(create[0].payload["priority"], "P3");
+        assert_eq!(create[0].payload["details"]["incident_id"], id.as_str());
+        let close = opsgenie::build_requests(&recovered, "us");
+        assert_eq!(close.len(), 1);
+        assert_eq!(close[0].action, opsgenie::Action::Close);
+        assert_eq!(
+            close[0].url,
+            opsgenie::close_url("https://api.opsgenie.com", &id)
+        );
+
+        // Through the service, an opted-in destination triggers and resolves
+        // the same provider incident.
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::AlwaysSucceed).await;
+            let mut service = provider_service(provider, &base);
+            let inner = Arc::get_mut(&mut service).expect("service has one reference");
+            inner.config.destinations[0] = opted_in(inner.config.destinations[0].clone());
+            service.notify(degraded.clone());
+            let trigger = recv_hit(&mut hits).await;
+            assert!(!trigger.resolve, "{provider:?}");
+            assert_eq!(trigger.incident, id, "{provider:?}");
+            wait_orders_empty(&service).await;
+            service.notify(recovered.clone());
+            let resolve = recv_hit(&mut hits).await;
+            assert!(resolve.resolve, "{provider:?}");
+            assert_eq!(resolve.incident, id, "{provider:?}");
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    /// A destination that never answers does not delay another destination's
+    /// operational alert; `notify` returns before either is delivered.
+    #[tokio::test]
+    async fn held_destination_does_not_delay_another_operations_alert() {
+        let (slow_url, mut slow_accepted, slow_task) = hanging_server().await;
+        let (healthy_url, mut healthy_delivered, healthy_task) = healthy_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                opted_in(generic_dest(slow_url, vec![])),
+                opted_in(generic_dest(healthy_url, vec![])),
+            ],
+            events: vec![],
+        });
+        service.notify(Alert::operations_incident(&operations_incident(false)));
+        tokio::time::timeout(Duration::from_secs(2), slow_accepted.recv())
+            .await
+            .expect("slow destination was not attempted")
+            .expect("slow destination channel closed");
+        tokio::time::timeout(Duration::from_secs(2), healthy_delivered.recv())
+            .await
+            .expect("healthy destination was delayed behind the slow destination")
+            .expect("healthy destination channel closed");
+        // The held delivery still has its slot.
+        assert_eq!(service.destination_in_flight[0].available_permits(), 31);
+        slow_task.abort();
+        let _ = slow_task.await;
+        healthy_task.abort();
+        let _ = healthy_task.await;
+    }
+
+    /// A failing and a succeeding operational delivery: neither the results,
+    /// the logs, nor the delivered body carry a destination URL, token or
+    /// header value.
+    #[tokio::test]
+    async fn operations_alerts_carry_no_destination_secret() {
+        const URL_SECRET: &str = "seed-ops-url-secret";
+        const TOKEN_SECRET: &str = "seed-ops-token-secret";
+        const HEADER_SECRET: &str = "seed-ops-header-secret";
+        let (base, recorded) = capture_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                opted_in(DestinationConfig::Slack {
+                    webhook_url: format!("http://127.0.0.1:9/{URL_SECRET}"),
+                    webhook_url_env: None,
+                    channel: None,
+                    events: vec![],
+                    operations: false,
+                }),
+                opted_in(DestinationConfig::Generic {
+                    url: format!("{base}/{URL_SECRET}"),
+                    url_env: None,
+                    secret: Some(TOKEN_SECRET.into()),
+                    secret_env: None,
+                    headers: HashMap::from([("X-Token".to_string(), HEADER_SECRET.to_string())]),
+                    events: vec![],
+                    operations: false,
+                }),
+            ],
+            events: vec![],
+        });
+        let logs = CapturedLogs::default();
+        let guard = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+        let results = service
+            .dispatch(&Alert::operations_incident(&operations_incident(false)))
+            .await;
+        drop(guard);
+        assert_eq!(results.len(), 2);
+        let failure = results[0].2.as_ref().unwrap_err();
+        assert!(results[1].2.is_ok(), "{:?}", results[1].2);
+        let logs = logs.text();
+        assert!(logs.contains("alert delivery failed"), "{logs}");
+        let recorded = recorded.lock().await;
+        assert_eq!(recorded.len(), 1);
+        let body = recorded[0].body.to_string();
+        let redacted = service.config().destinations[1].redacted().to_string();
+        for secret in [URL_SECRET, TOKEN_SECRET, HEADER_SECRET] {
+            assert!(
+                !failure.contains(secret),
+                "error leaked {secret}: {failure}"
+            );
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+            assert!(!body.contains(secret), "payload leaked {secret}: {body}");
+            assert!(!redacted.contains(secret), "redaction leaked {secret}");
+        }
+        assert!(redacted.contains(r#""operations":true"#), "{redacted}");
+    }
+
+    /// The operational event names are refused in `events`, top level and per
+    /// destination, with the key path and the opt-in to use instead. A
+    /// non-boolean `operations` is refused; `operations: true` loads with no
+    /// unknown key and round-trips through redaction.
+    #[test]
+    fn operations_opt_in_parses_and_event_names_are_refused() {
+        const CANARY: &str = "hunter2-canary";
+        for name in ["operations.degraded", "operations.recovered"] {
+            for (yaml, path) in [
+                (format!("events:\n  - {name}\n"), "events[0]"),
+                (
+                    format!(
+                        "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    \
+                         secret: {CANARY}\n    events:\n      - mitigation.created\n      - {name}\n"
+                    ),
+                    "destinations[0].events[1]",
+                ),
+            ] {
+                let error = format!("{:#}", AlertingConfig::from_yaml(&yaml).unwrap_err());
+                assert!(error.contains(&format!("{path}: ")), "{error}");
+                assert!(error.contains("set `operations: true`"), "{error}");
+                assert!(!error.contains(CANARY), "{error}");
+            }
+            let errors = AlertingConfig::refused_event_errors(&serde_json::json!({
+                "destinations": [{"type": "slack", "events": [name]}],
+            }));
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].starts_with("destinations[0].events[0]: "),
+                "{errors:?}"
+            );
+            assert!(errors[0].contains(OPERATIONS_FILTER_ERROR), "{errors:?}");
+        }
+
+        let error = format!(
+            "{:#}",
+            AlertingConfig::from_yaml(&format!(
+                "destinations:\n  - type: generic\n    url: https://example.invalid/{CANARY}\n    operations: yes-please\n"
+            ))
+            .unwrap_err()
+        );
+        assert!(!error.contains(CANARY), "{error}");
+
+        let (config, unknown) = AlertingConfig::from_yaml(
+            "destinations:\n  - type: pagerduty\n    routing_key: rk\n    operations: true\n  \
+             - type: generic\n    url: https://example.invalid/hook\n",
+        )
+        .unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(config.destinations[0].operations());
+        assert!(!config.destinations[1].operations());
+        assert_eq!(config.destinations[0].redacted()["operations"], true);
+        assert!(
+            config.destinations[1]
+                .redacted()
+                .get("operations")
+                .is_none()
+        );
+        // The editor's redacted copy keeps the flag through a save.
+        let mut incoming: AlertingConfig = serde_json::from_value(serde_json::json!({
+            "destinations": [config.destinations[0].redacted()],
+            "events": [],
+        }))
+        .unwrap();
+        assert!(incoming.merge_secrets(&config).is_empty());
+        assert!(incoming.destinations[0].operations());
     }
 }
