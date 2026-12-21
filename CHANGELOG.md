@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Expect new safelist status codes.** A safelist delete sent to a standby
+  now answers `503` and leaves the entry; before, the standby deleted it. A
+  safelist add or delete now answers `500` if its audit write fails, and the
+  change rolls back. See
+  [Remove from Safelist](docs/reference/api.md#remove-from-safelist).
 - **[Keep detectors away before you go back to 0.30.0](docs/how-to/upgrading.md#schema-029-is-one-way).**
   Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
   does not handle it. Restoring an older backup loses an active pause, the event

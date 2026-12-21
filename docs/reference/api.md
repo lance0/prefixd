@@ -2901,8 +2901,13 @@ the authenticated operator, the prefix as `target_id`, and the request's
 
 Add and delete run one after another under the controller's lifecycle lock,
 each under its own fence turn. Another POP controller sharing the database has
-its own lock: changes to different prefixes can interleave, while changes to
-the same prefix serialize on PostgreSQL's row lock and the last commit wins.
+its own lock, so changes to different prefixes can interleave. When the
+prefix already has an entry, an add and a delete for it serialize on
+PostgreSQL's row lock, and the last commit wins. When the prefix has no entry,
+there is no row to lock. A delete does not see an add that has not committed
+yet. It answers `404` and writes no audit row, and the add then commits and
+leaves the entry in place. Check `GET /v1/safelist` after a `404` if another
+controller may be adding the same prefix.
 Withdrawal requests saved by an add belong to the controller that recorded them
 and still finish if another controller deletes the entry. There is no
 database-wide lock across POPs; holding one across speaker calls or a batch of
@@ -2944,6 +2949,11 @@ written.
 
 **Response (503 Service Unavailable)** — the controller is standby or lost its
 fence; the entry stays.
+
+A `500` before the delete commit is known does not prove the entry is still
+there; a lost `COMMIT` reply leaves the outcome unknown. Check
+`GET /v1/safelist` before retrying. A retry after a delete that landed answers
+`404`.
 
 ---
 

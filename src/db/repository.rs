@@ -3093,14 +3093,6 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM safelist WHERE prefix = $1")
-            .bind(prefix)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
     async fn remove_safelist_fenced(
         &self,
         prefix: &str,

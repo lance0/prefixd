@@ -489,6 +489,15 @@ mod tests {
         settings.pop = "test".into();
         settings.bgp.mode = crate::config::BgpMode::Mock;
         settings.http.auth.mode = auth;
+        if auth == crate::config::AuthMode::Mtls {
+            // Router requests stand for requests after native TLS verified the
+            // client certificate; the paths are never opened.
+            settings.http.tls = Some(crate::config::TlsConfig {
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+                ca_path: Some("ca.pem".into()),
+            });
+        }
         settings.mode = mode;
         settings.blackhole = config();
         let state = AppState::new(
@@ -1069,7 +1078,6 @@ mod tests {
         use crate::api::create_test_router;
         use crate::config::AuthMode;
         use crate::domain::TokenScope;
-        use axum::response::IntoResponse as _;
 
         async fn delete(app: axum::Router, prefix: &str, token: Option<&str>) -> StatusCode {
             let uri = format!("/v1/safelist/{}", prefix.replace('/', "%2F"));
@@ -1081,6 +1089,48 @@ mod tests {
                 .await
                 .unwrap()
                 .status()
+        }
+
+        async fn viewer_session(fx: &Fixture, app: &axum::Router) -> String {
+            use argon2::{Argon2, PasswordHasher};
+            let hash = Argon2::default()
+                .hash_password_with_salt(b"safelist-viewer-password", b"safelist-viewer")
+                .unwrap()
+                .to_string();
+            fx.repo
+                .create_operator(
+                    "safelist-viewer",
+                    &hash,
+                    crate::domain::OperatorRole::Viewer,
+                    None,
+                    &crate::domain::AccessWriter::LocalCli,
+                )
+                .await
+                .unwrap();
+            let login = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "username": "safelist-viewer",
+                                "password": "safelist-viewer-password"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(login.status(), StatusCode::OK);
+            login.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
         }
 
         async fn remove_audit(fx: &Fixture) -> crate::observability::AuditEntry {
@@ -1115,32 +1165,20 @@ mod tests {
         assert_eq!(audit.target_id.as_deref(), Some("203.0.113.10/32"));
         assert_eq!(audit.details, serde_json::json!({"reason": null}));
 
-        let fx = fixture(OperationMode::Enforced);
+        let fx = fixture_with_auth(OperationMode::Enforced, AuthMode::Mtls);
         fx.repo
             .insert_safelist("203.0.113.20/32", "seed", Some("seed"))
             .await
             .unwrap();
-        let mtls = crate::api::auth::AuthPrincipal(Some(crate::api::auth::Principal::Operator(
-            crate::domain::Operator {
-                operator_id: uuid::Uuid::nil(),
-                username: "mtls-client".into(),
-                password_hash: Default::default(),
-                role: crate::domain::OperatorRole::Admin,
-                created_at: chrono::Utc::now(),
-                created_by: None,
-                last_login_at: None,
-            },
-            crate::api::auth::Credential::Mtls,
-        )));
-        let response = super::remove_safelist(
-            axum::extract::State(fx.state.clone()),
-            mtls,
-            axum::extract::Path("203.0.113.20/32".into()),
-        )
-        .await
-        .unwrap()
-        .into_response();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            delete(
+                create_test_router(fx.state.clone()),
+                "203.0.113.20/32",
+                None
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(
             remove_audit(&fx).await.actor_id.as_deref(),
             Some("mtls-client")
@@ -1157,14 +1195,47 @@ mod tests {
         let admin_token = fx
             .repo
             .mint_token_for_test("admin-token", TokenScope::Admin, None);
+        let ingest_token =
+            fx.repo
+                .mint_token_for_test("ingest-token", TokenScope::Ingest, Some("detector"));
         let app = create_test_router(fx.state.clone());
+        let viewer_cookie = viewer_session(&fx, &app).await;
         assert_eq!(
             delete(app.clone(), "203.0.113.30/32", None).await,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
+            delete(app.clone(), "203.0.113.30/32", Some(&ingest_token)).await,
+            StatusCode::FORBIDDEN
+        );
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/safelist/203.0.113.30%2F32")
+                    .header("cookie", viewer_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
             delete(app.clone(), "203.0.113.30/32", Some(&operator_token)).await,
             StatusCode::FORBIDDEN
+        );
+        assert!(
+            fx.repo
+                .list_audit(&crate::db::ListParams {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.action != "safelist_remove"),
+            "a refused delete wrote an audit row"
         );
         assert!(fx.repo.is_safelisted("203.0.113.30").await.unwrap());
         assert_eq!(

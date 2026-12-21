@@ -1662,7 +1662,7 @@ async fn safelist_delete_waits_for_the_lifecycle_lock() {
     state.safelist_delete_attempted.notified().await;
     assert!(
         futures_util::FutureExt::now_or_never(state.safelist_delete_acquired.notified()).is_none(),
-        "delete reached the repository while the lifecycle lock was held"
+        "delete acquired the lifecycle lock while the test held it"
     );
     assert!(
         Repository::new(pool.clone())
@@ -1839,7 +1839,14 @@ async fn safelist_delete_does_not_cancel_a_saved_withdrawal() {
     let app = router(&state);
     let row = blackhole("203.0.113.10", false);
     live(&Repository::new(pool.clone()), &speaker, &row).await;
-    speaker.withdraw_fault.store(1, SeqCst);
+    let key = crate::domain::blackhole_rule(&row)
+        .unwrap()
+        .route()
+        .unwrap()
+        .prefix();
+    // The speaker removes the route but the reply is lost, so only the saved
+    // withdrawal keeps reconciliation from adding it back.
+    speaker.withdraw_fault.store(2, SeqCst);
 
     let (status, body) = add_safelist(&app, "203.0.113.0/24").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -1863,6 +1870,9 @@ async fn safelist_delete_does_not_cancel_a_saved_withdrawal() {
     assert_eq!(pending_ids(&pool).await, vec![row.mitigation_id]);
     assert_eq!(row_status(&pool, row.mitigation_id).await, "active");
 
+    assert!(speaker.routes().await.iter().all(|r| r.prefix() != key));
+    let adds_before = speaker.all_adds();
+
     speaker.withdraw_fault.store(0, SeqCst);
     crate::scheduler::ReconciliationLoop::new(
         state.repo.clone(),
@@ -1875,6 +1885,15 @@ async fn safelist_delete_does_not_cancel_a_saved_withdrawal() {
     .reconcile()
     .await
     .unwrap();
+    assert_eq!(
+        speaker.all_adds(),
+        adds_before,
+        "reconcile announced a route after the safelist delete"
+    );
+    assert!(
+        speaker.routes().await.iter().all(|r| r.prefix() != key),
+        "reconcile put {key} back on the speaker"
+    );
     assert_eq!(row_status(&pool, row.mitigation_id).await, "withdrawn");
     assert!(pending_ids(&pool).await.is_empty());
     assert_eq!(speaker.deletes.load(SeqCst), 2);

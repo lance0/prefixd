@@ -640,7 +640,6 @@ pub trait RepositoryTrait: Send + Sync {
         reason: Option<&str>,
         fence: crate::fence::HeldEpoch<'_>,
     ) -> Result<()>;
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool>;
     /// Remove a safelist entry and write its audit record in one prepared
     /// transaction, checking `fence` immediately before COMMIT. The delete API
     /// has no reason field, so the audit reason is null.
