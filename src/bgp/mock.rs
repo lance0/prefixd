@@ -948,12 +948,12 @@ mod tests {
         let stale = speaker.announce(&rule, AddAuth::new(&turn, expires_at, &clock));
         assert!(matches!(
             stale.await,
-            Err(crate::error::PrefixdError::Standby)
+            Err(crate::error::PrefixdError::FenceLost)
         ));
         let stale = speaker.withdraw(&rule, &turn);
         assert!(matches!(
             stale.await,
-            Err(crate::error::PrefixdError::Standby)
+            Err(crate::error::PrefixdError::FenceLost)
         ));
         let count = |calls: &std::sync::atomic::AtomicUsize| {
             calls.load(std::sync::atomic::Ordering::SeqCst)

@@ -35,14 +35,466 @@ impl std::fmt::Display for InjectionRefusalReason {
     }
 }
 
+/// Stable machine-readable API error codes. Every code has one HTTP status,
+/// except the two fallback codes: `validation_failed` may carry any 4xx status
+/// that has no specific code, and `internal_error` any 5xx status except 503.
+/// A response keeps its status; it is never rewritten to fit the code.
+///
+/// The wire name is the snake_case variant name; adding a variant requires a
+/// status in [`Self::status`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorCode {
+    ValidationFailed,
+    InvalidReason,
+    MitigationNotActive,
+    MalformedJson,
+    InvalidBody,
+    RequestBodyTimeout,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    RateLimited,
+    RouteNotFound,
+    MethodNotAllowed,
+    AuthenticationRequired,
+    InvalidCredentials,
+    InvalidToken,
+    TokenRevoked,
+    TokenExpired,
+    AmbiguousAuthorization,
+    WebhookSignatureInvalid,
+    SessionEnded,
+    Forbidden,
+    SessionRequired,
+    IngestTokenForbidden,
+    TokenPopMismatch,
+    SourceNotBound,
+    LoginDisabled,
+    NotFound,
+    SpeakerObservationUnsupported,
+    SpeakerObservationFailed,
+    InternalError,
+    MutationOutcomeUnknown,
+    StorageUnavailable,
+    Unavailable,
+    LookupUnavailable,
+    Standby,
+    FenceLost,
+    ShuttingDown,
+    BanAdmissionChanged,
+    AutomationChanged,
+    AutomationStateUnavailable,
+    WithdrawalIncomplete,
+    WithdrawalUnknown,
+    DuplicateEvent,
+    Conflict,
+    ConflictActiveMitigation,
+    ConflictPendingWithdrawal,
+    AutomationPaused,
+    ConflictUntrackedRoute,
+    RetiredAtAdmission,
+    ConflictDryRunOwner,
+    ConflictManualMarking,
+    ConflictWrongPop,
+    ConflictBanAdmissionUnknown,
+    ConflictOwnershipChanged,
+    ConflictSpeakerTarget,
+    ConflictUnbanState,
+    ConflictWithdrawalState,
+    ConflictLifetimeState,
+    ConflictSourceScope,
+    ConflictPairOverlap,
+    ConflictScrubberState,
+    ConflictResourceExists,
+    ConflictLastAdmin,
+    ConfigInvalid,
+    InvalidAction,
+    TtlRequired,
+    TtlOutOfBounds,
+    LifetimeCapExceeded,
+    PrefixLengthViolation,
+    Safelisted,
+    NotOwned,
+    TooManyPorts,
+    TooManySourcePorts,
+    InvalidMatch,
+    FragmentMatchNotAllowed,
+    PacketLengthMatchNotAllowed,
+    TcpFlagsMatchNotAllowed,
+    QuotaExceeded,
+    NewMitigationRateExceeded,
+    SrcPrefixNotAllowed,
+    DetectorPrefixNotAllowed,
+    DetectorPrefixSourceNotAllowed,
+    PrefixMatchRequiresPorts,
+    PrefixBlackholeNotAllowed,
+    NoAllowedPorts,
+    DestinationPortsRequired,
+    BlackholeDisabled,
+    InvalidBlackhole,
+    BlackholeSourceNotAllowed,
+    UnsupportedFlowspecScope,
+    NoPlaybookFound,
+}
+
+impl ApiErrorCode {
+    /// Every code the API can emit, in declaration order.
+    pub const ALL: &'static [Self] = &[
+        Self::ValidationFailed,
+        Self::InvalidReason,
+        Self::MitigationNotActive,
+        Self::MalformedJson,
+        Self::InvalidBody,
+        Self::RequestBodyTimeout,
+        Self::PayloadTooLarge,
+        Self::UnsupportedMediaType,
+        Self::RateLimited,
+        Self::RouteNotFound,
+        Self::MethodNotAllowed,
+        Self::AuthenticationRequired,
+        Self::InvalidCredentials,
+        Self::InvalidToken,
+        Self::TokenRevoked,
+        Self::TokenExpired,
+        Self::AmbiguousAuthorization,
+        Self::WebhookSignatureInvalid,
+        Self::SessionEnded,
+        Self::Forbidden,
+        Self::SessionRequired,
+        Self::IngestTokenForbidden,
+        Self::TokenPopMismatch,
+        Self::SourceNotBound,
+        Self::LoginDisabled,
+        Self::NotFound,
+        Self::SpeakerObservationUnsupported,
+        Self::SpeakerObservationFailed,
+        Self::InternalError,
+        Self::MutationOutcomeUnknown,
+        Self::StorageUnavailable,
+        Self::Unavailable,
+        Self::LookupUnavailable,
+        Self::Standby,
+        Self::FenceLost,
+        Self::ShuttingDown,
+        Self::BanAdmissionChanged,
+        Self::AutomationChanged,
+        Self::AutomationStateUnavailable,
+        Self::WithdrawalIncomplete,
+        Self::WithdrawalUnknown,
+        Self::DuplicateEvent,
+        Self::Conflict,
+        Self::ConflictActiveMitigation,
+        Self::ConflictPendingWithdrawal,
+        Self::AutomationPaused,
+        Self::ConflictUntrackedRoute,
+        Self::RetiredAtAdmission,
+        Self::ConflictDryRunOwner,
+        Self::ConflictManualMarking,
+        Self::ConflictWrongPop,
+        Self::ConflictBanAdmissionUnknown,
+        Self::ConflictOwnershipChanged,
+        Self::ConflictSpeakerTarget,
+        Self::ConflictUnbanState,
+        Self::ConflictWithdrawalState,
+        Self::ConflictLifetimeState,
+        Self::ConflictSourceScope,
+        Self::ConflictPairOverlap,
+        Self::ConflictScrubberState,
+        Self::ConflictResourceExists,
+        Self::ConflictLastAdmin,
+        Self::ConfigInvalid,
+        Self::InvalidAction,
+        Self::TtlRequired,
+        Self::TtlOutOfBounds,
+        Self::LifetimeCapExceeded,
+        Self::PrefixLengthViolation,
+        Self::Safelisted,
+        Self::NotOwned,
+        Self::TooManyPorts,
+        Self::TooManySourcePorts,
+        Self::InvalidMatch,
+        Self::FragmentMatchNotAllowed,
+        Self::PacketLengthMatchNotAllowed,
+        Self::TcpFlagsMatchNotAllowed,
+        Self::QuotaExceeded,
+        Self::NewMitigationRateExceeded,
+        Self::SrcPrefixNotAllowed,
+        Self::DetectorPrefixNotAllowed,
+        Self::DetectorPrefixSourceNotAllowed,
+        Self::PrefixMatchRequiresPorts,
+        Self::PrefixBlackholeNotAllowed,
+        Self::NoAllowedPorts,
+        Self::DestinationPortsRequired,
+        Self::BlackholeDisabled,
+        Self::InvalidBlackhole,
+        Self::BlackholeSourceNotAllowed,
+        Self::UnsupportedFlowspecScope,
+        Self::NoPlaybookFound,
+    ];
+
+    /// Whether a response with `status` may carry this code: only the code's
+    /// own status, except for the two fallback codes, which cover a class.
+    pub fn allows_status(self, status: axum::http::StatusCode) -> bool {
+        match self {
+            Self::ValidationFailed => status.is_client_error(),
+            Self::InternalError => {
+                status.is_server_error() && status != axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => status == self.status(),
+        }
+    }
+
+    /// The status of every code. For the two fallback codes this is their
+    /// usual status; [`Self::allows_status`] lists the others they may carry.
+    pub const fn status(self) -> axum::http::StatusCode {
+        use axum::http::StatusCode;
+        match self {
+            Self::ValidationFailed
+            | Self::InvalidReason
+            | Self::MitigationNotActive
+            | Self::MalformedJson => StatusCode::BAD_REQUEST,
+            Self::RequestBodyTimeout => StatusCode::REQUEST_TIMEOUT,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::InvalidBody
+            | Self::InvalidAction
+            | Self::TtlRequired
+            | Self::TtlOutOfBounds
+            | Self::LifetimeCapExceeded
+            | Self::PrefixLengthViolation
+            | Self::Safelisted
+            | Self::NotOwned
+            | Self::TooManyPorts
+            | Self::TooManySourcePorts
+            | Self::InvalidMatch
+            | Self::FragmentMatchNotAllowed
+            | Self::PacketLengthMatchNotAllowed
+            | Self::TcpFlagsMatchNotAllowed
+            | Self::QuotaExceeded
+            | Self::NewMitigationRateExceeded
+            | Self::SrcPrefixNotAllowed
+            | Self::DetectorPrefixNotAllowed
+            | Self::DetectorPrefixSourceNotAllowed
+            | Self::PrefixMatchRequiresPorts
+            | Self::PrefixBlackholeNotAllowed
+            | Self::NoAllowedPorts
+            | Self::DestinationPortsRequired
+            | Self::BlackholeDisabled
+            | Self::InvalidBlackhole
+            | Self::BlackholeSourceNotAllowed
+            | Self::UnsupportedFlowspecScope
+            | Self::NoPlaybookFound
+            | Self::ConfigInvalid => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::RouteNotFound | Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::AuthenticationRequired
+            | Self::InvalidCredentials
+            | Self::InvalidToken
+            | Self::TokenRevoked
+            | Self::TokenExpired
+            | Self::AmbiguousAuthorization
+            | Self::WebhookSignatureInvalid
+            | Self::SessionEnded => StatusCode::UNAUTHORIZED,
+            Self::Forbidden
+            | Self::SessionRequired
+            | Self::IngestTokenForbidden
+            | Self::TokenPopMismatch
+            | Self::SourceNotBound
+            | Self::LoginDisabled => StatusCode::FORBIDDEN,
+            Self::SpeakerObservationUnsupported => StatusCode::NOT_IMPLEMENTED,
+            Self::SpeakerObservationFailed => StatusCode::BAD_GATEWAY,
+            Self::InternalError | Self::MutationOutcomeUnknown => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::StorageUnavailable
+            | Self::Unavailable
+            | Self::LookupUnavailable
+            | Self::Standby
+            | Self::FenceLost
+            | Self::ShuttingDown
+            | Self::BanAdmissionChanged
+            | Self::AutomationChanged
+            | Self::AutomationStateUnavailable
+            | Self::WithdrawalIncomplete
+            | Self::WithdrawalUnknown => StatusCode::SERVICE_UNAVAILABLE,
+            Self::DuplicateEvent
+            | Self::Conflict
+            | Self::ConflictActiveMitigation
+            | Self::ConflictPendingWithdrawal
+            | Self::AutomationPaused
+            | Self::ConflictUntrackedRoute
+            | Self::RetiredAtAdmission
+            | Self::ConflictDryRunOwner
+            | Self::ConflictManualMarking
+            | Self::ConflictWrongPop
+            | Self::ConflictBanAdmissionUnknown
+            | Self::ConflictOwnershipChanged
+            | Self::ConflictSpeakerTarget
+            | Self::ConflictUnbanState
+            | Self::ConflictWithdrawalState
+            | Self::ConflictLifetimeState
+            | Self::ConflictSourceScope
+            | Self::ConflictPairOverlap
+            | Self::ConflictScrubberState
+            | Self::ConflictResourceExists
+            | Self::ConflictLastAdmin => StatusCode::CONFLICT,
+        }
+    }
+}
+
+/// Why a conflict occurred. The API code comes from this cause, never from the
+/// human message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictCause {
+    ActiveMitigation,
+    PendingWithdrawal,
+    UntrackedRoute,
+    DryRunOwner,
+    ManualMarking,
+    WrongPop,
+    BanAdmissionUnknown,
+    OwnershipChanged,
+    SpeakerTarget,
+    UnbanState,
+    WithdrawalState,
+    LifetimeState,
+    SourceScope,
+    PairOverlap,
+    ScrubberState,
+    ResourceExists,
+    LastAdmin,
+    /// The operations incident episode a scheduler step expected is gone.
+    OperationsIncident,
+}
+
+impl ConflictCause {
+    pub const ALL: &'static [Self] = &[
+        Self::ActiveMitigation,
+        Self::PendingWithdrawal,
+        Self::UntrackedRoute,
+        Self::DryRunOwner,
+        Self::ManualMarking,
+        Self::WrongPop,
+        Self::BanAdmissionUnknown,
+        Self::OwnershipChanged,
+        Self::SpeakerTarget,
+        Self::UnbanState,
+        Self::WithdrawalState,
+        Self::LifetimeState,
+        Self::SourceScope,
+        Self::PairOverlap,
+        Self::ScrubberState,
+        Self::ResourceExists,
+        Self::LastAdmin,
+        Self::OperationsIncident,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::ActiveMitigation => ApiErrorCode::ConflictActiveMitigation,
+            Self::PendingWithdrawal => ApiErrorCode::ConflictPendingWithdrawal,
+            Self::UntrackedRoute => ApiErrorCode::ConflictUntrackedRoute,
+            Self::DryRunOwner => ApiErrorCode::ConflictDryRunOwner,
+            Self::ManualMarking => ApiErrorCode::ConflictManualMarking,
+            Self::WrongPop => ApiErrorCode::ConflictWrongPop,
+            Self::BanAdmissionUnknown => ApiErrorCode::ConflictBanAdmissionUnknown,
+            Self::OwnershipChanged => ApiErrorCode::ConflictOwnershipChanged,
+            Self::SpeakerTarget => ApiErrorCode::ConflictSpeakerTarget,
+            Self::UnbanState => ApiErrorCode::ConflictUnbanState,
+            Self::WithdrawalState => ApiErrorCode::ConflictWithdrawalState,
+            Self::LifetimeState => ApiErrorCode::ConflictLifetimeState,
+            Self::SourceScope => ApiErrorCode::ConflictSourceScope,
+            Self::PairOverlap => ApiErrorCode::ConflictPairOverlap,
+            Self::ScrubberState => ApiErrorCode::ConflictScrubberState,
+            Self::ResourceExists => ApiErrorCode::ConflictResourceExists,
+            Self::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+            // Only the operations scheduler sees it; no route returns it.
+            Self::OperationsIncident => ApiErrorCode::Conflict,
+        }
+    }
+}
+
+/// Why an authentication check failed. The API code comes from this cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnauthorizedCause {
+    AuthenticationRequired,
+    InvalidCredentials,
+    InvalidToken,
+    TokenRevoked,
+    TokenExpired,
+    AmbiguousAuthorization,
+    WebhookSignatureInvalid,
+    SessionEnded,
+}
+
+impl UnauthorizedCause {
+    pub const ALL: &'static [Self] = &[
+        Self::AuthenticationRequired,
+        Self::InvalidCredentials,
+        Self::InvalidToken,
+        Self::TokenRevoked,
+        Self::TokenExpired,
+        Self::AmbiguousAuthorization,
+        Self::WebhookSignatureInvalid,
+        Self::SessionEnded,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::AuthenticationRequired => ApiErrorCode::AuthenticationRequired,
+            Self::InvalidCredentials => ApiErrorCode::InvalidCredentials,
+            Self::InvalidToken => ApiErrorCode::InvalidToken,
+            Self::TokenRevoked => ApiErrorCode::TokenRevoked,
+            Self::TokenExpired => ApiErrorCode::TokenExpired,
+            Self::AmbiguousAuthorization => ApiErrorCode::AmbiguousAuthorization,
+            Self::WebhookSignatureInvalid => ApiErrorCode::WebhookSignatureInvalid,
+            Self::SessionEnded => ApiErrorCode::SessionEnded,
+        }
+    }
+}
+
+/// Why a forbidden check failed. The API code comes from this cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForbiddenCause {
+    Forbidden,
+    SessionRequired,
+    IngestTokenForbidden,
+    TokenPopMismatch,
+    LoginDisabled,
+}
+
+impl ForbiddenCause {
+    pub const ALL: &'static [Self] = &[
+        Self::Forbidden,
+        Self::SessionRequired,
+        Self::IngestTokenForbidden,
+        Self::TokenPopMismatch,
+        Self::LoginDisabled,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::Forbidden => ApiErrorCode::Forbidden,
+            Self::SessionRequired => ApiErrorCode::SessionRequired,
+            Self::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
+            Self::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
+            Self::LoginDisabled => ApiErrorCode::LoginDisabled,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum PrefixdError {
     // API errors
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
-    #[error("conflict: {0}")]
-    Conflict(String),
+    #[error("conflict: {message}")]
+    Conflict {
+        cause: ConflictCause,
+        message: String,
+    },
 
     /// The speaker refused an admitted row's add, and the row was retired
     /// locally. Unlike the other conflicts this reports committed work, so it
@@ -66,11 +518,17 @@ pub enum PrefixdError {
     #[error("rate limited, retry after {retry_after_seconds}s")]
     RateLimited { retry_after_seconds: u32 },
 
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
+    #[error("unauthorized: {message}")]
+    Unauthorized {
+        cause: UnauthorizedCause,
+        message: String,
+    },
 
-    #[error("forbidden: {0}")]
-    Forbidden(String),
+    #[error("forbidden: {message}")]
+    Forbidden {
+        cause: ForbiddenCause,
+        message: String,
+    },
 
     /// An ingest request claimed a source its credential is not bound to
     /// (ADR 034 §4). The message names the claimed source and, for a token,
@@ -97,6 +555,11 @@ pub enum PrefixdError {
         "controller is in standby: another controller holds this POP's fence; retry against the active controller"
     )]
     Standby,
+
+    /// The request began under a fence tenure that has ended, even if this
+    /// controller has since taken the fence back.
+    #[error("controller lost the fence for this request; retry against the active controller")]
+    FenceLost,
 
     /// A detector unban recorded withdrawal intent for every mitigation it
     /// selected, but at least one delete failed or its outcome is unknown.
@@ -317,6 +780,27 @@ pub enum GuardrailError {
 pub type Result<T> = std::result::Result<T, PrefixdError>;
 
 impl PrefixdError {
+    pub fn conflict(cause: ConflictCause, message: impl Into<String>) -> Self {
+        Self::Conflict {
+            cause,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(cause: UnauthorizedCause, message: impl Into<String>) -> Self {
+        Self::Unauthorized {
+            cause,
+            message: message.into(),
+        }
+    }
+
+    pub fn forbidden(cause: ForbiddenCause, message: impl Into<String>) -> Self {
+        Self::Forbidden {
+            cause,
+            message: message.into(),
+        }
+    }
+
     /// Operator-facing text for API answers. Database driver text stays in the
     /// log; every database failure kind shares one message that does not claim
     /// that nothing was saved.
@@ -333,45 +817,459 @@ impl PrefixdError {
         }
     }
 
-    pub fn status_code(&self) -> axum::http::StatusCode {
-        use axum::http::StatusCode;
+    /// The stable API code for this error. `status_code()` derives from the
+    /// same table, so a code and its HTTP status cannot drift.
+    pub fn code(&self) -> ApiErrorCode {
         match self {
-            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) | Self::SourceNotBound { .. } => StatusCode::FORBIDDEN,
-            Self::NotFound(_) | Self::MitigationNotFound(_) => StatusCode::NOT_FOUND,
-            Self::ShuttingDown
-            | Self::Standby
-            | Self::CredentialStoreUnavailable
-            | Self::WithdrawalIncomplete(_)
-            | Self::UnbanStorageUnavailable
-            | Self::BanAdmissionChanged
-            | Self::AutomationChanged
-            | Self::AutomationStateUnavailable(_)
-            | Self::StorageUnavailable
-            | Self::WithdrawalCommitUnknown(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::DuplicateEvent { .. }
-            | Self::Conflict(_)
-            | Self::RetiredAtAdmission(_)
-            | Self::PendingWithdrawal { .. }
-            | Self::AutomationPaused
-            | Self::InjectionOwnerMismatch { .. } => StatusCode::CONFLICT,
-            Self::GuardrailViolation(_) | Self::UnsupportedFlowSpecScope { .. } => {
-                StatusCode::UNPROCESSABLE_ENTITY
+            Self::InvalidRequest(_)
+            | Self::InvalidIpAddress(_)
+            | Self::InvalidPrefix(_)
+            | Self::IpNotOwned(_) => ApiErrorCode::ValidationFailed,
+            Self::Conflict { cause, .. } => cause.code(),
+            Self::RetiredAtAdmission(_) => ApiErrorCode::RetiredAtAdmission,
+            Self::PendingWithdrawal { .. } => ApiErrorCode::ConflictPendingWithdrawal,
+            Self::InjectionOwnerMismatch { .. } => ApiErrorCode::ConflictUntrackedRoute,
+            Self::RateLimited { .. } => ApiErrorCode::RateLimited,
+            Self::Unauthorized { cause, .. } => cause.code(),
+            Self::Forbidden { cause, .. } => cause.code(),
+            Self::SourceNotBound { .. } => ApiErrorCode::SourceNotBound,
+            Self::NotFound(_) | Self::MitigationNotFound(_) => ApiErrorCode::NotFound,
+            Self::ShuttingDown => ApiErrorCode::ShuttingDown,
+            Self::Standby => ApiErrorCode::Standby,
+            Self::FenceLost => ApiErrorCode::FenceLost,
+            Self::WithdrawalIncomplete(_) => ApiErrorCode::WithdrawalIncomplete,
+            Self::UnbanStorageUnavailable | Self::CredentialStoreUnavailable => {
+                ApiErrorCode::LookupUnavailable
             }
-            Self::IpNotOwned(_) | Self::InvalidIpAddress(_) | Self::InvalidPrefix(_) => {
-                StatusCode::BAD_REQUEST
-            }
-            Self::NoPlaybookFound(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
+            Self::StorageUnavailable => ApiErrorCode::StorageUnavailable,
+            Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
+            Self::AutomationPaused => ApiErrorCode::AutomationPaused,
+            Self::AutomationChanged => ApiErrorCode::AutomationChanged,
+            Self::AutomationStateUnavailable(_) => ApiErrorCode::AutomationStateUnavailable,
+            Self::DuplicateEvent { .. } => ApiErrorCode::DuplicateEvent,
+            Self::GuardrailViolation(error) => guardrail_code(error),
+            Self::UnsupportedFlowSpecScope { .. } => ApiErrorCode::UnsupportedFlowspecScope,
+            Self::NoPlaybookFound(_) => ApiErrorCode::NoPlaybookFound,
+            Self::Internal(_)
+            | Self::Database(_)
+            | Self::DatabaseBudgetExceeded
+            | Self::Json(_)
+            | Self::Config(_) => ApiErrorCode::InternalError,
+            Self::BgpAnnouncementFailed(_)
+            | Self::BgpWithdrawalFailed(_)
+            | Self::BgpSessionError { .. }
+            | Self::Migration(_)
+            | Self::SchemaNewerThanBinary { .. }
+            | Self::MigrationInProgress
+            | Self::MigrationFailed { .. } => ApiErrorCode::InternalError,
         }
+    }
+
+    pub fn status_code(&self) -> axum::http::StatusCode {
+        self.code().status()
+    }
+}
+
+fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
+    match error {
+        GuardrailError::InvalidAction(_) => ApiErrorCode::InvalidAction,
+        GuardrailError::TtlRequired => ApiErrorCode::TtlRequired,
+        GuardrailError::TtlOutOfBounds { .. } => ApiErrorCode::TtlOutOfBounds,
+        GuardrailError::LifetimeCapExceeded { .. } => ApiErrorCode::LifetimeCapExceeded,
+        GuardrailError::PrefixLengthViolation { .. } => ApiErrorCode::PrefixLengthViolation,
+        GuardrailError::Safelisted { .. } => ApiErrorCode::Safelisted,
+        GuardrailError::NotOwned { .. } => ApiErrorCode::NotOwned,
+        GuardrailError::TooManyPorts { .. } => ApiErrorCode::TooManyPorts,
+        GuardrailError::TooManySourcePorts { .. } => ApiErrorCode::TooManySourcePorts,
+        GuardrailError::InvalidMatch { .. } => ApiErrorCode::InvalidMatch,
+        GuardrailError::FragmentMatchNotAllowed => ApiErrorCode::FragmentMatchNotAllowed,
+        GuardrailError::PacketLengthMatchNotAllowed => ApiErrorCode::PacketLengthMatchNotAllowed,
+        GuardrailError::TcpFlagsMatchNotAllowed => ApiErrorCode::TcpFlagsMatchNotAllowed,
+        GuardrailError::QuotaExceeded { .. } => ApiErrorCode::QuotaExceeded,
+        GuardrailError::NewMitigationRateExceeded { .. } => ApiErrorCode::NewMitigationRateExceeded,
+        GuardrailError::SrcPrefixNotAllowed => ApiErrorCode::SrcPrefixNotAllowed,
+        GuardrailError::DetectorPrefixNotAllowed => ApiErrorCode::DetectorPrefixNotAllowed,
+        GuardrailError::DetectorPrefixSourceNotAllowed { .. } => {
+            ApiErrorCode::DetectorPrefixSourceNotAllowed
+        }
+        GuardrailError::PrefixMatchRequiresPorts => ApiErrorCode::PrefixMatchRequiresPorts,
+        GuardrailError::PrefixBlackholeNotAllowed => ApiErrorCode::PrefixBlackholeNotAllowed,
+        GuardrailError::NoAllowedPorts => ApiErrorCode::NoAllowedPorts,
+        GuardrailError::DestinationPortsRequired => ApiErrorCode::DestinationPortsRequired,
+        GuardrailError::BlackholeDisabled => ApiErrorCode::BlackholeDisabled,
+        GuardrailError::InvalidBlackhole { .. } => ApiErrorCode::InvalidBlackhole,
+        GuardrailError::BlackholeSourceNotAllowed { .. } => ApiErrorCode::BlackholeSourceNotAllowed,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PrefixdError;
+    use super::{ApiErrorCode, ConflictCause, ForbiddenCause, PrefixdError, UnauthorizedCause};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn every_api_error_code_has_a_stable_name_and_status() {
+        let mut names = std::collections::BTreeSet::new();
+        for &code in ApiErrorCode::ALL {
+            let name = serde_json::to_value(code)
+                .expect("code serializes")
+                .as_str()
+                .expect("code serializes as a string")
+                .to_owned();
+            assert!(
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && !name.starts_with('_')
+                    && !name.ends_with('_'),
+                "{code:?} has an invalid wire name {name:?}"
+            );
+            assert!(names.insert(name.clone()), "duplicate code name {name:?}");
+            assert!(
+                code.status().is_client_error() || code.status().is_server_error(),
+                "{code:?} has a non-error status"
+            );
+        }
+
+        // Exhaustive match: adding an ApiErrorCode variant fails compilation
+        // until it has both a stable name and a status in status().
+        for &code in ApiErrorCode::ALL {
+            let (name, status) = match code {
+                ApiErrorCode::ValidationFailed => ("validation_failed", StatusCode::BAD_REQUEST),
+                ApiErrorCode::InvalidReason => ("invalid_reason", StatusCode::BAD_REQUEST),
+                ApiErrorCode::MitigationNotActive => {
+                    ("mitigation_not_active", StatusCode::BAD_REQUEST)
+                }
+                ApiErrorCode::MalformedJson => ("malformed_json", StatusCode::BAD_REQUEST),
+                ApiErrorCode::InvalidBody => ("invalid_body", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::RequestBodyTimeout => {
+                    ("request_body_timeout", StatusCode::REQUEST_TIMEOUT)
+                }
+                ApiErrorCode::PayloadTooLarge => {
+                    ("payload_too_large", StatusCode::PAYLOAD_TOO_LARGE)
+                }
+                ApiErrorCode::UnsupportedMediaType => {
+                    ("unsupported_media_type", StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                }
+                ApiErrorCode::RateLimited => ("rate_limited", StatusCode::TOO_MANY_REQUESTS),
+                ApiErrorCode::RouteNotFound => ("route_not_found", StatusCode::NOT_FOUND),
+                ApiErrorCode::MethodNotAllowed => {
+                    ("method_not_allowed", StatusCode::METHOD_NOT_ALLOWED)
+                }
+                ApiErrorCode::AuthenticationRequired => {
+                    ("authentication_required", StatusCode::UNAUTHORIZED)
+                }
+                ApiErrorCode::InvalidCredentials => {
+                    ("invalid_credentials", StatusCode::UNAUTHORIZED)
+                }
+                ApiErrorCode::InvalidToken => ("invalid_token", StatusCode::UNAUTHORIZED),
+                ApiErrorCode::TokenRevoked => ("token_revoked", StatusCode::UNAUTHORIZED),
+                ApiErrorCode::TokenExpired => ("token_expired", StatusCode::UNAUTHORIZED),
+                ApiErrorCode::AmbiguousAuthorization => {
+                    ("ambiguous_authorization", StatusCode::UNAUTHORIZED)
+                }
+                ApiErrorCode::WebhookSignatureInvalid => {
+                    ("webhook_signature_invalid", StatusCode::UNAUTHORIZED)
+                }
+                ApiErrorCode::SessionEnded => ("session_ended", StatusCode::UNAUTHORIZED),
+                ApiErrorCode::Forbidden => ("forbidden", StatusCode::FORBIDDEN),
+                ApiErrorCode::SessionRequired => ("session_required", StatusCode::FORBIDDEN),
+                ApiErrorCode::IngestTokenForbidden => {
+                    ("ingest_token_forbidden", StatusCode::FORBIDDEN)
+                }
+                ApiErrorCode::TokenPopMismatch => ("token_pop_mismatch", StatusCode::FORBIDDEN),
+                ApiErrorCode::SourceNotBound => ("source_not_bound", StatusCode::FORBIDDEN),
+                ApiErrorCode::LoginDisabled => ("login_disabled", StatusCode::FORBIDDEN),
+                ApiErrorCode::NotFound => ("not_found", StatusCode::NOT_FOUND),
+                ApiErrorCode::SpeakerObservationUnsupported => (
+                    "speaker_observation_unsupported",
+                    StatusCode::NOT_IMPLEMENTED,
+                ),
+                ApiErrorCode::SpeakerObservationFailed => {
+                    ("speaker_observation_failed", StatusCode::BAD_GATEWAY)
+                }
+                ApiErrorCode::InternalError => {
+                    ("internal_error", StatusCode::INTERNAL_SERVER_ERROR)
+                }
+                ApiErrorCode::MutationOutcomeUnknown => (
+                    "mutation_outcome_unknown",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ),
+                ApiErrorCode::StorageUnavailable => {
+                    ("storage_unavailable", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::Unavailable => ("unavailable", StatusCode::SERVICE_UNAVAILABLE),
+                ApiErrorCode::LookupUnavailable => {
+                    ("lookup_unavailable", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::Standby => ("standby", StatusCode::SERVICE_UNAVAILABLE),
+                ApiErrorCode::FenceLost => ("fence_lost", StatusCode::SERVICE_UNAVAILABLE),
+                ApiErrorCode::ShuttingDown => ("shutting_down", StatusCode::SERVICE_UNAVAILABLE),
+                ApiErrorCode::BanAdmissionChanged => {
+                    ("ban_admission_changed", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::AutomationChanged => {
+                    ("automation_changed", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::AutomationStateUnavailable => (
+                    "automation_state_unavailable",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ),
+                ApiErrorCode::WithdrawalIncomplete => {
+                    ("withdrawal_incomplete", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::WithdrawalUnknown => {
+                    ("withdrawal_unknown", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::DuplicateEvent => ("duplicate_event", StatusCode::CONFLICT),
+                ApiErrorCode::Conflict => ("conflict", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictActiveMitigation => {
+                    ("conflict_active_mitigation", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictPendingWithdrawal => {
+                    ("conflict_pending_withdrawal", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::AutomationPaused => ("automation_paused", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictUntrackedRoute => {
+                    ("conflict_untracked_route", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::RetiredAtAdmission => ("retired_at_admission", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictDryRunOwner => {
+                    ("conflict_dry_run_owner", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictManualMarking => {
+                    ("conflict_manual_marking", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictWrongPop => ("conflict_wrong_pop", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictBanAdmissionUnknown => {
+                    ("conflict_ban_admission_unknown", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictOwnershipChanged => {
+                    ("conflict_ownership_changed", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictSpeakerTarget => {
+                    ("conflict_speaker_target", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictUnbanState => ("conflict_unban_state", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictWithdrawalState => {
+                    ("conflict_withdrawal_state", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictLifetimeState => {
+                    ("conflict_lifetime_state", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictSourceScope => {
+                    ("conflict_source_scope", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictPairOverlap => {
+                    ("conflict_pair_overlap", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictScrubberState => {
+                    ("conflict_scrubber_state", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictResourceExists => {
+                    ("conflict_resource_exists", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
+                ApiErrorCode::ConfigInvalid => ("config_invalid", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::InvalidAction => ("invalid_action", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::TtlRequired => ("ttl_required", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::TtlOutOfBounds => {
+                    ("ttl_out_of_bounds", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::LifetimeCapExceeded => {
+                    ("lifetime_cap_exceeded", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::PrefixLengthViolation => {
+                    ("prefix_length_violation", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::Safelisted => ("safelisted", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::NotOwned => ("not_owned", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::TooManyPorts => ("too_many_ports", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::TooManySourcePorts => {
+                    ("too_many_source_ports", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::InvalidMatch => ("invalid_match", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::FragmentMatchNotAllowed => (
+                    "fragment_match_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::PacketLengthMatchNotAllowed => (
+                    "packet_length_match_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::TcpFlagsMatchNotAllowed => (
+                    "tcp_flags_match_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::QuotaExceeded => ("quota_exceeded", StatusCode::UNPROCESSABLE_ENTITY),
+                ApiErrorCode::NewMitigationRateExceeded => (
+                    "new_mitigation_rate_exceeded",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::SrcPrefixNotAllowed => {
+                    ("src_prefix_not_allowed", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::DetectorPrefixNotAllowed => (
+                    "detector_prefix_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::DetectorPrefixSourceNotAllowed => (
+                    "detector_prefix_source_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::PrefixMatchRequiresPorts => (
+                    "prefix_match_requires_ports",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::PrefixBlackholeNotAllowed => (
+                    "prefix_blackhole_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::NoAllowedPorts => {
+                    ("no_allowed_ports", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::DestinationPortsRequired => (
+                    "destination_ports_required",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::BlackholeDisabled => {
+                    ("blackhole_disabled", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::InvalidBlackhole => {
+                    ("invalid_blackhole", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::BlackholeSourceNotAllowed => (
+                    "blackhole_source_not_allowed",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::UnsupportedFlowspecScope => (
+                    "unsupported_flowspec_scope",
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                ApiErrorCode::NoPlaybookFound => {
+                    ("no_playbook_found", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+            };
+            assert_eq!(serde_json::to_value(code).unwrap(), serde_json::json!(name));
+            assert_eq!(code.status(), status, "{code:?}");
+        }
+        assert_eq!(names.len(), ApiErrorCode::ALL.len());
+    }
+
+    /// One status per code. The only exceptions are the two fallback codes,
+    /// which cover a status class.
+    #[test]
+    fn only_the_two_fallback_codes_carry_more_than_one_status() {
+        let statuses: Vec<StatusCode> = (400..=599)
+            .filter_map(|code| StatusCode::from_u16(code).ok())
+            .collect();
+        for &code in ApiErrorCode::ALL {
+            let allowed: Vec<StatusCode> = statuses
+                .iter()
+                .copied()
+                .filter(|&status| code.allows_status(status))
+                .collect();
+            assert!(allowed.contains(&code.status()), "{code:?}");
+            match code {
+                ApiErrorCode::ValidationFailed => assert!(
+                    allowed.iter().all(StatusCode::is_client_error)
+                        && allowed.len() == statuses.iter().filter(|s| s.is_client_error()).count(),
+                    "{allowed:?}"
+                ),
+                ApiErrorCode::InternalError => assert!(
+                    allowed.iter().all(StatusCode::is_server_error)
+                        && !allowed.contains(&StatusCode::SERVICE_UNAVAILABLE)
+                        && allowed.len()
+                            == statuses.iter().filter(|s| s.is_server_error()).count() - 1,
+                    "{allowed:?}"
+                ),
+                _ => assert_eq!(allowed, vec![code.status()], "{code:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn standby_and_fence_loss_have_distinct_codes_and_statuses() {
+        assert_eq!(PrefixdError::Standby.code(), ApiErrorCode::Standby);
+        assert_eq!(PrefixdError::FenceLost.code(), ApiErrorCode::FenceLost);
+        assert_ne!(PrefixdError::Standby.code(), PrefixdError::FenceLost.code());
+        assert_eq!(
+            PrefixdError::Standby.status_code(),
+            PrefixdError::FenceLost.status_code()
+        );
+        assert_eq!(
+            PrefixdError::FenceLost.status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            PrefixdError::conflict(ConflictCause::WrongPop, "another POP").code(),
+            ApiErrorCode::ConflictWrongPop
+        );
+        assert_eq!(
+            PrefixdError::Database(sqlx::Error::Protocol("x".into())).code(),
+            ApiErrorCode::InternalError
+        );
+    }
+
+    #[test]
+    fn typed_conflict_causes_pin_every_api_code() {
+        for &cause in ConflictCause::ALL {
+            let error = PrefixdError::conflict(cause, "message text that may change");
+            let expected = match cause {
+                ConflictCause::ActiveMitigation => ApiErrorCode::ConflictActiveMitigation,
+                ConflictCause::PendingWithdrawal => ApiErrorCode::ConflictPendingWithdrawal,
+                ConflictCause::UntrackedRoute => ApiErrorCode::ConflictUntrackedRoute,
+                ConflictCause::DryRunOwner => ApiErrorCode::ConflictDryRunOwner,
+                ConflictCause::ManualMarking => ApiErrorCode::ConflictManualMarking,
+                ConflictCause::WrongPop => ApiErrorCode::ConflictWrongPop,
+                ConflictCause::BanAdmissionUnknown => ApiErrorCode::ConflictBanAdmissionUnknown,
+                ConflictCause::OwnershipChanged => ApiErrorCode::ConflictOwnershipChanged,
+                ConflictCause::SpeakerTarget => ApiErrorCode::ConflictSpeakerTarget,
+                ConflictCause::UnbanState => ApiErrorCode::ConflictUnbanState,
+                ConflictCause::WithdrawalState => ApiErrorCode::ConflictWithdrawalState,
+                ConflictCause::LifetimeState => ApiErrorCode::ConflictLifetimeState,
+                ConflictCause::SourceScope => ApiErrorCode::ConflictSourceScope,
+                ConflictCause::PairOverlap => ApiErrorCode::ConflictPairOverlap,
+                ConflictCause::ScrubberState => ApiErrorCode::ConflictScrubberState,
+                ConflictCause::ResourceExists => ApiErrorCode::ConflictResourceExists,
+                ConflictCause::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+                ConflictCause::OperationsIncident => ApiErrorCode::Conflict,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn typed_unauthorized_and_forbidden_causes_pin_every_api_code() {
+        for &cause in UnauthorizedCause::ALL {
+            let error = PrefixdError::unauthorized(cause, "message text that may change");
+            let expected = match cause {
+                UnauthorizedCause::AuthenticationRequired => ApiErrorCode::AuthenticationRequired,
+                UnauthorizedCause::InvalidCredentials => ApiErrorCode::InvalidCredentials,
+                UnauthorizedCause::InvalidToken => ApiErrorCode::InvalidToken,
+                UnauthorizedCause::TokenRevoked => ApiErrorCode::TokenRevoked,
+                UnauthorizedCause::TokenExpired => ApiErrorCode::TokenExpired,
+                UnauthorizedCause::AmbiguousAuthorization => ApiErrorCode::AmbiguousAuthorization,
+                UnauthorizedCause::WebhookSignatureInvalid => ApiErrorCode::WebhookSignatureInvalid,
+                UnauthorizedCause::SessionEnded => ApiErrorCode::SessionEnded,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
+        for &cause in ForbiddenCause::ALL {
+            let error = PrefixdError::forbidden(cause, "message text that may change");
+            let expected = match cause {
+                ForbiddenCause::Forbidden => ApiErrorCode::Forbidden,
+                ForbiddenCause::SessionRequired => ApiErrorCode::SessionRequired,
+                ForbiddenCause::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
+                ForbiddenCause::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
+                ForbiddenCause::LoginDisabled => ApiErrorCode::LoginDisabled,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
+    }
 
     #[test]
     fn database_errors_share_a_public_message_and_keep_display_text_for_logs() {

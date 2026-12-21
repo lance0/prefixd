@@ -757,7 +757,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
                     }
                     tracing::warn!(%error, "operations incident evaluation failed");
                 }
-                if matches!(error, PrefixdError::Standby) {
+                if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
                     break;
                 }
             }
@@ -1206,7 +1206,7 @@ mod incident_evaluator_tests {
         let lost = IncidentEvaluator::default()
             .step(&state, &turn, &stop)
             .await;
-        assert!(matches!(lost, Err(PrefixdError::Standby)), "{lost:?}");
+        assert!(matches!(lost, Err(PrefixdError::FenceLost)), "{lost:?}");
         assert!(
             repo.open_operations_incident("test")
                 .await

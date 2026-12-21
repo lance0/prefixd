@@ -367,7 +367,7 @@ async fn simultaneous_deletes_leave_one_local_admin() {
     for task in tasks {
         outcomes.push(match task.await.unwrap() {
             Ok(deleted) => deleted,
-            Err(PrefixdError::Conflict(_)) => false,
+            Err(PrefixdError::Conflict { .. }) => false,
             Err(error) => panic!("{error}"),
         });
     }
@@ -392,7 +392,10 @@ async fn simultaneous_deletes_leave_one_local_admin() {
         .repo
         .delete_operator(remaining[0].operator_id, "admin")
         .await;
-    assert!(matches!(last, Err(PrefixdError::Conflict(_))), "{last:?}");
+    assert!(
+        matches!(last, Err(PrefixdError::Conflict { .. })),
+        "{last:?}"
+    );
     assert!(
         ctx.repo
             .delete_operator(viewer.operator_id, "admin")

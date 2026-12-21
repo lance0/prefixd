@@ -532,7 +532,7 @@ impl LeaseKeeper {
             Ok(Ok(true)) => "success",
             Ok(Ok(false)) => "not_live",
             // Not reached through the fenced speaker, which does not gate renewal.
-            Ok(Err(PrefixdError::Standby)) => return,
+            Ok(Err(PrefixdError::Standby | PrefixdError::FenceLost)) => return,
             Ok(Err(error)) => {
                 tracing::warn!(owner = %self.owner, error = %error, "injection lease renewal failed");
                 "error"
@@ -1667,7 +1667,7 @@ mod tests {
                 .unwrap()
                 .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth_in(&turn))
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         // One owner lease covers leased FlowSpec too: its adds stay fenced as well.
         let rule = crate::domain::FlowSpecRule::new(
@@ -1687,7 +1687,7 @@ mod tests {
                 crate::fence::fixture::auth_in(&turn)
             )
             .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
     }
 

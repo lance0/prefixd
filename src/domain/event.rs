@@ -258,7 +258,7 @@ impl EventOutcome {
             PrefixdError::GuardrailViolation(_) | PrefixdError::UnsupportedFlowSpecScope { .. } => {
                 Some(Self::GuardrailRejected)
             }
-            PrefixdError::Conflict(_)
+            PrefixdError::Conflict { .. }
             | PrefixdError::RetiredAtAdmission(_)
             | PrefixdError::PendingWithdrawal { .. }
             | PrefixdError::InjectionOwnerMismatch { .. } => Some(Self::Conflict),
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn outcomes_round_trip_and_server_errors_are_summarized() {
-        use crate::error::{GuardrailError, PrefixdError};
+        use crate::error::{ConflictCause, GuardrailError, PrefixdError};
         for outcome in EventOutcome::ALL {
             assert_eq!(outcome.as_str().parse::<EventOutcome>(), Ok(outcome));
             assert_eq!(
@@ -471,8 +471,9 @@ mod tests {
         ));
         assert_eq!(quota.outcome, EventOutcome::GuardrailRejected);
         assert_eq!(
-            record(PrefixdError::Conflict(
-                "owned by a dry-run simulation".into()
+            record(PrefixdError::conflict(
+                ConflictCause::DryRunOwner,
+                "owned by a dry-run simulation",
             ))
             .outcome,
             EventOutcome::Conflict

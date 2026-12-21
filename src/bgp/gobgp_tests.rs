@@ -1681,7 +1681,7 @@ async fn nothing_is_sent_after_a_client_wait_that_outlived_its_authority() {
                 let result = within(call).await;
                 assert_eq!(result.is_err(), stops(end, add), "{case}: {result:?}");
                 if matches!(end, End::Lost | End::Regained) {
-                    assert!(matches!(result, Err(PrefixdError::Standby)), "{case}");
+                    assert!(matches!(result, Err(PrefixdError::FenceLost)), "{case}");
                 }
                 assert_eq!(
                     adds.lock().unwrap().len() + deletes.lock().unwrap().len(),

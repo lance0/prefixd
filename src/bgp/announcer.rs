@@ -121,10 +121,10 @@ pub(crate) enum Stop {
 
 impl Stop {
     /// `sent`: a mutation may have reached the speaker, so the outcome is
-    /// unconfirmed. Before that, a lost turn is a clean `Standby`.
+    /// unconfirmed. Before that, a lost turn is a clean `FenceLost`.
     pub(crate) fn error(self, mutation: Mutation<'_>, operation: &str, sent: bool) -> PrefixdError {
         let why = match self {
-            Self::Lost if !sent => return PrefixdError::Standby,
+            Self::Lost if !sent => return PrefixdError::FenceLost,
             Self::Lost => "the controller fence was lost",
             Self::Expired => "the mitigation expired",
             Self::Budget => "the call ran out of time",

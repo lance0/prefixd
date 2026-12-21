@@ -166,7 +166,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
             None,
         )
         .await,
-        Err(PrefixdError::Standby)
+        Err(PrefixdError::FenceLost)
     ));
     let incident = repo
         .record_operations_degraded(
@@ -188,7 +188,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
             None
         )
         .await,
-        Err(PrefixdError::Standby)
+        Err(PrefixdError::FenceLost)
     ));
     assert!(
         repo.open_operations_incident("pop-a")
@@ -269,7 +269,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
     assert!(matches!(
         repo.delete_resolved_operations_incidents("pop-old", cutoff, 10, Some(stale), None)
             .await,
-        Err(PrefixdError::Standby)
+        Err(PrefixdError::FenceLost)
     ));
     let deleted = repo
         .delete_resolved_operations_incidents("pop-old", cutoff, 10, None, None)

@@ -194,7 +194,10 @@ pub fn controller_owner(pop: &str, target_id: Uuid) -> String {
 }
 
 pub(crate) fn binding_mismatch() -> PrefixdError {
-    PrefixdError::Conflict("speaker target ownership is missing or mismatched".into())
+    PrefixdError::conflict(
+        crate::error::ConflictCause::SpeakerTarget,
+        "speaker target ownership is missing or mismatched",
+    )
 }
 
 #[cfg(test)]

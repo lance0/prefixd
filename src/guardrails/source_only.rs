@@ -2,7 +2,7 @@
 
 use crate::AppState;
 use crate::domain::{ActionType, FlowSpecNlri, MatchCriteria, MitigationIntent};
-use crate::error::PrefixdError;
+use crate::error::{ConflictCause, PrefixdError};
 
 /// Current source-only authorization; persisted wire scope cannot be retargeted.
 pub(crate) fn source_only_policy<'a>(
@@ -18,11 +18,15 @@ pub(crate) fn source_only_policy<'a>(
         .vpn_scopes
         .get(&snapshot.name)
         .ok_or_else(|| {
-            PrefixdError::Conflict("persisted VPN scope is no longer configured".into())
+            PrefixdError::conflict(
+                ConflictCause::SourceScope,
+                "persisted VPN scope is no longer configured",
+            )
         })?;
     if state.settings.bgp.resolve_scope(&snapshot.name)?.as_ref() != Some(snapshot) {
-        return Err(PrefixdError::Conflict(
-            "persisted VPN scope differs from configuration".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::SourceScope,
+            "persisted VPN scope differs from configuration",
         ));
     }
     if !configured.allow_source_only {
