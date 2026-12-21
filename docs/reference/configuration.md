@@ -415,8 +415,9 @@ key back to `true` to recover. To turn the lease off:
   database neither desires nor is withdrawing. When the first ledger read
   cannot explain an owned rule, startup re-reads the active rows and then the
   pending withdrawals once before refusing, so a rule committed by another
-  controller during the read race is accepted; a failed re-read refuses
-  startup. rustbgpd caps one injection owner at 16,384 keys, unicast and
+  controller is accepted if it is committed by the time of the re-read. The
+  fresh ledger must pass the same lease-setting checks, and a failed re-read
+  refuses startup. rustbgpd caps one injection owner at 16,384 keys, unicast and
   FlowSpec together (rustbgpd ADR-0141 §7), so startup also refuses when
   `quotas.max_active_per_pop` (for leased FlowSpec) plus
   `blackhole.max_active_per_pop` (for leased blackholes) exceeds 16,384, and
@@ -1379,8 +1380,9 @@ routes the network holds can still apply.
   desires nor is withdrawing: another controller with the same POP is using
   this speaker. When the first ledger read cannot explain an owned route,
   startup re-reads the active rows and then the pending withdrawals once
-  before refusing, so a route committed during the read race is accepted; a
-  failed re-read refuses startup.
+  before refusing, so a route committed by another controller is accepted if
+  it is committed by the time of the re-read. The fresh ledger must pass the
+  same lease-setting checks, and a failed re-read refuses startup.
 - **No fallback.** A failed leased add leaves the blackhole unconfirmed and is
   retried only as a leased add. If another owner, or no owner, holds the
   victim's route, the request gets `409`, the new row is withdrawn locally

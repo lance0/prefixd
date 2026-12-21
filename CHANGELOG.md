@@ -459,8 +459,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   startup read race.** When the speaker holds rules or routes under this
   controller's injection owner that the first ledger read cannot explain,
   startup now re-reads the POP's active rows and then its pending withdrawals
-  once, and refuses only on what remains. A failed re-read refuses startup
-  instead of explaining the rule. See
+  once, and refuses only on what remains. The fresh ledger must pass the same
+  lease-setting checks as the first read, and a terminal leftover still
+  explains a route. A failed re-read refuses startup instead of explaining the
+  rule. See
   [leased FlowSpec](docs/reference/configuration.md#leased-flowspec) and
   [leased blackholes](docs/reference/configuration.md#leased-blackholes).
 - **A refused Unix rustbgpd socket names the failed check, path and owner or

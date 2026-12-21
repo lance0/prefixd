@@ -113,6 +113,9 @@ pub struct MockRepository {
     /// Runs after the next read of a POP's owners, before it returns.
     #[cfg(test)]
     pub on_owner_read: MockHook,
+    /// The next POP active-mitigation read pauses before reading its snapshot.
+    #[cfg(test)]
+    pub before_active_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// The next POP active-mitigation read pauses after reading its snapshot,
     /// before returning it.
     #[cfg(test)]
@@ -563,6 +566,8 @@ impl MockRepository {
             on_ban_lookup: Default::default(),
             #[cfg(test)]
             on_owner_read: Default::default(),
+            #[cfg(test)]
+            before_active_read: Default::default(),
             #[cfg(test)]
             after_active_read: Default::default(),
             #[cfg(test)]
@@ -1765,6 +1770,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        pause_once(&self.before_active_read).await;
         let owners = self.active_mitigation_inventory(Some(pop)).await;
         #[cfg(test)]
         {
