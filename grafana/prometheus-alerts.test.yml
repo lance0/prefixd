@@ -2512,3 +2512,313 @@ tests:
       - eval_time: 370s
         alertname: PrefixdQuotaRefused
         exp_alerts: []
+
+  # Token expiry classification and grouping. An expired ingest token with a
+  # recent successful use is critical; soon tokens, other expired tokens and
+  # recently used non-ingest expirations are warnings. The critical bucket is
+  # excluded from the warning rule. Replicas in one fence domain are a maximum,
+  # never a sum (2 and 3 report 3; disabled replica 9 is ignored). A healthy
+  # domain exporting explicit zeroes and a disabled/standby target with a
+  # positive retained count both stay quiet. Another fence domain cannot leak
+  # into these results.
+  - name: token expiry classification and domain separation
+    interval: 1m
+    input_series:
+      - series: 'up{job="prefixd",instance="a1",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="a1",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="a1",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="a1",fence_domain="pop-ingest"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a1",fence_domain="pop-ingest",scope="ingest",window="expired_recent_use"}'
+        values: '2x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a1",fence_domain="pop-ingest",scope="ingest",window="soon"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a1",fence_domain="pop-ingest",scope="ingest",window="expired_other"}'
+        values: '0x10'
+      - series: 'up{job="prefixd",instance="a2",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="a2",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="a2",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="a2",fence_domain="pop-ingest"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a2",fence_domain="pop-ingest",scope="ingest",window="expired_recent_use"}'
+        values: '3x10'
+      - series: 'up{job="prefixd",instance="a3",fence_domain="pop-ingest"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="a3",fence_domain="pop-ingest"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="a3",fence_domain="pop-ingest"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="a3",fence_domain="pop-ingest"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a3",fence_domain="pop-ingest",scope="ingest",window="expired_recent_use"}'
+        values: '9x10'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-other"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-other"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="b",fence_domain="pop-other"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-other"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-other",scope="ingest",window="soon"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-other",scope="ingest",window="expired_other"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-other",scope="operator",window="expired_recent_use"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-other",scope="admin",window="expired_other"}'
+        values: '1x10'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-control"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-control"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="c",fence_domain="pop-control"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-control"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="ingest",window="soon"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="ingest",window="expired_recent_use"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="ingest",window="expired_other"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="operator",window="soon"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="operator",window="expired_recent_use"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="operator",window="expired_other"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="admin",window="soon"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="admin",window="expired_recent_use"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-control",scope="admin",window="expired_other"}'
+        values: '0x10'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="d",fence_domain="pop-standby",scope="ingest",window="expired_recent_use"}'
+        values: '7x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-ingest, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-ingest reports 3 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-other, scope: ingest, window: soon}
+            exp_annotations:
+              summary: "API token expires soon or has expired"
+              description: "prefixd in fence domain pop-other reports 1 ingest API token(s) that expire within 14 days or have expired, based on a fresh controller sample. An expired credential can stop a detector or operator tool. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the affected owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-other, scope: ingest, window: expired_other}
+            exp_annotations:
+              summary: "API token expires soon or has expired"
+              description: "prefixd in fence domain pop-other reports 1 ingest API token(s) that expire within 14 days or have expired, based on a fresh controller sample. An expired credential can stop a detector or operator tool. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the affected owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-other, scope: operator, window: expired_recent_use}
+            exp_annotations:
+              summary: "API token expires soon or has expired"
+              description: "prefixd in fence domain pop-other reports 1 operator API token(s) that expire within 14 days or have expired, based on a fresh controller sample. An expired credential can stop a detector or operator tool. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the affected owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-other, scope: admin, window: expired_other}
+            exp_annotations:
+              summary: "API token expires soon or has expired"
+              description: "prefixd in fence domain pop-other reports 1 admin API token(s) that expire within 14 days or have expired, based on a fresh controller sample. An expired credential can stop a detector or operator tool. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the affected owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts: []
+
+  # Token expiry freshness and clearing. Explicit zero after a healthy sample
+  # clears immediately. A failed sample retains last-good counts and the last
+  # success timestamp: counts stay active through the inclusive 180-second
+  # freshness bound and clear as soon as it is exceeded, without relying on
+  # Prometheus staleness. Monitoring unavailable fires 2 minutes after freshness
+  # is lost. A stale target and a target whose monitoring becomes disabled
+  # clear without firing unavailable.
+  - name: token expiry freshness and clearing
+    interval: 1m
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-clear"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-clear"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="a",fence_domain="pop-clear"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-clear"}'
+        values: '0+60x12'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="a",fence_domain="pop-clear",scope="ingest",window="expired_recent_use"}'
+        values: '2x2 0x9'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-freshness"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-freshness"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="b",fence_domain="pop-freshness"}'
+        values: '1x2 0x9'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-freshness"}'
+        values: '0+60x2 120x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-freshness",scope="ingest",window="expired_recent_use"}'
+        values: '4x12'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-gone"}'
+        values: '1x2 stale'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-gone"}'
+        values: '1x2 stale'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-gone"}'
+        values: '0+60x2 stale'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="c",fence_domain="pop-gone",scope="ingest",window="expired_recent_use"}'
+        values: '1x2 stale'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-drain"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-drain"}'
+        values: '1x2 0x9'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="d",fence_domain="pop-drain"}'
+        values: '1x12'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-drain"}'
+        values: '0+60x12'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="d",fence_domain="pop-drain",scope="ingest",window="expired_recent_use"}'
+        values: '6x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-clear, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-clear reports 2 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-drain, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-drain reports 6 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-freshness, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-freshness reports 4 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-gone, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-gone reports 1 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+      - eval_time: 2m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-freshness, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-freshness reports 4 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, fence_domain: pop-freshness, scope: ingest, window: expired_recent_use}
+            exp_annotations:
+              summary: "Recently used ingest API token has expired"
+              description: "prefixd in fence domain pop-freshness reports 4 recently used ingest API token(s) past expiry, based on a fresh controller sample. Detectors using an expired credential may fail to authenticate, though this does not prove events were dropped. An Admin should review Administration → API tokens or run prefixdctl tokens list, contact the detector owner, verify delivery, issue a replacement, and retire the old token. Expiry is not a BGP failure."
+      - eval_time: 6m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: b, fence_domain: pop-freshness}
+            exp_annotations:
+              summary: "API token expiry monitoring is unavailable"
+              description: "prefixd on b is active in credentials mode but has no fresh successful API token expiry sample. A failed or missing database read leaves credential expiry unmonitored; check database connectivity, migrations and the operational task. This is not a BGP failure."
+
+  # Absent first sample and cold-start failure: enabled active target with no
+  # success timestamp never fires count alerts, and warns unavailable after
+  # 2 minutes. A disabled target (standby or draining) with positive counts or
+  # no sample stays quiet, as does a fresh enabled target with no count series.
+  - name: token expiry absent first sample and disabled controls
+    interval: 1m
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-coldstart"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-coldstart"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="a",fence_domain="pop-coldstart"}'
+        values: '0x10'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-disabled"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-disabled"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="b",fence_domain="pop-disabled"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-disabled",scope="ingest",window="soon"}'
+        values: '5x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="b",fence_domain="pop-disabled",scope="ingest",window="expired_recent_use"}'
+        values: '5x10'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-nocounts"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-nocounts"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="c",fence_domain="pop-nocounts"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-nocounts"}'
+        values: '0+60x10'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '1x10'
+      - series: 'prefixd_api_token_expiry_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_sample_success{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0x10'
+      - series: 'prefixd_api_token_expiry_last_success_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-standby"}'
+        values: '0+60x10'
+      - series: 'prefixd_api_token_expiry_count{job="prefixd",instance="d",fence_domain="pop-standby",scope="ingest",window="expired_recent_use"}'
+        values: '8x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiredIngest
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiring
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PrefixdApiTokenExpiryMonitoringUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-coldstart}
+            exp_annotations:
+              summary: "API token expiry monitoring is unavailable"
+              description: "prefixd on a is active in credentials mode but has no fresh successful API token expiry sample. A failed or missing database read leaves credential expiry unmonitored; check database connectivity, migrations and the operational task. This is not a BGP failure."

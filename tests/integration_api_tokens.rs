@@ -2275,6 +2275,104 @@ fn credential_alert_configs_redact_debug_without_changing_storage() {
     }
 }
 
+#[tokio::test]
+async fn peer_sessions_projection_requires_viewer_privilege() {
+    for mode in [AuthMode::None, AuthMode::Mtls] {
+        let f = fixture(mode);
+        let (status, _, body) = send(&f.app, "GET", "/v1/health/peers", &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {body}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["status"], "observed", "{mode:?}: {json}");
+        assert_eq!(json["peers"][0]["peer"], "mock-peer");
+        assert_eq!(json["peers"][0]["address"], "127.0.0.1");
+        assert_eq!(json["peers"][0]["state"], "established");
+    }
+
+    let f = fixture(AuthMode::Credentials);
+    let (status, _, body) = send(&f.app, "GET", "/v1/health/peers", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let viewer = login(&f.app, &f.repo, "peer-viewer", OperatorRole::Viewer).await;
+    let operator_session = login(&f.app, &f.repo, "peer-operator", OperatorRole::Operator).await;
+    let admin_session = login(&f.app, &f.repo, "peer-admin", OperatorRole::Admin).await;
+    let operator_secret =
+        f.repo
+            .mint_token_for_test("peer-operator-token", TokenScope::Operator, None);
+    let admin_secret = f
+        .repo
+        .mint_token_for_test("peer-admin-token", TokenScope::Admin, None);
+    let ingest_secret =
+        f.repo
+            .mint_token_for_test("peer-ingest-token", TokenScope::Ingest, Some("fastnetmon"));
+    let (_, other_pop_secret) = prefixd::auth::token::create(
+        f.repo.as_ref(),
+        prefixd::auth::token::NewToken {
+            name: "peer-other-pop".into(),
+            scope: TokenScope::Admin,
+            source: None,
+            pop: Some("another-pop".into()),
+            expires_at: None,
+        },
+        "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let operator_bearer = bearer(&operator_secret);
+    let admin_bearer = bearer(&admin_secret);
+    let ingest_bearer = bearer(&ingest_secret);
+    let other_pop_bearer = bearer(&other_pop_secret);
+
+    type PeerCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, StatusCode);
+    let cases: Vec<PeerCase<'_>> = vec![
+        (
+            "viewer session",
+            vec![("cookie", viewer.as_str())],
+            StatusCode::OK,
+        ),
+        (
+            "operator session",
+            vec![("cookie", operator_session.as_str())],
+            StatusCode::OK,
+        ),
+        (
+            "admin session",
+            vec![("cookie", admin_session.as_str())],
+            StatusCode::OK,
+        ),
+        (
+            "operator bearer",
+            vec![("authorization", operator_bearer.as_str())],
+            StatusCode::OK,
+        ),
+        (
+            "admin bearer",
+            vec![("authorization", admin_bearer.as_str())],
+            StatusCode::OK,
+        ),
+        (
+            "ingest wrong role",
+            vec![("authorization", ingest_bearer.as_str())],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "token bound to another POP",
+            vec![("authorization", other_pop_bearer.as_str())],
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (label, headers, expected) in cases {
+        let (status, _, body) = send(&f.app, "GET", "/v1/health/peers", &headers, None).await;
+        assert_eq!(status, expected, "{label}: {body}");
+        if expected == StatusCode::OK {
+            let json: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["status"], "observed", "{label}: {json}");
+            assert_eq!(json["peers"][0]["peer"], "mock-peer");
+        }
+    }
+}
+
 #[test]
 fn credential_created_token_redacts_debug_without_changing_issuance() {
     use prefixd::api::handlers::CreatedToken;

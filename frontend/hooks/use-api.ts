@@ -32,14 +32,53 @@ export function healthReceiptAge(receivedAt: number | undefined, now: number): n
   return Number.isFinite(age) && age >= 0 ? age : null
 }
 
-export function useHealthDetail() {
+export type PeerSessionsSnapshot = api.PeerSessionsResponse & { receivedAt: number }
+
+export async function fetchPeerSessionsSnapshot(): Promise<PeerSessionsSnapshot> {
+  return { ...await api.getPeerSessions(), receivedAt: performance.now() }
+}
+
+const SNAPSHOT_STALE_AFTER_MS = 15000
+
+function useReceiptFreshness(receivedAt: number | undefined, active: boolean) {
   const [now, setNow] = useState(() => performance.now())
   useEffect(() => {
+    if (!active) return
     const timer = setInterval(() => setNow(performance.now()), REFRESH_INTERVAL)
 
     return () => clearInterval(timer)
-  }, [])
+  }, [active])
+  useEffect(() => {
+    if (!active || receivedAt === undefined) return
+    const waits = Math.max(0, Math.ceil(SNAPSHOT_STALE_AFTER_MS - (performance.now() - receivedAt)))
+    const timer = setTimeout(() => setNow(receivedAt + SNAPSHOT_STALE_AFTER_MS), waits)
 
+    return () => clearTimeout(timer)
+  }, [active, receivedAt])
+
+  const receiptAge = healthReceiptAge(receivedAt, Math.max(now, performance.now()))
+
+  return {
+    receiptAge,
+    isStale: receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
+  }
+}
+
+/** Fetches the narrow peer list only while the Overview disclosure is open. */
+export function useHealthPeers(enabled: boolean) {
+  const query = useSWR(
+    enabled ? "health-peers" : null,
+    fetchPeerSessionsSnapshot,
+    {
+      refreshInterval: REFRESH_INTERVAL,
+      revalidateOnFocus: true,
+    }
+  )
+
+  return { ...query, ...useReceiptFreshness(query.data?.receivedAt, enabled) }
+}
+
+export function useHealthDetail() {
   const query = useSWR(
     "health-detail",
     fetchHealthDetailSnapshot,
@@ -49,9 +88,7 @@ export function useHealthDetail() {
     }
   )
 
-  const receiptAge = healthReceiptAge(query.data?.receivedAt, Math.max(now, performance.now()))
-
-  return { ...query, receiptAge, isStale: Boolean(query.data) && (receiptAge === null || receiptAge > 15000) }
+  return { ...query, ...useReceiptFreshness(query.data?.receivedAt, true) }
 }
 
 export function useStats() {
@@ -218,9 +255,51 @@ export function useSsoAccounts(enabled = true) {
   return useSWR(enabled ? "sso-accounts" : null, api.getSsoAccounts, { refreshInterval: 0, revalidateOnFocus: true })
 }
 
-/** API tokens (Admin session only); `enabled: false` skips the request. The list never holds a secret. */
-export function useApiTokens(enabled = true) {
-  return useSWR(enabled ? "api-tokens" : null, api.getApiTokens, { refreshInterval: 0, revalidateOnFocus: true })
+const TOKEN_REFRESH_INTERVAL = 60_000
+const TOKENS_STALE_AFTER_MS = 3 * TOKEN_REFRESH_INTERVAL
+
+async function fetchApiTokensSnapshot() {
+  return { tokens: await api.getApiTokens(), receivedAt: Date.now() }
+}
+
+/**
+ * API tokens (Admin session only); the list never holds a secret. `now` advances every minute
+ * and on focus, so an expiry is crossed on screen even while refreshes fail or hang.
+ */
+export function useApiTokens() {
+  const [tick, setTick] = useState(() => Date.now())
+  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: 0, revalidateOnFocus: true })
+
+  useEffect(() => {
+    const update = () => setTick(Date.now())
+
+    // SWR's refreshInterval stops polling after an error, so the tick refreshes the list itself.
+    const timer = setInterval(() => {
+      update()
+
+      if (document.visibilityState !== "hidden") void mutate()
+    }, TOKEN_REFRESH_INTERVAL)
+
+    window.addEventListener("focus", update)
+    document.addEventListener("visibilitychange", update)
+
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("focus", update)
+      document.removeEventListener("visibilitychange", update)
+    }
+  }, [mutate])
+
+  const now = Math.max(tick, data?.receivedAt ?? 0)
+
+  return {
+    tokens: data?.tokens,
+    receivedAt: data?.receivedAt,
+    now,
+    isLoading,
+    isStale: data !== undefined && (Boolean(error) || now - data.receivedAt > TOKENS_STALE_AFTER_MS),
+    mutate,
+  }
 }
 
 // Config endpoints (read-only, no auto-refresh)

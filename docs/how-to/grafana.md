@@ -258,6 +258,40 @@ docker run --rm -v "$PWD/grafana:/rules:ro" --entrypoint promtool \
   prom/prometheus:v3.15.0 test rules /rules/prometheus-alerts.test.yml
 ```
 
+### API token expiry alerts
+
+Load the shipped rules with the matching controller and check the Alerts
+page in Prometheus. Route warnings to the credential owners and critical
+alerts to the on-call team in Alertmanager. Loading the rules alone does
+not send notifications. These alerts work in `credentials` mode, including
+dry run, without an open dashboard or a prefixd webhook destination.
+
+| Alert | Condition for two minutes |
+| --- | --- |
+| `PrefixdApiTokenExpiredIngest` (critical) | At least one ingest token expired in the last 14 days and has a recorded use in that period. |
+| `PrefixdApiTokenExpiring` (warning) | A token expires within 14 days, or expired in the last 14 days and does not meet the critical condition. |
+| `PrefixdApiTokenExpiryMonitoringUnavailable` (warning) | An enabled target has no successful sample or its last success is over 180 seconds old. |
+
+The rules use the [last successful counts](../reference/api.md#api-token-expiry)
+for up to 180 seconds, even after a failed read. They take the maximum per
+job, fence domain, scope and window across eligible replicas. Do not sum
+domains: an unbound credential and its last-use stamp can span multiple POPs.
+For a monitoring warning, check the scrape, controller clock, database
+connectivity and lock waits. Keep availability alerts enabled for down targets.
+
+1. As an Admin, open **Administration → API tokens** or run `prefixdctl tokens list`
+   locally. Match scope, POP, expiry and last use. A stamp records authentication,
+   not event delivery. Writes are best effort and throttled to once a minute.
+   No stamp does not mean no clients.
+2. Contact the owner and check whether the detector can still submit events.
+   An expired credential can interrupt ingest; it does not prove an attack
+   went unmitigated or that BGP failed.
+3. Create a replacement with the same scope, source and POP binding. Install
+   it on every client, reload them and verify authenticated delivery. Revoke
+   the old credential only after confirming the switch. Issuance alone does
+   not clear its count. Expired rows age out of the alert after 14 days, so
+   a cleared alert alone does not prove delivery recovered.
+
 ### Operational alerts
 
 Prometheus evaluates the `prefixd-operations` group. These alerts do not

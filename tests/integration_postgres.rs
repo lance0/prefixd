@@ -9358,6 +9358,197 @@ mod api_tokens {
         assert!(!details.contains(&secret[8..]) && !details.contains(&hex::encode(hash(&secret))));
     }
 
+    async fn seed_expiry_token(
+        pool: &sqlx::PgPool,
+        name: &str,
+        scope: TokenScope,
+        pop: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+        last_used_at: Option<DateTime<Utc>>,
+        revoked_at: Option<DateTime<Utc>>,
+    ) {
+        let source = (scope == TokenScope::Ingest).then_some("fastnetmon");
+        let token_hash = hash(name);
+        sqlx::query(
+            "INSERT INTO api_tokens
+             (name, token_hash, scope, source, pop, created_by, expires_at, last_used_at, revoked_at, revoked_by)
+             VALUES ($1, $2, $3, $4, $5, 'fixture', $6, $7, $8, $9)",
+        )
+        .bind(name)
+        .bind(&token_hash[..])
+        .bind(scope.as_str())
+        .bind(source)
+        .bind(pop)
+        .bind(expires_at)
+        .bind(last_used_at)
+        .bind(revoked_at)
+        .bind(revoked_at.map(|_| "fixture"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn assert_expiry_counts(
+        repo: &dyn RepositoryTrait,
+        pop: &str,
+        now: DateTime<Utc>,
+        soon: [i64; 3],
+        recent: [i64; 3],
+        other: [i64; 3],
+    ) {
+        let counts = repo.api_token_expiry_counts(pop, now).await.unwrap();
+        assert_eq!(counts.soon, soon, "{pop} soon");
+        assert_eq!(
+            counts.expired_recent_use, recent,
+            "{pop} expired_recent_use"
+        );
+        assert_eq!(counts.expired_other, other, "{pop} expired_other");
+    }
+
+    #[tokio::test]
+    async fn token_expiry_counts_boundaries_scopes_and_pops_postgres() {
+        use TokenScope::{Admin, Ingest, Operator};
+
+        let ctx = TestContext::new().await;
+        let now: DateTime<Utc> = "2026-11-15T12:00:00Z".parse().unwrap();
+        let start = now - Duration::days(14);
+        let end = now + Duration::days(14);
+        let ms = Duration::milliseconds(1);
+        let local = Some("pop-a");
+        let foreign = Some("pop-b");
+        assert_expiry_counts(ctx.repo.as_ref(), "pop-a", now, [0; 3], [0; 3], [0; 3]).await;
+        // Scope, binding, expiry, last use, revocation. The local and shared
+        // rows contribute to different buckets so missing either is visible.
+        let rows = [
+            (Ingest, local, Some(now + ms), None, None),
+            (Operator, local, Some(end), None, None),
+            (Operator, None, Some(end - ms), None, None),
+            (Admin, foreign, Some(end), None, None),
+            (Ingest, None, Some(now), Some(start), None),
+            (Ingest, local, Some(now - ms), Some(start + ms), None),
+            (Admin, local, Some(now), Some(now - ms), None),
+            (Operator, local, Some(now), Some(start - ms), None),
+            (Admin, None, Some(start), None, None),
+            (Admin, local, Some(start + ms), None, None),
+            (Ingest, foreign, Some(start), None, None),
+            // Excluded even when queried from the bound POP.
+            (Ingest, local, Some(end + ms), None, None),
+            (Operator, local, Some(start - ms), None, None),
+            (Admin, local, None, None, None),
+            (Ingest, local, Some(end), None, Some(now)),
+            (Ingest, None, Some(now), Some(start), Some(now)),
+        ];
+        for (i, (scope, pop, expiry, used, revoked)) in rows.into_iter().enumerate() {
+            seed_expiry_token(
+                &ctx.pool,
+                &format!("fixture-{i}"),
+                scope,
+                pop,
+                expiry,
+                used,
+                revoked,
+            )
+            .await;
+        }
+        let reads = ctx
+            .repo
+            .clone()
+            .for_bounded_reads(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        let repo = reads.as_ref();
+        assert_expiry_counts(repo, "pop-a", now, [1, 2, 0], [2, 0, 1], [0, 1, 2]).await;
+        assert_expiry_counts(repo, "pop-b", now, [0, 1, 1], [1, 0, 0], [1, 0, 1]).await;
+        assert_expiry_counts(repo, "pop-c", now, [0, 1, 0], [1, 0, 0], [0, 0, 1]).await;
+    }
+
+    #[tokio::test]
+    async fn token_expiry_locked_read_recovers_after_timeout_and_cancellation() {
+        use std::time::Duration as StdDuration;
+        use tokio::time::{Instant, timeout};
+
+        let ctx = TestContext::new().await;
+        let now = Utc::now();
+        seed_expiry_token(
+            &ctx.pool,
+            "fixture",
+            TokenScope::Ingest,
+            None,
+            Some(now + Duration::days(1)),
+            None,
+            None,
+        )
+        .await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(StdDuration::from_secs(5))
+            .connect_with(ctx.pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let repo = Arc::new(prefixd::db::Repository::new(pool.clone()));
+        for cancel in [false, true] {
+            let mut holder = ctx.pool.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+            sqlx::query("LOCK TABLE api_tokens IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let view = repo
+                .clone()
+                .for_bounded_reads(Instant::now() + StdDuration::from_secs(2))
+                .unwrap();
+            let reading =
+                tokio::spawn(async move { view.api_token_expiry_counts("pop-a", now).await });
+            timeout(StdDuration::from_secs(3), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%api_tokens%')",
+                    )
+                    .bind(blocker)
+                    .fetch_one(&ctx.pool)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("expiry count must reach the table lock");
+            if cancel {
+                reading.abort();
+                assert!(reading.await.unwrap_err().is_cancelled());
+            } else {
+                let failed = timeout(StdDuration::from_secs(3), reading)
+                    .await
+                    .expect("locked read must time out without unlocking")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(failed.sqlstate().as_deref(), Some("57014"));
+            }
+            // Probe the only slot before releasing the lock. In the cancellation
+            // case the server-side timeout must bound any SQL still in flight.
+            let limit: String = timeout(
+                StdDuration::from_secs(4),
+                sqlx::query_scalar("SHOW statement_timeout").fetch_one(&pool),
+            )
+            .await
+            .expect("locked read pinned the only connection")
+            .unwrap();
+            assert_eq!(limit, "0");
+            holder.rollback().await.unwrap();
+            let recovered = repo
+                .clone()
+                .for_bounded_reads(Instant::now() + StdDuration::from_secs(3))
+                .unwrap();
+            assert_expiry_counts(recovered.as_ref(), "pop-a", now, [1, 0, 0], [0; 3], [0; 3]).await;
+        }
+    }
+
     fn controller(ctx: &TestContext, pop: &str, active: bool) -> axum::Router {
         controller_on(ctx, ctx.pool.clone(), pop, active)
     }

@@ -356,9 +356,13 @@ things are left.
    that ends after an hour:
 
    ```bash
-   (umask 077; docker compose exec -T prefixd-rustbgpd prefixdctl tokens create \
+   (set -C; umask 077; docker compose exec -T prefixd-rustbgpd prefixdctl tokens create \
      --name blackhole-test --scope admin --expires-in 1h > .prefixd/admin.token)
    ```
+
+   If the command fails, `.prefixd/admin.token` may exist from an earlier step.
+   Delete it only if it is empty or its token has expired, then run the command
+   again with a new `--name`: names are never reused.
 
 Blackhole the test address. You must type it twice:
 

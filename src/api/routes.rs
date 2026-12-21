@@ -293,7 +293,9 @@ fn health_detail_routes(
     state: &Arc<AppState>,
     auth_layer: AuthLayer<impl tower_sessions::SessionStore + Clone>,
 ) -> Router<Arc<AppState>> {
-    let detail = Router::new().route("/v1/health/detail", get(handlers::health_detail));
+    let detail = Router::new()
+        .route("/v1/health/detail", get(handlers::health_detail))
+        .route("/v1/health/peers", get(handlers::health_peers));
     with_sessions(detail, state, auth_layer).layer(axum::middleware::from_fn(
         |request: axum::extract::Request, next: axum::middleware::Next| async move {
             tokio::time::timeout(std::time::Duration::from_secs(5), next.run(request))

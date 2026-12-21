@@ -10,9 +10,10 @@ use super::handlers::{
     ErrorResponse, EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload,
     HealthResponse, IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse,
     MitigationsListResponse, OperationsHealth, OperatorInfo, OperatorListResponse,
-    PendingWithdrawalAnswer, PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse,
-    SignalGroupsListResponse, TimeseriesResponse, WebhookEventResult, WebhookResponse,
-    WithdrawalBacklogHealth, WithdrawalError, WithdrawalPendingResponse,
+    PeerSessionEntry, PeerSessionsResponse, PendingWithdrawalAnswer, PublicHealthResponse,
+    ReloadResponse, SignalGroupDetailResponse, SignalGroupsListResponse, TimeseriesResponse,
+    WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth, WithdrawalError,
+    WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -46,6 +47,7 @@ use crate::error::ApiErrorCode;
         crate::scrubber::api::withdraw,
         super::handlers::health,
         super::handlers::health_detail,
+        super::handlers::health_peers,
         super::handlers::doctor,
         super::handlers::ready,
         super::handlers::list_speaker_routes,
@@ -145,6 +147,8 @@ use crate::error::ApiErrorCode;
             super::handlers::SsoAccountListResponse,
             crate::domain::SsoAccount,
             HealthResponse,
+            PeerSessionsResponse,
+            PeerSessionEntry,
             crate::BuildIdentity,
             crate::doctor::DoctorReport,
             crate::doctor::DoctorCheck,

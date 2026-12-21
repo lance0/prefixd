@@ -191,6 +191,8 @@ pub struct MockRepository {
     /// The next active-quota usage snapshot pauses before it answers.
     #[cfg(test)]
     pub during_quota_usage: Mutex<Option<std::sync::Arc<MockPause>>>,
+    #[cfg(test)]
+    pub during_token_expiry: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// The next health active-mitigation count pauses before it answers.
     #[cfg(test)]
     pub during_health_count: Mutex<Option<std::sync::Arc<MockPause>>>,
@@ -586,6 +588,8 @@ impl MockRepository {
             during_operations_read: Default::default(),
             #[cfg(test)]
             during_quota_usage: Default::default(),
+            #[cfg(test)]
+            during_token_expiry: Default::default(),
             #[cfg(test)]
             during_health_count: Default::default(),
             #[cfg(test)]
@@ -3568,6 +3572,39 @@ impl RepositoryTrait for MockRepository {
             .filter(|token| created_by.is_none_or(|creator| token.created_by == creator))
             .cloned()
             .collect())
+    }
+
+    async fn api_token_expiry_counts(
+        &self,
+        pop: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<super::TokenExpiryCounts> {
+        use super::TokenExpiryCounts;
+        #[cfg(test)]
+        pause_once(&self.during_token_expiry).await;
+        let mut counts = TokenExpiryCounts::default();
+        let start = now - TokenExpiryCounts::WINDOW;
+        let end = now + TokenExpiryCounts::WINDOW;
+        for (token, _) in self.api_tokens.lock().unwrap().iter() {
+            if token.revoked_at.is_some() || token.pop.as_deref().is_some_and(|p| p != pop) {
+                continue;
+            }
+            let Some(expiry) = token.expires_at.filter(|t| (start..=end).contains(t)) else {
+                continue;
+            };
+            let i = TokenExpiryCounts::SCOPES
+                .iter()
+                .position(|s| *s == token.scope)
+                .unwrap();
+            if expiry > now {
+                counts.soon[i] += 1;
+            } else if token.last_used_at.is_some_and(|last| last >= start) {
+                counts.expired_recent_use[i] += 1;
+            } else {
+                counts.expired_other[i] += 1;
+            }
+        }
+        Ok(counts)
     }
 
     async fn revoke_api_token(
