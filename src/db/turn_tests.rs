@@ -63,7 +63,7 @@ pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
     };
     tokio::time::timeout(Duration::from_secs(3), waiting)
         .await
-        .expect("the writer waits for the lock")
+        .unwrap_or_else(|_| panic!("no statement like {query:?} waited for a lock within 3s"))
 }
 
 /// Runs `meanwhile` once a statement like `query` waits for a lock, then
