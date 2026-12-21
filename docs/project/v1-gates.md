@@ -18,13 +18,13 @@ enforcement are separate claims, and no item here treats one as another.
 
 ## Status
 
-Status as of 2026-11-14. No gate is met.
+Status as of 2026-11-14, with gate 3 updated 2026-12-21. No gate is met.
 
 | Gate | Owner | Status | Next action |
 | --- | --- | --- | --- |
 | [1. Compatibility](#1-compatibility) | maintainer | Partial | 2026-11-14: write the promise for each surface not yet covered. |
 | [2. Lifecycle and security](#2-lifecycle-and-security) | maintainer | Partial | 2026-11-14: map each behavior and failure case to its tests and receipts, and list the gaps. |
-| [3. Router evidence](#3-router-evidence) | maintainer | Partial | 2026-11-14: choose the exact deployment to qualify, including a router that enforces FlowSpec. |
+| [3. Router evidence](#3-router-evidence) | maintainer | Partial | 2026-12-21: repeat the virtual Junos enforcement receipt on a hardware router in a real deployment. |
 | [4. Operator experience](#4-operator-experience) | maintainer | Partial | 2026-11-14: record a cold-environment install and an attack-to-recovery run on the default speaker. |
 | [5. Release readiness](#5-release-readiness) | maintainer | Partial | 2026-11-14: define the operating limits to measure and the command that measures each. |
 
@@ -164,25 +164,43 @@ label every other combination individually.
 **Existing evidence:**
 
 - The [Interop workflow](../../.github/workflows/interop.yml) runs FlowSpec,
-  blackhole and amplification scenarios against FRR 10.7.1 with rustbgpd 0.81.0
-  and GoBGP on every change to runtime paths and nightly. Its receipts check
-  FRR's received rules, and for blackholes its zebra and kernel discard state.
+  blackhole and amplification scenarios against FRR 10.7.1 with the current
+  rustbgpd pin (0.88.0) and GoBGP on every change to runtime paths and nightly.
+  Its receipts check FRR's received rules, and for blackholes its zebra and
+  kernel discard state.
   [Run 43631309138](https://github.com/lance0/prefixd/actions/runs/43631309138)
-  passed all five legs on `main` on 2026-11-14.
+  passed all five legs on `main` on 2026-11-14 (then with rustbgpd 0.81.0).
 - [FRR receipts](../reference/vendors.md#frr--verified-control-plane) and the
   [amplification](../reference/qualification/amplification-frr-2026-10-19.md),
   [blackhole](../reference/qualification/blackhole-frr-2026-10-19.md) and
   [RPKI blackhole](../reference/qualification/blackhole-rpki-frr-2026-10-20.md)
   receipts, each with its versions and limits.
-- Juniper and Arista results in [vendor compatibility](../reference/vendors.md)
+- The [Junos import recipe receipt](../reference/qualification/junos-import-recipe-2026-12-20.md)
+  drove rustbgpd 0.88.0 directly, without prefixd, and showed control-plane
+  acceptance and low-rate forwarding through a virtual PFE. The
+  [end-to-end Junos receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)
+  is scoped enforcement evidence for one virtual deployment: prefixd 0.30.0,
+  rustbgpd 0.88.0 and vJunos-router 25.4R1.12 through a virtual PFE, with
+  traffic at most 10.5 Mbit/s. It measured discard and a 5 Mbit/s policer for
+  IPv4 and IPv6, withdrawal, TTL expiry (filtering ended 15 to 20 s after
+  `expires_at`) and recovery after controller and speaker restarts. It also
+  recorded that prefixd showed rules the router had dropped or refused as
+  `committed`. Neither receipt covers hardware, TCAM, scale, higher rates, other
+  Junos releases or a real deployment.
+- The older Juniper and Arista results in [vendor compatibility](../reference/vendors.md)
   used GoBGP, not the default rustbgpd speaker.
 
 **Status:** Partial. FRR evidence is control plane only, and FRR installed none
-of the amplification rules as filters. No deployment has a forwarding or
-enforcement receipt for the core behavior.
+of the amplification rules as filters. The core behavior has a measured
+enforcement receipt on one virtual Junos deployment at low rate; no hardware
+router or real deployment has one.
 
 **Next action (2026-11-14):** choose the deployment to qualify, including a
 router that enforces FlowSpec, and the receipt format for enforcement.
+
+**Next action (2026-12-21):** the 2026-12-20 end-to-end Junos receipt supplies
+the receipt format. Produce the same receipt on a hardware router in a real
+deployment.
 
 ## 4. Operator experience
 
