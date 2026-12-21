@@ -1,0 +1,88 @@
+import { act, screen, waitFor, within } from "@testing-library/react"
+import { Suspense } from "react"
+import { describe, expect, it } from "vitest"
+import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import type { Mitigation } from "@/lib/api"
+import { deferred, failure, json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+
+const controller = useFakeController()
+
+const base: Mitigation = {
+  mitigation_id: "mit-1",
+  scope_hash: "scope-1",
+  status: "active",
+  customer_id: "acme",
+  service_id: null,
+  pop: "iad1",
+  victim_ip: "203.0.113.20",
+  vector: "udp_flood",
+  action_type: "discard",
+  rate_bps: null,
+  dst_prefix: "203.0.113.20/32",
+  protocol: 17,
+  dst_ports: [53],
+  created_at: "2026-11-14T10:00:00Z",
+  updated_at: "2026-11-14T10:00:00Z",
+  expires_at: "2026-11-14T10:05:00Z",
+  withdrawn_at: null,
+  triggering_event_id: "event-1",
+  last_event_id: "event-1",
+  reason: "flood",
+  acknowledged_at: null,
+  acknowledged_by: null,
+}
+
+async function renderDetail(siblings: Mitigation[] | Response | Promise<Response>) {
+  signIn(controller, "none", null)
+  controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
+  controller.route("GET", "/v1/mitigations/mit-1", () => json(base))
+  controller.route("GET", "/v1/mitigations", () => siblings instanceof Promise
+    ? siblings
+    : siblings instanceof Response
+      ? siblings
+      : json({ mitigations: siblings, count: siblings.length, next_cursor: null, has_more: false }))
+
+  await act(async () => {
+    renderApp(
+      <Suspense fallback={null}>
+        <MitigationDetailPage params={Promise.resolve({ id: "mit-1" })} />
+      </Suspense>,
+      { url: "/mitigations/mit-1" },
+    )
+  })
+  await waitFor(() => expect(controller.calls("GET", "/v1/mitigations/mit-1")).toHaveLength(1))
+  await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(1))
+  await settle()
+  await settle()
+}
+
+describe("other rules from this event", () => {
+  it("shows an error card with no list when the first lookup fails", async () => {
+    await renderDetail(failure(500, "controller unavailable"))
+
+    const card = await screen.findByTestId("sibling-rules")
+    const alert = within(card).getByRole("alert")
+    expect(alert).toHaveTextContent("Could not load the other rules from this event.")
+    expect(within(card).queryByRole("list")).not.toBeInTheDocument()
+    expect(within(card).queryByText(/Each rule is withdrawn on its own/)).not.toBeInTheDocument()
+    expect(within(card).queryByText(/none/i)).not.toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1, name: base.victim_ip })).toBeInTheDocument()
+  })
+
+  it("stays hidden while loading and after an empty successful lookup", async () => {
+    const response = deferred<Response>()
+    await renderDetail(response.promise)
+
+    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
+
+    await act(async () => {
+      response.resolve(json({ mitigations: [], count: 0, next_cursor: null, has_more: false }))
+    })
+    await settle()
+    await settle()
+
+    expect(screen.getByRole("heading", { level: 1, name: base.victim_ip })).toBeInTheDocument()
+    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
+    expect(screen.queryByText("Could not load the other rules from this event.")).not.toBeInTheDocument()
+  })
+})
