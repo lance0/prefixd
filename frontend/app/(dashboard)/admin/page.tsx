@@ -387,6 +387,37 @@ export default function AdminPage() {
                 </Card>
               ) : null}
 
+              {healthLoading ? (
+                <LoadingCard title="Operations incident" />
+              ) : healthError ? (
+                <ErrorCard title="Operations incident" error="Unable to reach the controller" onRetry={() => { void mutateHealth() }} />
+              ) : healthStale ? (
+                <ErrorCard title="Operations incident" error="Health observation is stale" onRetry={() => { void mutateHealth() }} />
+              ) : health ? (
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Operations incident</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <dl className="space-y-2">
+                      <Row label="Status">
+                        <StatusPill tone={health.operations?.status === "degraded" ? "warning" : health.operations?.status === "unknown" ? "warning" : "success"}>
+                          {health.operations?.status ?? "unavailable"}
+                        </StatusPill>
+                      </Row>
+                      {health.operations?.incident && (
+                        <>
+                          <Row label="Incident"><span className="font-mono break-all">{health.operations.incident.incident_id}</span></Row>
+                          <Row label="Causes"><span>{health.operations.incident.causes.join(", ")}</span></Row>
+                          <Row label="Opened"><span className="tabular-nums">{health.operations.incident.opened_at}</span></Row>
+                          <Row label="Updated"><span className="tabular-nums">{health.operations.incident.updated_at}</span></Row>
+                        </>
+                      )}
+                    </dl>
+                  </CardContent>
+                </Card>
+              ) : null}
+
               {statsLoading ? (
                 <LoadingCard title="Current usage" />
               ) : statsError ? (

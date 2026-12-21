@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest"
-import { shouldShowToast } from "@/components/websocket-provider"
+import { shouldShowOperationsToast, shouldShowToast } from "@/components/websocket-provider"
 import type { NotificationPreferences } from "@/lib/api"
 
 describe("shouldShowToast", () => {
@@ -107,6 +107,23 @@ describe("shouldShowToast", () => {
     }
 
     expect(shouldShowToast("SomeUnknownType", prefs)).toBe(true)
+  })
+
+  it("operations degraded bypasses quiet hours but stays muteable; recovered obeys quiet hours", () => {
+    const now = new Date().getUTCHours()
+
+    const quiet: NotificationPreferences = {
+      muted_events: [],
+      quiet_hours_start: now,
+      quiet_hours_end: (now + 2) % 24,
+    }
+
+    expect(shouldShowOperationsToast("open", quiet)).toBe(true)
+    expect(shouldShowOperationsToast("resolved", quiet)).toBe(false)
+    const muted: NotificationPreferences = { ...quiet, muted_events: ["operations.degraded"] }
+    expect(shouldShowOperationsToast("open", muted)).toBe(false)
+    const recoveredMuted: NotificationPreferences = { ...quiet, muted_events: ["operations.recovered"] }
+    expect(shouldShowOperationsToast("resolved", recoveredMuted)).toBe(false)
   })
 
   it("muting takes precedence over quiet hours critical exception", () => {

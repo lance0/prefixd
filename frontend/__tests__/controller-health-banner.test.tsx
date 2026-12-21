@@ -83,6 +83,22 @@ describe("controller health banner", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
+  it("shows an open operations incident with its causes", async () => {
+    served!.operations = {
+      status: "degraded",
+      incident: {
+        incident_id: "incident-1",
+        pop: "test",
+        causes: ["withdrawal_pending", "reconciliation_failing"],
+        opened_at: "2026-12-21T02:00:00Z",
+        updated_at: "2026-12-21T02:01:00Z",
+        resolved_at: null,
+      },
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Operations incident open since 2026-12-21T02:00:00Z: pending withdrawals, reconciliation failing.")
+  })
+
   it("shows a down router with active rules using its description", async () => {
     served!.status = "degraded"
     served!.reasons = [{ code: "router_session_down", message: "An enabled router session is not Established; active rules are not applied there. See router_sessions." }]

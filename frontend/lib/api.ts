@@ -624,6 +624,18 @@ export interface HealthResponse {
       unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
     }
   }
+  /** Operations incident state; additive, absent from older controllers. */
+  operations?: {
+    status: "ok" | "degraded" | "unknown" | "not_evaluated"
+    incident: {
+      incident_id: string
+      pop: string
+      causes: string[]
+      opened_at: string
+      updated_at: string
+      resolved_at: string | null
+    } | null
+  }
   /** Stable degraded causes; empty unless status is degraded. */
   reasons?: HealthReason[]
   /** Configured router session summary from the same fresh peer read. */

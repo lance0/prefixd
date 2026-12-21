@@ -22,7 +22,7 @@ interface WebSocketContextValue {
   isConnected: boolean
 }
 
-const CRITICAL_EVENTS = new Set(["mitigation.created"])
+const CRITICAL_EVENTS = new Set(["mitigation.created", "operations.degraded"])
 
 const WS_TO_ALERT_EVENT = new Map([
   ["mitigation_created", "mitigation.created"],
@@ -40,11 +40,8 @@ function swrResource(key: Arguments): string | null {
   return first && !(first instanceof Object) ? String(first) : null
 }
 
-export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined): boolean {
+function shouldShowAlertEvent(alertEvent: string, prefs: NotificationPreferences | undefined): boolean {
   if (!prefs) return true
-  const alertEvent = WS_TO_ALERT_EVENT.get(wsType)
-
-  if (!alertEvent) return true
 
   if (prefs.muted_events.includes(alertEvent)) return false
 
@@ -58,6 +55,24 @@ export function shouldShowToast(wsType: string, prefs: NotificationPreferences |
   }
 
   return true
+}
+
+export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined): boolean {
+  const alertEvent = WS_TO_ALERT_EVENT.get(wsType)
+
+  if (!alertEvent) return true
+
+  return shouldShowAlertEvent(alertEvent, prefs)
+}
+
+export function shouldShowOperationsToast(
+  status: "open" | "resolved",
+  prefs: NotificationPreferences | undefined
+): boolean {
+  return shouldShowAlertEvent(
+    status === "resolved" ? "operations.recovered" : "operations.degraded",
+    prefs
+  )
 }
 
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
@@ -211,6 +226,20 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
             mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+          }
+
+          if (message.type === "operations_incident" && message.incident) {
+            mutate("health-detail")
+
+            if (shouldShowOperationsToast(message.incident.status, prefs)) {
+              const causes = message.incident.causes.join(", ")
+
+              if (message.incident.status === "resolved") {
+                toast.success("Operations incident resolved", { description: `POP ${message.incident.pop}` })
+              } else {
+                toast.warning("Operations incident open", { description: `${message.incident.pop}: ${causes}` })
+              }
+            }
           }
         } catch (e) {
           console.error("Failed to parse WebSocket message:", e)

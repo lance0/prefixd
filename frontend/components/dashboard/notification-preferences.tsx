@@ -23,6 +23,8 @@ const EVENT_TYPES = [
   { value: "mitigation.created", label: "Mitigation created or extended", critical: true },
   { value: "mitigation.withdrawn", label: "Mitigation withdrawn", critical: false },
   { value: "mitigation.expired", label: "Mitigation expired", critical: false },
+  { value: "operations.degraded", label: "Operations incident degraded", critical: true },
+  { value: "operations.recovered", label: "Operations incident resolved", critical: false },
   { value: "config.reloaded", label: "Connection resync (missed updates)", critical: false },
 ] as const
 

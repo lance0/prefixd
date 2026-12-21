@@ -52,6 +52,25 @@ function degradedWarning(health: HealthResponse): string | null {
   return Object.entries(degradedText).find(([code]) => code === health.reasons![0].code)?.[1] ?? "Controller health is degraded."
 }
 
+function operationsWarning(health: HealthResponse): string | null {
+  const operations = health.operations
+
+  if (operations?.status === "unknown") return "Operations incident state is unavailable."
+
+  if (operations?.status !== "degraded" || !operations.incident) return null
+
+  const causes = operations.incident.causes.map(cause => {
+    switch (cause) {
+      case "withdrawal_pending": return "pending withdrawals"
+      case "speaker_observation": return "speaker observation failing"
+      case "reconciliation_failing": return "reconciliation failing"
+      default: return cause
+    }
+  })
+
+  return `Operations incident open since ${operations.incident.opened_at}: ${causes.join(", ")}.`
+}
+
 function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerProps): string | null {
   if (error) return "Controller health unavailable. Retrying automatically."
 
@@ -101,6 +120,10 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
   const routerDown = routerDownWarning(health)
 
   if (routerDown) return routerDown
+
+  const operations = operationsWarning(health)
+
+  if (operations) return operations
 
   return degradedWarning(health)
 }
