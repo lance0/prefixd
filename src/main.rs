@@ -427,14 +427,14 @@ fn shutdown_handle(state: Arc<AppState>) -> axum_server::Handle<std::net::Socket
     let shutdown_handle = handle.clone();
 
     tokio::spawn(async move {
-        shutdown_signal(state).await;
-        shutdown_handle.graceful_shutdown(Some(prefixd::api::GRACEFUL_SHUTDOWN_TIMEOUT));
+        shutdown_signal().await;
+        prefixd::api::drain_and_close(&state, &shutdown_handle).await;
     });
 
     handle
 }
 
-async fn shutdown_signal(state: Arc<AppState>) {
+async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -456,29 +456,4 @@ async fn shutdown_signal(state: Arc<AppState>) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-
-    // Drain first: readiness fails and ingest refuses before anything else runs.
-    // The fence stays held until the process exits.
-    state.trigger_shutdown();
-
-    let drain_timeout = state.settings.shutdown.drain_timeout_seconds;
-    let active = state.repo.count_active_global().await.unwrap_or(0);
-
-    tracing::info!(
-        drain_timeout_seconds = drain_timeout,
-        active_mitigations = active,
-        "shutdown signal received, beginning graceful shutdown"
-    );
-
-    if drain_timeout > 0 {
-        tracing::info!(seconds = drain_timeout, "waiting for drain period");
-        tokio::time::sleep(std::time::Duration::from_secs(drain_timeout as u64)).await;
-    }
-
-    let final_active = state.repo.count_active_global().await.unwrap_or(0);
-    tracing::info!(
-        active_mitigations = final_active,
-        open_connection_timeout_seconds = prefixd::api::GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
-        "drain complete, closing the listener"
-    );
 }

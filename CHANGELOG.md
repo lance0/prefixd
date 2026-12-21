@@ -230,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A slow database no longer delays listener shutdown.** The controller now
+  counts active mitigations within the drain period. If a count fails or
+  times out, the shutdown log warns and omits `active_mitigations` instead
+  of reporting zero.
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
 - **Safelist additions show when covered rules may remain in place.** The

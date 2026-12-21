@@ -1150,6 +1150,12 @@ that time. Shutdown does not withdraw rules from the independent speaker.
 Controller-driven TTL cleanup requires the controller to run; unleased rules
 can remain while prefixd is stopped.
 
+For the shutdown log, prefixd counts active mitigations during the first and
+last two seconds of the drain. Neither count extends the drain. With a drain
+under four seconds, prefixd samples only at the start. With no drain, it skips
+both counts. If a count fails or times out, prefixd logs a warning and omits
+`active_mitigations` rather than reporting zero.
+
 The service manager must wait longer than the drain plus those 30 seconds
 before it kills prefixd. With the shipped 30-second drain, that is up to 60
 seconds. The Compose controller services set `stop_grace_period: 65s`, and
