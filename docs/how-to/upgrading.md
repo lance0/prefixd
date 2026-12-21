@@ -5655,8 +5655,8 @@ new script from this release:
 
 ```bash
 sudo install -d -m 0755 /etc/prefixd
-sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token
-rm fnm-pop1.token
+sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token &&
+  rm fnm-pop1.token
 sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
 ```
 
