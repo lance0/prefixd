@@ -3840,9 +3840,15 @@ strings. A failed read has no count. `result` is `fail` if any check fails,
 otherwise `unobserved` if any evidence is missing, otherwise `pass`.
 
 - `controller`, `database`, `fence` and `lease` describe local readiness,
-  storage, continuous ownership and estimated lease health. A blackhole lease
-  alone does not cover FlowSpec. Standby fails `fence` and cannot attest to
-  current exports.
+  storage, continuous ownership and lease evidence. `lease` reports a check,
+  not a copy of the state: `expired` requires a complete speaker read that
+  confirmed the held generation is no longer live. An elapsed local estimate
+  is unobserved `estimate_lapsed`, and failed, malformed, stale, consumed or
+  unsupported evidence fails `read_failed` or `timeout`, or is unobserved
+  `unsupported`. Confirmed `expired` takes precedence over stopped, overdue and
+  missing-generation failures; those precede uncertain evidence. Standby and
+  dry-run remain unobserved. A blackhole lease alone does not cover FlowSpec.
+  Standby fails `fence` and cannot attest to current exports.
 - `speaker`, `version`, `roster` and `peer` distinguish daemon health from
   session state. Only `peer` checks include the optional `admin_state` field.
   Its values match [health detail](#health-detail-authenticated). A disabled
@@ -3874,7 +3880,7 @@ a failed probe can leave a dependent check unobserved with the same reason.
 |---|---|
 | Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
 | `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
-| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped` |
+| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `estimate_lapsed`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped` |
 | `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
 | `roster` | `complete`, `empty`, `no_enabled_peers` |
 | `peer` | `established`, `admin_disabled`, `idle`, `connect`, `active`, `opensent`, `openconfirm`, `max_prefix_latched`, `session_crash_latched`, `pfx_ct`, `admin_state_unknown` |
@@ -3882,6 +3888,13 @@ a failed probe can leave a dependent check unobserved with the same reason.
 | `inventory` | `retained_intent`, `accepted_local_rib`, `readable` |
 | `export` evidence | `committed`, `pending`, `not_established`, `no_local_route`, `no_eligible_rule`, `no_intended_peer`, `invalid_rule`, `scope_unread`, `missing_session`, `not_observed`, `export_budget_exhausted`, `stale`, `historical`, `standby`, `fence_lost` |
 | `export` disposition reasons | `no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed`, `other` |
+
+A `lease` check passes as `live` only for a held generation with positive
+remaining time and healthy renewal. Confirmed expiry fails as `expired`.
+Failed `unknown` evidence is `read_failed`, a timed-out confirmation read is
+`timeout`, and an unsupported read is unobserved `unsupported`. A `live`
+snapshot with a zero or missing countdown is unobserved `estimate_lapsed`, and
+an elapsed local estimate alone never fails as `expired`.
 
 See [the CLI](cli.md#doctor) and [ADR 041](../adr/041-doctor.md).
 
@@ -3944,12 +3957,14 @@ running controller. Equal numbers do not prove every earlier migration is
 present. A mismatch or unknown applied version degrades an active controller.
 A standby reports both fields but keeps `status: standby` and empty `reasons`.
 Neither public health nor readiness reports schema information.
-Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
-the top-level `status` `degraded` unless a successful intent read confirmed
-that no owned leased mitigation remains. A lost controller fence takes
-precedence and reports `standby`. The dashboard uses this response for one top-bar warning:
-standby before dry-run before lease failure, expiry or overdue renewal. It subtracts local receipt age from
-the approximate countdown and replaces failed or stale reads (older than
+Lease states `renewal_failing`, `estimate_lapsed`, `unknown` and confirmed
+`expired`, or `renewal_overdue: true`, make the top-level `status` `degraded`
+unless a successful intent read confirmed that no owned leased mitigation
+remains. A lost controller fence takes precedence and reports `standby`. The
+dashboard uses this response for one top-bar warning: standby before dry-run
+before a lease warning (renewal failing or overdue, estimate elapsed, unknown,
+confirmed expired, standby or not renewing). It subtracts local receipt age
+from the approximate countdown and replaces failed or stale reads (older than
 15 seconds) with an unavailable or stale warning. Public liveness remains
 unchanged.
 
@@ -4090,7 +4105,9 @@ credentials or URLs. Stable codes:
 | `flowspec_export_no_local_route` | The speaker holds no local FlowSpec route for an active rule; see `speaker.flowspec_exports.no_local_route`. |
 | `flowspec_export_unexported` | An active FlowSpec rule is committed to no Established peer; see `speaker.flowspec_exports.unexported`. |
 | `lease_renewal_failing` | The injection lease is `renewal_failing`; see `speaker.lease`. |
-| `lease_expired` | The injection lease is `expired`; see `speaker.lease`. |
+| `lease_estimate_lapsed` | The local injection lease estimate elapsed and speaker confirmation is pending; see `speaker.lease`. |
+| `lease_expired` | A complete speaker read confirmed the held injection lease generation is no longer live; see `speaker.lease`. |
+| `lease_unknown` | Lease confirmation failed, timed out, was malformed or stale, or is unsupported; see `speaker.lease`. |
 | `lease_renewal_overdue` | Lease renewal is overdue; see `speaker.lease.renewal_overdue`. |
 | `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations for its own POP, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
 | `schema_mismatch` | `schema.applied` is higher or lower than `schema.expected`. Check the database and controller versions before restarting. |
@@ -4204,38 +4221,68 @@ does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
-failed but the lease may still be live), `expired` (the generation was lost
-or the estimated lease deadline passed),
-`not_renewing`
-(dry-run, which never renews) or `standby` (this controller does not hold the
-fence and stopped renewing at its TTL bound because it cannot read leased
-intent; another controller may still keep the lease live). During a
-PostgreSQL outage the active controller loses its fence within seconds, so it
-reports `standby` with `renewal_stopped: "ttl_bound"`, not `expired`, even
-after rustbgpd has removed the routes; detect that from `renewal_stopped`
-together with `prefixd_controller_fence_active`. `generation` is held in memory and changes after a speaker restart.
-A lapse based on elapsed time is a local estimate, not a speaker read.
-Another controller can renew the generation without this controller seeing
-it. Refreshing the TTL bound allows renewal to resume but leaves
-a lapsed lease `expired` until a renewal or leased add succeeds.
-`remaining_seconds` estimates whole seconds left on a monotonic clock. At
-startup it counts down from the time rustbgpd reports for the adopted
-generation. This can be longer or shorter than the current `lease_seconds`.
-A renewal attempt can shorten the estimate to the configured duration
-because rustbgpd may apply it even if the reply is lost. The attempt alone
-never extends the estimate. A successful renewal resets it to the configured
-duration. A leased add can extend the same generation but cannot shorten it.
-`last_renewal_at` records attempts,
-including failures. The estimate is zero for `expired` and null for `none`,
-`not_renewing` or `standby`. RPC delay limits its accuracy. It proves
-neither route installation nor router forwarding.
-`renewal_overdue` is true for a held `live` or `renewal_failing` lease when two
-renewal intervals have passed since the last live observation, or renewal
-stopped at the TTL bound. It is sampled when health is read, so a stalled
-renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not prove remote expiry. Once the estimated deadline
-passes, the state becomes `expired` and `renewal_overdue`
-reads `false`. A successful renewal or leased add refreshes the observation.
+failed but positive lease time remains), `estimate_lapsed` (the local estimate
+passed and speaker confirmation is pending), `expired` (a complete owner read
+confirmed the held generation is no longer live), `unknown` (confirmation
+failed, timed out, was malformed or stale, the read is unsupported, or a
+positive sample was consumed in transit), `not_renewing` (dry-run, which never
+renews) or `standby` (this controller is standby and stopped renewing at its
+TTL bound; another controller may still keep the lease live).
+
+A bounded, single-flight owner read observes the speaker off the request path
+at the earlier of a full lease since confirmed live proof or the sampled
+remote deadline, and retries unresolved reads at a bounded cadence. It runs
+only for an active controller or a renewing standby; a stopped standby stays
+`standby` and performs no owner reads. It never blocks renewal, restart
+detection, health, doctor or scrape, and rechecks a positive sample while
+stopped or overdue. A matching positive read updates remote evidence only: it
+sets the displayed countdown and returns `live` while renewal is healthy, or
+`renewal_failing` when renewal failed. The countdown is measured from the
+monotonic request start plus the reported remaining milliseconds, conservatively
+allowing for wire rounding, and positive display seconds are rounded up. It
+does not refresh local live proof, `renew_until`, renewal attempt history or
+`renewal_overdue`; a positive sample consumed in transit reports `unknown`
+with null remainder until another read resolves it, never expiry. A renewal
+can shorten a deadline and replaces the old sample; a
+leased add guarantees at least its requested duration, not an exact deadline.
+A rounded zero is never proof. For an already held pair, a complete read with
+matching zero, complete absence or a different pair confirms only the old
+generation is dead; it never adopts a replacement. At initial recovery absence
+means `none`. A restart or definitive renewal refusal keeps immediate
+invalidation and fenced full re-add, retaining the lost pair separately for
+confirmation before displaying `expired`; it does not wait for a read to
+repair. A diagnostic read alone triggers no writes, clears no retry ownership
+and does not bypass the TTL bound. Results overtaken by a same-generation add
+or renewal, restart, role change or newer sample are discarded, and stale
+evidence is invalidated on handoff. Dry-run `not_renewing`, stopped `standby`,
+disabled and GoBGP behavior are unchanged.
+
+During a PostgreSQL outage the active controller loses its fence within
+seconds, so it reports `standby` with `renewal_stopped: "ttl_bound"`, not
+`expired` or `estimate_lapsed`, even after rustbgpd has removed the routes;
+detect that from `renewal_stopped` together with
+`prefixd_controller_fence_active`. `generation` is held in memory and changes
+after a speaker restart. `remaining_seconds` is positive and rounded up for
+`live` and `renewal_failing`, `0` only for confirmed `expired`, and null for
+`estimate_lapsed`, `unknown`, `none`, `not_renewing` and `standby`. At startup
+it is seeded from the remaining milliseconds rustbgpd reports for the adopted
+generation, measured from the adoption request start; this can be longer or
+shorter than the current `lease_seconds`. A renewal attempt can shorten the
+estimate to the configured duration because rustbgpd may apply it even if the
+reply is lost. The attempt alone never extends the estimate. A successful
+renewal resets it to the configured duration. A leased add can extend the same
+generation but cannot shorten it. `last_renewal_at` records attempts,
+including failures. RPC delay limits its accuracy. It proves neither route
+installation nor router forwarding.
+`renewal_overdue` is true only for a held `live` or `renewal_failing` lease when
+two renewal intervals have passed since the last live observation, or renewal
+stopped at the TTL bound. It is sampled when health is read, independent of
+the confirmation read, so a stalled renewal task cannot leave the dashboard
+silently showing its old live state. This warning does not prove remote
+expiry. It reads `false` for `expired`, `estimate_lapsed` and `unknown`. A
+successful renewal or leased add refreshes the observation. The separate
+`prefixd_injection_lease_renewal_overdue` scrape gauge is unchanged and stays
+independent of confirmation-read success.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a
 successful inventory containing owned leased intent, and false after a
@@ -5272,12 +5319,12 @@ re-add) and `error`. A renewal that stops at the
 [TTL bound](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)
 sends no RPC and increments none of them; health detail reports
 `renewal_stopped: "ttl_bound"` instead. `prefixd_injection_lease_state{state}`
-is `1` for the
-current state (`none`, `live`, `renewal_failing`, `expired`, `not_renewing`
-or `standby`) and `0` for
-the others, matching health detail's `speaker.lease.state` after each
-renewal tick, state change and metrics scrape, so a stalled renewal task
-cannot leave it at `live`. Both series exist with zero values in every deployment.
+is one-hot over `none`, `live`, `renewal_failing`, `estimate_lapsed`,
+`expired`, `unknown`, `not_renewing` and `standby`: `1` for the current state
+and `0` for every other label. It is built from one snapshot per scrape,
+matching health detail's `speaker.lease.state` at that scrape, so a stalled
+renewal task cannot leave it at `live` and overlapping scrapes cannot leave
+the vector non-one-hot. Both series exist with zero values in every deployment.
 
 `prefixd_leased_mitigations_active{pop}` counts active enforced FlowSpec and
 blackhole intent recorded under this controller's injection owner in the last
@@ -5293,7 +5340,10 @@ intervals elapsed since the last successful add, renewal or live-lease adoption.
 Elapsed time uses the monotonic clock, including when the renewal task is
 stalled. It is `0` when no lease keeper is configured. A live-lease adoption
 proves the generation exists but does not measure its remote deadline; this
-metric reports local renewal risk, not remaining speaker lease time. The
+metric reports local renewal risk, not remaining speaker lease time. It stays
+independent of the owner confirmation read and of `estimate_lapsed`, `unknown`
+and `expired`, so a failed or unsupported confirmation still leaves renewal
+risk visible. The
 [leased outage alert](../how-to/grafana.md#availability-alerts) combines it with
 leased intent and scrape health, preserving instance and POP labels.
 

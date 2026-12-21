@@ -6551,7 +6551,7 @@ mod tests {
         assert_eq!(health.renewal_stopped, Some("ttl_bound"));
         assert_eq!(health.last_renewal_result, Some("success"));
         assert_eq!(health.renew_until, Some(row.expires_at));
-        assert_eq!(health.state, crate::domain::LeaseState::Expired);
+        assert_eq!(health.state, crate::domain::LeaseState::EstimateLapsed);
     }
 
     /// An outage inside the latest leased TTL keeps renewing, including for a

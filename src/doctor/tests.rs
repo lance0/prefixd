@@ -151,7 +151,7 @@ pub(super) fn assert_reason(reason: &str) {
         unsupported binding_mismatch read_failed timeout deadline_exceeded
         readable ready draining active standby fence_lost
         disabled not_renewing renewal_stopped renewal_overdue missing_generation
-        no_generation live expired renewal_failing
+        no_generation live expired renewal_failing estimate_lapsed
         healthy unhealthy list_peer_complete supported too_old unparsable
         complete empty no_enabled_peers established admin_disabled idle connect
         opensent openconfirm max_prefix_latched session_crash_latched pfx_ct admin_state_unknown
@@ -204,8 +204,13 @@ fn doctor_reason_codes_from_shared_enums_are_stable() {
             "admin_state_unknown"
         ]
     );
-    let lease_codes = [LeaseState::NotRenewing, LeaseState::Standby].map(|s| s.as_str());
-    assert_eq!(lease_codes, ["not_renewing", "standby"]);
+    let lease_codes = [
+        LeaseState::NotRenewing,
+        LeaseState::Standby,
+        LeaseState::EstimateLapsed,
+    ]
+    .map(|s| s.as_str());
+    assert_eq!(lease_codes, ["not_renewing", "standby", "estimate_lapsed"]);
     let reasons = crate::domain::UNEXPORTED_REASONS;
     assert_eq!(
         reasons,
@@ -420,6 +425,131 @@ fn lease_requires_a_live_generation_and_timely_renewal() {
     health.renewal_overdue = true;
     assert_eq!(lease(Some(health), true, now).state, Fail);
     assert_eq!(lease(Some(keeper.health()), false, now).state, Unobserved);
+}
+
+#[test]
+fn lease_live_zero_estimate_unknown_and_confirmed_expiry_are_distinct() {
+    let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
+    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(5)));
+    keeper.observe_add(LeaseGeneration {
+        incarnation: 2,
+        sequence: 7,
+    });
+    let now = Utc::now();
+    let live = keeper.health();
+    assert_eq!(live.state, LeaseState::Live);
+    let check = lease(Some(live.clone()), true, now);
+    assert_eq!((check.state, check.reason.as_str()), (Pass, "live"));
+
+    let mut zero = live.clone();
+    zero.remaining_seconds = Some(0);
+    let check = lease(Some(zero), true, now);
+    assert_eq!(
+        (check.state, check.reason.as_str()),
+        (Unobserved, "estimate_lapsed")
+    );
+    let mut missing_countdown = live.clone();
+    missing_countdown.remaining_seconds = None;
+    assert_eq!(
+        lease(Some(missing_countdown), true, now).reason,
+        "estimate_lapsed"
+    );
+
+    let mut estimate = live.clone();
+    estimate.state = LeaseState::EstimateLapsed;
+    estimate.remaining_seconds = None;
+    let check = lease(Some(estimate), true, now);
+    assert_eq!(
+        (check.state, check.reason.as_str()),
+        (Unobserved, "estimate_lapsed")
+    );
+
+    let mut expired = live.clone();
+    expired.state = LeaseState::Expired;
+    expired.remaining_seconds = Some(0);
+    let check = lease(Some(expired), true, now);
+    assert_eq!((check.state, check.reason.as_str()), (Fail, "expired"));
+
+    let mut unknown = live.clone();
+    unknown.state = LeaseState::Unknown;
+    unknown.remaining_seconds = None;
+    for (error, state, reason) in [
+        (None, Fail, "read_failed"),
+        (Some("read_failed"), Fail, "read_failed"),
+        (Some("timeout"), Fail, "timeout"),
+        (Some("unsupported"), Unobserved, "unsupported"),
+        (Some("unexpected"), Fail, "read_failed"),
+    ] {
+        unknown.confirmation_error = error;
+        let check = lease(Some(unknown.clone()), true, now);
+        assert_eq!(
+            (check.state, check.reason.as_str()),
+            (state, reason),
+            "{error:?}"
+        );
+    }
+
+    let mut failing = live;
+    failing.state = LeaseState::RenewalFailing;
+    let check = lease(Some(failing), true, now);
+    assert_eq!(
+        (check.state, check.reason.as_str()),
+        (Fail, "renewal_failing")
+    );
+}
+
+#[test]
+fn lease_confirmed_expiry_precedes_independent_failures_which_precede_uncertainty() {
+    let now = Utc::now();
+    let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
+    keeper.observe_intent_expiry(Some(now + chrono::Duration::minutes(5)));
+    let missing = keeper.health();
+    assert_eq!(missing.generation, None);
+    for state in [LeaseState::Unknown, LeaseState::EstimateLapsed] {
+        let mut health = missing.clone();
+        health.state = state;
+        health.confirmation_error = Some("timeout");
+        assert_eq!(lease(Some(health), true, now).reason, "missing_generation");
+    }
+    let mut armed = missing.clone();
+    armed.state = LeaseState::Unknown;
+    armed.confirmation_error = Some("timeout");
+    armed.renewal_overdue = true;
+    assert_eq!(
+        lease(Some(armed.clone()), true, now).reason,
+        "renewal_overdue"
+    );
+    armed.renewal_stopped = Some("ttl_bound");
+    assert_eq!(
+        lease(Some(armed.clone()), true, now).reason,
+        "renewal_stopped"
+    );
+    armed.state = LeaseState::Expired;
+    armed.remaining_seconds = Some(0);
+    let check = lease(Some(armed.clone()), true, now);
+    assert_eq!((check.state, check.reason.as_str()), (Fail, "expired"));
+    let check = lease(Some(armed), false, now);
+    assert_eq!(
+        (check.state, check.reason.as_str()),
+        (Unobserved, "standby")
+    );
+
+    let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
+    keeper.observe_add(LeaseGeneration {
+        incarnation: 3,
+        sequence: 1,
+    });
+    let mut health = keeper.health();
+    health.state = LeaseState::Unknown;
+    health.confirmation_error = Some("timeout");
+    health.renewal_stopped = Some("ttl_bound");
+    assert_eq!(
+        lease(Some(health.clone()), true, now).reason,
+        "renewal_stopped"
+    );
+    health.renewal_stopped = None;
+    health.renewal_overdue = true;
+    assert_eq!(lease(Some(health), true, now).reason, "renewal_overdue");
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,300 @@
+use super::*;
+use crate::fence::{ControllerFence, fixture};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::Notify;
+use tokio::time::advance;
+
+const PAIR: LeaseGeneration = LeaseGeneration {
+    incarnation: 7,
+    sequence: 1,
+};
+const LEASE: Duration = Duration::from_secs(60);
+
+fn active() -> LeaseKeeper {
+    let keeper = LeaseKeeper::new(OWNER.into(), 60);
+    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_add(PAIR);
+    keeper.take_readd();
+    keeper
+}
+
+#[tokio::test(start_paused = true)]
+async fn renewal_charges_reply_delay_to_countdown_and_overdue() {
+    let keeper = active();
+    let speaker = FaultyBlackholes::default();
+    speaker.block_renewals.store(true, SeqCst);
+    advance(Duration::from_secs(20)).await;
+    let renewal = async {
+        speaker.renewal_entered.notified().await;
+        advance(Duration::from_secs(5)).await;
+        speaker.release_renewal.notify_one();
+    };
+    tokio::join!(keeper.renew_once(&speaker), renewal);
+    assert_eq!(keeper.health().last_renewal_result, Some("success"));
+    assert_eq!(keeper.health().remaining_seconds, Some(55));
+    advance(Duration::from_secs(35)).await;
+    assert!(keeper.health().renewal_overdue);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_leased_add_does_not_outlive_an_intervening_renewal() {
+    for blackhole in [true, false] {
+        let speaker = FaultyBlackholes::default();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        let generation = speaker
+            .announce_leased_blackhole(&route(), 60, fixture::auth())
+            .await
+            .unwrap()
+            .0;
+        keeper.observe_add(generation);
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        speaker.delay_lease_reply.store(true, SeqCst);
+        let add = async {
+            if blackhole {
+                let rule = crate::domain::BlackholeRule {
+                    prefix: route().prefix(),
+                    next_hop: route().next_hop(),
+                    communities: route().communities().to_vec(),
+                    large_communities: vec![],
+                    owner: OWNER.into(),
+                };
+                crate::domain::add_checked_blackhole(
+                    &crate::db::MockRepository::new(),
+                    &speaker,
+                    &leased_rule(600),
+                    &rule,
+                    &route(),
+                    Some(&keeper),
+                    RetryPolicy::Durable,
+                    &crate::clock::SystemClock,
+                    fixture::turn(),
+                )
+                .await
+                .unwrap();
+            } else {
+                let rule = crate::domain::FlowSpecRule::new(
+                    crate::domain::FlowSpecNlri {
+                        dst_prefix: "192.0.2.1/32".into(),
+                        protocol: Some(17),
+                        ..Default::default()
+                    },
+                    crate::domain::FlowSpecAction::discard(),
+                )
+                .with_owner(OWNER);
+                announce_flowspec(
+                    &speaker,
+                    &rule,
+                    Some(&keeper),
+                    RetryPolicy::Durable,
+                    fixture::auth(),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let renew = async {
+            speaker.lease_applied.notified().await;
+            advance(Duration::from_secs(2)).await;
+            keeper.renew_once(&speaker).await;
+            assert_eq!(keeper.health().last_renewal_result, Some("success"));
+            advance(Duration::from_secs(3)).await;
+            speaker.release_lease_reply.notify_one();
+        };
+        tokio::time::timeout(LEASE, async { tokio::join!(add, renew) })
+            .await
+            .unwrap();
+        assert_eq!(
+            keeper.health().remaining_seconds,
+            Some(57),
+            "blackhole={blackhole}"
+        );
+        advance(Duration::from_secs(37)).await;
+        assert!(keeper.renewal_overdue());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bound() {
+    let speaker = LostRenewal::new().inner;
+    let active = LeaseKeeper::new(OWNER.into(), 60);
+    let standby =
+        LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
+    active.recover(&speaker).await.unwrap();
+    standby.recover(&speaker).await.unwrap();
+    active.seed_from_active_rows(&[]);
+    standby.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
+    let bound = active.health().renew_until;
+    assert_eq!(active.health().remaining_seconds, Some(180));
+    advance(Duration::from_secs(40)).await;
+    standby.renew_once(&speaker).await;
+    advance(Duration::from_secs(20)).await;
+    // First local lapse precedes the longer sample. The other keeper shortened it.
+    active.confirm_lapse(&speaker).await;
+    assert_eq!(active.health().remaining_seconds, Some(40));
+    standby.renew_once(&speaker).await;
+    advance(Duration::from_secs(20)).await;
+    active.confirm_lapse(&speaker).await;
+    assert_eq!(active.health().remaining_seconds, Some(40));
+    active.renew_once(&speaker).await;
+    assert_eq!(speaker.renewals.load(SeqCst), 2);
+    let health = active.health();
+    assert_eq!(health.state, LeaseState::Live);
+    assert_eq!(health.renew_until, bound);
+    assert_eq!(health.last_renewal_at, None);
+    assert_eq!(health.renewal_stopped, Some(TTL_BOUND));
+    assert!(health.renewal_overdue);
+    standby.seed_from_active_rows(&[]);
+    advance(Duration::from_secs(40)).await;
+    assert_eq!(standby.health().state, LeaseState::Standby);
+    assert_eq!(active.health().state, LeaseState::EstimateLapsed);
+    active.confirm_lapse(&speaker).await;
+    assert_eq!(active.health().state, LeaseState::Expired);
+    assert_eq!(active.health().remaining_seconds, Some(0));
+    assert_eq!(active.generation(), Some(PAIR));
+}
+
+struct ReadGate {
+    release: Notify,
+    reads: AtomicUsize,
+    reply: Mutex<Result<Option<LeaseObservation>>>,
+}
+
+impl ReadGate {
+    fn new(reply: Result<Option<LeaseObservation>>) -> Self {
+        Self {
+            release: Notify::new(),
+            reads: AtomicUsize::new(0),
+            reply: Mutex::new(reply),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl InjectionLeases for ReadGate {
+    async fn incarnation(&self) -> Result<u64> {
+        Ok(PAIR.incarnation + 1)
+    }
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+        assert_eq!(owner, OWNER);
+        self.reads.fetch_add(1, SeqCst);
+        self.release.notified().await;
+        std::mem::replace(&mut *self.reply.lock().unwrap(), Ok(None))
+    }
+    async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn confirmation_worker_retries_timeout_and_failure_without_refreshing_proof() {
+    let keeper = active();
+    let speaker = ReadGate::new(Err(PrefixdError::Internal("unavailable".into())));
+    let mut worker = std::pin::pin!(keeper.confirmations(&speaker));
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(speaker.reads.load(SeqCst), 0);
+    advance(LEASE).await;
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(speaker.reads.load(SeqCst), 1);
+    assert_eq!(keeper.health().state, LeaseState::EstimateLapsed);
+    assert_eq!(keeper.metric_state(Some(0)), LeaseState::EstimateLapsed);
+    advance(Duration::from_secs(2)).await;
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(keeper.health().confirmation_error, Some("timeout"));
+    assert_eq!(keeper.health().remaining_seconds, None);
+    assert_eq!(speaker.reads.load(SeqCst), 1, "no tight retry");
+    speaker.release.notify_one();
+    advance(Duration::from_secs(2)).await;
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(keeper.health().state, LeaseState::Unknown);
+    assert_eq!(keeper.health().confirmation_error, Some("read_failed"));
+    assert_eq!(keeper.metric_state(Some(0)), LeaseState::Unknown);
+    *speaker.reply.lock().unwrap() = Ok(Some(LeaseObservation {
+        generation: PAIR,
+        remaining_ms: 9000,
+    }));
+    advance(Duration::from_secs(2)).await;
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    advance(Duration::from_secs(1)).await;
+    speaker.release.notify_one();
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(keeper.health().remaining_seconds, Some(8));
+    assert!(keeper.health().renewal_overdue);
+    advance(Duration::from_secs(8)).await;
+    speaker.release.notify_one();
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert_eq!(keeper.health().state, LeaseState::Expired);
+    assert_eq!(keeper.metric_state(Some(0)), LeaseState::Expired);
+    assert!(!keeper.take_readd());
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_owner_absence_cannot_overtake_writes_restart_or_fence_handoff() {
+    for event in ["add", "renew", "restart", "handoff"] {
+        let fence = Arc::new(ControllerFence::new(true));
+        let keeper = active().with_fence(fence.clone());
+        let speaker = ReadGate::new(Ok(None));
+        advance(LEASE).await;
+        let mut read = std::pin::pin!(keeper.confirm_lapse(&speaker));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        let mut second = std::pin::pin!(keeper.confirm_lapse(&speaker));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(speaker.reads.load(SeqCst), 1);
+        match event {
+            "add" => keeper.observe_add(PAIR),
+            "renew" => keeper.renew_once(&speaker).await,
+            "restart" => keeper.probe_restart(&speaker).await,
+            _ => {
+                fence.set(false);
+                fence.set(true);
+            }
+        }
+        speaker.release.notify_one();
+        read.await;
+        assert_eq!(keeper.take_readd(), event == "restart");
+        assert_eq!(
+            keeper.health().state,
+            if matches!(event, "add" | "renew") {
+                LeaseState::Live
+            } else {
+                LeaseState::EstimateLapsed
+            },
+            "{event}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn consumed_samples_replacement_and_handoff_never_grant_authority() {
+    let fence = Arc::new(ControllerFence::new(true));
+    let keeper = active().with_fence(fence.clone());
+    advance(LEASE).await;
+    let speaker = ReadGate::new(Ok(Some(LeaseObservation {
+        generation: PAIR,
+        remaining_ms: 500,
+    })));
+    let mut read = std::pin::pin!(keeper.confirm_lapse(&speaker));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    advance(Duration::from_millis(500)).await;
+    speaker.release.notify_one();
+    read.await;
+    assert_eq!(keeper.health().state, LeaseState::Unknown);
+    assert_eq!(keeper.health().remaining_seconds, None);
+    advance(Duration::from_secs(2)).await;
+    *speaker.reply.lock().unwrap() = Ok(Some(LeaseObservation {
+        generation: LeaseGeneration {
+            sequence: 2,
+            ..PAIR
+        },
+        remaining_ms: 60000,
+    }));
+    speaker.release.notify_one();
+    keeper.confirm_lapse(&speaker).await;
+    assert_eq!(keeper.health().state, LeaseState::Expired);
+    assert_eq!(keeper.generation(), Some(PAIR));
+    assert!(!keeper.take_readd());
+    fence.set(false);
+    fence.set(true);
+    assert_eq!(keeper.health().state, LeaseState::Unknown);
+    assert_eq!(keeper.health().remaining_seconds, None);
+}

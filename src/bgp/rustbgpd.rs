@@ -2285,12 +2285,17 @@ impl InjectionLeases for RustBgpdAnnouncer {
             owner: owner.into(),
         };
         let response = self
-            .rpc("ListInjectionLeases", || async {
+            .call("ListInjectionLeases", || async {
                 pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                     .list_injection_leases(self.request(request.clone()))
                     .await
             })
-            .await?;
+            .await
+            .map_err(|status| match status.code() {
+                Code::Unimplemented => PrefixdError::LeaseReadUnsupported,
+                Code::DeadlineExceeded => PrefixdError::LeaseReadTimeout,
+                _ => failed("ListInjectionLeases", &status),
+            })?;
         match response.leases.as_slice() {
             [] => Ok(None),
             [lease] if lease.owner == owner => Ok(Some(LeaseObservation {

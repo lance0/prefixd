@@ -1644,6 +1644,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
     struct LeaseTransport {
         inner: MockAnnouncer,
         fail_renewals: std::sync::atomic::AtomicBool,
+        fail_read: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1655,6 +1656,9 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
             &self,
             owner: &str,
         ) -> prefixd::error::Result<Option<LeaseObservation>> {
+            if self.fail_read.load(SeqCst) {
+                return Err(prefixd::error::PrefixdError::LeaseReadTimeout);
+            }
             self.inner.observe_lease(owner).await
         }
         async fn renew_lease(
@@ -1679,9 +1683,10 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
             "live",
             "renewal_failing",
             "expired",
+            "unknown",
             "idle_expired",
             // A stored bound exists, then the speaker restarts before renewal:
-            // the renewal RPC reports not_live and the lease is expired.
+            // the renewal RPC reports not_live; the owner read confirms expiry.
             "restart_not_live",
             "overdue",
             "overdue_lapsed",
@@ -1710,13 +1715,15 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
             .unwrap()
             .with_owner("test-owner");
             if !matches!(case, "absent" | "none" | "dry_run_unleased") {
-                keeper.observe_add(
+                let started = tokio::time::Instant::now();
+                keeper.observe_add_at(
                     speaker
                         .inner
                         .announce_leased_blackhole(&route, 60, authority::auth())
                         .await
                         .unwrap()
                         .0,
+                    started,
                 );
                 if case == "standby" {
                     tokio::time::advance(Duration::from_secs(41)).await;
@@ -1740,8 +1747,18 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 if case == "overdue" {
                     tokio::time::advance(Duration::from_secs(40)).await;
                 }
-                if matches!(case, "expired" | "overdue_lapsed") {
+                if matches!(case, "expired" | "overdue_lapsed" | "unknown") {
                     tokio::time::advance(Duration::from_secs(60)).await;
+                }
+                if case == "expired" {
+                    speaker.inner.expire_lease("test-owner").await;
+                }
+                if matches!(
+                    case,
+                    "expired" | "idle_expired" | "restart_not_live" | "unknown"
+                ) {
+                    speaker.fail_read.store(case == "unknown", SeqCst);
+                    keeper.confirm_lapse(speaker.as_ref()).await;
                 }
             }
             let mut settings = test_settings();
@@ -1785,7 +1802,12 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 "standby"
             } else if matches!(
                 case,
-                "renewal_failing" | "expired" | "overdue" | "overdue_lapsed" | "restart_not_live"
+                "renewal_failing"
+                    | "expired"
+                    | "overdue"
+                    | "overdue_lapsed"
+                    | "restart_not_live"
+                    | "unknown"
             ) {
                 "degraded"
             } else {
@@ -1806,24 +1828,26 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                     lease["state"],
                     match case {
                         "overdue" => "live",
-                        "overdue_lapsed" | "idle_expired" | "restart_not_live" => "expired",
+                        "overdue_lapsed" => "estimate_lapsed",
+                        "idle_expired" | "restart_not_live" => "expired",
                         _ => case,
                     },
                     "{case}"
                 );
                 assert_eq!(lease["renewal_overdue"], case == "overdue", "{case}");
-                if active && case == "overdue_lapsed" {
+                if active && matches!(case, "overdue_lapsed" | "unknown" | "expired") {
+                    let code = format!("lease_{}", lease["state"].as_str().unwrap());
                     assert!(
                         json["reasons"]
                             .as_array()
                             .unwrap()
                             .iter()
-                            .any(|reason| reason["code"] == "lease_expired")
+                            .any(|reason| reason["code"] == code)
                     );
                 }
                 let remaining = match case {
                     "live" | "renewal_failing" => serde_json::json!(60),
-                    "expired" | "overdue_lapsed" | "idle_expired" | "restart_not_live" => {
+                    "expired" | "idle_expired" | "restart_not_live" => {
                         serde_json::json!(0)
                     }
                     "overdue" => serde_json::json!(20),
@@ -1846,13 +1870,15 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                     keeper.renew_once(speaker.as_ref()).await;
                     assert_eq!(keeper.health().last_renewal_result, Some("success"));
                 } else {
-                    keeper.observe_add(
+                    let started = tokio::time::Instant::now();
+                    keeper.observe_add_at(
                         speaker
                             .inner
                             .announce_leased_blackhole(&route, 60, authority::auth())
                             .await
                             .unwrap()
                             .0,
+                        started,
                     );
                 }
                 let recovered = app

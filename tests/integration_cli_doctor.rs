@@ -68,6 +68,65 @@ async fn doctor_formats_and_result_precedence() {
 }
 
 #[tokio::test]
+async fn doctor_lease_rows_keep_failure_and_incomplete_exit_categories() {
+    for (row, result, exit, expected) in [
+        (
+            json!({"check":"lease","state":"unobserved","reason":"estimate_lapsed"}),
+            "unobserved",
+            11,
+            "unobserved lease - estimate_lapsed",
+        ),
+        (
+            json!({"check":"lease","state":"fail","reason":"read_failed"}),
+            "fail",
+            10,
+            "fail lease - read_failed",
+        ),
+        (
+            json!({"check":"lease","state":"fail","reason":"timeout"}),
+            "fail",
+            10,
+            "fail lease - timeout",
+        ),
+        (
+            json!({"check":"lease","state":"unobserved","reason":"unsupported"}),
+            "unobserved",
+            11,
+            "unobserved lease - unsupported",
+        ),
+        (
+            json!({"check":"lease","state":"fail","reason":"expired"}),
+            "fail",
+            10,
+            "fail lease - expired",
+        ),
+    ] {
+        let text = run(report(result, json!([row.clone()])), &["doctor"], exit).await;
+        assert!(text.contains(expected), "{text}");
+        let stdout = run(
+            report(result, json!([row])),
+            &["-f", "json", "doctor"],
+            exit,
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["result"],
+            result
+        );
+    }
+    let text = run(
+        report(
+            "pass",
+            json!([{"check":"lease","state":"pass","reason":"live"}]),
+        ),
+        &["doctor"],
+        0,
+    )
+    .await;
+    assert!(text.contains("pass lease - live"), "{text}");
+}
+
+#[tokio::test]
 async fn doctor_expected_peers_compare_scope_not_session_state() {
     let scope = |state, reason| json!({"check":"scope", "peer":"192.0.2.1", "family":"ipv4_flowspec", "state":state, "reason":reason});
     for (row, result, reason, exit) in [

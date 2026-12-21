@@ -742,6 +742,15 @@ pub async fn health_detail(
                     code: "lease_renewal_failing".into(),
                     message: "Injection lease renewal is failing; see speaker.lease.".into(),
                 }),
+                crate::domain::LeaseState::EstimateLapsed => reasons.push(HealthReason {
+                    code: "lease_estimate_lapsed".into(),
+                    message: "Injection lease estimate lapsed; awaiting speaker confirmation."
+                        .into(),
+                }),
+                crate::domain::LeaseState::Unknown => reasons.push(HealthReason {
+                    code: "lease_unknown".into(),
+                    message: "Could not confirm the injection lease at the speaker.".into(),
+                }),
                 crate::domain::LeaseState::Expired => reasons.push(HealthReason {
                     code: "lease_expired".into(),
                     message: "Injection lease expired; see speaker.lease.".into(),

@@ -1771,8 +1771,14 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     );
     assert_eq!(
         returned.health().state,
+        prefixd::domain::LeaseState::EstimateLapsed
+    );
+    returned.confirm_lapse(harness.speaker.as_ref()).await;
+    assert_eq!(
+        returned.health().state,
         prefixd::domain::LeaseState::Expired
     );
+    assert_eq!(returned.health().remaining_seconds, Some(0));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), returned.readd_requested())
             .await

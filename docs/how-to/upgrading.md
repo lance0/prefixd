@@ -301,6 +301,76 @@ controller emitted this event, including on a TTL extension.
    mute; saving the remaining preferences clears it from storage. No migration
    is needed. Historical mitigation statuses are unchanged.
 
+### Update lease state monitors
+
+Health `speaker.lease.state` and `prefixd_injection_lease_state{state}` add
+`estimate_lapsed` and `unknown`. `expired` is now narrower: it means a
+complete owner read from the speaker confirmed the held lease generation is
+no longer live. An elapsed local estimate no longer reports `expired`. No
+database schema change is required; the lease state enum only gains the two
+values.
+
+At the earlier of a full lease since confirmed live proof or the sampled
+remote deadline, a bounded, single-flight owner read checks the speaker off
+the request path and retries unresolved reads at a bounded cadence. It runs
+only for an active controller or a renewing standby; a standby stopped at its
+TTL bound stays `standby` and performs no owner reads. It never blocks
+renewal, restart detection, health, doctor or scrape. A matching positive
+answer updates only the displayed remote countdown, measured from the
+monotonic request start plus the reported remaining milliseconds and rounded
+up; it does not refresh local proof, `renew_until`, renewal attempt history
+or `renewal_overdue`, and it never writes, re-adds, renews or changes the
+renewal schedule or TTL bound. A matching zero, complete absence or a
+different generation confirms only the old held generation is dead. A lost
+generation after a restart or refused renewal still invalidates immediately
+and re-adds under the fence while retaining the old pair for confirmation.
+Dry-run `not_renewing`, stopped `standby`, disabled and GoBGP behavior are
+unchanged. No speaker upgrade or routing change is required.
+
+| Evidence | `speaker.lease.state` / `remaining_seconds` | `prefixdctl doctor` lease check |
+| --- | --- | --- |
+| Current positive evidence | `live` / positive countdown | pass `live` only if renewal is healthy |
+| Renewal failed, positive time remains | `renewal_failing` / positive countdown | fail `renewal_failing` |
+| Estimate elapsed, confirmation pending | `estimate_lapsed` / null | unobserved `estimate_lapsed` |
+| Complete read confirms held generation dead | `expired` / `0` | fail `expired` |
+| Read failed, timed out, malformed, stale, unsupported or consumed in transit | `unknown` / null | fail `read_failed` or `timeout`; unobserved `unsupported` |
+
+In a doctor report, confirmed `expired` takes precedence over
+`renewal_stopped`, `renewal_overdue` and `missing_generation`; those failures
+precede uncertain evidence. A zero or missing local countdown never passes or
+fails as `expired`. Failures take precedence over incomplete evidence, so
+exit 10 and exit 11 keep their meanings. The report shape is unchanged.
+
+- **Health reasons.** Health adds the `lease_estimate_lapsed` and
+  `lease_unknown` degraded reasons, alongside `lease_renewal_failing` and the
+  now-confirmed `lease_expired`. The same known-empty suppression applies: a
+  successful inventory with no owned leased intent (`has_leased_intent:
+  false`) suppresses lease warnings. `renewal_overdue` is still true only for
+  a held `live` or `renewal_failing` lease and reads `false` for the new
+  states. The independent `prefixd_injection_lease_renewal_overdue` gauge and
+  `PrefixdLeasedMitigationsAtRisk` alert are unchanged and still fire while
+  confirmation is pending, failed or unknown.
+- **Update state filters.** Monitors or parsers that page only on
+  `state="expired"` or health reason `lease_expired` should also match
+  `estimate_lapsed` and `unknown` (or their health reasons) and the
+  independent overdue gauge. Treat `expired` as confirmed death of the old
+  pair, not as an elapsed deadline. Update doctor parsers and allowlists for
+  `estimate_lapsed`, `read_failed`, `timeout` and `unsupported`.
+- **Metrics.** `prefixd_injection_lease_state{state}` is one-hot over all eight
+  labels, including `estimate_lapsed` and `unknown`, and exports every label
+  at zero in every deployment. It is built from one snapshot per scrape,
+  matching health detail at that scrape, so overlapping scrapes cannot leave
+  it non-one-hot and a stalled renewal task cannot freeze `live`.
+- **Dashboard.** The dashboard shows warnings for `estimate_lapsed` and
+  `unknown`, keeps `expired` as confirmed expiry, and treats the new health
+  reasons. Upgrade the dashboard and `prefixdctl` with the controller.
+
+See [health detail](../reference/api.md#health-detail-authenticated),
+[metrics](../reference/api.md#metrics),
+[doctor](../reference/cli.md#doctor),
+[injection lease](../reference/speaker-backends.md#injection-lease) and
+[availability alerts](grafana.md#availability-alerts).
+
 ### Update monitoring
 
 Update health checks and `prefixdctl` before upgrading the controller.
@@ -1873,36 +1943,48 @@ refuses. GoBGP is unaffected.
 
 ## Controller health and lease warnings
 
-Detailed health now reports `degraded` when an injection lease is
-`renewal_failing`, `expired`, or has overdue renewal, even if the database
-and speaker probes succeed. A successful read confirming no owned leased
-intent suppresses only these lease warnings, avoiding an idle controller's
-historical expired generation. `standby` still takes precedence when this
-controller loses its fence. Monitors that read `GET /v1/health/detail` should
-treat `degraded` and `standby` as operational warnings; public liveness and readiness keep their existing meanings.
+Detailed health reports `degraded` when an injection lease is
+`renewal_failing`, `estimate_lapsed`, `unknown`, confirmed `expired`, or has
+overdue renewal, even if the database and speaker probes succeed. A
+successful read confirming no owned leased intent suppresses only these lease
+warnings, avoiding an idle controller's historical expired generation.
+`standby` still takes precedence when this controller loses its fence.
+Monitors that read `GET /v1/health/detail` should treat `degraded` and
+`standby` as operational warnings; public liveness and readiness keep their
+existing meanings.
 
-The response adds the controller's `mode` and nullable
+The response includes the controller's `mode` and nullable
 `speaker.lease.remaining_seconds`, `renewal_overdue`, and nullable
-`has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
-approximate local monotonic estimate, not an installation or forwarding
+`has_leased_intent` (local desired intent, not remote route inventory). The
+countdown is positive and rounded up for `live` and `renewal_failing`, `0`
+only for confirmed `expired`, and null for `estimate_lapsed`, `unknown` and
+the states with no held lease. It is not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
 renewal task stalls; it does not declare the remote lease expired.
 
 - **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
-  restart it starts from the time rustbgpd reports for the adopted generation,
-  which may have used a different configuration. A renewal attempt can shorten
-  the estimate even if its reply is lost. Only a successful renewal or leased
-  add can extend it. `last_renewal_at` records attempts, including failures.
-- **Check monitors keyed only on `renewal_overdue`.** At the estimated
-  deadline, `state` becomes `expired`, `renewal_overdue` reads `false` and
-  the health reason changes from `lease_renewal_overdue` to `lease_expired`,
-  whether or not renewal stopped. Match both reasons or alert on
-  `prefixd_injection_lease_renewal_overdue`, which stays `1`.
+  restart it starts from the remaining milliseconds rustbgpd reports for the
+  adopted generation, measured from the adoption request start, and the
+  previous run may have used a different configuration. A renewal attempt can
+  shorten the estimate even if its reply is lost. A positive confirmation read
+  updates only the displayed remote countdown and schedules another check; it
+  does not refresh local proof, `renew_until`, attempt history or
+  `renewal_overdue`. Only a successful renewal or leased add refreshes local
+  proof. `last_renewal_at` records attempts, including failures.
+- **Update state filters.** At local lapse or the sampled deadline, `state`
+  becomes `estimate_lapsed` with null `remaining_seconds` until a bounded,
+  single-flight owner read resolves it. Only a complete read confirming the
+  old generation is dead makes it `expired` with zero; failed, malformed,
+  stale or unsupported evidence makes it `unknown`. `renewal_overdue` reads
+  `false` in all three, so match `lease_estimate_lapsed`, `lease_unknown` and
+  `lease_expired` or alert on `prefixd_injection_lease_renewal_overdue`, which
+  stays independent. See
+  [update lease state monitors](#update-lease-state-monitors).
 
-The dashboard shows one warning for
-standby, dry-run, or lease failure/expiry/overdue renewal, in that order. Failed and stale health reads show their own
-warning and do not keep an old countdown. Deploy the matching dashboard to
-show these warnings; no configuration or database migration is required.
+The dashboard shows one warning for standby, dry-run, or a lease condition,
+in that order. Failed and stale health reads show their own warning and do
+not keep an old countdown. Deploy the matching dashboard to show these
+warnings; no configuration or database migration is required.
 
 ## Controller fence and rolling deploys
 
@@ -4389,7 +4471,8 @@ the `-H @-` option and the `printf` before it:
         (select(.ready == false) | "speaker daemon not ready")),
       (.speaker.lease // empty
         | select(.has_leased_intent != false and (.renewal_overdue
-          or .state == "renewal_failing" or .state == "expired"
+          or .state == "renewal_failing" or .state == "estimate_lapsed"
+          or .state == "expired" or .state == "unknown"
           or (.has_leased_intent == true and .state != "live")))
         | "lease \(.state), renewal_overdue \(.renewal_overdue)"),
       (summaries | .key as $k | .value

@@ -964,7 +964,60 @@ mod tests {
                 )),
                 "scrape expected renewal_overdue {expected}"
             );
+            for state in crate::domain::LeaseState::ALL {
+                let value = u8::from(state == crate::domain::LeaseState::Live);
+                assert!(
+                    text.lines().any(|line| {
+                        line == format!(
+                            "prefixd_injection_lease_state{{state=\"{}\"}} {value}",
+                            state.as_str()
+                        )
+                    }),
+                    "scrape expected one-hot live state for {state:?}"
+                );
+            }
             tokio::time::advance(std::time::Duration::from_secs(40)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scrape_exports_all_lease_states_zero_without_a_keeper() {
+        use axum::response::IntoResponse;
+        use std::sync::Arc;
+
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = crate::config::BgpMode::Mock;
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        let state = crate::state::AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            Arc::new(crate::db::MockRepository::new()),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        let response = super::metrics(axum::extract::State(state))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        for state in crate::domain::LeaseState::ALL {
+            assert!(
+                text.lines().any(|line| {
+                    line == format!(
+                        "prefixd_injection_lease_state{{state=\"{}\"}} 0",
+                        state.as_str()
+                    )
+                }),
+                "disabled scrape expected zero state for {state:?}"
+            );
         }
     }
 

@@ -311,6 +311,18 @@ Match interface-only peers as `interface:NAME`, for example
 `--expect-peer interface:eth0=ipv6_flowspec`. A pass proves neither router
 receipt nor enforcement.
 
+The `lease` row reports a check, not a copy of the state. It passes as `live`
+only for a held generation with positive remaining time and healthy renewal.
+A speaker-confirmed expiry fails as `expired`, ahead of `renewal_stopped`,
+`renewal_overdue` and `missing_generation`; those fail ahead of uncertain
+evidence. `estimate_lapsed` and `no_generation` are unobserved, as are
+standby, dry-run and disabled leases; a `live` snapshot with a zero or missing
+countdown is unobserved `estimate_lapsed`. An `unknown` lease fails
+`read_failed`, or `timeout` when the confirmation read timed out, and is
+unobserved `unsupported` when the read is unsupported. An elapsed local
+estimate alone never fails as `expired`. The report shape and exit codes are
+unchanged.
+
 Unlike most read commands, doctor exits 0 only for an all-pass report.
 Failures take precedence over missing evidence. Exits 10 and 11 include a
 summary on stderr. An idle deployment without an eligible rule, or GoBGP
