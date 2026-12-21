@@ -144,7 +144,7 @@ describe("alerting panel options", () => {
   it("shows the controller's guidance when a save is refused", async () => {
     const guidance = "events[0]: `mitigation.escalated` was removed; list the events to keep or remove the destination."
     controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
-    controller.route("PUT", "/v1/config/alerting", () => json({ errors: [guidance] }, 400))
+    controller.route("PUT", "/v1/config/alerting", () => json({ code: "validation_failed", error: "invalid alerting config", details: { errors: [guidance] } }, 400))
     renderApp(<AlertingConfigPanel />)
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))

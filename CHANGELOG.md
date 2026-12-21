@@ -15,10 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   additive for callers that already parse those fields; callers may begin
   branching on `code`. Boundary rejections such as malformed JSON, unknown
   routes, wrong methods, oversized bodies, body timeouts and rate limiting now
-  return the same JSON shape instead of an empty or plain-text body. Withdrawal,
-  config-validation, scrubber, speaker and batch-item shapes keep their fields
-  for now; see [Error Responses](docs/reference/api.md#error-responses) and
-  [ADR 040](docs/adr/040-api-error-codes.md).
+  return the same JSON shape instead of an empty or plain-text body. Read
+  configuration validation messages from `details.errors` instead of `errors`.
+  See [Error Responses](docs/reference/api.md#error-responses).
+- **Update withdrawal clients, including the dashboard and `prefixdctl`.**
+  Replace `not_active` with `mitigation_not_active` and `wrong_pop` with
+  `conflict_wrong_pop`. Handle specific `conflict_*` codes, `fence_lost`
+  separately from `standby`, and `storage_unavailable` instead of assuming
+  `unavailable` or `withdrawal_not_saved`. Use `withdrawal`, not `code`, to
+  decide whether a request was saved. See the [upgrade guide](docs/how-to/upgrading.md).
 - **Expect logout errors when the session is not deleted.**
   `POST /v1/auth/logout` now answers `503` `storage_unavailable` when
   deleting the session fails because the session store is unavailable (it was
@@ -203,6 +208,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Route-specific failures use the same error codes.** Failed batch,
+  signal and bulk items include a `code` without changing aggregate statuses.
+  Refused or unavailable previews, scrubber and report errors and unavailable
+  readiness, automation and health-detail responses also identify the cause.
 - **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
   required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
   conflict, unauthorized and forbidden errors carry typed causes so rewording a

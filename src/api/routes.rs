@@ -18,6 +18,7 @@ use super::{
 };
 use crate::AppState;
 use crate::auth::{AuthBackend, AuthLayer, oidc};
+use crate::error::ApiErrorCode;
 use crate::ws;
 
 /// Public routes that never read the session. They sit outside the auth
@@ -297,7 +298,16 @@ fn health_detail_routes(
         |request: axum::extract::Request, next: axum::middleware::Next| async move {
             tokio::time::timeout(std::time::Duration::from_secs(5), next.run(request))
                 .await
-                .unwrap_or_else(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response())
+                .unwrap_or_else(|_| {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(handlers::ErrorResponse::new(
+                            ApiErrorCode::LookupUnavailable,
+                            "health detail could not be read before the request deadline",
+                        )),
+                    )
+                        .into_response()
+                })
         },
     ))
 }

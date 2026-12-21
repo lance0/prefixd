@@ -4,6 +4,7 @@ use withdrawal::withdraw_one;
 pub(super) use withdrawal::withdrawal_errors;
 pub use withdrawal::{
     BulkWithdrawResponse, BulkWithdrawResult, PendingWithdrawalAnswer, WithdrawalError,
+    WithdrawalJson,
 };
 #[cfg(all(test, feature = "test-utils"))]
 mod withdraw_budget_tests;
@@ -276,6 +277,9 @@ pub struct EventRuleOutcome {
     /// The created or extended mitigation; absent when rejected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
+    /// Stable refusal cause, only for rejected rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<ApiErrorCode>,
     /// Why the rule was rejected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -720,7 +724,7 @@ fn validate_ip(ip: &str) -> Result<IpAddr, PrefixdError> {
 
 fn validate_event_destination(value: &str) -> Result<ipnet::IpNet, PrefixdError> {
     let destination = crate::domain::parse_flowspec_destination(value)
-        .map_err(|error| PrefixdError::InvalidPrefix(format!("{value}: {error}")))?;
+        .map_err(|error| PrefixdError::InvalidPrefix(error.to_string()))?;
     // A detector's mapped host is its IPv4 address; a mapped prefix would be
     // an IPv6 rule that matches no IPv4 traffic, so it is refused.
     if destination.prefix_len() != destination.max_prefix_len() {
@@ -734,7 +738,13 @@ pub struct DetectorEventRequest(AttackEventInput);
 
 impl<'de> serde::Deserialize<'de> for DetectorEventRequest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
+        Self::decode(serde_json::Value::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl DetectorEventRequest {
+    fn decode(value: serde_json::Value) -> Result<Self, &'static str> {
         if let Some(object) = value.as_object()
             && [
                 "scope",
@@ -748,13 +758,11 @@ impl<'de> serde::Deserialize<'de> for DetectorEventRequest {
             .iter()
             .any(|field| object.contains_key(*field))
         {
-            return Err(serde::de::Error::custom(
-                "detectors cannot select routing scope",
-            ));
+            return Err("detectors cannot select routing scope");
         }
         serde_json::from_value(value)
             .map(Self)
-            .map_err(serde::de::Error::custom)
+            .map_err(|_| "invalid event body")
     }
 }
 
@@ -2974,6 +2982,7 @@ async fn admit_ban(
                     rate_bps: existing.action_params.rate_bps,
                     quota_type: None,
                     mitigation_id: Some(existing.mitigation_id),
+                    code: None,
                     reason: None,
                     announcement_outcome: None,
                 });
@@ -3041,6 +3050,7 @@ async fn admit_ban(
                 rate_bps: mitigation.action_params.rate_bps,
                 quota_type: None,
                 mitigation_id: Some(mitigation.mitigation_id),
+                code: None,
                 reason: None,
                 announcement_outcome,
             })
@@ -3117,6 +3127,7 @@ async fn admit_ban(
                     rate_bps: None,
                     quota_type,
                     mitigation_id: None,
+                    code: Some(error.code()),
                     reason: Some(public_reason),
                     announcement_outcome: None,
                 });
@@ -4204,6 +4215,12 @@ fn blackhole_rejection_reason(violation: &GuardrailError) -> &'static str {
     }
 }
 
+fn withdrawal_turn(state: &AppState) -> crate::error::Result<Turn> {
+    let turn = state.fence.begin_turn()?;
+    state.verified_speaker_binding()?;
+    Ok(turn)
+}
+
 /// Withdraw one active mitigation (operator role)
 #[utoipa::path(
     post,
@@ -4229,19 +4246,16 @@ pub async fn withdraw_mitigation(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
-    Json(req): Json<WithdrawRequest>,
+    WithdrawalJson(req): WithdrawalJson<WithdrawRequest>,
 ) -> Result<axum::response::Response, StatusCode> {
     // Check auth
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Operator)?;
     let operator_id = operator.username;
-    let turn = state
-        .fence
-        .begin_turn()
-        .map_err(|error| error.status_code())?;
-    state
-        .verified_speaker_binding()
-        .map_err(|error| error.status_code())?;
+    let turn = match withdrawal_turn(&state) {
+        Ok(turn) => turn,
+        Err(error) => return Ok(AppError(error).into_response()),
+    };
 
     if validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).is_err() {
         return Err(StatusCode::BAD_REQUEST);
@@ -4292,19 +4306,16 @@ pub struct BulkWithdrawRequest {
 pub async fn bulk_withdraw_mitigations(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    Json(req): Json<BulkWithdrawRequest>,
+    WithdrawalJson(req): WithdrawalJson<BulkWithdrawRequest>,
 ) -> Result<axum::response::Response, StatusCode> {
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Operator)?;
     let operator_id = operator.username;
     // One turn for the whole request, although the lifecycle lock is per ID.
-    let turn = state
-        .fence
-        .begin_turn()
-        .map_err(|error| error.status_code())?;
-    state
-        .verified_speaker_binding()
-        .map_err(|error| error.status_code())?;
+    let turn = match withdrawal_turn(&state) {
+        Ok(turn) => turn,
+        Err(error) => return Ok(AppError(error).into_response()),
+    };
 
     if req.mitigation_ids.is_empty() || req.mitigation_ids.len() > MAX_BULK_WITHDRAW {
         return Err(StatusCode::BAD_REQUEST);
@@ -4353,6 +4364,8 @@ pub struct BulkAcknowledgeRequest {
 pub struct BulkAcknowledgeResult {
     mitigation_id: Uuid,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<ApiErrorCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -4407,12 +4420,14 @@ pub async fn bulk_acknowledge_mitigations(
             results.push(BulkAcknowledgeResult {
                 mitigation_id: *id,
                 status: "acknowledged".to_string(),
+                code: None,
                 error: None,
             });
         } else {
             results.push(BulkAcknowledgeResult {
                 mitigation_id: *id,
                 status: "error".to_string(),
+                code: Some(ApiErrorCode::AcknowledgementRejected),
                 error: Some("not found, already acknowledged, or rejected".to_string()),
             });
         }
@@ -4464,11 +4479,31 @@ pub struct BatchEventResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rules: Vec<EventRuleOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<ApiErrorCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     /// Partial destination coverage, ports omitted by policy, or an unconfirmed
     /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
+}
+
+impl BatchEventResult {
+    fn rejected(index: usize, code: ApiErrorCode, error: String) -> Self {
+        Self {
+            announcement_outcome: None,
+            index,
+            event_id: Uuid::nil(),
+            status: "rejected".into(),
+            mitigation_id: None,
+            mitigation_ids: Vec::new(),
+            rules: Vec::new(),
+            code: Some(code),
+            error: Some(error),
+            reason: None,
+            warning: None,
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -4513,7 +4548,7 @@ pub async fn ingest_events_batch(
     let items: Vec<_> = req
         .events
         .into_iter()
-        .map(serde_json::from_value::<DetectorEventRequest>)
+        .map(DetectorEventRequest::decode)
         .collect();
     let mut grants = Vec::with_capacity(items.len());
     for item in &items {
@@ -4535,18 +4570,11 @@ pub async fn ingest_events_batch(
             Ok(input) => input.0,
             Err(error) => {
                 rejected += 1;
-                results.push(BatchEventResult {
-                    announcement_outcome: None,
+                results.push(BatchEventResult::rejected(
                     index,
-                    event_id: Uuid::nil(),
-                    status: "rejected".to_string(),
-                    mitigation_id: None,
-                    mitigation_ids: Vec::new(),
-                    rules: Vec::new(),
-                    error: Some(error.to_string()),
-                    reason: None,
-                    warning: None,
-                });
+                    ApiErrorCode::InvalidBody,
+                    error.to_string(),
+                ));
                 continue;
             }
         };
@@ -4565,18 +4593,11 @@ pub async fn ingest_events_batch(
 
         if let Some(err) = validation_err {
             rejected += 1;
-            results.push(BatchEventResult {
-                announcement_outcome: None,
+            results.push(BatchEventResult::rejected(
                 index,
-                event_id: Uuid::nil(),
-                status: "rejected".to_string(),
-                mitigation_id: None,
-                mitigation_ids: Vec::new(),
-                rules: Vec::new(),
-                error: Some(err.public_message()),
-                reason: None,
-                warning: None,
-            });
+                err.code(),
+                err.public_message(),
+            ));
             continue;
         }
 
@@ -4584,18 +4605,11 @@ pub async fn ingest_events_batch(
         // without a grant; refuse it here too rather than trust that order.
         let Some(grant) = grant else {
             rejected += 1;
-            results.push(BatchEventResult {
-                announcement_outcome: None,
+            results.push(BatchEventResult::rejected(
                 index,
-                event_id: Uuid::nil(),
-                status: "rejected".to_string(),
-                mitigation_id: None,
-                mitigation_ids: Vec::new(),
-                rules: Vec::new(),
-                error: Some("source exceeds maximum length".into()),
-                reason: None,
-                warning: None,
-            });
+                ApiErrorCode::ValidationFailed,
+                "source exceeds maximum length".into(),
+            ));
             continue;
         };
         let action = input.action.clone();
@@ -4619,6 +4633,7 @@ pub async fn ingest_events_batch(
                     mitigation_id: resp.mitigation_id,
                     mitigation_ids: resp.mitigation_ids,
                     rules: resp.rules,
+                    code: None,
                     error: None,
                     reason: resp.reason,
                     warning: resp.warning,
@@ -4627,18 +4642,11 @@ pub async fn ingest_events_batch(
             Err(AppError(err)) => {
                 rejected += 1;
                 log_database_error(&err, "batch event");
-                results.push(BatchEventResult {
-                    announcement_outcome: None,
+                results.push(BatchEventResult::rejected(
                     index,
-                    event_id: Uuid::nil(),
-                    status: "rejected".to_string(),
-                    mitigation_id: None,
-                    mitigation_ids: Vec::new(),
-                    rules: Vec::new(),
-                    error: Some(err.public_message()),
-                    reason: None,
-                    warning: None,
-                });
+                    err.code(),
+                    err.public_message(),
+                ));
             }
         }
     }
@@ -4728,8 +4736,10 @@ impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = self.0.status_code();
         log_database_error(&self.0, "request");
-        let body = Json(ErrorResponse::from_error(&self.0));
-        (status, body).into_response()
+        let body = ErrorResponse::from_error(&self.0);
+        // Withdrawal middleware keeps the typed cause but replaces the public
+        // message. Do not buffer or deserialize the response to recover it.
+        (status, axum::Extension(body.code), Json(body)).into_response()
     }
 }
 
@@ -7889,6 +7899,11 @@ playbooks:
                 outcomes(&recovered),
                 [RuleOutcome::Rejected, RuleOutcome::Created]
             );
+            assert_eq!(
+                recovered.rules[0].code,
+                Some(crate::error::ApiErrorCode::ConflictDryRunOwner)
+            );
+            assert!(recovered.rules[1].code.is_none());
             let completed = stored(&f, "mixed-retry").await.outcome;
             assert_eq!(completed.outcome, EventOutcome::Mitigated);
             assert!(

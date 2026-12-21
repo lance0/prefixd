@@ -37,7 +37,7 @@ fn bounded_reason(text: &str) -> Option<String> {
 /// cause: a typed error supplies that. Any other 5xx falls back to
 /// `internal_error` and any other 4xx to `validation_failed`; the response
 /// keeps its own status, which those two fallback codes may carry.
-fn status_fallback(status: StatusCode) -> (ApiErrorCode, &'static str) {
+pub(crate) fn status_fallback(status: StatusCode) -> (ApiErrorCode, &'static str) {
     match status {
         StatusCode::BAD_REQUEST => (ApiErrorCode::ValidationFailed, "invalid request"),
         StatusCode::UNAUTHORIZED => (

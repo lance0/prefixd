@@ -114,6 +114,14 @@ A failed reload or update keeps the running configuration. The PUT returns
 
 ### Withdrawal answers
 
+Upgrade the dashboard and `prefixdctl` with the controller. In scripts, replace
+`not_active` with `mitigation_not_active` and `wrong_pop` with `conflict_wrong_pop`.
+Handle specific `conflict_*` codes, distinguish `fence_lost` from `standby`,
+and expect `storage_unavailable` for storage outages. `withdrawal_not_saved`
+is no longer a catch-all. A session failure can return `500` with
+`mutation_outcome_unknown` and `"withdrawal": "unknown"`; check state before
+retrying. Configuration clients now read validation lists from `details.errors`.
+
 Operator withdrawals now report whether completion was confirmed. A `200` is
 the terminal mitigation response and the only answer that means done. A `202`
 means the intent was saved but completion is unconfirmed; its top-level fields
@@ -147,7 +155,7 @@ but their meanings changed:
 - Per-item `status` is now `withdrawn`, `pending`, `not_saved` or `unknown`
   instead of `error` for failures. Pending items carry `mitigation_status`,
   `operation_id`, `requested_at`, `actor` and `reason`; failure items carry
-  `error` and a stable `code` (`not_active` for a non-active mitigation,
+  `error` and a stable `code` (`mitigation_not_active` for a non-active mitigation,
   `withdrawal_unknown` for an unknown outcome). See
   [Bulk Withdraw Mitigations](../reference/api.md#bulk-withdraw-mitigations).
 
