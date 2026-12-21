@@ -5508,8 +5508,8 @@ async fn test_correlation_guardrails_reject_keeps_group_open() {
 async fn setup_app_correlation_with_repo(
     min_sources: u32,
     confidence_threshold: f32,
-) -> (axum::Router, Arc<dyn RepositoryTrait>) {
-    let repo: Arc<dyn RepositoryTrait> = Arc::new(MockRepository::new());
+) -> (axum::Router, Arc<MockRepository>) {
+    let repo = Arc::new(MockRepository::new());
     let announcer = Arc::new(MockAnnouncer::new());
     let settings = test_settings_with_correlation(true, min_sources, confidence_threshold);
 

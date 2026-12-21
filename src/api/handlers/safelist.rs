@@ -391,7 +391,9 @@ pub async fn add_safelist(
         (status = 204, description = "Safelist entry removed"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 404, description = "Prefix not in safelist")
+        (status = 404, description = "Prefix not in safelist"),
+        (status = 500, description = "Storage error or unknown safelist delete commit outcome; check the safelist before retrying"),
+        (status = 503, description = "Standby controller or lost controller fence")
     )
 )]
 pub async fn remove_safelist(
@@ -400,13 +402,40 @@ pub async fn remove_safelist(
     Path(prefix): Path<String>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::domain::OperatorRole;
-    let _operator = require_role(&principal, OperatorRole::Admin)?;
+    let operator = require_role(&principal, OperatorRole::Admin)?;
+    let operator_id = operator.username;
+    let turn = state
+        .fence
+        .begin_turn()
+        .map_err(|error| error.status_code())?;
 
-    let removed = state.repo.remove_safelist(&prefix).await.map_err(|e| {
-        tracing::error!(target: "prefixd::api::handlers", error = %e, "remove_safelist failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    #[cfg(test)]
+    state.safelist_delete_attempted.notify_one();
+    let _mitigation_guard = state.mitigation_lock.lock().await;
+    #[cfg(test)]
+    state.safelist_delete_acquired.notify_one();
+    turn.ensure().map_err(|error| error.status_code())?;
+    let repo = state
+        .repo
+        .clone()
+        .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))
+        .map_err(|error| {
+            tracing::error!(target: "prefixd::api::handlers", error = %error,
+                "remove_safelist storage unavailable");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let removed = repo
+        .remove_safelist_fenced(&prefix, &operator_id, turn.held())
+        .await
+        .map_err(|error| {
+            if matches!(error, PrefixdError::Standby) {
+                return error.status_code();
+            }
+            super::log_server_error(&error, "remove_safelist");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     if removed {
+        tracing::info!(target: "prefixd::api::handlers", prefix = %prefix, operator = %operator_id, "safelist entry removed");
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)
@@ -449,13 +478,26 @@ mod tests {
     }
 
     fn fixture(mode: OperationMode) -> Fixture {
+        fixture_with_auth(mode, crate::config::AuthMode::None)
+    }
+
+    fn fixture_with_auth(mode: OperationMode, auth: crate::config::AuthMode) -> Fixture {
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
         let mut settings: crate::config::Settings =
             crate::config::parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
         settings.pop = "test".into();
         settings.bgp.mode = crate::config::BgpMode::Mock;
-        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.http.auth.mode = auth;
+        if auth == crate::config::AuthMode::Mtls {
+            // Router requests stand for requests after native TLS verified the
+            // client certificate; the paths are never opened.
+            settings.http.tls = Some(crate::config::TlsConfig {
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+                ca_path: Some("ca.pem".into()),
+            });
+        }
         settings.mode = mode;
         settings.blackhole = config();
         let state = AppState::new(
@@ -1029,6 +1071,182 @@ mod tests {
         assert!(!fx.repo.is_safelisted("203.0.113.10").await.unwrap());
         assert!(fx.status(&victim).await.is_active());
         assert_eq!(fx.speaker.deletes.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn safelist_delete_requires_admin_and_records_the_authenticated_actor() {
+        use crate::api::create_test_router;
+        use crate::config::AuthMode;
+        use crate::domain::TokenScope;
+
+        async fn delete(app: axum::Router, prefix: &str, token: Option<&str>) -> StatusCode {
+            let uri = format!("/v1/safelist/{}", prefix.replace('/', "%2F"));
+            let mut request = Request::builder().method("DELETE").uri(uri);
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            app.oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status()
+        }
+
+        async fn viewer_session(fx: &Fixture, app: &axum::Router) -> String {
+            use argon2::{Argon2, PasswordHasher};
+            let hash = Argon2::default()
+                .hash_password_with_salt(b"safelist-viewer-password", b"safelist-viewer")
+                .unwrap()
+                .to_string();
+            fx.repo
+                .create_operator(
+                    "safelist-viewer",
+                    &hash,
+                    crate::domain::OperatorRole::Viewer,
+                    None,
+                    &crate::domain::AccessWriter::LocalCli,
+                )
+                .await
+                .unwrap();
+            let login = app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/auth/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "username": "safelist-viewer",
+                                "password": "safelist-viewer-password"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(login.status(), StatusCode::OK);
+            login.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+
+        async fn remove_audit(fx: &Fixture) -> crate::observability::AuditEntry {
+            fx.repo
+                .list_audit(&crate::db::ListParams {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.action == "safelist_remove")
+                .expect("safelist_remove audit")
+        }
+
+        let fx = fixture(OperationMode::Enforced);
+        fx.repo
+            .insert_safelist("203.0.113.10/32", "seed", Some("seed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            delete(
+                create_test_router(fx.state.clone()),
+                "203.0.113.10/32",
+                None
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+        let audit = remove_audit(&fx).await;
+        assert_eq!(audit.actor_id.as_deref(), Some("anonymous"));
+        assert_eq!(audit.target_id.as_deref(), Some("203.0.113.10/32"));
+        assert_eq!(audit.details, serde_json::json!({"reason": null}));
+
+        let fx = fixture_with_auth(OperationMode::Enforced, AuthMode::Mtls);
+        fx.repo
+            .insert_safelist("203.0.113.20/32", "seed", Some("seed"))
+            .await
+            .unwrap();
+        assert_eq!(
+            delete(
+                create_test_router(fx.state.clone()),
+                "203.0.113.20/32",
+                None
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            remove_audit(&fx).await.actor_id.as_deref(),
+            Some("mtls-client")
+        );
+
+        let fx = fixture_with_auth(OperationMode::Enforced, AuthMode::Credentials);
+        fx.repo
+            .insert_safelist("203.0.113.30/32", "seed", Some("seed"))
+            .await
+            .unwrap();
+        let operator_token =
+            fx.repo
+                .mint_token_for_test("operator-token", TokenScope::Operator, None);
+        let admin_token = fx
+            .repo
+            .mint_token_for_test("admin-token", TokenScope::Admin, None);
+        let ingest_token =
+            fx.repo
+                .mint_token_for_test("ingest-token", TokenScope::Ingest, Some("detector"));
+        let app = create_test_router(fx.state.clone());
+        let viewer_cookie = viewer_session(&fx, &app).await;
+        assert_eq!(
+            delete(app.clone(), "203.0.113.30/32", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            delete(app.clone(), "203.0.113.30/32", Some(&ingest_token)).await,
+            StatusCode::FORBIDDEN
+        );
+        let viewer = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/safelist/203.0.113.30%2F32")
+                    .header("cookie", viewer_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            delete(app.clone(), "203.0.113.30/32", Some(&operator_token)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            fx.repo
+                .list_audit(&crate::db::ListParams {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.action != "safelist_remove"),
+            "a refused delete wrote an audit row"
+        );
+        assert!(fx.repo.is_safelisted("203.0.113.30").await.unwrap());
+        assert_eq!(
+            delete(app, "203.0.113.30/32", Some(&admin_token)).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            remove_audit(&fx).await.actor_id.as_deref(),
+            Some("token:admin-token")
+        );
+        assert!(!fx.repo.is_safelisted("203.0.113.30").await.unwrap());
     }
 
     #[test]

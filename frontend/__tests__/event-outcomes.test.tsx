@@ -51,6 +51,46 @@ function renderEvents() {
 }
 
 describe("event outcomes", () => {
+  it.each([
+    ["mitigated", { omitted: [9], refused: [1, 3, 5], unknown: [80] }, ["Omitted by policy: 9", "Refused: 1, 3, 5", "Unknown (server error): 80"]],
+    ["extended", { omitted: [], refused: [123], unknown: [] }, ["Refused: 123"]],
+    ["dry_run", { omitted: [80, 90], refused: [], unknown: [] }, ["Omitted by policy: 80, 90"]],
+    ["failed", { omitted: [], refused: [], unknown: [443] }, ["Unknown (server error): 443"]],
+  ] as const)("shows recorded port gaps for %s without interpreting outcome text", async (outcome, coverage, labels) => {
+    const events = [
+      { ...rows[0], outcome, port_coverage: coverage, outcome_reason: "Controller explanation" },
+      { ...rows[1], port_coverage: null, outcome_reason: "destination ports: created [80], refused [443]" },
+      rows[2],
+      { ...rows[0], event_id: "covered", port_coverage: { omitted: [], refused: [], unknown: [] } },
+    ]
+
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
+    renderEvents()
+    await screen.findByText("Controller explanation")
+    const [, affected, unknown, legacy, complete] = screen.getAllByRole("row")
+    const marker = outcome === "failed" ? "Port gaps" : "Partial port coverage"
+    expect(within(affected).getByText(marker)).toBeVisible()
+
+    for (const row of [unknown, legacy, complete]) {
+      expect(within(row).queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
+    }
+
+    fireEvent.click(within(affected).getByRole("button", { name: "View event details" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText("Controller explanation")).toBeVisible()
+    expect(dialog.getAllByText(/^(Omitted by policy|Refused|Unknown \(server error\)):/).map(el => el.textContent)).toEqual(labels)
+  })
+
+  it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
+    const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [] } }]
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const details = await screen.findByRole("button", { name: "View event details" })
+    expect(screen.queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
+    fireEvent.click(details)
+    expect(within(await screen.findByRole("dialog")).getByText("Refused: 53")).toBeVisible()
+  })
+
   it("shows why each event did or did not mitigate", async () => {
     renderEvents()
     await screen.findByRole("link", { name: "203.0.113.10" })
