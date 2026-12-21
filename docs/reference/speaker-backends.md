@@ -612,7 +612,7 @@ Canceling is not proof that the speaker did nothing: a request the connection
 has already taken can still be applied after a takeover or an expiry. Neither
 speaker checks prefixd's fence, so the next pass reads the speaker and corrects
 it. Lease renewal does not need the fence. See
-[ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
+[ADR 042](../adr/042-controller-fence.md).
 
 Reconciliation reads the complete desired owner inventory for its POP. Malformed
 persisted rows fail the pass before repairs begin. Pending creation rows are
@@ -952,7 +952,7 @@ it already logs.
 
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
-same owner as the [controller fence](../adr/027-blackhole-mitigations.md#controller-fence).
+same owner as the [controller fence](../adr/042-controller-fence.md).
 At startup `ListInjectionLeases(owner)` recovers a live generation. Failure
 stops startup; a lease with no time left is not adopted. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A

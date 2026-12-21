@@ -2,6 +2,10 @@
 
 ## Status
 
+Status note 2026-12-21: the [controller fence](#controller-fence) section below
+is superseded by [ADR 042](042-controller-fence.md), which records the fence
+implementation and its amendments. The historical text below is kept.
+
 **Amendment, 2026-12-20.** With rustbgpd 0.88.0 required, `blackhole_lease`
 reports backend support, not a successful lease listing. Configured leases
 still require successful owner recovery at startup. Gate detector blackholes
