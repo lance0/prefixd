@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::{
     Repository,
+    repository::ACTIVE_FLOWSPEC_QUOTA_READS,
     turn_tests::{lock_waiter, postgres, while_waiting},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -195,15 +196,17 @@ async fn create_shares_preflight_and_admission_time_and_rolls_back_before_commit
     // Queue the next table lock behind the current SELECT so we can stop at
     // each successive quota read without delays or relying on pool ordering.
     const LOCK: &str = "LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE";
+    // The exact shared quota SQL, so a drifted statement fails the wait.
+    let [customer, pop, global] = ACTIVE_FLOWSPEC_QUOTA_READS;
     for stop in 0..=3 {
         ready(&state).await;
         let mut held = block(&pool, LOCK).await;
         let mut call = std::pin::pin!(create());
         for index in 0..=stop {
             let pattern = match index {
-                0 => "%FROM mitigations WHERE action_type != 'blackhole' AND customer_id%",
-                1 => "%FROM mitigations WHERE action_type != 'blackhole' AND pop%",
-                2 => "%FROM mitigations WHERE action_type != 'blackhole' AND status%",
+                0 => customer,
+                1 => pop,
+                2 => global,
                 _ => AUDIT_INSERT,
             };
             waiting(&pool, call.as_mut(), pattern).await;
