@@ -928,7 +928,7 @@ const apiErrorCodes: Readonly<Record<string, number>> = apiErrorCodeFile
 const withdrawalNotSaved: Readonly<Record<string, number>> = withdrawalNotSavedFile
 const diversionOnlyRefusals: Readonly<Record<string, number>> = diversionOnlyRefusalsFile
 
-/** Whether a response with `status` may carry `code`, per the controller's registry. */
+/** Match the registered status (500 for `internal_error`). Only `validation_failed` accepts any 4xx. */
 function documentedStatus(code: string, status: number): boolean {
   if (!Object.hasOwn(apiErrorCodes, code)) return false
 
