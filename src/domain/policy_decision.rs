@@ -11,13 +11,25 @@ pub struct PolicySelection {
     pub step_index: usize,
     /// Zero-based position in `rules`, null for a single-action step.
     #[schema(required = true)]
+    #[serde(deserialize_with = "present_nullable")]
     pub rule_index: Option<usize>,
     /// Zero-based canonical partition within this rule, before admission ranking.
     pub chunk_index: usize,
     pub original_vector: AttackVector,
     pub effective_vector: AttackVector,
     #[schema(required = true)]
+    #[serde(deserialize_with = "present_nullable")]
     pub fallback_reason: Option<PolicyFallback>,
+}
+
+/// A required key that may be null. Without `default`, a record missing the
+/// key fails to decode, so a stored row reads as unreadable, never as `None`.
+fn present_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -52,8 +64,10 @@ pub enum AdmissionCorrelation {
         contributing_sources: Vec<String>,
         explanation: String,
         /// Playbook whose correlation override set the gate; null means the
-        /// global thresholds. The gate uses the effective selection's playbook.
+        /// global thresholds. The gate uses the playbook matching the event's
+        /// original vector, which can differ from the selection after a fallback.
         #[schema(required = true)]
+        #[serde(deserialize_with = "present_nullable")]
         gate_playbook: Option<String>,
     },
 }
@@ -106,6 +120,64 @@ impl StoredPolicyDecision {
         match self {
             Self::Recorded(record) => Some(record),
             Self::Unreadable(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn stored(rule_index: Option<Value>, gate_playbook: Option<Value>) -> StoredPolicyDecision {
+        let mut value = json!({
+            "version": "v1",
+            "selection": {
+                "playbook": "udp_flood_police", "step_index": 0, "chunk_index": 0,
+                "original_vector": "udp_amplification", "effective_vector": "udp_flood",
+                "fallback_reason": "no_reflector_ports"
+            },
+            "correlation": {
+                "status": "recorded",
+                "signal_group_id": "00000000-0000-4000-8000-0000000000c1",
+                "min_sources": 1, "confidence_threshold": 0.5,
+                "derived_confidence": 0.9, "source_count": 1,
+                "contributing_sources": ["a"], "explanation": "met"
+            }
+        });
+        if let Some(rule_index) = rule_index {
+            value["selection"]["rule_index"] = rule_index;
+        }
+        if let Some(gate_playbook) = gate_playbook {
+            value["correlation"]["gate_playbook"] = gate_playbook;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A present null is a value; a missing key makes the whole record unreadable.
+    #[test]
+    fn missing_nullable_keys_make_the_record_unreadable() {
+        let complete = stored(Some(Value::Null), Some(json!("udp_amplification")));
+        let record = complete.record().expect("complete record is readable");
+        assert_eq!(record.selection.rule_index, None);
+        assert!(matches!(
+            &record.correlation,
+            AdmissionCorrelation::Recorded { gate_playbook: Some(name), .. }
+                if name == "udp_amplification"
+        ));
+        assert!(
+            stored(Some(Value::Null), Some(Value::Null))
+                .record()
+                .is_some()
+        );
+        for missing in [
+            stored(None, Some(Value::Null)),
+            stored(Some(json!(1)), None),
+        ] {
+            assert!(
+                matches!(missing, StoredPolicyDecision::Unreadable(_)),
+                "{missing:?}"
+            );
         }
     }
 }

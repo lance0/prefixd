@@ -2668,19 +2668,14 @@ async fn admit_ban(
     // If correlation.enabled, find/create a signal group and add the event.
     let correlation_config = state.correlation_config.read().await.clone();
 
-    // The gate uses the effective selection's playbook, so an amplification
-    // fallback is corroborated under the playbook that chose its action.
+    // Find the matching playbook's correlation override
+    let vector = event.attack_vector();
     let event_ports = event.top_dst_ports();
-    let matching_playbook = decision
-        .as_ref()
-        .ok()
-        .and_then(|decision| decision.intents.first())
-        .and_then(|selected| {
-            playbooks
-                .playbooks
-                .iter()
-                .find(|playbook| playbook.name == selected.selection.playbook)
-        });
+    let has_ports = !event_ports.is_empty();
+    let event_scope = crate::domain::parse_flowspec_destination(&event.victim_ip)
+        .map(|destination| EventScope::for_destination(&destination))
+        .unwrap_or_default();
+    let matching_playbook = playbooks.find_playbook(vector, has_ports, event_scope);
     let playbook_override = matching_playbook.and_then(|p| p.correlation.as_ref());
 
     let mut admission_correlation = AdmissionCorrelation::Disabled;
@@ -9276,22 +9271,22 @@ playbooks:
         }
     }
 
-    /// The correlation gate uses the playbook that chose the action, so a
-    /// fallback is never gated by the amplification playbook or by global
-    /// thresholds that the record does not name.
+    /// The record names the gate that admitted the event: the playbook of the
+    /// original vector, not the fallback that chose the action, or null when
+    /// the global thresholds applied.
     #[tokio::test]
-    async fn correlation_gate_uses_the_effective_playbook() {
+    async fn recorded_gate_is_the_original_vector_playbook() {
         // Enforced admissions move process-global announcement series.
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
         use crate::correlation::PlaybookCorrelationOverride;
-        let flood = PlaybookCorrelationOverride {
+        let lenient = PlaybookCorrelationOverride {
             min_sources: Some(1),
-            confidence_threshold: Some(0.85),
+            confidence_threshold: Some(0.6),
             ..Default::default()
         };
-        let amplification = PlaybookCorrelationOverride {
+        let strict = PlaybookCorrelationOverride {
             min_sources: Some(3),
             ..Default::default()
         };
@@ -9301,29 +9296,29 @@ playbooks:
             (
                 "no-reflector-ports",
                 Box::new({
-                    let (flood, amplification) = (flood.clone(), amplification.clone());
+                    let (lenient, strict) = (lenient.clone(), strict.clone());
                     move |books: &mut Playbooks| {
-                        books.playbooks[0].correlation = Some(flood);
-                        books.playbooks[1].correlation = Some(amplification);
+                        books.playbooks[0].correlation = Some(strict);
+                        books.playbooks[1].correlation = Some(lenient);
                     }
                 }),
-                (1, 0.85, Some("udp_flood_police")),
+                (1, 0.6, Some("udp_amplification")),
             ),
             (
                 "no-amplification-playbook",
                 Box::new({
-                    let flood = flood.clone();
+                    let strict = strict.clone();
                     move |books: &mut Playbooks| {
-                        books.playbooks[0].correlation = Some(flood);
+                        books.playbooks[0].correlation = Some(strict);
                         books.playbooks.retain(|p| p.name != "udp_amplification");
                     }
                 }),
-                (1, 0.85, Some("udp_flood_police")),
+                (1, 0.5, None),
             ),
             (
-                "global-thresholds",
+                "amplification-without-override",
                 Box::new(move |books: &mut Playbooks| {
-                    books.playbooks[1].correlation = Some(amplification);
+                    books.playbooks[0].correlation = Some(strict);
                 }),
                 (1, 0.5, None),
             ),
@@ -9349,6 +9344,51 @@ playbooks:
                 (min, threshold, gate.map(String::from)),
                 "{name}"
             );
+        }
+    }
+
+    /// A fallback passing a lenient UDP flood gate must not let a later
+    /// amplification event from the same single source past the stricter
+    /// amplification gate through the group's sticky pass.
+    #[tokio::test]
+    async fn one_source_never_passes_the_amplification_gate_through_a_fallback() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        use crate::correlation::PlaybookCorrelationOverride;
+        let f = fixture(OperationMode::Enforced, |settings, books| {
+            correlated(3)(settings, books);
+            books.playbooks[0].correlation = Some(PlaybookCorrelationOverride {
+                min_sources: Some(1),
+                ..Default::default()
+            });
+            books.playbooks[1].correlation = Some(PlaybookCorrelationOverride {
+                min_sources: Some(3),
+                ..Default::default()
+            });
+        });
+        let mut responses = Vec::new();
+        for (id, src_ports) in [
+            ("fallback-1", None),
+            ("fallback-2", None),
+            ("amplification", Some(&[53][..])),
+        ] {
+            responses.push(
+                ban(&f, event(id, "udp_amplification", src_ports))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let saved = rows(&f).await;
+        assert!(
+            !saved.iter().any(|m| m.action_type == ActionType::Discard),
+            "one source admitted the three-source amplification gate: {saved:?}"
+        );
+        // As on main, every event waits for the amplification playbook's gate.
+        assert!(saved.is_empty(), "{saved:?}");
+        for response in &responses {
+            assert_eq!(response.status, "awaiting_corroboration", "{response:?}");
         }
     }
 

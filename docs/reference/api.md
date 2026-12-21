@@ -1924,8 +1924,10 @@ With correlation enabled, `policy_decision.correlation` has `status: "recorded"`
 `min_sources`, `confidence_threshold`, `gate_playbook`, `signal_group_id`,
 `derived_confidence`, `source_count`, `contributing_sources` and
 `explanation`. These are the thresholds and evidence at admission, not a fresh
-evaluation. The gate uses the selected playbook's correlation override;
-`gate_playbook` names it, or is `null` when the global thresholds applied.
+evaluation. The gate uses the correlation override of the playbook that
+matches the event's original vector, which can differ from `selection.playbook`
+after a fallback. `gate_playbook` names that playbook when its override set
+the gate, or is `null` when the global thresholds applied.
 `contributing_sources` and the explanation name at most eight sources, first
 seen first; `source_count` counts them all. A group can remain corroborated
 after confidence falls below the threshold.

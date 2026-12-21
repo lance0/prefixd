@@ -5650,9 +5650,10 @@ async fn policy_decision_survives_reload_extension_and_withdrawal() {
 
 /// A correlated row stored before migration 032 has no decision. Detail and
 /// list read the live group for it, never recompute an explanation, and a
-/// recorded row beside it keeps its admission snapshot.
+/// recorded row beside it keeps its admission snapshot. An unreadable decision
+/// is not legacy: it shows no correlation.
 #[tokio::test]
-async fn legacy_correlated_rows_read_the_live_group_beside_recorded_rows() {
+async fn legacy_correlated_rows_read_the_live_group_beside_recorded_and_unreadable_rows() {
     let repo = Arc::new(MockRepository::new());
     let state = AppState::new(
         test_settings_with_correlation(true, 1, 0.5),
@@ -5687,6 +5688,16 @@ async fn legacy_correlated_rows_read_the_live_group_beside_recorded_rows() {
     legacy.policy_decision = None;
     legacy.signal_group_id = Some(group_id);
     repo.insert_mitigation(&legacy).await.unwrap();
+    // An unreadable decision is not legacy: it never falls back to the group.
+    let mut unreadable = legacy.clone();
+    unreadable.mitigation_id = uuid::Uuid::new_v4();
+    unreadable.victim_ip = "203.0.113.12".into();
+    unreadable.match_criteria.dst_prefix = "203.0.113.12/32".into();
+    unreadable.scope_hash = "unreadable-scope".into();
+    unreadable.policy_decision = Some(prefixd::domain::StoredPolicyDecision::Unreadable(
+        serde_json::json!({"version": "v2"}),
+    ));
+    repo.insert_mitigation(&unreadable).await.unwrap();
 
     let get = |path: String| {
         let app = app.clone();
@@ -5705,9 +5716,16 @@ async fn legacy_correlated_rows_read_the_live_group_beside_recorded_rows() {
     assert_eq!(correlation["contributing_sources"], serde_json::json!([]));
     assert!(correlation["explanation"].is_null(), "{correlation}");
 
+    let detail = get(format!("/v1/mitigations/{}", unreadable.mitigation_id)).await;
+    assert_eq!(
+        detail["policy_decision"],
+        serde_json::json!({"status": "unreadable"})
+    );
+    assert!(detail.get("correlation").is_none(), "{detail}");
+
     let list = get("/v1/mitigations".into()).await;
     let rows = list["mitigations"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     let row = |id: uuid::Uuid| {
         rows.iter()
             .find(|row| row["mitigation_id"] == id.to_string())
@@ -5716,6 +5734,12 @@ async fn legacy_correlated_rows_read_the_live_group_beside_recorded_rows() {
     let (legacy_row, recorded_row) = (row(legacy.mitigation_id), row(recorded_id));
     assert!(legacy_row.get("policy_decision").is_none());
     assert_eq!(legacy_row["correlation"]["source_count"], 7);
+    let unreadable_row = row(unreadable.mitigation_id);
+    assert_eq!(unreadable_row["policy_decision"]["status"], "unreadable");
+    assert!(
+        unreadable_row.get("correlation").is_none(),
+        "{unreadable_row}"
+    );
     assert_eq!(recorded_row["policy_decision"]["status"], "recorded");
     assert_eq!(recorded_row["correlation"]["source_count"], 1);
     assert_eq!(recorded_row["correlation"]["corroboration_met"], true);
