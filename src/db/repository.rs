@@ -920,6 +920,47 @@ impl Repository {
         Ok(milliseconds)
     }
 
+    /// As in the withdrawal sampler, leave room for a writer. Check again
+    /// after checkout: another reader may have taken the spare in between.
+    /// A canceled client drops the transaction, not the server's time limit.
+    async fn credential_read<T>(
+        &self,
+        read: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let max = self.pool.options().get_max_connections();
+        // A serial pool cannot reserve a slot and still authenticate. It
+        // queues on the same bounded deadline instead.
+        let no_spare = |needed: u32| {
+            max > 1 && self.pool.size().saturating_sub(self.pool.num_idle() as u32) >= max - needed
+        };
+        if no_spare(1) {
+            return Err(PrefixdError::CredentialStoreUnavailable);
+        }
+        let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+        tokio::time::timeout_at(deadline, async {
+            let mut connection = self.at_deadline(deadline).bounded_read_connection().await?;
+            if no_spare(0) {
+                return Err(PrefixdError::CredentialStoreUnavailable);
+            }
+            Ok(read(&mut connection).await?)
+        })
+        .await
+        .map_err(|_| PrefixdError::CredentialStoreUnavailable)?
+    }
+
+    pub(crate) async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.credential_read(async |conn| {
+            sqlx::query_scalar(
+                "SELECT data FROM tower_sessions.session WHERE id = $1 AND expiry_date > $2",
+            )
+            .bind(id)
+            .bind(tower_sessions::cookie::time::OffsetDateTime::now_utc())
+            .fetch_optional(conn)
+            .await
+        })
+        .await
+    }
+
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
     /// transaction with a transaction-local `statement_timeout`. Dropping it
     /// rolls back, ending the setting, and returns the connection to the pool.
@@ -3416,29 +3457,37 @@ impl RepositoryTrait for Repository {
 
     // Operator methods
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>> {
-        let row = sqlx::query_as::<_, OperatorRow>(
-            r#"
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OperatorRow>(
+                r#"
             SELECT operator_id, username, password_hash, role, created_at, created_by, last_login_at
             FROM operators WHERE username = $1
             "#,
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+            )
+            .bind(username)
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>> {
-        let row = sqlx::query_as::<_, OperatorRow>(
-            r#"
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OperatorRow>(
+                r#"
             SELECT operator_id, username, password_hash, role, created_at, created_by, last_login_at
             FROM operators WHERE operator_id = $1
             "#,
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+            )
+            .bind(id)
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn create_operator(
@@ -3674,14 +3723,17 @@ impl RepositoryTrait for Repository {
         grant_id: Uuid,
         config_hash: &Sha256Hash,
     ) -> Result<Option<OidcGrant>> {
-        sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
-            .bind(identity_id)
-            .bind(grant_id)
-            .bind(&config_hash[..])
-            .fetch_optional(&self.pool)
-            .await?
-            .map(TryInto::try_into)
-            .transpose()
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
+                .bind(identity_id)
+                .bind(grant_id)
+                .bind(&config_hash[..])
+                .fetch_optional(conn)
+                .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn delete_oidc_grant(&self, grant_id: Uuid) -> Result<()> {
@@ -3847,15 +3899,19 @@ impl RepositoryTrait for Repository {
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
-        let row = sqlx::query_as::<_, ApiTokenRow>(concat!(
-            "SELECT ",
-            api_token_columns!(),
-            " FROM api_tokens WHERE token_hash = $1"
-        ))
-        .bind(&token_hash[..])
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, ApiTokenRow>(concat!(
+                "SELECT ",
+                api_token_columns!(),
+                " FROM api_tokens WHERE token_hash = $1"
+            ))
+            .bind(&token_hash[..])
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn list_api_tokens(&self, created_by: Option<&str>) -> Result<Vec<ApiToken>> {

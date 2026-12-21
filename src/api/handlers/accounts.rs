@@ -137,7 +137,8 @@ impl From<crate::auth::SessionUser> for LoginResponse {
     responses(
         (status = 200, description = "Login successful", body = LoginResponse),
         (status = 401, description = "Invalid credentials"),
-        (status = 403, description = "Login is disabled when authentication mode is none")
+        (status = 403, description = "Login is disabled when authentication mode is none"),
+        (status = 503, description = "Session or operator lookup unavailable")
     )
 )]
 pub async fn login(
@@ -183,7 +184,7 @@ pub async fn login(
             }
             return Err(StatusCode::UNAUTHORIZED);
         }
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
     };
 
     crate::auth::establish_session(&auth_session, &session, &user)
@@ -204,7 +205,8 @@ pub async fn login(
     path = "/v1/auth/logout",
     tag = "auth",
     responses(
-        (status = 200, description = "Logout successful")
+        (status = 200, description = "Logout successful"),
+        (status = 503, description = "Session lookup unavailable")
     )
 )]
 pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
@@ -231,7 +233,8 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
     tag = "auth",
     responses(
         (status = 200, description = "Current operator", body = LoginResponse),
-        (status = 401, description = "Not authenticated")
+        (status = 401, description = "Not authenticated"),
+        (status = 503, description = "Session lookup unavailable")
     )
 )]
 pub async fn get_me(

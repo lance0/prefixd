@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Handle `503` during sign-in and session restoration.** Keep the session
+  cookie and check PostgreSQL before asking the operator to sign in again.
+  See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -246,6 +249,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Canceled authentication reads no longer tie up connections behind table
+  locks.** PostgreSQL now limits session, operator, directory grant and API
+  token lookups even after a client disconnects. `GET /v1/scrubbers` returns
+  `503` if it cannot read the profile snapshot within three seconds.
 - **Safelist deletes require the active controller and are audited.**
   `DELETE /v1/safelist/{prefix}` now takes the lifecycle lock and checks a
   fresh fence turn before commit; a standby or lost fence answers `503` and

@@ -132,6 +132,7 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
 #[utoipa::path(get,path="/v1/scrubbers",tag="scrubbers",responses(
     (status=200,body=ScrubberProfiles,description="Configured profile targets, readiness and arm state"),
     (status=401,description="Authentication required"),
+    (status=503,description="Scrubber profile snapshot unavailable"),
 ))]
 pub async fn profiles(
     State(state): State<Arc<AppState>>,
@@ -140,7 +141,9 @@ pub async fn profiles(
     reader(&principal)?;
     let body = ScrubberProfiles {
         enabled: state.settings.scrubber.enabled,
-        profiles: state.scrubber.profiles().await,
+        profiles: tokio::time::timeout(crate::bgp::GUARDED_RPC_DEADLINE, state.scrubber.profiles())
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         configuration: state
             .settings
             .scrubber

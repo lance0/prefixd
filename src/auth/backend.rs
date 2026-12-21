@@ -175,7 +175,7 @@ impl AuthUser for SessionUser {
 impl AuthnBackend for AuthBackend {
     type User = SessionUser;
     type Credentials = Credentials;
-    type Error = std::convert::Infallible;
+    type Error = crate::error::PrefixdError;
 
     async fn authenticate(
         &self,
@@ -196,10 +196,7 @@ impl AuthnBackend for AuthBackend {
                 }
                 return Ok(None);
             }
-            Err(e) => {
-                tracing::error!(error = %e, "failed to lookup operator");
-                return Ok(None);
-            }
+            Err(_) => return Err(crate::error::PrefixdError::CredentialStoreUnavailable),
         };
 
         // Verify password with argon2
@@ -257,12 +254,6 @@ impl AuthnBackend for AuthBackend {
         // No user refuses the session but keeps it. A different auth hash would
         // delete it, which would let one controller end a session that only
         // another controller's configuration accepts.
-        match user {
-            Ok(user) => Ok(user),
-            Err(e) => {
-                tracing::error!(error = %e, "failed to load the session's user");
-                Ok(None)
-            }
-        }
+        user.map_err(|_| super::sessions::lookup_failed())
     }
 }

@@ -217,8 +217,8 @@ pub async fn verify(
     let token = match repo.get_api_token_by_hash(&hash).await {
         Ok(Some(token)) => token,
         Ok(None) => return Err(PrefixdError::Unauthorized("invalid API token".into())),
-        Err(error) => {
-            tracing::error!(error = %error, "API token lookup failed");
+        Err(_) => {
+            tracing::error!("API token lookup failed");
             return Err(PrefixdError::CredentialStoreUnavailable);
         }
     };

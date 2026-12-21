@@ -9594,7 +9594,7 @@ mod api_tokens {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     async fn cli(ctx: &TestContext, args: &[&str]) -> std::process::Output {

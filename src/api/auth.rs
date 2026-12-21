@@ -90,6 +90,9 @@ pub async fn strip_cookie_for_bearer(
     {
         request.headers_mut().remove(COOKIE);
     }
+    if request.headers().contains_key(COOKIE) {
+        return crate::auth::with_lookup_status(next.run(request)).await;
+    }
     next.run(request).await
 }
 

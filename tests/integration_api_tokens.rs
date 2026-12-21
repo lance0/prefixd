@@ -938,7 +938,7 @@ async fn bearer_with_a_stale_cookie_authenticates_during_a_session_store_outage(
         headers.get("set-cookie").is_none(),
         "the stale cookie was cleared"
     );
-    // An invalid token is still 401, not a session-store 500.
+    // An invalid token is still 401, not a session-store 503.
     let (status, _, _) = send(
         &app,
         "GET",
@@ -950,7 +950,7 @@ async fn bearer_with_a_stale_cookie_authenticates_during_a_session_store_outage(
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // Control: the cookie alone reaches the unreachable store and fails closed.
     let (status, _, _) = send(&app, "GET", "/v1/mitigations", &[("cookie", &cookie)], None).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 /// Unknown paths never need a session, even when its store is unavailable.
@@ -989,7 +989,7 @@ async fn unknown_paths_ignore_cookies_during_a_session_store_outage() {
 }
 
 /// A token lookup failure denies health detail as well as other protected
-/// routes. Cookie stripping must not turn that 503 into a session-store 500.
+/// routes. A cookie must not replace the token error with a session error.
 #[tokio::test]
 async fn a_token_store_outage_is_503_not_401() {
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -1036,7 +1036,7 @@ async fn a_token_store_outage_is_503_not_401() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
         }
         let (status, _, body) = send(&app, "GET", path, &[("cookie", &cookie)], None).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert!(body.is_empty(), "{path} leaked {body}");
         let (status, _, _) = send(&app, "GET", path, &[], None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");

@@ -10,6 +10,19 @@ prefixd exposes a REST API for event ingestion, mitigation management, and opera
 
 ## Authentication
 
+The controller allows three seconds per PostgreSQL lookup of a session,
+operator, directory grant or API token, including ingest tokens. It checks
+for a spare connection before running a lookup, so credential reads can use
+up to nine of the ten pool connections. Other work, including session writes
+and cleanup, shares the pool. This check does not reserve a connection for
+a particular writer.
+
+A failed lookup or lack of spare capacity returns `503`. Keep the cookie:
+the controller could not verify the credential. This also applies when a
+route loads a session cookie in `none` or `mtls` mode. The directory sign-in
+browser routes still redirect on failure. A corrupt session record or a
+failure saving a session after a handler ran can still return `500`.
+
 ### API tokens
 
 Detectors, automation and `prefixdctl` authenticate with a named API token in
@@ -3030,6 +3043,9 @@ an unknown username looks the same as a wrong password. See
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
 
+**Response (503 Service Unavailable):** The controller could not read the
+session or operator. Check PostgreSQL before retrying.
+
 ### Directory Sign-in
 
 ```http
@@ -3071,6 +3087,10 @@ session that was already authorized can still finish.
 
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
+
+**Response (503 Service Unavailable):** A session or user lookup failed
+before logout. The session may still be valid. Retry logout when storage
+recovers.
 
 ### Current User
 
@@ -3659,8 +3679,8 @@ no credentials. An ingest token gets 403.
 In credentials mode, an unreadable token store returns `503` with
 `credential store unavailable; retry`, without operational details. A token
 can authenticate during an isolated session-store failure only if the token
-store remains readable. A failed cookie-only session load stays unauthenticated
-and returns `500`. Public liveness at `/v1/health` remains available; unknown
+store remains readable. A database failure loading a session cookie or its
+user returns `503`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
 The controller waits at most **5 seconds** for health detail, including
@@ -5318,7 +5338,7 @@ playbook requests cannot choose a scrubber target.
 
 | Method and path | Meaning |
 | --- | --- |
-| `GET /v1/scrubbers` | Configured targets/revisions, readiness and arm/latch state |
+| `GET /v1/scrubbers` | Configured targets/revisions, readiness and arm/latch state. Returns `503` if the profile lock stays busy for three seconds. |
 | `POST /v1/scrubbers/{profile}/arm` | Fresh readiness and completed withdrawal, with exact `revision` |
 | `POST /v1/diversions/preview` | Read-only controller checks and exact match/target confirmation |
 | `POST /v1/diversions` | Persist manual intent before guarded mutation; returns `202` |

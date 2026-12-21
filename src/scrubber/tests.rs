@@ -1157,6 +1157,31 @@ async fn manual_api_refuses_arbitrary_targets_and_operator_role() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn profile_list_times_out_instead_of_waiting_on_a_stalled_pass() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let (state, _, _) = fixture(OperationMode::DryRun).await;
+    let router = crate::api::create_test_router(state.clone());
+    let get = || {
+        router
+            .clone()
+            .oneshot(Request::get("/v1/scrubbers").body(Body::empty()).unwrap())
+    };
+    let busy = state.scrubber.runtime.lock().await;
+    let reply = tokio::time::timeout(Duration::from_secs(4), get())
+        .await
+        .expect("scrubber list still blocked")
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(busy);
+    assert_eq!(get().await.unwrap().status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn profile_shares_windows_within_the_speaker_cap_and_refuses_retargeting() {
     let (mut state, _repo, fake) = fixture(OperationMode::Enforced).await;

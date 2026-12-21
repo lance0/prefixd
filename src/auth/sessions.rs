@@ -1,0 +1,89 @@
+use std::{cell::Cell, fmt};
+
+use axum::{http::StatusCode, response::Response};
+use sqlx::PgPool;
+use tower_sessions::{
+    SessionStore,
+    session::{Id, Record},
+    session_store,
+};
+use tower_sessions_sqlx_store::PostgresStore;
+
+use crate::{db::Repository, error::PrefixdError};
+
+// axum-login converts both session and get_user errors into empty 500s.
+// Only a failed credential read is a known pre-handler refusal. In particular
+// a session save can fail after a withdrawal has already been recorded.
+tokio::task_local! {
+    static LOOKUP_FAILED: Cell<bool>;
+}
+
+pub(super) fn lookup_failed() -> PrefixdError {
+    let _ = LOOKUP_FAILED.try_with(|failed| failed.set(true));
+    PrefixdError::CredentialStoreUnavailable
+}
+
+pub(crate) async fn with_lookup_status(request: impl Future<Output = Response>) -> Response {
+    LOOKUP_FAILED
+        .scope(Cell::new(false), async {
+            let mut response = request.await;
+            if response.status() == StatusCode::INTERNAL_SERVER_ERROR
+                && LOOKUP_FAILED.with(Cell::get)
+            {
+                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            }
+            response
+        })
+        .await
+}
+
+/// PostgresStore loads through a pool, not a caller-supplied transaction.
+/// Keep its record format and all its writes, including collision handling.
+#[derive(Clone)]
+pub struct BoundedSessionStore {
+    store: PostgresStore,
+    repo: Repository,
+}
+
+impl BoundedSessionStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            store: PostgresStore::new(pool.clone()),
+            repo: Repository::new(pool),
+        }
+    }
+}
+
+impl fmt::Debug for BoundedSessionStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundedSessionStore")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for BoundedSessionStore {
+    async fn create(&self, record: &mut Record) -> session_store::Result<()> {
+        self.store.create(record).await
+    }
+
+    async fn save(&self, record: &Record) -> session_store::Result<()> {
+        self.store.save(record).await
+    }
+
+    async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
+        self.repo
+            .session_data(&id.to_string())
+            .await
+            .map_err(|_| session_store::Error::Backend(lookup_failed().to_string()))?
+            .map(|bytes| {
+                rmp_serde::from_slice(&bytes)
+                    .map_err(|_| session_store::Error::Decode("invalid session record".into()))
+            })
+            .transpose()
+    }
+
+    async fn delete(&self, id: &Id) -> session_store::Result<()> {
+        self.store.delete(id).await
+    }
+}
