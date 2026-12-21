@@ -8,8 +8,8 @@ use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilte
 use crate::domain::{
     AccessWriter, ActingSession, ApiToken, AttackEvent, AutomationControl, AutomationGate,
     ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
-    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
-    WithdrawalRequest,
+    OperationsIncident, OperationsIncidentTransition, Operator, OperatorRole, PausedEvent,
+    Sha256Hash, SsoAccount, WithdrawalBatchOutcome, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -603,6 +603,33 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
+    /// Open the POP's incident, or update its active causes in place. The
+    /// unique partial index guarantees one open row per POP; the fence is
+    /// checked immediately before COMMIT.
+    async fn record_operations_degraded(
+        &self,
+        pop: &str,
+        causes: &[String],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<OperationsIncidentTransition>;
+    /// Resolve the POP's open incident, returning it only when this call
+    /// changed the row. The fence is checked immediately before COMMIT.
+    async fn resolve_operations_incident(
+        &self,
+        pop: &str,
+        incident_id: Option<Uuid>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<OperationsIncident>>;
+    /// The POP's open incident, read for health detail.
+    async fn open_operations_incident(&self, pop: &str) -> Result<Option<OperationsIncident>>;
+    /// Delete at most `limit` resolved incidents older than `cutoff`.
+    async fn delete_resolved_operations_incidents(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<u64>;
+
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
     /// pending, oldest age clamped at zero, and
     /// whether any request time is ahead of the database clock. Fails on any

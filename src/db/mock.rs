@@ -211,6 +211,7 @@ pub struct MockRepository {
     automation: Mutex<HashMap<String, AutomationControl>>,
     /// POP, pause revision and event of each ban a pause refused.
     paused_events: Mutex<Vec<(String, i64, Uuid)>>,
+    operations_incidents: Mutex<Vec<crate::domain::OperationsIncident>>,
 }
 
 #[cfg(test)]
@@ -524,6 +525,7 @@ impl MockRepository {
             corroborating_signals: Mutex::new(Vec::new()),
             automation: Default::default(),
             paused_events: Default::default(),
+            operations_incidents: Mutex::new(Vec::new()),
         }
     }
 
@@ -1794,6 +1796,109 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .find(|r| r.operation_id == operation_id && r.completed_at.is_none() && r.pop == pop)
             .cloned())
+    }
+
+    async fn record_operations_degraded(
+        &self,
+        pop: &str,
+        causes: &[String],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<crate::domain::OperationsIncidentTransition> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
+        let causes = crate::domain::normalize_operations_causes(&raw).ok_or_else(|| {
+            crate::error::PrefixdError::Config("invalid operations incident cause".into())
+        })?;
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let now = Utc::now();
+        if let Some(row) = incidents
+            .iter_mut()
+            .find(|row| row.pop == pop && row.is_open())
+        {
+            let updated = row.causes != causes;
+            if updated {
+                row.causes = causes;
+                row.updated_at = now;
+            }
+            return Ok(crate::domain::OperationsIncidentTransition {
+                incident: row.clone(),
+                opened: false,
+                updated,
+            });
+        }
+        let row = crate::domain::OperationsIncident {
+            incident_id: Uuid::new_v4(),
+            pop: pop.into(),
+            causes,
+            opened_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        incidents.push(row.clone());
+        Ok(crate::domain::OperationsIncidentTransition {
+            incident: row,
+            opened: true,
+            updated: false,
+        })
+    }
+
+    async fn resolve_operations_incident(
+        &self,
+        pop: &str,
+        incident_id: Option<Uuid>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<crate::domain::OperationsIncident>> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let Some(row) = incidents.iter_mut().find(|row| {
+            row.pop == pop && row.is_open() && incident_id.is_none_or(|id| row.incident_id == id)
+        }) else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        row.resolved_at = Some(now);
+        row.updated_at = now;
+        Ok(Some(row.clone()))
+    }
+
+    async fn open_operations_incident(
+        &self,
+        pop: &str,
+    ) -> Result<Option<crate::domain::OperationsIncident>> {
+        Ok(self
+            .operations_incidents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.pop == pop && row.is_open())
+            .cloned())
+    }
+
+    async fn delete_resolved_operations_incidents(
+        &self,
+        cutoff: chrono::DateTime<Utc>,
+        limit: i64,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<u64> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let mut deleted = 0u64;
+        let mut index = 0;
+        while index < incidents.len() && (deleted as i64) < limit.max(0) {
+            if incidents[index].resolved_at.is_some_and(|at| at < cutoff) {
+                incidents.remove(index);
+                deleted += 1;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(deleted)
     }
 
     async fn withdrawal_backlog(
