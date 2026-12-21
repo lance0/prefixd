@@ -278,7 +278,7 @@ pub fn with_sessions<S: tower_sessions::SessionStore + Clone>(
             (state.clone(), auth_layer.cookie),
             crate::auth::refresh_session,
         ))
-        .layer(auth_layer.auth)
+        .layer(auth_layer.manager())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             super::auth::strip_cookie_for_bearer,
@@ -301,6 +301,25 @@ fn health_detail_routes(
     ))
 }
 
+fn doctor_routes(
+    state: &Arc<AppState>,
+    auth_layer: AuthLayer<impl tower_sessions::SessionStore + Clone>,
+) -> Router<Arc<AppState>> {
+    // Observe credentials without extending sessions or stamping tokens.
+    // The deadline wraps session loading as well as principal resolution.
+    Router::new()
+        .route("/v1/doctor", get(handlers::doctor))
+        .layer(auth_layer.read_only())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::auth::strip_cookie_for_bearer,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            handlers::doctor_deadline,
+        ))
+}
+
 fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
     state: &Arc<AppState>,
     auth_layer: AuthLayer<S>,
@@ -308,7 +327,9 @@ fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
     let router = public_routes()
         .merge(session_routes())
         .merge(api_routes(state));
-    with_sessions(router, state, auth_layer.clone()).merge(health_detail_routes(state, auth_layer))
+    with_sessions(router, state, auth_layer.clone())
+        .merge(health_detail_routes(state, auth_layer.clone()))
+        .merge(doctor_routes(state, auth_layer))
 }
 
 /// Create the production router with PostgreSQL session store

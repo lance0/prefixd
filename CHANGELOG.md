@@ -133,6 +133,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check FlowSpec bring-up without announcing a route.** `prefixdctl doctor`
+  and `GET /v1/doctor` report controller ownership, lease health, peer sessions,
+  family negotiation and export evidence. Use `--expect-peer` to catch missing
+  peers. Exit 10 means a failed check; 11 means incomplete evidence without a
+  failure. [Doctor](docs/reference/cli.md#doctor) does not prove enforcement.
 - **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
   reports the running package version on active and standby scrapes. Active
   controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for

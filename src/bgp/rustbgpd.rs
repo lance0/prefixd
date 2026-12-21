@@ -1,9 +1,9 @@
 use super::{
     AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
-    DaemonHealthObserver, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
+    DaemonHealthObserver, DoctorPeers, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
     FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
-    LeaseGeneration, PeerAdminState, PeerExport, PeerObserver, PeerStatus, RetryPolicy,
-    SessionState, UnrecognizedRoute,
+    LeaseGeneration, PeerAdminState, PeerExport, PeerFamilies, PeerObserver, PeerStatus,
+    RetryPolicy, SessionState, UnrecognizedRoute,
     announcer::{Attempts, Mutation, Stop, bounded_peer_description},
     rustbgpd_pb as pb,
 };
@@ -35,13 +35,13 @@ pub struct RustBgpdAnnouncer {
 /// 0.87.0 requires TLS 1.3 with X25519MLKEM768 or P-384 for gRPC TLS, tightens
 /// injection checks and validates local blackholes against the local AS. 0.88.0 is the
 /// only qualified release.
-const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
+pub(crate) const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
 
 #[path = "rustbgpd_guarded.rs"]
 mod guarded;
 
 /// `major.minor.patch`, ignoring any pre-release or build suffix.
-fn parse_version(version: &str) -> Option<[u64; 3]> {
+pub(crate) fn parse_version(version: &str) -> Option<[u64; 3]> {
     let core = version.split(['-', '+']).next()?;
     let parts: Vec<u64> = core
         .split('.')
@@ -2180,19 +2180,75 @@ fn decode_peer_status(peer: pb::NeighborState) -> Result<PeerStatus> {
 }
 
 fn decode_peer_statuses(peers: Vec<pb::NeighborState>) -> Result<Vec<PeerStatus>> {
+    decode_peer_observations(peers, decode_peer_status)
+}
+
+/// Keep only canonical FlowSpec labels, deduplicated in report order.
+fn canonical_flowspec_families(families: &[String]) -> Vec<String> {
+    crate::doctor::FAMILIES
+        .iter()
+        .filter(|label| families.iter().any(|reported| reported.as_str() == **label))
+        .map(|label| (*label).to_owned())
+        .collect()
+}
+
+/// One RustBgpd neighbor row as both the session view and doctor family scope.
+/// The configured families are the daemon's effective set (peer-group
+/// inheritance and defaults resolved; empty means the ipv4_unicast default).
+/// Negotiation is authoritative only for a fresh Established row with explicit
+/// availability and a present session payload.
+fn decode_doctor_peer(peer: pb::NeighborState) -> Result<(PeerStatus, PeerFamilies)> {
+    let configured = peer
+        .config
+        .as_ref()
+        .map(|config| canonical_flowspec_families(&config.families));
+    let negotiated = if peer.state == pb::SessionState::Established as i32
+        && peer.negotiation_available == Some(true)
+    {
+        peer.negotiated_session
+            .as_ref()
+            .map(|session| canonical_flowspec_families(&session.families))
+    } else {
+        None
+    };
+    let status = decode_peer_status(peer)?;
+    Ok((
+        status,
+        PeerFamilies {
+            configured,
+            negotiated,
+        },
+    ))
+}
+
+/// The shared ListNeighbors row order and duplicate identity checks.
+fn decode_peer_observations(
+    peers: Vec<pb::NeighborState>,
+    mut decode: impl FnMut(pb::NeighborState) -> Result<PeerStatus>,
+) -> Result<Vec<PeerStatus>> {
     let mut names = std::collections::HashSet::new();
     let mut addresses = std::collections::HashSet::new();
     peers
         .into_iter()
         .filter(|peer| peer.retention_only != Some(true))
         .map(|peer| {
-            let peer = decode_peer_status(peer)?;
-            if !names.insert(peer.name.clone()) || !addresses.insert(peer.address.clone()) {
+            let status = decode(peer)?;
+            if !names.insert(status.name.clone()) || !addresses.insert(status.address.clone()) {
                 return Err(invalid("peer observation repeated a neighbor identity"));
             }
-            Ok(peer)
+            Ok(status)
         })
         .collect()
+}
+
+fn decode_doctor_peers(peers: Vec<pb::NeighborState>) -> Result<DoctorPeers> {
+    let mut families = std::collections::BTreeMap::new();
+    let sessions = decode_peer_observations(peers, |peer| {
+        let (status, peer_families) = decode_doctor_peer(peer)?;
+        families.insert(status.name.clone(), peer_families);
+        Ok(status)
+    })?;
+    Ok(DoctorPeers { sessions, families })
 }
 
 fn decode_export(entry: pb::PathExportDispositionEntry) -> Result<PeerExport> {
@@ -2321,17 +2377,28 @@ impl ExportObserver for RustBgpdAnnouncer {
     }
 }
 
+impl RustBgpdAnnouncer {
+    /// The one complete `ListNeighbors` walk shared by peer observations.
+    async fn list_neighbors(&self) -> Result<pb::ListNeighborsResponse> {
+        self.rpc("ListNeighbors", || async {
+            pb::neighbor_service_client::NeighborServiceClient::new(self.channel.clone())
+                .list_neighbors(self.request(pb::ListNeighborsRequest::default()))
+                .await
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl PeerObserver for RustBgpdAnnouncer {
     async fn session_status(&self) -> Result<Vec<PeerStatus>> {
-        let response = self
-            .rpc("ListNeighbors", || async {
-                pb::neighbor_service_client::NeighborServiceClient::new(self.channel.clone())
-                    .list_neighbors(self.request(pb::ListNeighborsRequest::default()))
-                    .await
-            })
-            .await?;
+        let response = self.list_neighbors().await?;
         decode_peer_statuses(response.neighbors)
+    }
+
+    async fn doctor_peers(&self) -> Result<DoctorPeers> {
+        let response = self.list_neighbors().await?;
+        decode_doctor_peers(response.neighbors)
     }
 }
 
@@ -3292,6 +3359,168 @@ mod tests {
                 assert!(encode(&source_only).is_err());
             }
         }
+    }
+
+    fn doctor_neighbor(
+        address: &str,
+        state: pb::SessionState,
+        families: &[&str],
+    ) -> pb::NeighborState {
+        pb::NeighborState {
+            config: Some(pb::NeighborConfig {
+                address: address.into(),
+                description: "edge-a".into(),
+                families: families.iter().map(|family| (*family).to_owned()).collect(),
+                ..Default::default()
+            }),
+            state: state as i32,
+            admin_state: pb::NeighborAdminState::Enabled as i32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn doctor_peers_decode_only_canonical_flow_spec_families() {
+        let mut established = doctor_neighbor(
+            "192.0.2.1",
+            pb::SessionState::Established,
+            &[
+                "ipv4_unicast",
+                "l3vpn_ipv6_flowspec",
+                "ipv6_flowspec",
+                "ipv6_flowspec",
+                "l3vpn_ipv4_flowspec",
+                "ipv4_flowspec",
+                "secret-configured-canary",
+            ],
+        );
+        established.negotiation_available = Some(true);
+        established.negotiated_session = Some(pb::NegotiatedSessionState {
+            families: vec![
+                "ipv4_unicast".into(),
+                "l3vpn_ipv4_flowspec".into(),
+                "ipv6_flowspec".into(),
+                "ipv4_flowspec".into(),
+                "secret-negotiated-canary".into(),
+                "ipv6_flowspec".into(),
+            ],
+            ..Default::default()
+        });
+        established.last_error = "secret-error-canary".into();
+        established.config.as_mut().unwrap().peer_group = "seeded_peer_password".into();
+        let mut default_peer = doctor_neighbor("192.0.2.2", pb::SessionState::Idle, &[]);
+        default_peer.negotiation_available = Some(false);
+        let mut retention =
+            doctor_neighbor("192.0.2.3", pb::SessionState::Idle, &["ipv4_flowspec"]);
+        retention.retention_only = Some(true);
+
+        let report = decode_doctor_peers(vec![established, default_peer, retention]).unwrap();
+        assert_eq!(report.sessions.len(), 2);
+        assert_eq!(
+            report
+                .sessions
+                .iter()
+                .map(|peer| peer.address.as_str())
+                .collect::<Vec<_>>(),
+            vec!["192.0.2.1", "192.0.2.2"]
+        );
+        let main = &report.families["192.0.2.1"];
+        assert_eq!(
+            main.configured,
+            Some(vec![
+                "ipv4_flowspec".into(),
+                "ipv6_flowspec".into(),
+                "l3vpn_ipv4_flowspec".into(),
+                "l3vpn_ipv6_flowspec".into(),
+            ])
+        );
+        assert_eq!(
+            main.negotiated,
+            Some(vec![
+                "ipv4_flowspec".into(),
+                "ipv6_flowspec".into(),
+                "l3vpn_ipv4_flowspec".into(),
+            ])
+        );
+        // An empty effective family list is the ipv4_unicast default: read,
+        // with no FlowSpec scope, not unobserved.
+        let default = &report.families["192.0.2.2"];
+        assert_eq!(default.configured, Some(vec![]));
+        assert_eq!(default.negotiated, None);
+        assert!(!report.families.contains_key("192.0.2.3"));
+        let debug = format!("{report:?}");
+        for canary in [
+            "secret-configured-canary",
+            "secret-negotiated-canary",
+            "secret-error-canary",
+            "seeded_peer_password",
+        ] {
+            assert!(!debug.contains(canary), "{canary} leaked into {debug}");
+        }
+    }
+
+    #[test]
+    fn doctor_peers_require_fresh_explicit_negotiation_and_decode_safely() {
+        let established = pb::SessionState::Established;
+        let idle = pb::SessionState::Idle;
+        let payload = || {
+            Some(pb::NegotiatedSessionState {
+                families: vec!["ipv4_flowspec".into()],
+                ..Default::default()
+            })
+        };
+        let negotiated = |peer: pb::NeighborState| {
+            let address = peer.config.as_ref().unwrap().address.clone();
+            decode_doctor_peers(vec![peer]).unwrap().families[&address]
+                .negotiated
+                .clone()
+        };
+
+        let mut fresh = doctor_neighbor("192.0.2.1", established, &["ipv4_flowspec"]);
+        fresh.negotiation_available = Some(true);
+        fresh.negotiated_session = payload();
+        assert_eq!(negotiated(fresh), Some(vec!["ipv4_flowspec".into()]));
+
+        let mut missing_availability =
+            doctor_neighbor("192.0.2.2", established, &["ipv4_flowspec"]);
+        missing_availability.negotiated_session = payload();
+        assert_eq!(negotiated(missing_availability), None);
+
+        let mut unavailable = doctor_neighbor("192.0.2.3", established, &["ipv4_flowspec"]);
+        unavailable.negotiation_available = Some(false);
+        unavailable.negotiated_session = payload();
+        assert_eq!(negotiated(unavailable), None);
+
+        let mut missing_payload = doctor_neighbor("192.0.2.4", established, &["ipv4_flowspec"]);
+        missing_payload.negotiation_available = Some(true);
+        assert_eq!(negotiated(missing_payload), None);
+
+        let mut down = doctor_neighbor("192.0.2.5", idle, &["ipv4_flowspec"]);
+        down.negotiation_available = Some(true);
+        down.negotiated_session = payload();
+        assert_eq!(negotiated(down), None);
+
+        let mut fresh_empty = doctor_neighbor("192.0.2.6", established, &["ipv4_flowspec"]);
+        fresh_empty.negotiation_available = Some(true);
+        fresh_empty.negotiated_session = Some(pb::NegotiatedSessionState::default());
+        assert_eq!(negotiated(fresh_empty), Some(vec![]));
+
+        let empty = decode_doctor_peers(vec![]).unwrap();
+        assert!(empty.sessions.is_empty() && empty.families.is_empty());
+
+        let mut stale = doctor_neighbor("192.0.2.7", established, &["ipv4_flowspec"]);
+        stale.stale = true;
+        assert!(decode_doctor_peers(vec![stale]).is_err());
+
+        let mut no_config = doctor_neighbor("192.0.2.8", established, &[]);
+        no_config.config = None;
+        assert!(decode_doctor_peers(vec![no_config]).is_err());
+
+        let duplicate = vec![
+            doctor_neighbor("192.0.2.9", idle, &[]),
+            doctor_neighbor("192.0.2.9", idle, &[]),
+        ];
+        assert!(decode_doctor_peers(duplicate).is_err());
     }
 }
 

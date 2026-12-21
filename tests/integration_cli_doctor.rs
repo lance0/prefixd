@@ -1,0 +1,173 @@
+use axum::{Json, Router, http::StatusCode, routing::get};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+async fn run(app: Router, args: &[&str], exit: i32) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args(["--api", &format!("http://{addr}")])
+            .args(args)
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(exit), "{err}");
+    assert_eq!(err.is_empty(), exit == 0);
+    assert!(!err.contains("seeded_"));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn report(result: &str, rows: Value) -> Router {
+    let body = json!({"schema_version":1, "pop":"test-pop", "mode":"enforced", "backend":"rustbgpd", "leased_flowspec":true, "checked_at":"2026-12-21T00:00:00Z", "result":result, "checks":rows, "ignored":"seeded_detail"});
+    Router::new().route("/v1/doctor", get(move || async { Json(body) }))
+}
+
+#[tokio::test]
+async fn doctor_formats_and_result_precedence() {
+    let ok = report(
+        "pass",
+        json!([{"check":"fence","state":"pass","reason":"active"}]),
+    );
+    let text = run(ok.clone(), &["doctor"], 0).await;
+    assert!(text.contains("STATE CHECK SUBJECT REASON"));
+    assert!(text.contains("pass fence - active"));
+    let json = run(ok, &["-f", "json", "doctor"], 0).await;
+    assert!(!json.contains("seeded_"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["result"],
+        "pass"
+    );
+    let unknown = json!({"check":"export","state":"unobserved","reason":"stale"});
+    let failed = json!({"check":"speaker","state":"fail","reason":"read_failed"});
+    for (rows, result, exit) in [
+        (json!([unknown]), "unobserved", 11),
+        (json!([unknown, failed]), "fail", 10),
+    ] {
+        let stdout = run(report(result, rows), &["doctor", "--format", "json"], exit).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["result"],
+            result
+        );
+    }
+}
+
+#[tokio::test]
+async fn doctor_expected_peers_compare_scope_not_session_state() {
+    let scope = |state, reason| json!({"check":"scope", "peer":"192.0.2.1", "family":"ipv4_flowspec", "state":state, "reason":reason});
+    for (row, result, reason, exit) in [
+        (scope("pass", "intended"), "pass", "intended", 0),
+        (
+            scope("pass", "not_configured"),
+            "pass",
+            "not_configured",
+            10,
+        ),
+        (
+            scope("unobserved", "scope_unread"),
+            "unobserved",
+            "scope_unread",
+            11,
+        ),
+        (
+            json!({"check":"peer","peer":"192.0.2.1","state":"unobserved","reason":"admin_disabled"}),
+            "unobserved",
+            "admin_disabled",
+            10,
+        ),
+        (
+            json!({"check":"roster","state":"unobserved","reason":"unsupported"}),
+            "unobserved",
+            "unsupported",
+            11,
+        ),
+    ] {
+        let stdout = run(
+            report(result, json!([row])),
+            &[
+                "-f",
+                "json",
+                "doctor",
+                "--expect-peer",
+                "192.0.2.1=ipv4_flowspec",
+            ],
+            exit,
+        )
+        .await;
+        let body: Value = serde_json::from_str(&stdout).unwrap();
+        let expected = body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["check"] == "expected_peer")
+            .unwrap();
+        assert_eq!(expected["reason"], reason);
+    }
+    let text = run(
+        report("pass", json!([scope("pass", "intended")])),
+        &[
+            "doctor",
+            "--expect-peer",
+            "192.0.2.1=ipv4_flowspec",
+            "--expect-peer",
+            "2001:db8::1=l3vpn_ipv6_flowspec",
+        ],
+        10,
+    )
+    .await;
+    assert!(text.contains("fail expected_peer 2001:db8::1 l3vpn_ipv6_flowspec missing"));
+    assert!(text.contains("pass expected_peer 192.0.2.1 ipv4_flowspec intended"));
+}
+
+#[tokio::test]
+async fn doctor_no_report_preserves_cli_errors() {
+    for (status, code) in [
+        (200, 1),
+        (400, 6),
+        (401, 4),
+        (403, 4),
+        (404, 5),
+        (422, 6),
+        (500, 1),
+        (503, 1),
+    ] {
+        let app = Router::new().route(
+            "/v1/doctor",
+            get(move || async move { (StatusCode::from_u16(status).unwrap(), "seeded_body") }),
+        );
+        assert!(run(app, &["doctor"], code).await.is_empty());
+    }
+    assert!(
+        run(report("pass", json!([])), &["doctor"], 1)
+            .await
+            .is_empty()
+    );
+    assert!(
+        run(
+            Router::new(),
+            &["doctor", "--expect-peer", "192.0.2.1=unicast"],
+            2
+        )
+        .await
+        .is_empty()
+    );
+    let app = Router::new().route(
+        "/v1/doctor",
+        get(|| async {
+            axum::body::Body::from_stream(futures_util::stream::once(async {
+                Err::<String, _>(std::io::Error::other("seeded_failure"))
+            }))
+        }),
+    );
+    assert!(run(app, &["doctor"], 3).await.is_empty());
+}

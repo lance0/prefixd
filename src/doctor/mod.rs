@@ -1,0 +1,419 @@
+//! Read-only FlowSpec bring-up observations (ADR 041).
+mod exports;
+mod peers;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    AppState,
+    bgp::{DaemonHealth, DoctorPeers, GUARDED_RPC_DEADLINE},
+    domain::{LeaseHealth, LeaseState},
+    error::Result,
+};
+use DoctorState::*;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::Instant;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub const FAMILIES: [&str; 4] = [
+    "ipv4_flowspec",
+    "ipv6_flowspec",
+    "l3vpn_ipv4_flowspec",
+    "l3vpn_ipv6_flowspec",
+];
+
+/// Normalize the address without losing a link-local zone or interface-only identity.
+pub fn peer_identity(value: &str) -> Option<String> {
+    let interface = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    };
+    if let Some(name) = value.strip_prefix("interface:") {
+        return interface(name).then(|| value.into());
+    }
+    if let Some((ip, zone)) = value.split_once('%') {
+        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        return interface(zone).then(|| format!("{ip}%{zone}"));
+    }
+    value
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorState {
+    Pass,
+    Unobserved,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DoctorReport {
+    pub schema_version: u32,
+    pub pop: String,
+    pub backend: String,
+    pub mode: String,
+    pub checked_at: DateTime<Utc>,
+    pub leased_flowspec: bool,
+    pub result: DoctorState,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DoctorCheck {
+    pub check: String,
+    pub state: DoctorState,
+    pub reason: String,
+    pub observed_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mitigation_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+impl DoctorCheck {
+    pub fn new(
+        check: &str,
+        state: DoctorState,
+        reason: &str,
+        observed_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self {
+            check: check.into(),
+            state,
+            reason: reason.into(),
+            observed_at,
+            peer: None,
+            family: None,
+            mitigation_id: None,
+            version: None,
+            minimum: None,
+            count: None,
+        }
+    }
+}
+
+impl DoctorReport {
+    pub fn finish(&mut self) {
+        self.checks.sort_by(|a, b| {
+            (&a.check, &a.peer, &a.family, a.mitigation_id).cmp(&(
+                &b.check,
+                &b.peer,
+                &b.family,
+                b.mitigation_id,
+            ))
+        });
+        self.result = self
+            .checks
+            .iter()
+            .map(|r| r.state)
+            .max()
+            .unwrap_or(Unobserved);
+    }
+}
+
+// Discard backend errors here: even a driver error can carry endpoint credentials.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+enum ReadError {
+    #[error("unsupported")]
+    Unsupported,
+    #[error("binding_mismatch")]
+    Unbound,
+    #[error("read_failed")]
+    Failed,
+    #[error("timeout")]
+    Timeout,
+    #[error("deadline_exceeded")]
+    Deadline,
+}
+
+type Observation<T> = std::result::Result<T, ReadError>;
+
+impl ReadError {
+    fn row(self, check: &str) -> DoctorCheck {
+        let state = match self {
+            Self::Unsupported | Self::Deadline | Self::Unbound => Unobserved,
+            Self::Failed | Self::Timeout => Fail,
+        };
+        DoctorCheck::new(check, state, &self.to_string(), None)
+    }
+
+    fn dependent(self, check: &str) -> DoctorCheck {
+        let mut row = self.row(check);
+        row.state = Unobserved;
+        row
+    }
+}
+
+async fn read<T>(
+    request: Instant,
+    allowance: Duration,
+    work: impl AsyncFnOnce(Instant) -> Result<T>,
+) -> Observation<T> {
+    let own = Instant::now() + allowance;
+    let until = request.min(own);
+    if until > Instant::now() {
+        let result = tokio::time::timeout_at(until, work(until)).await;
+        if let Ok(answer) = result
+            && Instant::now() < until
+        {
+            return answer.map_err(|_| ReadError::Failed);
+        }
+    }
+    Err(if request < own {
+        ReadError::Deadline
+    } else {
+        ReadError::Timeout
+    })
+}
+
+fn lease(health: Option<LeaseHealth>, active: bool, now: DateTime<Utc>) -> DoctorCheck {
+    let Some(h) = health else {
+        return DoctorCheck::new("lease", Unobserved, "disabled", None);
+    };
+    let (status, reason) = match h.state {
+        _ if !active => (Unobserved, "standby"),
+        LeaseState::NotRenewing | LeaseState::Standby => (Unobserved, h.state.as_str()),
+        _ if h.renewal_stopped.is_some() => (Fail, "renewal_stopped"),
+        _ if h.renewal_overdue => (Fail, "renewal_overdue"),
+        _ if h.has_leased_intent == Some(true) && h.generation.is_none() => {
+            (Fail, "missing_generation")
+        }
+        LeaseState::None => (Unobserved, "no_generation"),
+        LeaseState::Live
+            if h.generation.is_some() && h.remaining_seconds.is_some_and(|s| s > 0) =>
+        {
+            (Pass, "live")
+        }
+        LeaseState::Live | LeaseState::Expired => (Fail, "expired"),
+        LeaseState::RenewalFailing => (Fail, "renewal_failing"),
+    };
+    DoctorCheck::new("lease", status, reason, Some(now))
+}
+
+#[cfg(feature = "bgp-rustbgpd")]
+fn version(raw: Option<&str>, now: DateTime<Utc>) -> DoctorCheck {
+    use crate::bgp::{MINIMUM_DAEMON_VERSION, parse_version};
+    let parsed = raw.and_then(parse_version);
+    let (status, reason) = match parsed {
+        Some(v) if v >= MINIMUM_DAEMON_VERSION => (Pass, "supported"),
+        Some(_) => (Fail, "too_old"),
+        None => (Fail, "unparsable"),
+    };
+    let mut row = DoctorCheck::new("version", status, reason, Some(now));
+    let display = |[major, minor, patch]: [u64; 3]| format!("{major}.{minor}.{patch}");
+    row.minimum = Some(display(MINIMUM_DAEMON_VERSION));
+    row.version = parsed.map(display);
+    row
+}
+
+fn speaker(
+    checks: &mut Vec<DoctorCheck>,
+    backend: &str,
+    daemon: Observation<DaemonHealth>,
+    peers: &Observation<DoctorPeers>,
+    now: DateTime<Utc>,
+) {
+    if backend == "gobgp" {
+        checks.push(match peers {
+            Ok(_) => DoctorCheck::new("speaker", Pass, "list_peer_complete", Some(now)),
+            Err(error) => error.row("speaker"),
+        });
+        checks.push(ReadError::Unsupported.row("version"));
+        return;
+    }
+    match daemon {
+        Err(error) => {
+            checks.push(error.row("speaker"));
+            checks.push(error.dependent("version"));
+        }
+        Ok(health) => {
+            let (status, reason) = if health.ready {
+                (Pass, "healthy")
+            } else {
+                (Fail, "unhealthy")
+            };
+            checks.push(DoctorCheck::new("speaker", status, reason, Some(now)));
+            #[cfg(feature = "bgp-rustbgpd")]
+            if backend == "rustbgpd" {
+                checks.push(version(health.version.as_deref(), now));
+                return;
+            }
+            checks.push(ReadError::Unsupported.row("version"));
+        }
+    }
+}
+
+/// The epoch and deadline start before credential resolution, not after it.
+pub(crate) async fn observe(
+    state: &AppState,
+    epoch: Option<u64>,
+    deadline: Instant,
+) -> DoctorReport {
+    let backend = state.announcer.backend();
+    let pop = &state.settings.pop;
+    let start = state.clock.now();
+    let bound = state.verified_speaker_binding().is_ok();
+    let export_supported = state.announcer.flowspec_export_observer().is_some();
+    let (db, daemon, peers, inventory, rules) = tokio::join!(
+        read(deadline, GUARDED_RPC_DEADLINE, async |until| {
+            let repo = state.repo.clone().for_bounded_reads(until)?;
+            let (schema, counts) = repo.read_health(pop).await?;
+            schema?;
+            counts?;
+            Ok(())
+        }),
+        async {
+            if !bound {
+                return Err(ReadError::Unbound);
+            }
+            let observer = state
+                .announcer
+                .daemon_health_observer()
+                .ok_or(ReadError::Unsupported)?;
+            read(deadline, Duration::from_secs(2), async |_| {
+                observer.daemon_health().await
+            })
+            .await
+        },
+        async {
+            if !bound {
+                return Err(ReadError::Unbound);
+            }
+            let observer = state
+                .announcer
+                .peer_observer()
+                .ok_or(ReadError::Unsupported)?;
+            let mut peers = read(deadline, GUARDED_RPC_DEADLINE, async |_| {
+                observer.doctor_peers().await
+            })
+            .await?;
+            for peer in &mut peers.sessions {
+                if backend == "mock" && !peers.families.contains_key(&peer.name) {
+                    peer.name.clone_from(&peer.address);
+                }
+                if peer_identity(&peer.name).is_none() {
+                    return Err(ReadError::Failed);
+                }
+            }
+            Ok(peers)
+        },
+        async {
+            if !bound {
+                return Err(ReadError::Unbound);
+            }
+            let reader = state.announcer.reader().ok_or(ReadError::Unsupported)?;
+            read(deadline, GUARDED_RPC_DEADLINE, async |_| {
+                reader.list_active().await.map(|rows| rows.len())
+            })
+            .await
+        },
+        async {
+            if !export_supported || epoch.is_none() || !bound {
+                return Err(ReadError::Unsupported);
+            }
+            read(deadline, GUARDED_RPC_DEADLINE, async |until| {
+                state
+                    .repo
+                    .clone()
+                    .for_bounded_reads(until)?
+                    .active_mitigation_inventory(Some(pop))
+                    .await
+            })
+            .await
+        }
+    );
+    let now = state.clock.now();
+    let mut checks = Vec::new();
+    checks.push(match db {
+        Ok(()) => DoctorCheck::new("database", Pass, "readable", Some(now)),
+        Err(error) => error.row("database"),
+    });
+    let (status, reason) = if !bound {
+        (Fail, "binding_mismatch")
+    } else if state.is_shutting_down() {
+        (Fail, "draining")
+    } else {
+        (Pass, "ready")
+    };
+    checks.push(DoctorCheck::new("controller", status, reason, Some(now)));
+    speaker(&mut checks, backend, daemon, &peers, now);
+    peers::append(&mut checks, &peers, &state.settings.bgp, backend, start);
+    checks.push(match inventory {
+        Ok(count) => {
+            let reason = match backend {
+                "rustbgpd" => "retained_intent",
+                "gobgp" => "accepted_local_rib",
+                _ => "readable",
+            };
+            let mut row = DoctorCheck::new("inventory", Pass, reason, Some(now));
+            row.count = Some(count);
+            row
+        }
+        Err(error) => error.row("inventory"),
+    });
+    let export_start = checks.len();
+    match (&peers, rules) {
+        _ if !export_supported => checks.push(ReadError::Unsupported.row("export")),
+        _ if !bound => checks.push(ReadError::Unbound.row("export")),
+        (_, Err(error)) => checks.push(error.row("export")),
+        (Err(error), _) => checks.push(error.dependent("export")),
+        (Ok(peers), Ok(rules)) => exports::append(&mut checks, state, epoch, peers, &rules, now),
+    }
+    let lease_health = state.lease.as_ref().map(|keeper| keeper.health());
+    let active = epoch.is_some_and(|e| state.fence.ensure_epoch(e).is_ok());
+    let fence = if epoch.is_none() {
+        "standby"
+    } else if active {
+        "active"
+    } else {
+        "fence_lost"
+    };
+    if !active && export_supported {
+        checks.truncate(export_start);
+        checks.push(DoctorCheck::new("export", Unobserved, fence, None));
+    }
+    checks.push(DoctorCheck::new(
+        "fence",
+        if active { Pass } else { Fail },
+        fence,
+        Some(now),
+    ));
+    checks.push(if backend == "gobgp" {
+        ReadError::Unsupported.row("lease")
+    } else {
+        lease(lease_health, active, now)
+    });
+    let mut report = DoctorReport {
+        schema_version: 1,
+        pop: pop.clone(),
+        backend: backend.into(),
+        mode: state.settings.mode.as_str().into(),
+        checked_at: now,
+        leased_flowspec: backend == "rustbgpd"
+            && state
+                .settings
+                .bgp
+                .rustbgpd
+                .as_ref()
+                .is_some_and(|s| s.leased_flowspec),
+        result: Unobserved,
+        checks,
+    };
+    report.finish();
+    report
+}

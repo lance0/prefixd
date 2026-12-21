@@ -23,6 +23,9 @@ use testcontainers::{
 pub const EXPORT_DENIED: &str = "203.0.113.99/32";
 /// A configured neighbor with no listener behind it.
 pub const UNREACHABLE_PEER: &str = "192.0.2.250";
+/// A configured neighbor with no explicit families, so the daemon's effective
+/// default (`ipv4_unicast`) is observed. No listener is behind it.
+pub const DEFAULT_FAMILY_PEER: &str = "192.0.2.251";
 /// Missing interface in the dedicated v0.80 observation fixture's own namespace.
 pub const UNBOUND_INTERFACE: &str = "pd-unbound";
 /// rustbgpd v0.87.0: released, immutable and older than prefixd's minimum.
@@ -138,6 +141,41 @@ action = "permit"
     /// Established.
     pub async fn start_peered_unicast(network: &str, peer: &str, peer_asn: u32) -> Self {
         Self::start_configured("bearer", Some((peer, peer_asn)), Some(network), true, false).await
+    }
+
+    /// The owned peer inherits all four FlowSpec families from a peer group,
+    /// and an unconfigured-family control peer exercises the effective default.
+    pub async fn start_peered_doctor_families(
+        network: &str,
+        peer: &str,
+        peer_asn: u32,
+        default_peer: &str,
+    ) -> Self {
+        let fixture = Self::start_peered(network, peer, peer_asn).await;
+        let path = fixture._files.path().join("config.toml");
+        let config = std::fs::read_to_string(&path).unwrap();
+        let family_line = "families = [\"ipv4_flowspec\", \"ipv6_flowspec\"]";
+        assert_eq!(config.matches(family_line).count(), 1);
+        let old = format!("{family_line}\nhold_time = 9");
+        assert!(config.contains(&old));
+        let mut config = config.replacen(&old, "peer_group = \"flowspec-peers\"\nhold_time = 9", 1);
+        config.push_str(&format!(
+            r#"
+[peer_groups.flowspec-peers]
+families = ["ipv4_flowspec", "ipv6_flowspec", "l3vpn_ipv4_flowspec", "l3vpn_ipv6_flowspec"]
+
+[[neighbors]]
+address = "{default_peer}"
+remote_asn = {peer_asn}
+description = "default family control"
+hold_time = 9
+"#
+        ));
+        std::fs::write(path, config).unwrap();
+        fixture.container.stop_with_timeout(Some(0)).await.unwrap();
+        fixture.container.start().await.unwrap();
+        fixture.ready().await;
+        fixture
     }
 
     /// Missing-interface discovery, with no real BGP peer.

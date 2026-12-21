@@ -71,6 +71,9 @@ pub use signals::{
     list_signal_groups,
 };
 
+mod doctor;
+pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
+
 mod health;
 pub use health::{
     __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,

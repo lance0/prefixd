@@ -135,6 +135,78 @@ fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+#[tokio::test]
+async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
+    let path = "/v1/doctor";
+    for mode in [AuthMode::None, AuthMode::Mtls] {
+        let f = fixture(mode);
+        let (status, _, body) = send(&f.app, "GET", path, &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let report: prefixd::doctor::DoctorReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(report.pop, "test-pop");
+    }
+    let f = fixture(AuthMode::Credentials);
+    let viewer = login(&f.app, &f.repo, "doctor-viewer", OperatorRole::Viewer).await;
+    let operator = bearer(
+        &f.repo
+            .mint_token_for_test("doctor", TokenScope::Operator, None),
+    );
+    let ingest = bearer(&f.repo.mint_token_for_test(
+        "detector",
+        TokenScope::Ingest,
+        Some("fastnetmon"),
+    ));
+    let (_, other) = prefixd::auth::token::create(
+        f.repo.as_ref(),
+        prefixd::auth::token::NewToken {
+            name: "doctor-other".into(),
+            scope: TokenScope::Admin,
+            source: None,
+            pop: Some("another-pop".into()),
+            expires_at: None,
+        },
+        "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let other = bearer(&other);
+    for (headers, expected) in [
+        (vec![], StatusCode::UNAUTHORIZED),
+        (vec![("cookie", viewer.as_str())], StatusCode::OK),
+        (vec![("authorization", operator.as_str())], StatusCode::OK),
+        (
+            vec![
+                ("authorization", ingest.as_str()),
+                ("cookie", viewer.as_str()),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![("authorization", other.as_str())],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, response, body) = send(&f.app, "GET", path, &headers, None).await;
+        assert_eq!(status, expected);
+        assert!(response.get("set-cookie").is_none());
+        assert_eq!(body.contains("schema_version"), status == StatusCode::OK);
+        assert!(!body.contains(operator.trim_start_matches("Bearer ")));
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        f.repo
+            .list_api_tokens(None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.last_used_at.is_none())
+    );
+    let spec = prefixd::api::ApiDoc::openapi();
+    assert!(spec.paths.paths[path].get.is_some());
+}
+
 /// The routes an ingest token reaches (ADR 034 §3).
 const INGEST_ROUTES: [(&str, &str); 6] = [
     ("post", "/v1/events"),

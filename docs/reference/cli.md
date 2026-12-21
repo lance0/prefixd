@@ -223,6 +223,31 @@ lines. The `-f json` output includes the additive `reasons` and
 `router_sessions` fields. A successful health read still exits 0 when status is
 `degraded`; exit codes describe request success, not health.
 
+### Doctor
+
+```bash
+prefixdctl doctor
+prefixdctl -f json doctor --expect-peer 192.0.2.1=ipv4_flowspec \
+  --expect-peer 2001:db8::1=l3vpn_ipv6_flowspec
+```
+
+Check [FlowSpec bring-up](api.md#flowspec-bring-up-authenticated) on the
+connected controller. The table shows state, check, subject and reason.
+JSON prints the versioned report on stdout. The CLI waits up to ten seconds
+for the request and body. It never falls back to a weaker check.
+
+Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
+locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
+`l3vpn_ipv6_flowspec`. A missing, disabled or out-of-scope peer fails
+`expected_peer`; unread scope stays unobserved. Negotiation is a separate
+check. Expectations change the CLI result, not the controller configuration.
+
+Unlike most read commands, doctor exits 0 only for an all-pass report.
+Failures take precedence over missing evidence. Exits 10 and 11 include a
+summary on stderr. An idle deployment without an eligible rule, or GoBGP
+without export observations, cannot produce an all-pass report. If there
+is no report, normal request and usage exit codes apply.
+
 ### Check for Updates
 
 ```bash
@@ -1066,8 +1091,11 @@ prefixdctl -f json mitigations list
 | 7 | `update verify` refused the release or the upgrade is manual only |
 | 8 | `update verify` could not complete independent verification |
 | 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
+| 10 | `doctor`: at least one check failed |
+| 11 | `doctor`: no check failed, but at least one was unobserved |
 
-These codes come from the command's own failure, the HTTP response status, or the
+[Doctor](#doctor) uses the report verdict even on HTTP 200. Otherwise the
+codes come from the command's own failure, the HTTP response status, or the
 transport error, not from the error text. Any failure sending a request or
 waiting for response headers, including a server closing before headers or a
 redirect that loops or is refused, uses code 3. A builder error before anything

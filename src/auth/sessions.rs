@@ -21,6 +21,42 @@ tokio::task_local! {
     static LOOKUP_FAILED: Cell<bool>;
 }
 
+// axum-login flushes a stale auth hash while loading it. A diagnostic
+// request must reject that session without deleting it from shared storage.
+tokio::task_local! {
+    static INVALIDATED: Cell<Option<Id>>;
+}
+
+pub(crate) async fn inspection<T>(request: impl Future<Output = T>) -> T {
+    INVALIDATED.scope(Cell::new(None), request).await
+}
+
+pub(crate) fn inspecting() -> bool {
+    INVALIDATED.try_with(|_| ()).is_ok()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InspectionStore<S>(pub(super) S);
+
+#[async_trait::async_trait]
+impl<S: SessionStore> SessionStore for InspectionStore<S> {
+    async fn load(&self, id: &Id) -> session_store::Result<Option<Record>> {
+        if INVALIDATED.with(Cell::get) == Some(*id) {
+            return Ok(None);
+        }
+        self.0.load(id).await
+    }
+
+    async fn delete(&self, id: &Id) -> session_store::Result<()> {
+        INVALIDATED.with(|current| current.set(Some(*id)));
+        Ok(())
+    }
+
+    async fn save(&self, _: &Record) -> session_store::Result<()> {
+        Err(session_store::Error::Backend("read-only session".into()))
+    }
+}
+
 /// Whether a credential read failed because storage could not answer, as
 /// opposed to returning a row that will not decode.
 pub(super) fn is_outage(error: &PrefixdError) -> bool {

@@ -3694,6 +3694,47 @@ one of those event IDs **does not come back by itself**. That includes an
 Alertmanager alert that keeps its `fingerprint` and `startsAt`. Create a manual
 mitigation, or have the detector start a new episode with a new ID.
 
+### FlowSpec bring-up (authenticated)
+
+`GET /v1/doctor` requires Viewer access to this POP, like health detail. It
+takes no target or POP parameter. Missing credentials return `401` when
+required. Ingest tokens and wrong-POP credentials return `403`. Authentication
+that exhausts the five-second request budget returns `503` without a report.
+
+A completed report returns `200`, even on standby or when a check fails.
+`schema_version` is `1`. The report includes `pop`, `backend`, `mode`,
+`checked_at` (RFC 3339), `leased_flowspec`, `result` and `checks`. Each check
+has `check`, `state`, `reason` (a code) and `observed_at` (RFC 3339 or null).
+Depending on the check it can include `peer`, `family`, `mitigation_id`,
+`version`, `minimum` or `count`. Versions are numeric `major.minor.patch`
+strings. A failed read has no count. `result` is `fail` if any check fails,
+otherwise `unobserved` if any evidence is missing, otherwise `pass`.
+
+- `controller`, `database`, `fence` and `lease` describe local readiness,
+  storage, continuous ownership and estimated lease health. A blackhole lease
+  alone does not cover FlowSpec. Standby fails `fence` and cannot attest to
+  current exports.
+- `speaker`, `version`, `roster` and `peer` distinguish daemon health from
+  session state. `scope` identifies enabled peers configured for each
+  FlowSpec family. `family` checks negotiation only for those peers.
+  `vpn_coverage` checks for a negotiated path per configured VPN family.
+- `inventory` counts retained local rustbgpd rules or accepted local GoBGP
+  paths. Neither proves export. GoBGP version, scope, negotiation, lease and
+  export are unobserved.
+- `export` uses reconciliation evidence for active, unexpired FlowSpec rules
+  in this POP, excluding dry-run origins. `committed` means post-policy
+  Adj-RIB-Out, not receipt or enforcement. A withheld rule fails with a
+  reason such as `export_policy` or `family_not_negotiated`. Missing rules,
+  pending export, changed sessions, historical evidence and observations
+  older than two reconciliation intervals cannot pass. A reconciliation
+  budget cutoff is `unobserved` (`export_budget_exhausted`).
+
+Reads run concurrently, without a routing write or lease renewal. Each has
+three seconds (two for daemon health). Its own timeout fails the read;
+a shorter remaining request budget gives `unobserved` (`deadline_exceeded`).
+Dependent facts stay unobserved. These observations are not atomic.
+See [the CLI](cli.md#doctor) and [ADR 041](../adr/041-doctor.md).
+
 ### Health Detail (Authenticated)
 
 ```http

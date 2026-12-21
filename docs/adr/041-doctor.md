@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed 2026-12-21. Read-only first. No canary is authorized by this decision.
+Accepted 2026-12-21. Read-only first. No canary is authorized by this decision.
 
 ## Context
 

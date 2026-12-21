@@ -544,9 +544,36 @@ pub trait FlowSpecReader: Send + Sync {
     async fn list_active(&self) -> Result<Vec<FlowSpecRule>>;
 }
 
+/// One speaker observation's peer sessions and per-peer family scope.
+/// `families` is keyed by [`PeerStatus::name`]; a missing entry means the
+/// backend did not observe that peer's scope or negotiation.
+#[derive(Debug, Clone, Default)]
+pub struct DoctorPeers {
+    pub sessions: Vec<PeerStatus>,
+    pub families: std::collections::BTreeMap<String, PeerFamilies>,
+}
+
+/// Canonical FlowSpec families a peer is configured to negotiate and those
+/// negotiated with it. `None` means that side was not observed; `Some` is the
+/// authoritative set, which may be empty.
+#[derive(Debug, Clone, Default)]
+pub struct PeerFamilies {
+    pub configured: Option<Vec<String>>,
+    pub negotiated: Option<Vec<String>>,
+}
+
 #[async_trait]
 pub trait PeerObserver: Send + Sync {
     async fn session_status(&self) -> Result<Vec<PeerStatus>>;
+
+    /// Sessions and family scope from one observation for doctor. Backends
+    /// that cannot read families leave the map empty, so that scope is unobserved.
+    async fn doctor_peers(&self) -> Result<DoctorPeers> {
+        Ok(DoctorPeers {
+            sessions: self.session_status().await?,
+            families: std::collections::BTreeMap::new(),
+        })
+    }
 }
 
 /// Process metadata observed from the speaker, independently of peer sessions.
@@ -1194,5 +1221,27 @@ mod tests {
             assert!(writer.matches_nlri(&left, &right).is_err());
             assert!(writer.matches_nlri(&right, &left).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn doctor_peers_default_wraps_session_status_without_scope() {
+        struct Sessions(Vec<PeerStatus>);
+
+        #[async_trait]
+        impl PeerObserver for Sessions {
+            async fn session_status(&self) -> Result<Vec<PeerStatus>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let observer = Sessions(vec![PeerStatus {
+            name: "192.0.2.1".into(),
+            address: "192.0.2.1".into(),
+            ..Default::default()
+        }]);
+        let observed = observer.doctor_peers().await.unwrap();
+        assert_eq!(observed.sessions.len(), 1);
+        assert_eq!(observed.sessions[0].name, "192.0.2.1");
+        assert!(observed.families.is_empty());
     }
 }
