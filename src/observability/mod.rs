@@ -4,6 +4,28 @@ pub mod metrics;
 pub use audit::*;
 pub use metrics::*;
 
+/// Characters that must not reach a terminal or display name raw: controls,
+/// line and paragraph separators, and the invisible format characters that
+/// reorder text or hide content (soft hyphen, bidirectional marks, embeddings,
+/// overrides and isolates, zero-width characters other than the joiners
+/// U+200C and U+200D that Persian, Indic and emoji text need, invisible operators,
+/// deprecated format controls, the byte order mark, interlinear annotation
+/// and tag characters). Combining marks and other visible Unicode pass.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{061C}' | '\u{180E}'
+            | '\u{200B}' | '\u{200E}' | '\u{200F}'
+            | '\u{2028}' | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}')
+}
+
 /// Human-readable duration in days, hours and minutes.
 pub fn format_duration(seconds: i64) -> String {
     if seconds <= 0 {
@@ -113,6 +135,49 @@ mod tests {
     use crate::test_support::{capture, dispatch};
 
     type Recorded = std::sync::Arc<std::sync::Mutex<Vec<(&'static Metadata<'static>, String)>>>;
+
+    #[test]
+    fn unsafe_display_chars_cover_format_separators_and_keep_visible_text() {
+        for c in [
+            '\u{0}',
+            '\u{1b}',
+            '\u{85}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e007f}',
+        ] {
+            assert!(is_unsafe_display_char(c), "{:x}", c as u32);
+        }
+        for c in [
+            'a',
+            'é',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{301}',
+            '\u{2010}',
+            '\u{fffc}',
+            '\u{e0080}',
+            '😀',
+        ] {
+            assert!(!is_unsafe_display_char(c), "{:x}", c as u32);
+        }
+    }
 
     /// Records every event with its formatted fields, with no filter.
     struct Record(Recorded);

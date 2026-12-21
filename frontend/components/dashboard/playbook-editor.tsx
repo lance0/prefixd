@@ -429,7 +429,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
       await onSave(apiDraft)
       setEditingIndex(null)
     } catch (e) {
-      setSaveErrors(serverErrors(e instanceof Error ? e.message : String(e)))
+      setSaveErrors(e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"])
     }
   }, [apiDraft, onSave])
 

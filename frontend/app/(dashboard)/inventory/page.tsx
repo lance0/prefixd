@@ -5,7 +5,7 @@ import Link from "next/link"
 import { Input } from "@/components/ui/input"
 import { useConfigInventory } from "@/hooks/use-api"
 import { Search, ChevronDown, ChevronRight } from "lucide-react"
-import type { ConfigCustomer } from "@/lib/api"
+import { apiErrorMessage, type ConfigCustomer } from "@/lib/api"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Tag } from "@/components/dashboard/status-pill"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -145,7 +145,7 @@ export default function InventoryPage() {
 
       {error ? (
         <div className="rounded-md border bg-card">
-          <ErrorState title="Unable to load inventory" detail={`${error.message}. Check the controller's inventory file and API connectivity.`} onRetry={() => { void mutate() }} />
+          <ErrorState title="Unable to load inventory" detail={apiErrorMessage(error, "Check the controller's inventory file and API connectivity.")} onRetry={() => { void mutate() }} />
         </div>
       ) : !data ? (
         <div className="rounded-md border bg-card"><LoadingRows label="Loading inventory" /></div>

@@ -1,7 +1,7 @@
 "use client"
 
 import { useSpeakerRoutes } from "@/hooks/use-api"
-import type { SpeakerRoutesResponse } from "@/lib/api"
+import { apiErrorCode, type SpeakerRoutesResponse } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { describeMatch } from "./flowspec-preview"
@@ -16,7 +16,7 @@ const OBSERVATION_LABELS: Record<SpeakerRoutesResponse["observation_scope"], str
 
 export function LocalFlowSpecInventory() {
   const { data, error, isValidating, mutate } = useSpeakerRoutes()
-  const unsupported = error?.message.startsWith("API error 501:")
+  const unsupported = apiErrorCode(error) === "speaker_observation_unsupported"
 
   return (
     <section aria-labelledby="local-flowspec-heading" className="overflow-hidden rounded-md border bg-card">

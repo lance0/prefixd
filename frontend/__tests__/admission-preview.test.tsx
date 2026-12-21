@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
-import { parseFlowSpecAdmissionPreview, previewFlowSpecAdmission } from "@/lib/api"
+import { FENCE_LOST_MESSAGE, parseFlowSpecAdmissionPreview, previewFlowSpecAdmission, STANDBY_MESSAGE } from "@/lib/api"
 import { json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -56,7 +56,39 @@ describe("admission response boundary", () => {
     expect(parseFlowSpecAdmissionPreview({ ...result, warning: "Address belongs to no customer" }, 200)).toMatchObject({ warning: "Address belongs to no customer" })
     expect(parseFlowSpecAdmissionPreview({ ...result, warning: 7 }, 200)).toBeNull()
     expect(parseFlowSpecAdmissionPreview(result, 503)).toBeNull()
-    expect(parseFlowSpecAdmissionPreview({ ...result, outcome: "unavailable", failed_check: "safelist", reason: "Cannot read safelist" }, 200)).toBeNull()
+    expect(parseFlowSpecAdmissionPreview({ ...result, outcome: "unavailable", failed_check: "safelist", reason: "Cannot read safelist", code: "lookup_unavailable" }, 200)).toBeNull()
+  })
+
+  it("requires a nested code on refusals and unavailable results, and omits it when admissible", () => {
+    const refused = { ...result, outcome: "refused", candidate: null, failed_check: "safelist", reason: "destination is safelisted" }
+    const unavailable = { ...result, outcome: "unavailable", candidate: null, failed_check: "safelist", reason: "Safelist check failed" }
+
+    expect(parseFlowSpecAdmissionPreview({ ...refused, code: "safelisted" }, 422)).toMatchObject({ outcome: "refused", code: "safelisted" })
+    expect(parseFlowSpecAdmissionPreview({ ...unavailable, code: "lookup_unavailable" }, 503)).toMatchObject({ outcome: "unavailable", code: "lookup_unavailable" })
+    // Negative controls: missing, malformed or wrong-kind codes never produce a parsed refusal or a passed check.
+    expect(parseFlowSpecAdmissionPreview(refused, 422)).toBeNull()
+    expect(parseFlowSpecAdmissionPreview(unavailable, 503)).toBeNull()
+    expect(parseFlowSpecAdmissionPreview({ ...unavailable, code: "standby" }, 503)).toBeNull()
+    expect(parseFlowSpecAdmissionPreview({ ...refused, code: "invalid_body" }, 422)).toBeNull()
+
+    for (const code of ["", "Safelisted", "with space", 7, null]) {
+      expect(parseFlowSpecAdmissionPreview({ ...refused, code }, 422)).toBeNull()
+      expect(parseFlowSpecAdmissionPreview({ ...unavailable, code }, 503)).toBeNull()
+    }
+
+    expect(parseFlowSpecAdmissionPreview({ ...result, code: "validation_failed" }, 200)).toBeNull()
+  })
+
+  it("keeps the reason of any coded client refusal at its documented status, and never admits it", () => {
+    const refused = { ...result, outcome: "refused", candidate: null, failed_check: "lifetime", reason: "lifetime state changed" }
+
+    for (const [code, status] of [["conflict_lifetime_state", 409], ["conflict_scrubber_state", 409], ["not_found", 404], ["validation_failed", 404]] as const) {
+      expect(parseFlowSpecAdmissionPreview({ ...refused, code }, status)).toMatchObject({ outcome: "refused", code, reason: "lifetime state changed" })
+    }
+
+    for (const [code, status] of [["malformed_json", 400], ["config_invalid", 422], ["conflict_lifetime_state", 422], ["no_such_code", 409], ["internal_error", 500]] as const) {
+      expect(parseFlowSpecAdmissionPreview({ ...refused, code }, status)).toBeNull()
+    }
   })
 
   it.each([
@@ -77,20 +109,44 @@ describe("admission response boundary", () => {
   })
 
   it("returns structured refusals and unavailable checks but treats malformed results as unavailable", async () => {
-    for (const [status, outcome] of [[422, "refused"], [503, "unavailable"]] as const) {
-      controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, outcome, failed_check: "safelist", reason: "Safelist check" }, status))
-      await expect(previewFlowSpecAdmission(request)).resolves.toMatchObject({ outcome })
+    for (const [status, outcome, code] of [[422, "refused", "safelisted"], [503, "unavailable", "lookup_unavailable"]] as const) {
+      controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, outcome, failed_check: "safelist", reason: "Safelist check", code }, status))
+      await expect(previewFlowSpecAdmission(request)).resolves.toMatchObject({ outcome, code })
     }
+
+    // An uncoded refusal is malformed, so it is shown as unavailable rather than as a decision.
+    controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, outcome: "refused", failed_check: "safelist", reason: "Safelist check" }, 422))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow("Admission check unavailable")
 
     controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, checked_at: "invalid" }))
 
     await expect(previewFlowSpecAdmission(request)).rejects.toThrow("Admission check unavailable")
   })
 
+  it("shows coded standby, lost-fence and rate-limit failures instead of a bare HTTP status", async () => {
+    controller.route("POST", "/v1/mitigations/preview", () => json({ code: "standby", error: "controller is standby" }, 503))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow(STANDBY_MESSAGE)
+
+    controller.route("POST", "/v1/mitigations/preview", () => json({ code: "fence_lost", error: "fence changed" }, 503))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow(FENCE_LOST_MESSAGE)
+
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      code: "rate_limited", error: "rate_limited", retry_after_seconds: 9,
+    }, 429))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow("Too many requests. Retry after 9 seconds.")
+
+    // Negative controls: without the codes these are not classified as standby, lost fence or rate limiting.
+    controller.route("POST", "/v1/mitigations/preview", () => json({ error: "controller is standby" }, 503))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow("Admission check unavailable (HTTP 503)")
+
+    controller.route("POST", "/v1/mitigations/preview", () => json({ code: "unavailable", error: "unavailable" }, 503))
+    await expect(previewFlowSpecAdmission(request)).rejects.toThrow("unavailable")
+  })
+
   it("accepts a timed-out check with or without an already prepared candidate", async () => {
     for (const candidate of [null, result.candidate]) {
       controller.route("POST", "/v1/mitigations/preview", () => json({
-        ...result, outcome: "unavailable", candidate, failed_check: "timeout",
+        ...result, outcome: "unavailable", candidate, failed_check: "timeout", code: "lookup_unavailable",
         reason: "Admission check timed out after five seconds. No intent was saved; retry the check.",
       }, 503))
       await expect(previewFlowSpecAdmission(request)).resolves.toMatchObject({
@@ -99,7 +155,7 @@ describe("admission response boundary", () => {
     }
 
     expect(parseFlowSpecAdmissionPreview({
-      ...result, outcome: "refused", failed_check: "timeout", reason: "Admission check timed out",
+      ...result, outcome: "refused", failed_check: "timeout", reason: "Admission check timed out", code: "validation_failed",
     }, 422)).toBeNull()
   })
 })
@@ -209,7 +265,7 @@ describe("optional controller admission check", () => {
     await waitFor(() => expect(releaseRecheck).toBeDefined())
     expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
     await act(async () => {
-      releaseRecheck?.(json({ ...result, outcome: "refused", candidate: null, failed_check: "ownership", reason: "Address belongs to no customer" }, 422))
+      releaseRecheck?.(json({ ...result, outcome: "refused", candidate: null, failed_check: "ownership", reason: "Address belongs to no customer", code: "not_owned" }, 422))
     })
     expect(await screen.findByText("Admission refused")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
@@ -248,7 +304,7 @@ describe("optional controller admission check", () => {
 
   it("requires confirmation when a global preview is unavailable", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({
-      ...result, outcome: "unavailable", candidate: null, failed_check: "ownership", reason: "Ownership inventory unavailable",
+      ...result, outcome: "unavailable", candidate: null, failed_check: "ownership", reason: "Ownership inventory unavailable", code: "lookup_unavailable",
     }, 503))
     controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unavailable-preview" }, 201))
     const view = await openForm()
@@ -282,7 +338,7 @@ describe("optional controller admission check", () => {
   it("offers no Create anyway when a refused preview also carries an ownership warning", async () => {
     const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
     controller.route("POST", "/v1/mitigations/preview", () => json({
-      ...result, outcome: "refused", failed_check: "safelist", reason: "Destination matches a safelist entry", warning,
+      ...result, outcome: "refused", failed_check: "safelist", reason: "Destination matches a safelist entry", code: "safelisted", warning,
       candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
     }, 422))
     controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "refused-warning" }, 201))
@@ -314,7 +370,7 @@ describe("optional controller admission check", () => {
 
   it("says admission checks could not finish when the unavailable preview already has a customer", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({
-      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.",
+      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.", code: "lookup_unavailable",
     }, 503))
     controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "timed-out" }, 201))
     const view = await openForm()
@@ -331,7 +387,7 @@ describe("optional controller admission check", () => {
   it("says admission checks could not finish when the unavailable preview found no customer", async () => {
     const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
     controller.route("POST", "/v1/mitigations/preview", () => json({
-      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.", warning,
+      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.", code: "lookup_unavailable", warning,
       candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
     }, 503))
     controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unowned-timed-out", customer_id: null }, 201))
@@ -401,7 +457,7 @@ describe("optional controller admission check", () => {
   })
 
   it.each([[422, "refused", "Admission refused"], [503, "unavailable", "Checks unavailable"]] as const)("distinguishes %s %s", async (status, outcome, label) => {
-    controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, outcome, failed_check: "safelist", reason: "Protected address overlaps the destination" }, status))
+    controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, outcome, failed_check: "safelist", reason: "Protected address overlaps the destination", code: status === 422 ? "safelisted" : "lookup_unavailable" }, status))
     await openForm()
     fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
     expect(await screen.findByText(label)).toBeInTheDocument()

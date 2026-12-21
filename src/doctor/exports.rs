@@ -84,8 +84,8 @@ pub(super) fn append(
             |evidence, historical, inventory_failed| {
                 let at = evidence.and_then(|e| e.observed_at);
                 let common = match evidence {
-                    _ if historical => Some((Unobserved, "historical")),
                     _ if inventory_failed => Some((Fail, "read_failed")),
+                    _ if historical => Some((Unobserved, "historical")),
                     None => Some((Unobserved, "not_observed")),
                     Some(e) if e.budget_exhausted() => {
                         Some((Unobserved, "export_budget_exhausted"))

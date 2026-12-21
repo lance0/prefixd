@@ -68,7 +68,7 @@ describe("administration page reload configuration", () => {
     fireEvent.click(button)
     expect(controller.calls("POST", "/v1/config/reload")).toHaveLength(1)
 
-    await act(async () => pending.resolve(json({ error: "reload failed: invalid configuration" }, 422)))
+    await act(async () => pending.resolve(json({ code: "config_invalid", error: "reload failed: invalid configuration" }, 422)))
     expect(await screen.findByText("Reload failed: invalid configuration")).toBeVisible()
     expect(button).toBeEnabled()
 

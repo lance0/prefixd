@@ -41,6 +41,9 @@ EVENT_POST_ATTEMPTS="${EVENT_POST_ATTEMPTS:-3}"
 EVENT_POST_DELAY_SECONDS="${EVENT_POST_DELAY_SECONDS:-1}"
 EVENT_CONNECT_TIMEOUT_SECONDS="${EVENT_CONNECT_TIMEOUT_SECONDS:-5}"
 EVENT_MAX_TIME_SECONDS="${EVENT_MAX_TIME_SECONDS:-15}"
+# Cap on a rate_limited response's retry_after_seconds, so a server value
+# cannot hold FastNetMon's notify call open without bound.
+EVENT_RETRY_AFTER_MAX_SECONDS="${EVENT_RETRY_AFTER_MAX_SECONDS:-15}"
 
 # Args
 IP="${1:-}"
@@ -75,12 +78,15 @@ if [[ ! "$IP" =~ ^[0-9A-Fa-f:.]+$ ]]; then
 fi
 [[ "$PPS" =~ ^[0-9]+$ ]] || PPS=0
 
-for setting in EVENT_POST_ATTEMPTS EVENT_POST_DELAY_SECONDS EVENT_CONNECT_TIMEOUT_SECONDS EVENT_MAX_TIME_SECONDS; do
+for setting in EVENT_POST_ATTEMPTS EVENT_POST_DELAY_SECONDS EVENT_CONNECT_TIMEOUT_SECONDS EVENT_MAX_TIME_SECONDS EVENT_RETRY_AFTER_MAX_SECONDS; do
     if [[ ! "${!setting}" =~ ^[0-9]+$ ]]; then
         log "ERROR: $setting must be a whole number"
         exit 1
     fi
 done
+# jq --argjson needs an integer without a leading zero.
+RETRY_AFTER_MAX=$(printf '%s' "$EVENT_RETRY_AFTER_MAX_SECONDS" | sed 's/^0*//')
+RETRY_AFTER_MAX="${RETRY_AFTER_MAX:-0}"
 # curl reads 0 as "no limit", which would leave an attempt unbounded; a zero
 # retry delay is fine.
 for setting in EVENT_CONNECT_TIMEOUT_SECONDS EVENT_MAX_TIME_SECONDS; do
@@ -251,9 +257,12 @@ fi
 log "Sending $API_ACTION for $IP ($VECTOR, ${PPS} pps, event_id=$EVENT_ID)"
 
 # FastNetMon runs the script once per ban and once per unban and never repeats
-# it. Retry transport failures, 408 (the request body took too long, so nothing
-# was accepted) and retryable 503 responses with the same event_id; any other 4xx
-# is final. Each attempt is bounded by the connect and total timeouts.
+# it. Retry transport failures with the same event_id, and HTTP failures whose
+# stable error `code` means the request was not processed or can safely be
+# resent: request_body_timeout, rate_limited (waiting its bounded
+# retry_after_seconds), and the retryable 503 codes below. Missing or
+# inconsistent codes are final. Each attempt is bounded by the connect
+# and total timeouts.
 ATTEMPT=1
 while true; do
     CURL_STATUS=0
@@ -280,13 +289,23 @@ while true; do
         log "SUCCESS ($HTTP_CODE, status=${STATUS:-unknown}): $BODY"
         exit 0
     fi
+
+    # Branch on the stable error code only; the human message may change and a
+    # missing or unknown code is not retried. The shape check keeps arbitrary
+    # response text out of the log field.
+    CODE=$(printf '%s' "$BODY" | jq -ers '
+        if length == 1 and (.[0] | type == "object")
+           and (.[0].code | type == "string" and test("^[a-z][a-z0-9_]{0,63}\\z"))
+        then .[0].code else empty end
+    ' 2>/dev/null || true)
+
     # A duplicate proves intent only when its recorded outcome says so. A
     # refusal or interrupted outcome must not silently become delivery success.
-    if [[ "$CURL_STATUS" -eq 0 && "$API_ACTION" == "ban" && "$ATTEMPT" -gt 1 && "$HTTP_CODE" == "409" ]]; then
-        if OUTCOME=$(printf '%s' "$BODY" | jq -ers --arg event_id "$EVENT_ID" '
+    if [[ "$CURL_STATUS" -eq 0 && "$API_ACTION" == "ban" && "$ATTEMPT" -gt 1 && "$HTTP_CODE:$CODE" == "409:duplicate_event" ]]; then
+        if OUTCOME=$(printf '%s' "$BODY" | jq -ers '
             select(length == 1) | .[0]
             | select(type == "object")
-            | select(.error == ("duplicate event from fastnetmon: " + $event_id))
+            | select(.code == "duplicate_event")
             | .event_outcome | select(type == "object")
             | select(.outcome == "mitigated" or .outcome == "extended" or .outcome == "dry_run")
             | select(.outcome_mitigation_ids | type == "array" and length > 0)
@@ -299,21 +318,55 @@ while true; do
         fi
         # A pause recorded the first attempt and acted on nothing. That is
         # final: a resend of this attack ID stays a duplicate after resume.
-        if printf '%s' "$BODY" | jq -es --arg event_id "$EVENT_ID" '
+        if printf '%s' "$BODY" | jq -es '
             length == 1 and (.[0] | type == "object")
-            and .[0].error == ("duplicate event from fastnetmon: " + $event_id)
+            and .[0].code == "duplicate_event"
+            and (.[0].event_outcome | type == "object")
             and .[0].event_outcome.outcome == "paused"
+            and (.[0].event_outcome.outcome_mitigation_ids | type == "array" and length == 0)
         ' >/dev/null 2>&1; then
             log "PAUSED ($HTTP_CODE): automatic mitigations were paused at the POP; the ban is recorded and not acted on: $BODY"
             exit 0
         fi
     fi
-    if [[ ( "$CURL_STATUS" -ne 0 || "$HTTP_CODE" == "408" || "$HTTP_CODE" == "503" ) && "$ATTEMPT" -lt "$EVENT_POST_ATTEMPTS" ]]; then
-        log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE), attempt $ATTEMPT/$EVENT_POST_ATTEMPTS; retrying in ${EVENT_POST_DELAY_SECONDS}s"
-        sleep "$EVENT_POST_DELAY_SECONDS"
+
+    RETRYABLE=0
+    RETRY_DELAY="$EVENT_POST_DELAY_SECONDS"
+    if [[ "$CURL_STATUS" -ne 0 ]]; then
+        RETRYABLE=1
+    else
+        case "$HTTP_CODE:$CODE" in
+            408:request_body_timeout|429:rate_limited|503:storage_unavailable|503:unavailable|\
+            503:lookup_unavailable|503:standby|503:fence_lost|503:shutting_down|\
+            503:ban_admission_changed|503:automation_changed|503:automation_state_unavailable|\
+            503:withdrawal_incomplete|503:withdrawal_unknown)
+                RETRYABLE=1
+                ;;
+        esac
+        if [[ "$RETRYABLE" -eq 1 && "$CODE" == "rate_limited" ]]; then
+            # retry_after_seconds is untrusted server input: require a whole
+            # nonnegative number and clamp it to the configured bound. A
+            # missing or invalid value falls back to EVENT_POST_DELAY_SECONDS.
+            RATE_WAIT=$(printf '%s' "$BODY" | jq -ers --argjson max "$RETRY_AFTER_MAX" '
+                if length == 1 and (.[0] | type == "object")
+                   and .[0].code == "rate_limited"
+                   and (.[0].retry_after_seconds | type == "number")
+                   and (.[0].retry_after_seconds == (.[0].retry_after_seconds | floor))
+                   and .[0].retry_after_seconds >= 0
+                then ([.[0].retry_after_seconds, $max] | min)
+                else empty end
+            ' 2>/dev/null || true)
+            if [[ "$RATE_WAIT" =~ ^[0-9]+$ ]]; then
+                RETRY_DELAY="$RATE_WAIT"
+            fi
+        fi
+    fi
+    if [[ "$RETRYABLE" -eq 1 && "$ATTEMPT" -lt "$EVENT_POST_ATTEMPTS" ]]; then
+        log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE, code=${CODE:-none}), attempt $ATTEMPT/$EVENT_POST_ATTEMPTS; retrying in ${RETRY_DELAY}s"
+        sleep "$RETRY_DELAY"
         ATTEMPT=$((ATTEMPT + 1))
         continue
     fi
-    log "ERROR ($HTTP_CODE, curl=$CURL_STATUS): $BODY"
+    log "ERROR ($HTTP_CODE, code=${CODE:-none}, curl=$CURL_STATUS): $BODY"
     exit 1
 done

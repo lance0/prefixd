@@ -50,6 +50,8 @@ struct Run {
     ok: bool,
     calls: Vec<Call>,
     log: String,
+    /// Arguments each retry passed to the sleep stub, in order.
+    sleeps: Vec<String>,
     /// Anything the python3 stub recorded.
     forbidden: String,
 }
@@ -70,8 +72,8 @@ fn link_command(bin_dir: &Path, command: &str) {
 /// Link real commands, and make any unexpected Python dependency observable.
 fn link_commands(bin_dir: &Path, forbidden: &Path, without_jq: bool) {
     for command in [
-        "bash", "cat", "cut", "date", "tr", "grep", "awk", "sort", "head", "tail", "sed", "sleep",
-        "wc", "od", "ls", "mkdir", "jq",
+        "bash", "cat", "cut", "date", "tr", "grep", "awk", "sort", "head", "tail", "sed", "wc",
+        "od", "ls", "mkdir", "jq",
     ] {
         if command == "jq" && without_jq {
             continue;
@@ -144,6 +146,15 @@ exit "$curl_status"
         envs.contains(&("TEST_WITHOUT_JQ", "1")),
     );
 
+    let sleeps_path = dir.path().join("sleeps");
+    let sleep_stub = format!(
+        "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+        sleeps_path.display()
+    );
+    fs::write(bin_dir.join("sleep"), sleep_stub).expect("write sleep stub");
+    fs::set_permissions(bin_dir.join("sleep"), fs::Permissions::from_mode(0o755))
+        .expect("chmod sleep stub");
+
     let log_path = dir.path().join("script.log");
     let mut child = Command::new("bash")
         .arg(SCRIPT)
@@ -199,6 +210,11 @@ exit "$curl_status"
         ok: output.status.success(),
         calls,
         log: fs::read_to_string(log_path).unwrap_or_default(),
+        sleeps: fs::read_to_string(sleeps_path)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect(),
         forbidden: fs::read_to_string(forbidden).unwrap_or_default(),
     }
 }
@@ -355,7 +371,8 @@ async fn ban_that_fails_on_the_database_is_retried_by_the_script() {
     server.abort();
     assert!(run.ok, "{}", run.log);
     assert!(
-        run.log.contains("http=503), attempt 1/3; retrying"),
+        run.log
+            .contains("http=503, code=storage_unavailable), attempt 1/3; retrying"),
         "{}",
         run.log
     );
@@ -619,8 +636,31 @@ fn created(status: &str) -> String {
     )
 }
 
-fn ban_attempts(outcomes: &[&str]) -> (bool, Vec<String>) {
-    let run = run_script("ban", "198.51.100.7", "", outcomes, &[]);
+/// An HTTP error body carrying a stable `code` and no human-message dependency.
+fn typed_error(status: u16, code: &str) -> String {
+    http_response(
+        status,
+        &format!(r#"{{"code":"{code}","error":"seeded failure"}}"#),
+    )
+}
+
+fn http_response(status: u16, body: &str) -> String {
+    format!("{status}|{body}")
+}
+
+fn run_typed(
+    action: &str,
+    ip: &str,
+    input: &str,
+    outcomes: &[String],
+    envs: &[(&str, &str)],
+) -> Run {
+    let refs: Vec<&str> = outcomes.iter().map(String::as_str).collect();
+    run_script(action, ip, input, &refs, envs)
+}
+
+fn ban_attempts(outcomes: &[String]) -> (bool, Vec<String>) {
+    let run = run_typed("ban", "198.51.100.7", "", outcomes, &[]);
     let ids = run
         .calls
         .iter()
@@ -629,48 +669,334 @@ fn ban_attempts(outcomes: &[&str]) -> (bool, Vec<String>) {
     (run.ok, ids)
 }
 
+/// Every code the script treats as a safe resend of the same event. A 503 or
+/// 408 with another or no code is covered by the give-up test below.
+const RETRYABLE: &[(u16, &str)] = &[
+    (408, "request_body_timeout"),
+    (429, "rate_limited"),
+    (503, "storage_unavailable"),
+    (503, "unavailable"),
+    (503, "lookup_unavailable"),
+    (503, "standby"),
+    (503, "fence_lost"),
+    (503, "shutting_down"),
+    (503, "ban_admission_changed"),
+    (503, "automation_changed"),
+    (503, "automation_state_unavailable"),
+    (503, "withdrawal_incomplete"),
+    (503, "withdrawal_unknown"),
+];
+
 #[test]
-fn ban_retries_connection_errors_408_and_503_with_the_same_event_id() {
-    for retried in ["503", "408"] {
-        let (ok, ids) = ban_attempts(&["refused", retried, "202"]);
-        assert!(ok, "{retried}");
-        assert_eq!(ids.len(), 3, "{retried}");
+fn ban_retries_transport_and_retryable_codes_with_the_same_event_id() {
+    for &(status, code) in RETRYABLE {
+        let outcomes = vec![
+            String::from("refused"),
+            typed_error(status, code),
+            created("accepted"),
+        ];
+        let run = run_typed("ban", "198.51.100.7", "", &outcomes, &[]);
+        assert!(run.ok, "{code}: {}", run.log);
+        assert_eq!(run.calls.len(), 3, "{code}: {}", run.log);
+        let ids: Vec<_> = run
+            .calls
+            .iter()
+            .map(|call| call.payload()["event_id"].as_str().unwrap().to_string())
+            .collect();
         assert!(
             ids.iter().all(|id| id == &ids[0]),
-            "{retried}: retries reuse the event ID"
+            "{code}: retries reuse the event ID"
+        );
+        assert!(
+            run.log.contains(&format!("code={code}")),
+            "{code}: {}",
+            run.log
+        );
+        assert!(
+            run.log.contains("attempt 1/3; retrying in 0s"),
+            "{code}: {}",
+            run.log
         );
     }
 }
 
 #[test]
-fn unban_retries_a_408_with_the_same_event_id() {
-    let outcomes = ["408", &created("withdrawn")];
-    let run = run_script("unban", "203.0.113.10", "", &outcomes, &[]);
-    assert!(run.ok, "{}", run.log);
-    assert_eq!(run.calls.len(), 2, "{}", run.log);
-    assert_eq!(
-        run.calls[0].payload()["event_id"],
-        run.calls[1].payload()["event_id"],
-        "a retry resends the same event"
-    );
+fn unban_retries_a_typed_408_or_503_with_the_same_event_id() {
+    for &(status, code) in &[
+        (408, "request_body_timeout"),
+        (503, "withdrawal_incomplete"),
+        (503, "withdrawal_unknown"),
+        (429, "rate_limited"),
+    ] {
+        let outcomes = vec![typed_error(status, code), created("withdrawn")];
+        let run = run_typed("unban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(run.ok, "{code}: {}", run.log);
+        assert_eq!(run.calls.len(), 2, "{code}: {}", run.log);
+        assert_eq!(
+            run.calls[0].payload()["event_id"],
+            run.calls[1].payload()["event_id"],
+            "{code}: a retry resends the same event"
+        );
+    }
 }
 
 #[test]
 fn ban_gives_up_after_the_configured_attempts() {
-    for status in ["503", "408"] {
-        let (ok, ids) = ban_attempts(&[status, status, status, "202"]);
-        assert!(!ok, "{status}");
-        assert_eq!(ids.len(), 3, "{status}");
+    for &(status, code) in &[
+        (408, "request_body_timeout"),
+        (503, "storage_unavailable"),
+        (429, "rate_limited"),
+    ] {
+        let outcomes = vec![
+            typed_error(status, code),
+            typed_error(status, code),
+            typed_error(status, code),
+            created("accepted"),
+        ];
+        let (ok, ids) = ban_attempts(&outcomes);
+        assert!(!ok, "{code}");
+        assert_eq!(ids.len(), 3, "{code}");
     }
 }
 
 #[test]
-fn ban_does_not_retry_client_errors() {
-    for status in ["400", "401", "403", "409", "413", "422", "429"] {
-        let (ok, ids) = ban_attempts(&[status, "202"]);
-        assert!(!ok, "{status}");
-        assert_eq!(ids.len(), 1, "{status} was retried");
+fn ban_does_not_retry_final_codes() {
+    for (status, code) in [
+        (400, "validation_failed"),
+        (400, "malformed_json"),
+        (401, "authentication_required"),
+        (401, "invalid_token"),
+        (403, "forbidden"),
+        (403, "source_not_bound"),
+        (403, "token_pop_mismatch"),
+        (409, "conflict_wrong_pop"),
+        (409, "conflict_ownership_changed"),
+        (409, "conflict_ban_admission_unknown"),
+        (413, "payload_too_large"),
+        (415, "unsupported_media_type"),
+        (422, "invalid_body"),
+        (422, "safelisted"),
+        (422, "quota_exceeded"),
+        (500, "internal_error"),
+        (500, "mutation_outcome_unknown"),
+    ] {
+        let outcomes = vec![typed_error(status, code), created("accepted")];
+        let run = run_typed("ban", "198.51.100.7", "", &outcomes, &[]);
+        assert!(!run.ok, "{code}: {}", run.log);
+        assert_eq!(run.calls.len(), 1, "{code} was retried: {}", run.log);
+        assert!(
+            run.log.contains(&format!("ERROR ({status}, code={code}")),
+            "{code}: {}",
+            run.log
+        );
     }
+}
+
+/// Negative control: status alone (408, 429 or 503) does not retry. The code
+/// must be present, well formed and in the retryable set; removing or changing
+/// it changes the outcome to a final error.
+#[test]
+fn retry_requires_a_retryable_code_not_just_the_status() {
+    for (name, status, body) in [
+        (
+            "503 missing code",
+            503,
+            r#"{"error":"seeded old status-only failure"}"#,
+        ),
+        (
+            "408 missing code",
+            408,
+            r#"{"error":"request body timed out"}"#,
+        ),
+        (
+            "429 missing code",
+            429,
+            r#"{"error":"rate_limited","retry_after_seconds":0}"#,
+        ),
+        (
+            "503 wrong code",
+            503,
+            r#"{"code":"internal_error","error":"seeded"}"#,
+        ),
+        (
+            "503 conflict code",
+            503,
+            r#"{"code":"conflict_wrong_pop","error":"seeded"}"#,
+        ),
+        (
+            "429 conflict code",
+            429,
+            r#"{"code":"conflict","error":"seeded","retry_after_seconds":0}"#,
+        ),
+        (
+            "503 with another retryable status's code",
+            503,
+            r#"{"code":"rate_limited"}"#,
+        ),
+        ("503 with trailing newline", 503, r#"{"code":"standby\n"}"#),
+        (
+            "503 upper-case code",
+            503,
+            r#"{"code":"STANDBY","error":"seeded"}"#,
+        ),
+        (
+            "503 code with newline",
+            503,
+            r#"{"code":"stand\nby","error":"seeded"}"#,
+        ),
+        (
+            "503 multiple documents",
+            503,
+            r#"{"code":"standby"} {"code":"standby"}"#,
+        ),
+    ] {
+        let outcomes = vec![http_response(status, body), created("accepted")];
+        let run = run_typed("ban", "198.51.100.7", "", &outcomes, &[]);
+        assert!(!run.ok, "{name}: {}", run.log);
+        assert_eq!(run.calls.len(), 1, "{name} was retried: {}", run.log);
+        assert!(run.log.contains("ERROR ("), "{name}: {}", run.log);
+    }
+}
+
+#[test]
+fn rate_limited_waits_bounded_retry_after_seconds() {
+    // A valid whole number is used as sent.
+    let outcomes = vec![
+        http_response(
+            429,
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":7}"#,
+        ),
+        created("accepted"),
+    ];
+    let run = run_typed(
+        "ban",
+        "198.51.100.7",
+        "",
+        &outcomes,
+        &[("EVENT_RETRY_AFTER_MAX_SECONDS", "60")],
+    );
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.calls.len(), 2, "{}", run.log);
+    assert_eq!(run.sleeps, vec!["7"], "{}", run.log);
+    assert!(run.log.contains("retrying in 7s"), "{}", run.log);
+
+    // A larger value is clamped to the configured bound.
+    let outcomes = vec![
+        http_response(
+            429,
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":999}"#,
+        ),
+        created("accepted"),
+    ];
+    let run = run_typed(
+        "ban",
+        "198.51.100.7",
+        "",
+        &outcomes,
+        &[("EVENT_RETRY_AFTER_MAX_SECONDS", "5")],
+    );
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.sleeps, vec!["5"], "{}", run.log);
+    assert!(run.log.contains("retrying in 5s"), "{}", run.log);
+
+    // A zero bound clamps every requested wait to zero.
+    let outcomes = vec![
+        http_response(
+            429,
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":7}"#,
+        ),
+        created("accepted"),
+    ];
+    let run = run_typed(
+        "ban",
+        "198.51.100.7",
+        "",
+        &outcomes,
+        &[("EVENT_RETRY_AFTER_MAX_SECONDS", "0")],
+    );
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.sleeps, vec!["0"], "{}", run.log);
+
+    // Without a configured bound the wait stops at 15 seconds.
+    let outcomes = vec![
+        http_response(
+            429,
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":999}"#,
+        ),
+        created("accepted"),
+    ];
+    let run = run_typed("ban", "198.51.100.7", "", &outcomes, &[]);
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.sleeps, vec!["15"], "{}", run.log);
+}
+
+#[test]
+fn rate_limited_rejects_invalid_retry_after_seconds_and_falls_back() {
+    for (name, body) in [
+        (
+            "missing",
+            r#"{"code":"rate_limited","error":"rate_limited"}"#,
+        ),
+        (
+            "null",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":null}"#,
+        ),
+        (
+            "string",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":"30"}"#,
+        ),
+        (
+            "fraction",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":1.5}"#,
+        ),
+        (
+            "negative",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":-3}"#,
+        ),
+        (
+            "boolean",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":true}"#,
+        ),
+        (
+            "object",
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":{"seconds":3}}"#,
+        ),
+    ] {
+        let outcomes = vec![http_response(429, body), created("accepted")];
+        let run = run_typed(
+            "ban",
+            "198.51.100.7",
+            "",
+            &outcomes,
+            &[
+                ("EVENT_POST_DELAY_SECONDS", "3"),
+                ("EVENT_RETRY_AFTER_MAX_SECONDS", "60"),
+            ],
+        );
+        assert!(run.ok, "{name}: {}", run.log);
+        assert_eq!(run.calls.len(), 2, "{name}: {}", run.log);
+        assert_eq!(run.sleeps, vec!["3"], "{name}: {}", run.log);
+        assert!(run.log.contains("retrying in 3s"), "{name}: {}", run.log);
+    }
+}
+
+#[test]
+fn retry_after_max_must_be_a_whole_number() {
+    let run = run_script(
+        "ban",
+        "198.51.100.7",
+        "",
+        &["202"],
+        &[("EVENT_RETRY_AFTER_MAX_SECONDS", "soon")],
+    );
+    assert!(!run.ok);
+    assert!(run.calls.is_empty());
+    assert!(
+        run.log
+            .contains("ERROR: EVENT_RETRY_AFTER_MAX_SECONDS must be a whole number"),
+        "{}",
+        run.log
+    );
 }
 
 #[test]
@@ -768,7 +1094,8 @@ fn ban_requires_curl() {
 /// An unban is an event too: it names the victim from `$1`, reads no stdin,
 /// and pairs with nothing, since prefixd withdraws what the bound source
 /// created for that victim. It retries the same event on a transport failure,
-/// 408 or 503 and treats `no_active_mitigation` as definitive.
+/// a retryable code or rate_limited, and treats `no_active_mitigation` as
+/// definitive.
 #[test]
 fn unban_posts_an_unban_event_for_the_victim() {
     let run = run_script(
@@ -809,10 +1136,11 @@ fn unban_posts_an_unban_event_for_the_victim() {
         "{}",
         run.log
     );
-    for status in ["403", "422"] {
-        let run = run_script("unban", "203.0.113.10", "", &[status, "202"], &[]);
-        assert!(!run.ok, "{status}");
-        assert_eq!(run.calls.len(), 1, "{status} was retried");
+    for (status, code) in [(403, "forbidden"), (422, "safelisted")] {
+        let outcomes = vec![typed_error(status, code), created("withdrawn")];
+        let run = run_typed("unban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(!run.ok, "{code}");
+        assert_eq!(run.calls.len(), 1, "{code} was retried");
     }
 }
 
@@ -846,11 +1174,16 @@ fn the_victim_comes_from_the_argument_never_stdin() {
 #[test]
 fn the_token_never_reaches_argv_and_every_attempt_is_bounded() {
     for action in ["ban", "unban"] {
-        let run = run_script(
+        let outcomes = vec![
+            String::from("refused"),
+            typed_error(503, "storage_unavailable"),
+            created("accepted"),
+        ];
+        let run = run_typed(
             action,
             "203.0.113.10",
             "",
-            &["refused", "503", &created("accepted")],
+            &outcomes,
             &[
                 ("EVENT_CONNECT_TIMEOUT_SECONDS", "4"),
                 ("EVENT_MAX_TIME_SECONDS", "9"),
@@ -948,28 +1281,56 @@ fn the_token_file_wins_and_a_bad_token_sends_nothing() {
     assert_eq!(run.calls[0].config, "");
 }
 
-/// A retried duplicate only confirms local intent when its recorded result
-/// includes admitted mitigation IDs. Refused and incomplete outcomes fail.
+fn duplicate_event_body(outcome: &str, ids: &str) -> String {
+    format!(
+        r#"{{"code":"duplicate_event","error":"wording changed","event_outcome":{{"outcome":"{outcome}","outcome_mitigation_ids":{ids}}}}}"#
+    )
+}
+
+/// A retried duplicate only confirms local intent when the response carries
+/// `code: duplicate_event` and its recorded result includes admitted
+/// mitigation IDs. Refused, incomplete or wrongly coded outcomes fail.
 #[test]
 fn a_retried_ban_requires_a_recorded_admission_outcome() {
+    let ids = format!(r#"["{MITIGATION_ID}"]"#);
     for outcome in ["mitigated", "extended", "dry_run"] {
-        let own = format!(
-            r#"409|{{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{{"outcome":"{outcome}","outcome_mitigation_ids":["{MITIGATION_ID}"]}}}}"#
-        );
-        let run = run_script("ban", "203.0.113.10", "", &["refused", &own], &[]);
-        assert!(run.ok, "{}", run.log);
-        assert_eq!(run.calls.len(), 2);
+        let own = http_response(409, &duplicate_event_body(outcome, &ids));
+        let outcomes = vec![String::from("refused"), own.clone()];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(run.ok, "{outcome}: {}", run.log);
+        assert_eq!(run.calls.len(), 2, "{outcome}");
         assert!(
             run.log.contains("INTENT_RECORDED (409, outcome="),
-            "{}",
+            "{outcome}: {}",
             run.log
         );
-        assert!(!run.log.contains("SUCCESS"));
-        let run = run_script("ban", "203.0.113.10", "", &[&own], &[]);
-        assert!(!run.ok, "a first-attempt 409 is not a retry");
-        let other = own.replace("EVENTID", "someone-else");
-        let run = run_script("ban", "203.0.113.10", "", &["503", &other], &[]);
-        assert!(!run.ok, "another event's 409 is not this ban");
+        assert!(!run.log.contains("SUCCESS"), "{outcome}");
+
+        // A first-attempt duplicate is not a retry.
+        let run = run_typed("ban", "203.0.113.10", "", std::slice::from_ref(&own), &[]);
+        assert!(!run.ok, "{outcome}: a first-attempt 409 is not a retry");
+
+        // Negative control: without the explicit duplicate_event code, a 409
+        // with the same recorded outcome is not intent.
+        let no_code = own.replace(r#""code":"duplicate_event","#, "");
+        let outcomes = vec![String::from("refused"), no_code];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(
+            !run.ok && !run.log.contains("INTENT_RECORDED"),
+            "{outcome}: duplicate without code counted: {}",
+            run.log
+        );
+        let wrong_code = own.replace(
+            r#""code":"duplicate_event""#,
+            r#""code":"conflict_ownership_changed""#,
+        );
+        let outcomes = vec![String::from("refused"), wrong_code];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(
+            !run.ok && !run.log.contains("INTENT_RECORDED"),
+            "{outcome}: wrong code counted: {}",
+            run.log
+        );
     }
     for outcome in [
         "not_recorded",
@@ -979,60 +1340,155 @@ fn a_retried_ban_requires_a_recorded_admission_outcome() {
         "no_playbook",
         "not_owned",
         "awaiting_corroboration",
+        "guardrail_rejected",
     ] {
-        let own = format!(
-            r#"409|{{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{{"outcome":"{outcome}","outcome_mitigation_ids":["{MITIGATION_ID}"]}}}}"#
-        );
-        let run = run_script("ban", "203.0.113.10", "", &["refused", &own], &[]);
+        let own = http_response(409, &duplicate_event_body(outcome, &ids));
+        let outcomes = vec![String::from("refused"), own];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
         assert!(!run.ok, "{outcome}: {}", run.log);
-        assert!(run.log.contains("ERROR (409"), "{}", run.log);
-        assert!(!run.log.contains("INTENT_RECORDED"));
+        assert!(
+            run.log.contains("ERROR (409, code=duplicate_event"),
+            "{outcome}: {}",
+            run.log
+        );
+        assert!(
+            !run.log.contains("INTENT_RECORDED"),
+            "{outcome}: {}",
+            run.log
+        );
     }
+
     // A pause recorded the first attempt: final, with nothing to confirm.
-    let paused = r#"409|{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"paused","outcome_mitigation_ids":[]}}"#;
-    let run = run_script("ban", "203.0.113.10", "", &["refused", paused], &[]);
+    let paused = http_response(409, &duplicate_event_body("paused", "[]"));
+    let outcomes = vec![String::from("refused"), paused.clone()];
+    let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
     assert!(run.ok, "{}", run.log);
     assert!(run.log.contains("PAUSED (409)"), "{}", run.log);
-    let run = run_script("ban", "203.0.113.10", "", &[paused], &[]);
+    let run = run_typed(
+        "ban",
+        "203.0.113.10",
+        "",
+        std::slice::from_ref(&paused),
+        &[],
+    );
     assert!(!run.ok, "a first-attempt 409 is not a retry");
-    let other = paused.replace("EVENTID", "someone-else");
-    let run = run_script("ban", "203.0.113.10", "", &["503", &other], &[]);
-    assert!(!run.ok, "another event's 409 is not this ban");
-    for body in [
-        r#"409|{"error":"duplicate event from fastnetmon: EVENTID"}"#,
-        r#"409|{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"mitigated","outcome_mitigation_ids":[]}}"#,
+
+    // Negative control: paused requires code duplicate_event and no IDs.
+    for (name, body) in [
+        (
+            "missing code",
+            duplicate_event_body("paused", "[]").replace(r#""code":"duplicate_event","#, ""),
+        ),
+        (
+            "wrong code",
+            duplicate_event_body("paused", "[]").replace(
+                r#""code":"duplicate_event""#,
+                r#""code":"conflict_ownership_changed""#,
+            ),
+        ),
+        ("non-empty IDs", duplicate_event_body("paused", &ids)),
     ] {
-        let run = run_script("ban", "203.0.113.10", "", &["refused", body], &[]);
+        let outcomes = vec![String::from("refused"), http_response(409, &body)];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
         assert!(
-            !run.ok,
-            "an absent outcome or missing IDs do not prove intent"
+            !run.ok && !run.log.contains("PAUSED"),
+            "{name}: {}",
+            run.log
         );
     }
+
+    for body in [
+        String::from(
+            r#"{"code":"duplicate_event","error":"duplicate event from fastnetmon: EVENTID"}"#,
+        ),
+        duplicate_event_body("mitigated", "[]"),
+    ] {
+        let outcomes = vec![String::from("refused"), http_response(409, &body)];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
+        assert!(
+            !run.ok,
+            "an absent outcome or missing IDs do not prove intent: {}",
+            run.log
+        );
+    }
+
+    // Only a retried ban interprets duplicate_event; an unban's resend uses
+    // its stored targets, so this response is a final error.
+    let unban_outcomes = vec![
+        String::from("refused"),
+        http_response(409, &duplicate_event_body("mitigated", &ids)),
+    ];
+    let run = run_typed("unban", "203.0.113.10", "", &unban_outcomes, &[]);
+    assert!(!run.ok, "{}", run.log);
+    assert_eq!(run.calls.len(), 2, "{}", run.log);
+    assert!(!run.log.contains("INTENT_RECORDED"), "{}", run.log);
 }
 
 #[test]
 fn a_retried_ban_rejects_incomplete_or_failed_duplicate_responses() {
     let complete = format!(
-        r#"{{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{{"outcome":"mitigated","outcome_mitigation_ids":["{MITIGATION_ID}"]}}}}"#
+        r#"{{"code":"duplicate_event","error":"duplicate event from fastnetmon: EVENTID","event_outcome":{{"outcome":"mitigated","outcome_mitigation_ids":["{MITIGATION_ID}"]}}}}"#
     );
     for (name, code, body) in [
-        ("timed out before ID", "409:28", r#"{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"mitigated","outcome_mitigation_ids":[""#.to_string()),
+        (
+            "timed out before ID",
+            "409:28",
+            r#"{"code":"duplicate_event","error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"mitigated","outcome_mitigation_ids":[""#.to_string(),
+        ),
         ("complete body but failed transport", "409:28", complete.clone()),
-        ("truncated JSON", "409", complete.trim_end_matches('}').to_string()),
-        ("invalid UUID", "409", complete.replace(MITIGATION_ID, "not-a-uuid")),
+        ("wrong status", "503", complete.clone()),
+        (
+            "truncated JSON",
+            "409",
+            complete.trim_end_matches('}').to_string(),
+        ),
+        (
+            "invalid UUID",
+            "409",
+            complete.replace(MITIGATION_ID, "not-a-uuid"),
+        ),
         ("multiple documents", "409", format!("{complete} {complete}")),
-        ("UUID with trailing newline", "409", complete.replace(MITIGATION_ID, &format!("{MITIGATION_ID}\\n"))),
+        (
+            "UUID with trailing newline",
+            "409",
+            complete.replace(MITIGATION_ID, &format!("{MITIGATION_ID}\\n")),
+        ),
         ("null response", "409", "null".into()),
         ("array response", "409", format!("[{complete}]")),
-        ("null outcome", "409", r#"{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":null}"#.into()),
-        ("string outcome", "409", r#"{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":"mitigated"}"#.into()),
-        ("null IDs", "409", complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "null")),
-        ("string IDs", "409", complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), &format!(r#""{MITIGATION_ID}""#))),
-        ("numeric ID", "409", complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "[7]")),
-        ("object IDs", "409", complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "{}")),
+        (
+            "null outcome",
+            "409",
+            r#"{"code":"duplicate_event","error":"duplicate event from fastnetmon: EVENTID","event_outcome":null}"#.into(),
+        ),
+        (
+            "string outcome",
+            "409",
+            r#"{"code":"duplicate_event","error":"duplicate event from fastnetmon: EVENTID","event_outcome":"mitigated"}"#.into(),
+        ),
+        (
+            "null IDs",
+            "409",
+            complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "null"),
+        ),
+        (
+            "string IDs",
+            "409",
+            complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), &format!(r#""{MITIGATION_ID}""#)),
+        ),
+        (
+            "numeric ID",
+            "409",
+            complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "[7]"),
+        ),
+        (
+            "object IDs",
+            "409",
+            complete.replace(&format!(r#"["{MITIGATION_ID}"]"#), "{}"),
+        ),
     ] {
         let response = format!("{code}|{body}");
-        let run = run_script("ban", "203.0.113.10", "", &["refused", &response], &[]);
+        let outcomes = vec![String::from("refused"), response];
+        let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);
         assert!(!run.ok, "{name}: {}", run.log);
         assert!(!run.log.contains("INTENT_RECORDED"), "{name}: {}", run.log);
     }
@@ -1147,11 +1603,12 @@ fn a_zero_timeout_is_refused_but_a_zero_delay_is_not() {
             run.log
         );
     }
-    let run = run_script(
+    let outcomes = vec![typed_error(503, "storage_unavailable"), created("accepted")];
+    let run = run_typed(
         "ban",
         "203.0.113.10",
         "",
-        &["503", &created("accepted")],
+        &outcomes,
         &[("EVENT_POST_DELAY_SECONDS", "0")],
     );
     assert!(run.ok, "{}", run.log);

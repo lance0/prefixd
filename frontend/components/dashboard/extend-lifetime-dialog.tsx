@@ -6,7 +6,7 @@ import { Clock3, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { useConfigSettings } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { apiErrorStatus, extendMitigation, requestOutcomeUnknown, readVpnScopes, type JsonValue, type Mitigation } from "@/lib/api"
+import { apiErrorMessage, apiErrorRefused, extendMitigation, requestOutcomeUnknown, readVpnScopes, type JsonValue, type Mitigation } from "@/lib/api"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { FlowSpecPreview } from "./flowspec-preview"
 import { Button } from "@/components/ui/button"
@@ -87,12 +87,11 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     } catch (cause) {
       await refresh()
       const error = cause instanceof Error ? cause : new Error("Failed to update lifetime")
-      const status = apiErrorStatus(error)
 
       if (requestOutcomeUnknown(error)) {
         setError("Could not confirm the lifetime update; the outcome is unknown. Refresh the mitigation and audit before retrying; the update may have been saved.")
-      } else if (status !== null && [400, 401, 403, 404, 409, 422, 429].includes(status)) {
-        setError(error.message)
+      } else if (apiErrorRefused(error)) {
+        setError(apiErrorMessage(error))
       } else {
         setError("Could not confirm the lifetime update. Refresh the mitigation and audit before retrying; the update may have been saved.")
       }
