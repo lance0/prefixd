@@ -37,14 +37,17 @@ Scripts and container commands continue to use the installed `prefixdctl` binary
 ```bash
 export PREFIXD_API=http://localhost         # API endpoint (nginx entrypoint)
 # An operator API token, minted once in the controller service
-export PREFIXD_TOKEN=$(docker compose exec -T prefixd-rustbgpd \
-    prefixdctl tokens create --name ops-cli --scope operator)
+(umask 077 && docker compose exec -T prefixd-rustbgpd \
+    prefixdctl tokens create --name ops-cli --scope operator > "$HOME/.prefixd-ops-cli.token")
+export PREFIXD_TOKEN_FILE="$HOME/.prefixd-ops-cli.token"
 ```
 
-`tokens create` prints only the secret on stdout, so the command substitution
-captures it; the token is shown once and cannot be retrieved later. Use
-`prefixd-gobgp` with the `gobgp` profile. For automation, store the token in
-the client's own secret store rather than a shell profile.
+`tokens create` prints only the secret on stdout, so the redirect stores just
+the token; it is shown once and cannot be retrieved later. The `umask` creates
+the file with mode 0600. prefixdctl needs only read access to it, so mode 0400
+owned by the account that runs prefixdctl is enough; prefixdctl does not check
+the mode. Leave `PREFIXD_TOKEN` unset, since both together are a usage error.
+Use `prefixd-gobgp` with the `gobgp` profile.
 
 On the Compose stack, `scripts/compose-bootstrap.sh rustbgpd` (or `gobgp`)
 mints an operator token into `.prefixd/cli.token`, mode 0600; see the
@@ -116,8 +119,8 @@ is, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
 PREFIXD_TOKEN to an API token`, so a stale shell gets a clear message instead of
 a bare 401.
 
-HTTP command examples below assume an operator token in `PREFIXD_TOKEN`. The
-CLI does not perform session login.
+HTTP command examples below assume an operator token in the file that
+`PREFIXD_TOKEN_FILE` names. The CLI does not perform session login.
 
 ---
 
@@ -853,8 +856,9 @@ prefixdctl tokens create --name ci-deploy --scope operator --expires-in 90d
 | `--expires-in` | A number and `s`, `m`, `h` or `d`, such as `90d`; default never |
 
 The token is shown once. In table format the details go to stderr and only the
-secret to stdout, so `TOKEN=$(prefixdctl tokens create ...)` captures just the
-token. `-f json` prints the token record with a `token` field.
+secret to stdout, so `(umask 077 && prefixdctl tokens create ... > ops.token)`
+stores just the token in a private file. `-f json` prints the token record with
+a `token` field.
 
 ### List Tokens
 
@@ -865,6 +869,8 @@ prefixdctl tokens list --created-by jsmith
 
 Lists every token, revoked ones included, with scope, source, POP, creator,
 creation, last use, expiry and revocation. No secret or hash is printed.
+The dashboard's [API tokens table](../how-to/deployment.md#create-api-tokens)
+also flags tokens that expire within 14 days or expired recently.
 `--created-by` filters by creator: the Admin username for tokens created through
 the API, or `prefixdctl`.
 

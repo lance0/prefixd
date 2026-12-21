@@ -1,9 +1,10 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
-import { tokenSnippets } from "@/components/dashboard/api-tokens"
+import { tokenExpiry, tokenSnippets } from "@/components/dashboard/api-tokens"
+import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
 import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type ApiToken } from "@/lib/api"
-import { json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const SECRET = "prefixd_SEEDEDsecretSEEDEDsecretSEEDEDsecret0"
@@ -274,6 +275,204 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
   })
 })
 
+describe("token expiry", () => {
+  const now = Date.parse("2026-12-21T12:00:00.000Z")
+  const window = 14 * 24 * 60 * 60 * 1000
+  const at = (offset: number) => new Date(now + offset).toISOString()
+
+  const state = (expires: number | null, used: number | null = null, revoked: number | null = null) => tokenExpiry({
+    expires_at: expires === null ? null : at(expires),
+    last_used_at: used === null ? null : at(used),
+    revoked_at: revoked === null ? null : at(revoked),
+  }, now)
+
+  it.each([
+    ["never expires", null, null, "active", false],
+    ["14 d + 1 ms ahead", window + 1, null, "active", false],
+    ["exactly 14 d ahead", window, null, "soon", true],
+    ["14 d - 1 ms ahead", window - 1, null, "soon", true],
+    ["1 ms ahead", 1, null, "soon", true],
+    ["exactly now", 0, null, "expired", true],
+    ["1 ms ago", -1, null, "expired", true],
+    ["used 14 d - 1 ms ago", -1, 1 - window, "expired-recently-used", true],
+    ["used exactly 14 d ago", -1, -window, "expired-recently-used", true],
+    ["used 14 d + 1 ms ago", -1, -window - 1, "expired", true],
+    ["expired exactly 14 d ago", -window, null, "expired", true],
+    ["expired 14 d + 1 ms ago", -window - 1, null, "expired", false],
+  ] as const)("%s", (_, expires, used, expected, warns) => {
+    expect(state(expires, used)).toEqual({ state: expected, warns })
+  })
+
+  it("lets a revocation win over every expiry", () => {
+    for (const expires of [null, window, 1, 0, -1]) expect(state(expires, -1, -1)).toEqual({ state: "revoked", warns: false })
+  })
+})
+
+describe("token expiry warnings", { timeout: 10_000 }, () => {
+  const now = Date.parse("2026-12-21T12:00:00.000Z")
+  const minute = 60_000
+  const day = 24 * 60 * minute
+  const at = (offset: number) => new Date(now + offset).toISOString()
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] })
+    vi.setSystemTime(now)
+  })
+
+  afterEach(() => { vi.useRealTimers() })
+
+  async function renderTokens() {
+    signIn(controller, "credentials", operatorResponse("admin"))
+    await act(async () => { renderApp(<TimeZoneProvider><AdminPage /></TimeZoneProvider>, { url: "/admin?tab=tokens" }) })
+
+    // Checked on every DOM change: only setInterval and Date are faked.
+    await waitFor(() => expect(notice()).toBeInTheDocument())
+  }
+
+  async function advance(ms: number) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    await settle()
+  }
+
+  /** Refocuses the window at `time`, and returns once the refresh that starts is left pending. */
+  async function refocusAt(time: number) {
+    const asked = deferred<void>()
+
+    controller.route("GET", "/v1/tokens", () => {
+      asked.resolve()
+
+      return deferred<Response>().promise
+    })
+    vi.setSystemTime(time)
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+      await asked.promise
+    })
+  }
+
+  const names = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent)
+  const row = (name: string) => within(screen.getByRole("row", { name: new RegExp(`^${name} `) }))
+  // The panel's own notice. While the list loads, its skeleton is a second status and this throws.
+  const notice = () => within(screen.getByRole("tabpanel")).getByRole("status")
+
+  it("puts expired ingest tokens in use first, then soon by expiry, then the usual order", async () => {
+    tokens = [
+      token("a-revoked", { revoked_at: at(-day), revoked_by: "alice", expires_at: at(day) }),
+      token("b-expired", { expires_at: at(-30 * day) }),
+      token("c-operator", { scope: "operator", source: null, expires_at: at(-day), last_used_at: at(-day) }),
+      token("d-active"),
+      token("e-soon-later", { expires_at: at(9 * day) }),
+      token("f-soon-first", { expires_at: at(2 * day) }),
+      token("g-detector", { expires_at: at(-day), last_used_at: at(-day - minute) }),
+    ]
+    await renderTokens()
+    expect(names()).toEqual(["g-detector", "f-soon-first", "e-soon-later", "d-active", "b-expired", "c-operator", "a-revoked"])
+    expect(row("g-detector").getByText("Expired · recently used")).toBeInTheDocument()
+    expect(row("f-soon-first").getByText("Expires within 14 days")).toBeInTheDocument()
+    expect(row("d-active").getByText("Active")).toBeInTheDocument()
+    expect(row("d-active").getByText("not recorded")).toBeInTheDocument()
+    expect(row("b-expired").getByText("Expired")).toBeInTheDocument()
+    expect(row("a-revoked").getByText("Revoked by alice")).toBeInTheDocument()
+
+    // b-expired is long past, so it keeps its row without a standing warning.
+    expect(notice()).toHaveTextContent("4 tokens need attention")
+    expect(notice()).toHaveTextContent("1 expired ingest token was used in the last 14 days. This is a possible detector outage, not proof of lost events")
+    expect(notice()).toHaveTextContent("2 tokens expire within 14 days.")
+    expect(notice()).toHaveTextContent("1 token has expired recently.")
+  })
+
+  it("shows the exact expiry and last use in the selected timezone", async () => {
+    localStorage.setItem(TIME_ZONE_STORAGE_KEY, "Asia/Tokyo")
+    tokens = [token("fnm-pop1", { expires_at: at(day), last_used_at: at(-day) })]
+    await renderTokens()
+    expect(screen.getByRole("columnheader", { name: "Expires (Asia/Tokyo)" })).toBeInTheDocument()
+    expect(row("fnm-pop1").getByText("22 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(day))
+    expect(row("fnm-pop1").getByText("20 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(-day))
+  })
+
+  it("crosses each boundary on the minute tick while the refresh is still pending", async () => {
+    tokens = [token("fnm-pop1", { expires_at: at(14 * day + minute), last_used_at: at(0) })]
+    await renderTokens()
+    expect(row("fnm-pop1").getByText("Active")).toBeInTheDocument()
+    expect(notice()).toBeEmptyDOMElement()
+
+    controller.route("GET", "/v1/tokens", () => deferred<Response>().promise)
+    await advance(minute)
+    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+    expect(notice()).toHaveTextContent("1 token needs attention")
+  })
+
+  it("crosses into expired when the window regains focus", async () => {
+    tokens = [token("fnm-pop1", { expires_at: at(minute / 2), last_used_at: at(0) })]
+    await renderTokens()
+    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+
+    await refocusAt(now + minute / 2)
+    expect(row("fnm-pop1").getByText("Expired · recently used")).toBeInTheDocument()
+  })
+
+  it("keeps the last list and calls it stale after a failed refresh, then recovers on its own", async () => {
+    tokens = [token("fnm-pop1")]
+    await renderTokens()
+    expect(row("fnm-pop1").getByText("Active")).toBeInTheDocument()
+
+    controller.route("GET", "/v1/tokens", () => failure(500))
+    await advance(minute)
+    await waitFor(() => expect(notice()).toHaveTextContent("stale"))
+    expect(notice()).toHaveTextContent("This token list is stale. It could not be refreshed.Last received 21 Dec 12:00:00 UTC.")
+    expect(notice()).toHaveTextContent("a missing warning does not mean all is well")
+    expect(row("fnm-pop1").getByText("Active when last read")).toBeInTheDocument()
+    expect(row("fnm-pop1").queryByText("Active")).not.toBeInTheDocument()
+
+    // Polling outlives the failure, without focus or a manual retry.
+    tokens = [token("fnm-pop1", { expires_at: at(day) })]
+    controller.route("GET", "/v1/tokens", () => json({ tokens, count: 1 }))
+    await advance(minute)
+    await waitFor(() => expect(notice()).not.toHaveTextContent("stale"))
+    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+  })
+
+  it("calls an old list stale while its refresh is still pending", async () => {
+    tokens = [token("fnm-pop1")]
+    await renderTokens()
+    // Waking from sleep: hours pass without a tick.
+    await refocusAt(now + 3 * 60 * minute)
+    expect(notice()).toHaveTextContent("This token list is stale")
+    expect(row("fnm-pop1").getByText("Active when last read")).toBeInTheDocument()
+  })
+
+  it("offers a retry instead of an empty list when the first load fails", async () => {
+    controller.route("GET", "/v1/tokens", () => failure(500))
+    await renderTokens()
+    expect(screen.getByText("Unable to load API tokens")).toBeInTheDocument()
+    expect(screen.queryByText("No API tokens")).not.toBeInTheDocument()
+  })
+
+  it("counts warnings the creator filter hides and clears the filter from the keyboard", async () => {
+    tokens = [
+      token("alice-ok"),
+      token("bob-detector", { created_by: "bob", expires_at: at(-day), last_used_at: at(-day) }),
+    ]
+    await renderTokens()
+    expect(notice()).toHaveTextContent("1 token needs attention across all creators")
+    expect(screen.queryByRole("button", { name: "Clear creator filter" })).not.toBeInTheDocument()
+
+    await choose(screen.getByRole("combobox", { name: "Created by" }), "alice")
+    expect(names()).toEqual(["alice-ok"])
+    expect(notice()).toHaveTextContent("1 token needs attention across all creators")
+    expect(notice()).toHaveTextContent("1 token is hidden by the creator filter.")
+
+    const clear = screen.getByRole("button", { name: "Clear creator filter" })
+    clear.focus()
+    expect(clear).toHaveFocus()
+    // A focused native button turns Enter into a click; jsdom does not.
+    fireEvent.click(clear)
+    expect(names()).toEqual(["bob-detector", "alice-ok"])
+    expect(screen.queryByRole("button", { name: "Clear creator filter" })).not.toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "Created by" })).toHaveFocus()
+  })
+})
+
 describe("operator accounts without a session", () => {
   it("lists accounts in none mode but offers no identity changes", async () => {
     await renderAdmin("none", null, "/admin?tab=users")
@@ -329,10 +528,13 @@ describe("token snippets", () => {
 
     const operator = tokenSnippets({ name: "ci", scope: "operator", source: null }, origin)
     expect(operator.map((snippet) => snippet.title)).toEqual(["Token file", "prefixdctl", "Test with curl"])
+    // The CLI reads the file itself, so the token never enters the environment.
+    expect(operator[1].text).toContain("export PREFIXD_TOKEN_FILE=/etc/prefixd/ci.token")
     expect(operator[2].text).toContain(`curl -K - --fail-with-body ${origin}/v1/health/detail`)
 
     for (const snippet of [...fastnetmon, ...hostgroup, ...alertmanager, ...webhook, ...operator]) {
       expect(snippet.text).not.toMatch(/prefixd_[A-Za-z0-9_-]{43}/)
+      expect(snippet.text).not.toMatch(/PREFIXD_TOKEN=/)
       expect(snippet.text).not.toMatch(/curl[^|\n]* -H ['"]?Authorization/)
     }
   })
