@@ -452,13 +452,29 @@ mod tests {
     /// request.
     #[tokio::test(start_paused = true)]
     async fn both_http_versions_time_out() {
+        use crate::api::listener::tests::{hold_auto_advance, within_a_wall_clock_minute};
         for http2 in [false, true] {
             let f = fixture(AuthMode::None);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = crate::api::bounded_server(listener);
-            let service = f.app.clone().into_make_service();
-            tokio::spawn(async move { server.serve(service).await });
+            let head_read = Arc::new(tokio::sync::Notify::new());
+            let response_produced = Arc::new(tokio::sync::Notify::new());
+            let head = head_read.clone();
+            let produced = response_produced.clone();
+            let app = f.app.clone().layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    let head = head.clone();
+                    let produced = produced.clone();
+                    async move {
+                        head.notify_one();
+                        let response = next.run(request).await;
+                        produced.notify_one();
+                        response
+                    }
+                },
+            ));
+            tokio::spawn(async move { server.serve(app.into_make_service()).await });
             let client = reqwest::Client::builder().no_proxy();
             let client = if http2 {
                 client.http2_prior_knowledge()
@@ -469,18 +485,53 @@ mod tests {
             .unwrap();
             let url = format!("http://{address}/v1/mitigations");
             let start = Instant::now();
-            let response = client
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(reqwest::Body::wrap(Trickle(Box::pin(tokio::time::sleep(
-                    Duration::ZERO,
-                )))))
-                .send()
-                .await
-                .unwrap();
+            let mut response = Box::pin(
+                client
+                    .post(&url)
+                    .header("content-type", "application/json")
+                    .body(reqwest::Body::wrap(Trickle(Box::pin(tokio::time::sleep(
+                        Duration::ZERO,
+                    )))))
+                    .send(),
+            );
+            within_a_wall_clock_minute(
+                hold_auto_advance(async {
+                    tokio::select! {
+                        biased;
+                        _ = head_read.notified() => {}
+                        _ = &mut response => {
+                            panic!("the client finished before the server read its head");
+                        }
+                    }
+                }),
+                "the server never read the request head",
+            )
+            .await;
+            within_a_wall_clock_minute(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = response_produced.notified() => {}
+                        _ = &mut response => {
+                            panic!("the client finished before the server produced its response");
+                        }
+                    }
+                },
+                "the server never produced the timeout response",
+            )
+            .await;
+            let (response, elapsed) = within_a_wall_clock_minute(
+                hold_auto_advance(async {
+                    let response = response.await.unwrap();
+                    let elapsed = start.elapsed();
+                    (response, elapsed)
+                }),
+                "the timeout response never reached the client",
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
             assert_eq!(response.version() == Version::HTTP_2, http2);
-            assert_eq!(start.elapsed().as_secs(), LIMIT.as_secs(), "http2={http2}");
+            assert_eq!(elapsed.as_secs(), LIMIT.as_secs(), "http2={http2}");
             let closed = response.headers().contains_key("connection");
             assert_eq!(closed, !http2);
             let body = response.text().await.unwrap();
@@ -488,7 +539,39 @@ mod tests {
                 body,
                 r#"{"code":"request_body_timeout","error":"request body timed out"}"#
             );
-            let next = client.get(&url).send().await.unwrap();
+            let mut next = Box::pin(client.get(&url).send());
+            within_a_wall_clock_minute(
+                hold_auto_advance(async {
+                    tokio::select! {
+                        biased;
+                        _ = head_read.notified() => {}
+                        _ = &mut next => {
+                            panic!("the next request finished before the server read its head");
+                        }
+                    }
+                }),
+                "the server never read the next request head",
+            )
+            .await;
+            within_a_wall_clock_minute(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = response_produced.notified() => {}
+                        _ = &mut next => {
+                            panic!("the next request finished before the server produced its response");
+                        }
+                    }
+                },
+                "the server never produced the next response",
+            )
+            .await;
+            let next = within_a_wall_clock_minute(
+                hold_auto_advance(next.as_mut()),
+                "the next response never reached the client",
+            )
+            .await
+            .unwrap();
             assert_eq!(next.status(), StatusCode::OK, "http2={http2}");
         }
     }
