@@ -3502,7 +3502,7 @@ speaker directly, without a health preflight or a route mutation.
 
 Every successful response includes `read_at`, the controller's RFC 3339
 timestamp just before it started reading the speaker. Compare it with a
-mitigation's `updated_at`, not the time the response arrived. A read can
+mitigation's `created_at`, not the time the response arrived. A read can
 start while the announcement is still in flight.
 
 **Response (200):**

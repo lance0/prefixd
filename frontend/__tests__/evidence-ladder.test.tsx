@@ -51,9 +51,9 @@ function evidence(overrides: Partial<BlackholeExportEvidence> = {}): BlackholeEx
 
 const CONTROLLER_POP = "iad1"
 const coversAll = () => true
-const updatedAt = Date.parse(base.updated_at)
-const readAt = (offset: number) => new Date(updatedAt + offset).toISOString()
-const read_at = readAt(3_000)
+const createdAt = Date.parse(base.created_at)
+const readAt = (offset: number) => new Date(createdAt + offset).toISOString()
+const read_at = readAt(8_000)
 
 function renderLadder(mitigation: Mitigation, speaker?: SpeakerInventoryEvidence, controllerPop: string | null = CONTROLLER_POP) {
   render(<EvidenceLadder mitigation={mitigation} speaker={speaker} controllerPop={controllerPop} />)
@@ -271,7 +271,7 @@ describe("evidence ladder rungs", () => {
   }
 
   it("keeps the same early miss Not yet across a detail tick until a new read", () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(updatedAt + 500)
+    const now = vi.spyOn(Date, "now").mockReturnValue(createdAt + 500)
     onTestFinished(() => { now.mockRestore() })
     const early = miss(500)
     const ladder = (speaker: SpeakerInventoryEvidence) => <EvidenceLadder mitigation={base} speaker={speaker} controllerPop={CONTROLLER_POP} />
@@ -279,7 +279,7 @@ describe("evidence ladder rungs", () => {
     const observed = () => view.container.querySelector('[data-rung="observed"]')
 
     expect(observed()).toHaveAttribute("data-state", "not_yet")
-    now.mockReturnValue(updatedAt + 15_000)
+    now.mockReturnValue(createdAt + 15_000)
     view.rerender(ladder(early))
     expect(observed()).toHaveAttribute("data-state", "not_yet")
     expect(observed()).toHaveTextContent("in flight")
@@ -290,15 +290,24 @@ describe("evidence ladder rungs", () => {
   it.each([
     [0, 600_000, "not_yet"],
     [500, -600_000, "not_yet"],
-    [2_999, 600_000, "not_yet"],
-    [3_000, 500, "failed"],
-    [3_001, 500, "failed"],
+    [5_000, 500, "not_yet"],
+    [7_999, 600_000, "not_yet"],
+    [8_000, 500, "failed"],
+    [8_001, 500, "failed"],
     [-1, 500, "failed"],
   ] as const)("judges a miss at server offset %i ms with browser offset %i ms", (offset, browserOffset, state) => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(updatedAt + browserOffset)
+    const now = vi.spyOn(Date, "now").mockReturnValue(createdAt + browserOffset)
     onTestFinished(() => { now.mockRestore() })
     const ladder = buildEvidenceLadder(base, { speaker: miss(offset), controllerPop: CONTROLLER_POP })
     expect(ladder.find((rung) => rung.id === "observed")?.state).toBe(state)
+  })
+
+  it("times a miss from creation, so repeated TTL extensions do not hold it at Not yet", () => {
+    for (const extendedAfter of [60_000, 120_000, 180_000]) {
+      const extended = { ...base, updated_at: new Date(createdAt + extendedAfter).toISOString() }
+      const ladder = buildEvidenceLadder(extended, { speaker: miss(extendedAfter + 500), controllerPop: CONTROLLER_POP })
+      expect(ladder.find((rung) => rung.id === "observed")?.state).toBe("failed")
+    }
   })
 
   describe("speaker inventory applies only to live enforced rows on this controller's POP", () => {

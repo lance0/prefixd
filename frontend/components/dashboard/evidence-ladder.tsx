@@ -42,11 +42,14 @@ export const ROUTER_CAVEAT = "active intent; not confirmed by the router"
 export const DRY_RUN_NOTE = "dry run; nothing sent"
 
 /**
- * Matches `GUARDED_RPC_DEADLINE` in `src/bgp/announcer.rs` (3 s); the API does
- * not expose it. A row commits active before the bounded announcement RPC, so
- * a speaker read can miss the rule while that one attempt is still in flight.
+ * How long after `created_at` a speaker read may still miss a new rule.
+ * Admission stamps `created_at`, then commits within the five-second turn
+ * database budget (ADR 038), then makes one announcement attempt bounded by
+ * `GUARDED_RPC_DEADLINE` in `src/bgp/announcer.rs` (3 s). The API exposes
+ * neither. COMMIT itself is not time-bounded, so a slower commit can still
+ * show Failed until the next read.
  */
-const GUARDED_RPC_DEADLINE_MS = 3_000
+const ANNOUNCEMENT_IN_FLIGHT_MS = 8_000
 
 /** Shared speaker inventory poll for ladder views; slower than the inventory page. */
 export const LADDER_SPEAKER_REFRESH_MS = 30_000
@@ -476,9 +479,11 @@ function observedRung(
         }
       case "miss": {
         // Both stamps come from the controller. A render tick is not a new read.
-        const elapsed = Date.parse(comparison.readAt) - Date.parse(mitigation.updated_at)
+        // Every in-flight announcement creates its row, and a TTL extension
+        // moves `updated_at` without announcing, so time from `created_at`.
+        const elapsed = Date.parse(comparison.readAt) - Date.parse(mitigation.created_at)
 
-        if (elapsed >= 0 && elapsed < GUARDED_RPC_DEADLINE_MS) {
+        if (elapsed >= 0 && elapsed < ANNOUNCEMENT_IN_FLIGHT_MS) {
           return { ...base, state: "not_yet", detail: "The announcement may have been in flight at the last speaker read. Waiting for the next read." }
         }
 
