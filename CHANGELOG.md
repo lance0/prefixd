@@ -408,7 +408,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Invalid username or password". Rate limiting, an unavailable sign-in store
   or session store, and an unreachable controller have fixed messages; any
   other failure shows the HTTP status and asks the operator to try again.
-  Server error text is never displayed.
+  Server error text is never displayed. A connection that drops while the
+  response body is read counts as unreachable. When the dashboard proxy cannot
+  reach the controller, its `502` body now also carries
+  `"code": "upstream_unreachable"`, so clients can tell it from a `502` the
+  controller sent.
 - **Password sign-in returns `503 storage_unavailable` without setting a
   cookie if session rotation or save fails.** PostgreSQL limits how long
   sign-in, session and token-stamp writes can run so blocked writes release

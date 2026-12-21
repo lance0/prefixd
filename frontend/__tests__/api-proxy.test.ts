@@ -218,7 +218,7 @@ describe("dashboard API proxy boundary", () => {
       const { response, body, log } = await request(path.filter(Boolean))
 
       expect(response.status).toBe(502)
-      expect(body).toBe(JSON.stringify({ error: "Failed to connect to backend" }))
+      expect(body).toBe(JSON.stringify({ error: "Failed to connect to backend", code: "upstream_unreachable" }))
       expect(log).toEqual([["Proxy request failed:", "ECONNREFUSED"]])
     })
 
@@ -244,7 +244,7 @@ describe("dashboard API proxy boundary", () => {
       })
 
       expect(response.status).toBe(502)
-      expect(await response.json()).toEqual({ error: "Failed to connect to backend" })
+      expect(await response.json()).toEqual({ error: "Failed to connect to backend", code: "upstream_unreachable" })
     } finally {
       errorLog.mockRestore()
     }

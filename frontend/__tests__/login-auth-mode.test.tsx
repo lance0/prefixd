@@ -154,6 +154,26 @@ describe("login authentication mode", () => {
       respond: () => new Response("seed-server-detail", { status: 503 }),
       expected: "Sign-in failed (HTTP 503). Try again.",
     },
+    {
+      label: "a non-JSON success body",
+      respond: () => new Response("seed-server-detail", { status: 200 }),
+      expected: "Sign-in failed (HTTP 200). Try again.",
+    },
+    {
+      label: "the dashboard proxy failing to reach the controller",
+      respond: () => json({ error: "seed-server-detail", code: "upstream_unreachable" }, 502),
+      expected: "Can't reach the controller. Check your connection and try again.",
+    },
+    {
+      label: "a 502 the controller sent",
+      respond: () => json({ error: "seed-server-detail", code: "internal_error" }, 502),
+      expected: "Sign-in failed (HTTP 502). Try again.",
+    },
+    ...[200, 503].map((status) => ({
+      label: `a body read that fails after HTTP ${status} headers`,
+      respond: () => new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("seed-network-detail")) }), { status }),
+      expected: "Can't reach the controller. Check your connection and try again.",
+    })),
   ])("shows a readable error for $label", async ({ respond, expected }) => {
     session({ mode: "credentials" })
     controller.route("POST", "/v1/auth/login", respond)
@@ -163,6 +183,7 @@ describe("login authentication mode", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
     expect(await screen.findByRole("alert")).toHaveTextContent(expected)
     expect(document.body.textContent).not.toContain("seed-server-detail")
+    expect(document.body.textContent).not.toContain("seed-network-detail")
   })
 
   it("shows a readable error when the controller cannot be reached", async () => {

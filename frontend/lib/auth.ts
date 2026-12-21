@@ -32,15 +32,13 @@ export interface AuthState {
   isAuthenticated: boolean
 }
 
-/** The ADR 040 error code, when the body is JSON with a string `code`. */
-async function readErrorCode(res: Response): Promise<string | undefined> {
+const UNREACHABLE = "Can't reach the controller. Check your connection and try again."
+
+/** The parsed body, or undefined when it is not JSON. */
+function parseJson(text: string): JsonValue | undefined {
   try {
-    // SAFETY: Response.json yields only JSON values; isRecord and isText check the field.
-    const body = await res.json() as JsonValue
-
-    if (!isRecord(body) || !isText(body.code)) return undefined
-
-    return body.code
+    // SAFETY: JSON.parse yields only JSON values; callers check each field before use.
+    return JSON.parse(text) as JsonValue
   } catch {
     return undefined
   }
@@ -48,7 +46,9 @@ async function readErrorCode(res: Response): Promise<string | undefined> {
 
 export async function login(credentials: LoginRequest): Promise<Operator> {
   let res: Response
+  let text: string
 
+  // The body read is transport too: the connection can drop after the headers arrive.
   try {
     res = await fetch(`${API_BASE}/v1/auth/login`, {
       method: "POST",
@@ -57,16 +57,20 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
       body: JSON.stringify(credentials),
       signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
     })
+    text = await res.text()
   } catch (cause) {
-    throw new Error("Can't reach the controller. Check your connection and try again.", { cause })
+    throw new Error(UNREACHABLE, { cause })
   }
+
+  const body = parseJson(text)
+  const fallback = `Sign-in failed (HTTP ${res.status}). Try again.`
 
   if (!res.ok) {
     if (res.status === 401) {
       throw new Error("Invalid username or password")
     }
 
-    const code = await readErrorCode(res)
+    const code = isRecord(body) && isText(body.code) ? body.code : undefined
 
     if (code === "rate_limited") {
       throw new Error("Too many sign-in attempts. Wait a moment, then try again.")
@@ -80,12 +84,20 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
       throw new Error("Signed-in session could not be saved. Check the controller status and try again.")
     }
 
-    throw new Error(`Sign-in failed (HTTP ${res.status}). Try again.`)
+    // Set only by the dashboard proxy when the controller did not answer.
+    if (code === "upstream_unreachable") {
+      throw new Error(UNREACHABLE)
+    }
+
+    throw new Error(fallback)
   }
 
-  const data: OperatorResponse = await res.json()
+  if (!isRecord(body) || !isText(body.operator_id) || !isText(body.username) || !isText(body.role)) {
+    throw new Error(fallback)
+  }
 
-  return { id: data.operator_id, username: data.username, role: data.role }
+  // SAFETY: the controller's documented login role; the dashboard trusts its own controller.
+  return { id: body.operator_id, username: body.username, role: body.role as OperatorRole }
 }
 
 /** Ends the server session. Throws unless the server confirms it. A 401 is treated as already signed out. */
