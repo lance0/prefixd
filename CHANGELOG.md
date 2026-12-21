@@ -89,6 +89,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
+  `prefixdctl update verify` checks a release online or offline with cosign
+  3.1.6 and reports the signed path, image digests and local Compose evidence.
+  It prints manual steps without replacing containers.
 - **Pause automatic mitigations at one POP.** When a detector sends bad data, an
   Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
   through `POST /v1/automation/pause` without a restart. Detector bans on every
@@ -242,6 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit rows (operator, prefix, and add reason; delete reason is null) in the
   same transaction as the change, so an audit failure rolls it back. Saved
   withdrawals from an add still finish if the entry is deleted.
+- **Signal groups keep customer, service and interface dimensions that join after the read.** A stale save now unions them with the stored values instead of dropping them, as POPs already did.
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
 - **Safelist additions show when covered rules may remain in place.** The
