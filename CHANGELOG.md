@@ -167,6 +167,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`prefixdctl update verify` compares running mounts and network mode.**
+  Running containers must match the rendered Compose volume and bind sources,
+  targets, read-only mode and network mode, and a bind that shadows
+  `/usr/local/bin/prefixd` is reported as drift. Bind sources are compared by
+  their physical host path, so a symlinked checkout is not drift. A test pins
+  the exact release-claim flags the verifier passes to `cosign verify-blob`.
+- **One evidence ladder for each mitigation.** The dashboard Overview, mitigation
+  list and detail page now show stored intent, sent-to-speaker, speaker
+  observation, export and router-enforcement evidence separately; unsupported
+  observations read `Not reported` and failed observations read `Unknown`, and
+  router enforcement reads `Not confirmed by the router`. An active row is
+  stored intent: it is stored before the announcement and stays active when
+  the announcement fails. So `Sent to speaker` reads `Not reported` for live
+  enforced rows. `Seen in speaker RIB` reports a rule with the same match and
+  action in the speaker's local inventory (the owner is not checked); it is
+  compared only with live enforced rows on this controller's POP, and reads
+  `Not yet` until a speaker read sent after the row's current version arrives. Export `committed` reads `Committed
+  to peer (Adj-RIB-Out)`; the peer can be a route reflector. The dashboard and
+  `prefixdctl status`, `mitigations list` and `mitigations get` label live rows
+  `active intent; not confirmed by the router`, or `dry run; nothing sent`;
+  `-f json` is unchanged. See
+  [export evidence](docs/reference/api.md#get-mitigation).
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks for lost withdrawals, detector event IDs,
   token revocations and automation pauses when restoring a backup.

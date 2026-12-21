@@ -10,6 +10,7 @@ import { StatusBadge } from "@/components/dashboard/status-badge"
 import { OriginTag } from "@/components/dashboard/status-pill"
 import { DivertedIndicator, DiversionsUnknownNotice } from "@/components/dashboard/diverted-indicator"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
+import { EvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -274,6 +275,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const { data: mitigationsResp, error, isLoading, mutate } = useMitigations(listParams)
+  const { speaker: speakerEvidence, controllerPop } = useLadderSpeakerEvidence(mitigationsResp?.mitigations)
 
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popInventory, error: popsError } = usePops()
@@ -1045,6 +1047,9 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                           <OriginTag origin={mitigation.origin_mode} />
                           <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} />
                         </span>
+                        <div className="mt-1">
+                          <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} controllerPop={controllerPop} refreshFailed={Boolean(error)} compact />
+                        </div>
                       </TableCell>
                       <TableCell className="order-3 p-0 md:px-3 md:py-2">
                         <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
