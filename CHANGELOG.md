@@ -60,6 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
+- **Read the diversion withdrawal marker.** `POST /v1/diversions/{id}/withdraw`
+  errors now include `withdrawal`: `not_saved`, `unknown` or `pending`.
+  `not_saved` means the controller refused before any durable write; `unknown`
+  means the write's outcome is unconfirmed; `pending` means withdrawal intent
+  was saved and completion is unconfirmed. Upgrade the dashboard and
+  `prefixdctl` with the controller; an older controller omits the field, and
+  the new clients treat a missing marker as unknown. See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **Update withdrawal clients, including the dashboard and `prefixdctl`.**
   Replace `not_active` with `mitigation_not_active` and `wrong_pop` with
   `conflict_wrong_pop`. Handle specific `conflict_*` codes, `fence_lost`
@@ -171,6 +179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containers. See
   [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
   and [Log size](docs/how-to/deployment.md#log-size).
+- **Update matches on the old Unix socket refusal phrase.** The `cause` log
+  field and the `RPC failed: Unavailable: …` error for a refused rustbgpd Unix
+  socket now name the path, the failed check and the mode or UID instead of a
+  fixed phrase. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 
 ### Added
 
@@ -302,8 +315,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller sends `withdrawal: "unknown"` for a refusal code outside that
   set. A refused admission preview keeps its check and reason for any coded
   client refusal. A failed diversion withdrawal with no clear answer shows an
-  unknown outcome, and a `fence_lost` or `conflict_scrubber_state` answer warns
-  that the withdrawal may already be saved and in progress. `prefixdctl doctor`
+  unknown outcome. Every diversion-withdraw error carries a server-set
+  `withdrawal` marker (`not_saved`, `unknown` or `pending`); the dashboard and
+  CLI read it instead of guessing from `fence_lost` or
+  `conflict_scrubber_state`. `prefixdctl doctor`
   gives the credential hint only for a bare 401 or 403 or a matching
   authentication code, and still never prints the response body. FastNetMon
   retries `rate_limited` with a wait capped at 15 seconds by default and stops
@@ -477,6 +492,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limitation about per-rule export reads and logs with no peer Established.
   Mitigation detail and health still show which rules have no committed
   export.
+- **A refused Unix rustbgpd socket names the failed check, path and owner or
+  mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
+  directory or socket has the wrong mode or owner, is a symlink or not a socket,
+  has a noncanonical parent, or has a mismatched peer UID, with the actual and
+  required values. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 - **A controller restart loop no longer keeps leased rules past their TTL.**
   Before its first renewal, an enforced controller seeds the renewal bound from
   the POP's stored active leased rows that the startup lease check already

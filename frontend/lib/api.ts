@@ -44,7 +44,7 @@ interface ParsedApiErrorBody {
   code: string | null
   error: string | null
   detailErrors: string[]
-  withdrawal: "not_saved" | "unknown" | null
+  withdrawal: "not_saved" | "unknown" | "pending" | null
   eventOutcome: JsonValue | null
   retryAfterSeconds: number | null
 }
@@ -86,7 +86,7 @@ function parseApiErrorBody(rawBody: string): ParsedApiErrorBody | null {
     ? details.errors.filter((entry): entry is string => isText(entry))
     : []
 
-  const withdrawal = value.withdrawal === "not_saved" || value.withdrawal === "unknown" ? value.withdrawal : null
+  const withdrawal = value.withdrawal === "not_saved" || value.withdrawal === "unknown" || value.withdrawal === "pending" ? value.withdrawal : null
   const eventOutcome = isRecord(value.event_outcome) ? value.event_outcome : null
 
   const retryAfterSeconds = isWholeNumber(value.retry_after_seconds) && value.retry_after_seconds >= 0
@@ -116,7 +116,7 @@ export class ApiError extends Error {
   readonly error: string | null
   /** Validation messages from `details.errors`. */
   readonly detailErrors: readonly string[]
-  readonly withdrawal: "not_saved" | "unknown" | null
+  readonly withdrawal: "not_saved" | "unknown" | "pending" | null
   readonly eventOutcome: JsonValue | null
   readonly retry_after_seconds: number | null
 

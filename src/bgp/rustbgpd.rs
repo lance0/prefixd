@@ -19,7 +19,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use prost::Message as _;
-use std::{future::Future, time::Duration};
+use std::{borrow::Cow, future::Future, time::Duration};
 use tonic::{
     Code, Request,
     transport::{Channel, Endpoint},
@@ -368,7 +368,7 @@ fn warn_retry(operation: &str, attempt: u32, status: &tonic::Status) {
         operation,
         attempt = attempt + 1,
         code = ?status.code(),
-        cause = connect_cause(status).unwrap_or_default(),
+        cause = connect_cause(status).as_deref().unwrap_or_default(),
         "retrying rustbgpd RPC"
     );
 }
@@ -421,8 +421,8 @@ async fn bounded_connect(
 ) -> anyhow::Result<Channel> {
     let cause = match tokio::time::timeout(CONNECT_BUDGET, connect).await {
         Ok(Ok(channel)) => return Ok(channel),
-        Ok(Err(error)) => connect_cause(&error).unwrap_or(cause::UNCLASSIFIED),
-        Err(_) => cause::TIMED_OUT,
+        Ok(Err(error)) => connect_cause(&error).unwrap_or(Cow::Borrowed(cause::UNCLASSIFIED)),
+        Err(_) => Cow::Borrowed(cause::TIMED_OUT),
     };
     anyhow::bail!("rustbgpd connection to {target} failed: {cause}")
 }
@@ -439,11 +439,11 @@ fn host_port(uri: &tonic::codegen::http::Uri) -> String {
     format!("{}:{port}", uri.host().unwrap_or_default())
 }
 
-/// Why a connection to the daemon failed. Each cause is a fixed phrase, so no
-/// peer-supplied text, address, path, certificate field or credential reaches
-/// a message or log. The connection-errors table in
-/// `docs/reference/speaker-backends.md` lists every one; a test holds it to
-/// `ALL`.
+/// Why a connection to the daemon failed. Fixed causes never carry
+/// peer-supplied text, addresses, certificate fields or credentials. Unix
+/// socket owner-check refusals additionally name their safe path, mode and
+/// UID. The connection-errors table in `docs/reference/speaker-backends.md`
+/// lists every fixed cause; a test holds it to `ALL`.
 mod cause {
     pub(super) const UNKNOWN_CA: &str = "TLS handshake failed: unknown CA: the server certificate \
          does not chain to ca_cert_path (or to the system store when ca_cert_path is unset)";
@@ -476,9 +476,6 @@ mod cause {
     pub(super) const REFUSED_CONNECTION: &str = "connection refused: nothing listens there";
     pub(super) const TIMED_OUT: &str = "connection timed out";
     pub(super) const NO_SOCKET: &str = "no such socket";
-    /// Only from prefixd's own Unix socket ownership check.
-    pub(super) const NOT_OWNER_ONLY: &str =
-        "permission denied: a Unix socket and its directory must be owner-only";
     pub(super) const PERMISSION_DENIED: &str = "permission denied";
     pub(super) const UNREACHABLE: &str = "host or network unreachable";
     pub(super) const CLOSED: &str = "the server closed the connection";
@@ -506,7 +503,6 @@ mod cause {
         REFUSED_CONNECTION,
         TIMED_OUT,
         NO_SOCKET,
-        NOT_OWNER_ONLY,
         PERMISSION_DENIED,
         UNREACHABLE,
         CLOSED,
@@ -530,7 +526,7 @@ impl std::error::Error for Refusal {}
 /// Why a connection to the daemon failed, read from the error's source chain.
 /// `None` when the chain holds no connection failure, as for a status the
 /// daemon returned.
-fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<Cow<'static, str>> {
     use rustls::{AlertDescription as Alert, CertificateError as Cert, PeerIncompatible as Peer};
     use std::io::ErrorKind;
     // `io::Error::source` skips the error it wraps, so step into it instead.
@@ -547,7 +543,7 @@ fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static s
     }
     for error in std::iter::successors(Some(error), next) {
         if let Some(error) = error.downcast_ref::<rustls::Error>() {
-            return Some(match error {
+            return Some(Cow::Borrowed(match error {
                 rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => cause::UNKNOWN_CA,
                 rustls::Error::InvalidCertificate(
                     Cert::NotValidForName | Cert::NotValidForNameContext { .. },
@@ -587,17 +583,24 @@ fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static s
                 | rustls::Error::InappropriateMessage { .. }
                 | rustls::Error::InappropriateHandshakeMessage { .. } => cause::NOT_TLS,
                 _ => cause::TLS,
-            });
+            }));
         }
         // hyper-util's resolver failure; its type is private, its message fixed.
         if error.to_string() == "dns error" {
-            return Some(cause::DNS);
+            return Some(Cow::Borrowed(cause::DNS));
         }
         if let Some(error) = error.downcast_ref::<std::io::Error>() {
             if let Some(Refusal(cause)) = error.get_ref().and_then(|inner| inner.downcast_ref()) {
-                return Some(cause);
+                return Some(Cow::Borrowed(cause));
             }
-            return Some(match error.kind() {
+            #[cfg(unix)]
+            if let Some(refusal) = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<SocketRefusal>())
+            {
+                return Some(Cow::Owned(refusal.to_string()));
+            }
+            return Some(Cow::Borrowed(match error.kind() {
                 ErrorKind::ConnectionRefused => cause::REFUSED_CONNECTION,
                 ErrorKind::TimedOut => cause::TIMED_OUT,
                 ErrorKind::NotFound => cause::NO_SOCKET,
@@ -608,7 +611,7 @@ fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static s
                 | ErrorKind::BrokenPipe
                 | ErrorKind::UnexpectedEof => cause::CLOSED,
                 _ => continue,
-            });
+            }));
         }
     }
     None
@@ -845,40 +848,315 @@ fn read_tls_file(path: &str) -> anyhow::Result<Vec<u8>> {
 }
 
 #[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+enum SocketRefusal {
+    #[error(
+        "socket path {path} has no parent directory; prefixd requires mode 0700 or stricter and owner uid {expected_uid}"
+    )]
+    NoParent {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}"
+    )]
+    DirectorySymlink {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket directory {path} is not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}"
+    )]
+    DirectoryNotDirectory {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket directory {path} is owned by uid {actual}; prefixd requires 0700 or stricter and owner uid {expected_uid}"
+    )]
+    DirectoryOwner {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket directory {path} has mode {actual:04o}; prefixd requires 0700 or stricter and owner uid {expected_uid}"
+    )]
+    DirectoryMode {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket ancestor {path} is a symbolic link, not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}"
+    )]
+    AncestorSymlink {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket ancestor {path} is not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}"
+    )]
+    AncestorNotDirectory {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket ancestor {path} is owned by uid {actual}; prefixd requires owner uid 0 or {expected_uid}"
+    )]
+    AncestorOwner {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket ancestor {path} has mode {actual:04o}; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)"
+    )]
+    AncestorMode {
+        path: std::path::PathBuf,
+        actual: u32,
+    },
+    #[error(
+        "socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
+    )]
+    SocketSymlink {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
+    )]
+    SocketNotSocket {
+        path: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
+    )]
+    SocketOwner {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket {path} has mode {actual:04o}; prefixd requires 0600 or stricter and owner uid {expected_uid}"
+    )]
+    SocketMode {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+    #[error(
+        "socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 or stricter and owner uid {expected_uid}"
+    )]
+    ParentNotCanonical {
+        path: std::path::PathBuf,
+        canonical: std::path::PathBuf,
+        expected_uid: u32,
+    },
+    #[error("socket {path} is served by peer uid {actual}; prefixd requires uid {expected_uid}")]
+    PeerUid {
+        path: std::path::PathBuf,
+        actual: u32,
+        expected_uid: u32,
+    },
+}
+
+/// Filesystem facts used by the socket-path checks. Pure checks below make
+/// every refusal testable without privileged owners or modes.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct SocketPathFacts {
+    is_directory: bool,
+    is_socket: bool,
+    is_symlink: bool,
+    uid: u32,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl SocketPathFacts {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let file_type = metadata.file_type();
+        Self {
+            is_directory: file_type.is_dir(),
+            is_socket: file_type.is_socket(),
+            is_symlink: file_type.is_symlink(),
+            uid: metadata.uid(),
+            mode: metadata.mode() & 0o7777,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn denied(refusal: SocketRefusal) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, refusal)
+}
+
+#[cfg(unix)]
+fn check_socket_directory(
+    path: &std::path::Path,
+    own_uid: u32,
+    facts: SocketPathFacts,
+) -> std::result::Result<(), SocketRefusal> {
+    let path = path.to_path_buf();
+    if facts.is_symlink {
+        return Err(SocketRefusal::DirectorySymlink {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if !facts.is_directory {
+        return Err(SocketRefusal::DirectoryNotDirectory {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.uid != own_uid {
+        return Err(SocketRefusal::DirectoryOwner {
+            path,
+            actual: facts.uid,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.mode & 0o077 != 0 {
+        return Err(SocketRefusal::DirectoryMode {
+            path,
+            actual: facts.mode,
+            expected_uid: own_uid,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_socket_ancestor(
+    path: &std::path::Path,
+    own_uid: u32,
+    facts: SocketPathFacts,
+) -> std::result::Result<(), SocketRefusal> {
+    let path = path.to_path_buf();
+    if facts.is_symlink {
+        return Err(SocketRefusal::AncestorSymlink {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if !facts.is_directory {
+        return Err(SocketRefusal::AncestorNotDirectory {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.uid != 0 && facts.uid != own_uid {
+        return Err(SocketRefusal::AncestorOwner {
+            path,
+            actual: facts.uid,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.mode & 0o022 != 0 && facts.mode & 0o1000 == 0 {
+        return Err(SocketRefusal::AncestorMode {
+            path,
+            actual: facts.mode,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_socket_file(
+    path: &std::path::Path,
+    own_uid: u32,
+    facts: SocketPathFacts,
+) -> std::result::Result<(), SocketRefusal> {
+    let path = path.to_path_buf();
+    if facts.is_symlink {
+        return Err(SocketRefusal::SocketSymlink {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if !facts.is_socket {
+        return Err(SocketRefusal::SocketNotSocket {
+            path,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.uid != own_uid {
+        return Err(SocketRefusal::SocketOwner {
+            path,
+            actual: facts.uid,
+            expected_uid: own_uid,
+        });
+    }
+    if facts.mode & 0o077 != 0 {
+        return Err(SocketRefusal::SocketMode {
+            path,
+            actual: facts.mode,
+            expected_uid: own_uid,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_socket_parent(
+    path: &std::path::Path,
+    canonical: &std::path::Path,
+    own_uid: u32,
+) -> std::result::Result<(), SocketRefusal> {
+    if canonical != path {
+        return Err(SocketRefusal::ParentNotCanonical {
+            path: path.to_path_buf(),
+            canonical: canonical.to_path_buf(),
+            expected_uid: own_uid,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_socket_peer(
+    path: &std::path::Path,
+    own_uid: u32,
+    peer_uid: u32,
+) -> std::result::Result<(), SocketRefusal> {
+    if peer_uid != own_uid {
+        return Err(SocketRefusal::PeerUid {
+            path: path.to_path_buf(),
+            actual: peer_uid,
+            expected_uid: own_uid,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn connect_owner_socket(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let denied = || {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            Refusal(cause::NOT_OWNER_ONLY),
-        )
-    };
-    let parent = path.parent().ok_or_else(denied)?;
     let uid = rustix::process::geteuid().as_raw();
-    for ancestor in parent.ancestors() {
+    let parent = path.parent().ok_or_else(|| {
+        denied(SocketRefusal::NoParent {
+            path: path.to_path_buf(),
+            expected_uid: uid,
+        })
+    })?;
+    for (depth, ancestor) in parent.ancestors().enumerate() {
         let directory = tokio::fs::symlink_metadata(ancestor).await?;
-        let mode = directory.mode();
-        // Sticky directories protect entries owned by root or this trusted UID.
-        if !directory.is_dir()
-            || ![0, uid].contains(&directory.uid())
-            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
-            || (ancestor == parent && (directory.uid() != uid || mode & 0o077 != 0))
-        {
-            return Err(denied());
+        let facts = SocketPathFacts::of(&directory);
+        if depth == 0 {
+            check_socket_directory(ancestor, uid, facts).map_err(denied)?;
+        } else {
+            check_socket_ancestor(ancestor, uid, facts).map_err(denied)?;
         }
     }
     let socket = tokio::fs::symlink_metadata(path).await?;
-    if !socket.file_type().is_socket()
-        || socket.uid() != uid
-        || socket.mode() & 0o077 != 0
-        || tokio::fs::canonicalize(parent).await? != parent
-    {
-        return Err(denied());
-    }
+    check_socket_file(path, uid, SocketPathFacts::of(&socket)).map_err(denied)?;
+    let canonical = tokio::fs::canonicalize(parent).await?;
+    check_socket_parent(parent, &canonical, uid).map_err(denied)?;
     let stream = tokio::net::UnixStream::connect(path).await?;
-    if stream.peer_cred()?.uid() != uid {
-        return Err(denied());
-    }
+    check_socket_peer(path, uid, stream.peer_cred()?.uid()).map_err(denied)?;
     Ok(stream)
 }
 

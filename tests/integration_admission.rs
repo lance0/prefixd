@@ -163,12 +163,14 @@ async fn assert_preview_pool_recovers(server_timeout_ms: u32) {
         )
         .await
         .expect("an exhausted server budget must not become a disabled timeout");
-        assert!(matches!(
-            result,
-            Err(prefixd::error::PrefixdError::Database(
-                sqlx::Error::PoolTimedOut
-            ))
-        ));
+        // The client's own budget ran out; this is not a pool or server failure.
+        assert!(
+            matches!(
+                result,
+                Err(prefixd::error::PrefixdError::DatabaseBudgetExceeded)
+            ),
+            "{remaining:?}: {result:?}"
+        );
         let probe: i32 = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             sqlx::query_scalar("SELECT 1::int").fetch_one(&pool),
@@ -617,11 +619,11 @@ async fn a_bounded_read_deadline_covers_its_whole_setup() {
             .await
             .unwrap_or_else(|_| panic!("{stalled}: the deadline did not end the read"));
         assert!(
+            // The pool keeps its longer default acquire timeout, so the request
+            // deadline wins at every step, including the wait for a connection.
             matches!(
                 outcome,
-                Err(prefixd::error::PrefixdError::Database(
-                    sqlx::Error::PoolTimedOut
-                ))
+                Err(prefixd::error::PrefixdError::DatabaseBudgetExceeded)
             ),
             "{stalled}: {outcome:?}"
         );

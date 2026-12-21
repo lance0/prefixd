@@ -143,6 +143,22 @@ pub enum ApiErrorCode {
     NoPlaybookFound,
 }
 
+/// Whether a withdrawal request saved durable intent. Mitigation and
+/// diversion withdrawals share this vocabulary. A mitigation error never
+/// carries `pending`; its `202` answer does.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WithdrawalOutcome {
+    /// Refused before any durable withdrawal write.
+    NotSaved,
+    /// The withdrawal write's outcome is unconfirmed.
+    Unknown,
+    /// Withdrawal intent is saved; completion is unconfirmed.
+    Pending,
+}
+
 impl ApiErrorCode {
     /// Every code the API can emit, in declaration order.
     pub const ALL: &'static [Self] = &[
@@ -295,6 +311,15 @@ impl ApiErrorCode {
             && self.allows_status(status)
             && (self != Self::InternalError
                 || status == axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// Whether a diversion withdrawal may send `withdrawal: "not_saved"` with
+    /// this code and `status`: the mitigation set, plus a scrubber-state
+    /// conflict that refused the first save. The server sends any other code
+    /// as `unknown`.
+    pub fn confirms_diversion_withdrawal_refusal(self, status: axum::http::StatusCode) -> bool {
+        self.confirms_withdrawal_refusal(status)
+            || (self == Self::ConflictScrubberState && self.allows_status(status))
     }
 
     /// Whether a response with `status` may carry this code: only the code's

@@ -237,15 +237,15 @@ bgp:
   router_id: "10.10.0.10"
 ```
 
-Both processes must run as the same UID. The immediate directory must be 0700
-and the socket 0600, owned by that UID, without symlink traversal. The client
-checks filesystem ownership and the server's Unix peer identity on connection
-and reconnect. This path authenticates rustbgpd's implicit local operator.
-Do not share the private volume with unrelated containers. Every ancestor must
-be owned by root or the controller UID and prevent untrusted directory
-replacement; writable ancestors require the sticky bit. Root and the controller
-UID are trusted to maintain these paths. A listener declaring `token_file` also
-requires `bearer_token_env` in prefixd.
+Both processes must run as the same UID. The immediate directory must be 0700 or
+stricter and the socket 0600 or stricter, owned by that UID, without symlink
+traversal. The client checks filesystem ownership and the server's Unix peer
+identity on connection and reconnect. This path authenticates rustbgpd's
+implicit local operator. Do not share the private volume with unrelated
+containers. Every ancestor must be owned by root or the controller UID and
+prevent untrusted directory replacement; writable ancestors require the sticky
+bit. Root and the controller UID are trusted to maintain these paths. A listener
+declaring `token_file` also requires `bearer_token_env` in prefixd.
 
 ### Remote mTLS
 
@@ -400,10 +400,12 @@ When prefixd cannot reach rustbgpd at startup, it exits with
 `rustbgpd connection to <host:port> failed: <cause>`. For a Unix endpoint the
 target is `unix:<path>`. The target is the endpoint's host and port, never its
 userinfo. The cause comes from the error's source chain, not from rustbgpd's
-log, and is always one of these fixed phrases, so no token, credential path,
-certificate field or peer-supplied text reaches it. A TLS alert proves only
-what its description says, so an alert cause names the refusal and the
-Meaning column lists likely reasons.
+log. TCP and TLS causes are fixed phrases below, so no token, credential path,
+certificate field or peer-supplied text reaches them. Unix socket
+owner-check refusals name the safe path, failed check, actual mode or UID and
+required value, as listed in [Unix socket owner checks](#unix-socket-owner-checks).
+A TLS alert proves only what its description says, so an alert cause names the
+refusal and the Meaning column lists likely reasons.
 
 | Cause | Meaning |
 | --- | --- |
@@ -429,12 +431,38 @@ Meaning column lists likely reasons.
 | `the server closed the connection` | The speaker or something in the path reset or closed the connection during setup. |
 | `permission denied` | The operating system refused the connection, for example a local firewall or SELinux policy. |
 | `no such socket` | The Unix socket does not exist. |
-| `permission denied: a Unix socket and its directory must be owner-only` | The Unix socket or its directory is not owned by the controller's user, or is group- or world-accessible. |
 | `unclassified error` | The connection failed in a way prefixd does not classify. |
 
 The controller exits nonzero as before. A durable RPC that fails while the
 channel reconnects logs `retrying rustbgpd RPC` with the same phrase in its
 `cause` field, and its final error ends with `RPC failed: Unavailable: <cause>`.
+
+#### Unix socket owner checks
+
+The controller's user must own the immediate directory and socket. The immediate
+directory must be mode `0700` or stricter, the socket `0600` or stricter, and
+neither may contain group or world permissions. Every higher ancestor must be a
+real directory owned by root or the controller's UID, with group and world write
+off or the sticky bit set. The socket must be a real Unix socket, the immediate
+directory path must resolve to itself, and the connected peer's UID must match
+the controller's UID.
+
+| Check | Refusal cause | Fix |
+| --- | --- | --- |
+| Missing parent directory | `socket path {path} has no parent directory; prefixd requires mode 0700 or stricter and owner uid {expected_uid}` | Use a socket path with a private directory. |
+| Immediate directory is a symlink | `socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Point `endpoint` at the real directory, not a symlink. |
+| Immediate directory is not a directory | `socket directory {path} is not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Replace it with a directory owned by the controller's UID, mode 0700. |
+| Immediate directory wrong owner | `socket directory {path} is owned by uid {actual}; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Run both processes as the same UID or `chown` the directory to `{expected_uid}`. |
+| Immediate directory too permissive | `socket directory {path} has mode {actual:04o}; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Set the directory to `chmod 0700`. |
+| Ancestor is a symlink or not a directory | `socket ancestor {path} is a symbolic link, not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` / `socket ancestor {path} is not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` | Use a real directory path with no symlink traversal. |
+| Ancestor wrong owner | `socket ancestor {path} is owned by uid {actual}; prefixd requires owner uid 0 or {expected_uid}` | Make the ancestor owned by root or the controller UID. |
+| Ancestor too permissive | `socket ancestor {path} has mode {actual:04o}; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)` | Remove group/world write or set the sticky bit. |
+| Socket is not a Unix socket | `socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Point `endpoint` at the daemon's Unix socket. |
+| Socket is a symlink | `socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Use the real socket path. |
+| Socket wrong owner | `socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Run both processes as the same UID or `chown` the socket. |
+| Socket too permissive | `socket {path} has mode {actual:04o}; prefixd requires 0600 or stricter and owner uid {expected_uid}` | Set the socket to `chmod 0600`. |
+| Parent resolves elsewhere | `socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 or stricter and owner uid {expected_uid}` | Use the canonical directory path in `endpoint`. |
+| Peer UID mismatch | `socket {path} is served by peer uid {actual}; prefixd requires uid {expected_uid}` | Run rustbgpd and prefixd as the same UID. |
 
 ### Scoped and interface-only neighbors
 
@@ -584,7 +612,7 @@ Canceling is not proof that the speaker did nothing: a request the connection
 has already taken can still be applied after a takeover or an expiry. Neither
 speaker checks prefixd's fence, so the next pass reads the speaker and corrects
 it. Lease renewal does not need the fence. See
-[ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
+[ADR 042](../adr/042-controller-fence.md).
 
 Reconciliation reads the complete desired owner inventory for its POP. Malformed
 persisted rows fail the pass before repairs begin. Pending creation rows are
@@ -924,7 +952,7 @@ it already logs.
 
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
-same owner as the [controller fence](../adr/027-blackhole-mitigations.md#controller-fence).
+same owner as the [controller fence](../adr/042-controller-fence.md).
 At startup `ListInjectionLeases(owner)` recovers a live generation. Failure
 stops startup; a lease with no time left is not adopted. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A
