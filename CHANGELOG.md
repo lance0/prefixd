@@ -187,8 +187,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **Check monitors keyed only on lease renewal overdue.** Do not cap the
-  startup countdown at the configured lease duration. At the estimated
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation.
+  A renewal attempt can shorten that estimate even if the reply is lost.
+- **Check monitors keyed only on lease renewal overdue.** At the estimated
   deadline, health now reports `speaker.lease.state: expired`
   with `renewal_overdue: false` and the `lease_expired` reason instead of
   `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or

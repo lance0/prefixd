@@ -4161,9 +4161,11 @@ a lapsed lease `expired` until a renewal or leased add succeeds.
 `remaining_seconds` estimates whole seconds left on a monotonic clock. At
 startup it counts down from the time rustbgpd reports for the adopted
 generation. This can be longer or shorter than the current `lease_seconds`.
-A successful renewal resets the estimate to the configured duration. A
-leased add can extend the same generation but cannot shorten it. Failed
-attempts do not reset the countdown. `last_renewal_at` records attempts,
+A renewal attempt can shorten the estimate to the configured duration
+because rustbgpd may apply it even if the reply is lost. The attempt alone
+never extends the estimate. A successful renewal resets it to the configured
+duration. A leased add can extend the same generation but cannot shorten it.
+`last_renewal_at` records attempts,
 including failures. The estimate is zero for `expired` and null for `none`,
 `not_renewing` or `standby`. RPC delay limits its accuracy. It proves
 neither route installation nor router forwarding.

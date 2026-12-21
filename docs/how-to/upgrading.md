@@ -1847,17 +1847,20 @@ The response adds the controller's `mode` and nullable
 `has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
 approximate local monotonic estimate, not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
-renewal task stalls; it does not declare the remote lease expired. After a
-restart, do not cap the countdown at the current `lease_seconds`. It starts
-at the time rustbgpd reports for the adopted generation, which may have
-been renewed under a different configuration. The renewal interval still
-uses the current configuration. At the estimated deadline, `state` becomes `expired`,
-`renewal_overdue` reads `false` and the health reason changes from
-`lease_renewal_overdue` to `lease_expired`, whether or not renewal stopped; a
-monitor keyed only on `renewal_overdue` must also match `expired`, or alert on
-`prefixd_injection_lease_renewal_overdue`, which stays `1`. Failed
-renewal attempts do not reset the countdown; `last_renewal_at` is the time of
-the last attempt, successful or otherwise. The dashboard shows one warning for
+renewal task stalls; it does not declare the remote lease expired.
+
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation,
+  which may have used a different configuration. A renewal attempt can shorten
+  the estimate even if its reply is lost. Only a successful renewal or leased
+  add can extend it. `last_renewal_at` records attempts, including failures.
+- **Check monitors keyed only on `renewal_overdue`.** At the estimated
+  deadline, `state` becomes `expired`, `renewal_overdue` reads `false` and
+  the health reason changes from `lease_renewal_overdue` to `lease_expired`,
+  whether or not renewal stopped. Match both reasons or alert on
+  `prefixd_injection_lease_renewal_overdue`, which stays `1`.
+
+The dashboard shows one warning for
 standby, dry-run, or lease failure/expiry/overdue renewal, in that order. Failed and stale health reads show their own
 warning and do not keep an old countdown. Deploy the matching dashboard to
 show these warnings; no configuration or database migration is required.

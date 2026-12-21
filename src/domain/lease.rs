@@ -167,8 +167,7 @@ struct LiveSample {
 }
 
 impl LiveSample {
-    fn new(remaining: Duration) -> Self {
-        let at = Instant::now();
+    fn new(at: Instant, remaining: Duration) -> Self {
         Self {
             at,
             deadline: at + remaining,
@@ -526,6 +525,7 @@ impl LeaseKeeper {
     /// prefixd restart. A failed read is an error, so configured leases refuse
     /// startup rather than starting without recovery.
     pub async fn recover(&self, leases: &dyn InjectionLeases) -> Result<()> {
+        let started = Instant::now();
         if let Some(sample) = leases.observe_lease(&self.owner).await?
             && sample.remaining_ms > 0
         {
@@ -534,9 +534,8 @@ impl LeaseKeeper {
             if held.generation.is_none() {
                 held.generation = Some(generation);
                 held.state = LeaseState::Live;
-                held.live = Some(LiveSample::new(Duration::from_millis(u64::from(
-                    sample.remaining_ms,
-                ))));
+                let remaining = Duration::from_millis(u64::from(sample.remaining_ms));
+                held.live = Some(LiveSample::new(started, remaining));
                 drop(held);
                 self.publish(self.state());
                 tracing::info!(owner = %self.owner, ?generation, "adopted the live injection lease");
@@ -551,7 +550,7 @@ impl LeaseKeeper {
         let previous = {
             let mut held = self.held.lock().unwrap();
             // Joining extends an existing deadline but never shortens it.
-            let mut sample = LiveSample::new(self.lease_duration());
+            let mut sample = LiveSample::new(Instant::now(), self.lease_duration());
             if held.generation == Some(generation)
                 && let Some(previous) = held.live
             {
@@ -626,14 +625,25 @@ impl LeaseKeeper {
         if !self.renewing {
             return;
         }
-        let Some(generation) = self.generation() else {
-            return;
+        let generation = {
+            let mut held = self.held.lock().unwrap();
+            let Some(generation) = held.generation else {
+                return;
+            };
+            if self.stopped_at_bound(&held) {
+                drop(held);
+                self.report_ttl_bound();
+                self.publish(self.state());
+                return;
+            }
+            // RenewLease can shorten an adopted lease even if its reply is
+            // lost. Cap before sending so a concurrent add cannot join against
+            // the old deadline. An attempt is not fresh proof of life.
+            if let Some(sample) = &mut held.live {
+                sample.deadline = sample.deadline.min(Instant::now() + self.lease_duration());
+            }
+            generation
         };
-        if self.stopped_at_bound(&self.held.lock().unwrap()) {
-            self.report_ttl_bound();
-            self.publish(self.state());
-            return;
-        }
         let result = tokio::time::timeout(
             self.renew_interval(),
             leases.renew_lease(&self.owner, generation, self.lease_seconds),
@@ -666,7 +676,7 @@ impl LeaseKeeper {
             match outcome {
                 "success" => {
                     held.state = LeaseState::Live;
-                    held.live = Some(LiveSample::new(self.lease_duration()));
+                    held.live = Some(LiveSample::new(Instant::now(), self.lease_duration()));
                     false
                 }
                 "not_live" => {
@@ -2611,8 +2621,128 @@ mod tests {
         assert_eq!(expired.health().state, LeaseState::None);
     }
 
+    struct LostRenewal {
+        inner: RestartLoopSpeaker,
+        release: tokio::sync::Notify,
+        read_delay: Duration,
+    }
+
+    impl LostRenewal {
+        fn new() -> Self {
+            Self {
+                inner: RestartLoopSpeaker {
+                    owner: OWNER.into(),
+                    generation: LeaseGeneration {
+                        incarnation: 7,
+                        sequence: 1,
+                    },
+                    deadline: Mutex::new(Some(Instant::now() + Duration::from_secs(180))),
+                    renewals: std::sync::atomic::AtomicUsize::new(0),
+                    renewed: tokio::sync::Notify::new(),
+                },
+                release: tokio::sync::Notify::new(),
+                read_delay: Duration::ZERO,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl InjectionLeases for LostRenewal {
+        async fn incarnation(&self) -> Result<u64> {
+            self.inner.incarnation().await
+        }
+
+        async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+            let sample = self.inner.observe_lease(owner).await?;
+            if !self.read_delay.is_zero() {
+                tokio::time::advance(self.read_delay).await;
+            }
+            Ok(sample)
+        }
+
+        async fn renew_lease(
+            &self,
+            owner: &str,
+            generation: LeaseGeneration,
+            seconds: u32,
+        ) -> Result<bool> {
+            assert!(self.inner.renew_lease(owner, generation, seconds).await?);
+            self.release.notified().await;
+            Err(PrefixdError::Internal("reply lost".into()))
+        }
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn adoption_keeps_failed_renewal_evidence_only_for_the_same_generation() {
+    async fn adoption_charges_the_owner_read_delay() {
+        let mut speaker = LostRenewal::new();
+        speaker.read_delay = Duration::from_secs(5);
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        assert_eq!(keeper.health().remaining_seconds, Some(175));
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        tokio::time::advance(Duration::from_secs(35)).await;
+        assert!(keeper.renewal_overdue());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_renewal_after_long_adoption_must_not_overstate() {
+        let speaker = LostRenewal::new();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        speaker.release.notify_one();
+        keeper.renew_once(&speaker).await;
+        let speaker_left = speaker
+            .observe_lease(OWNER)
+            .await
+            .unwrap()
+            .unwrap()
+            .remaining_ms
+            / 1000;
+        let local_left = keeper.health().remaining_seconds.unwrap();
+        assert!(
+            local_left <= u64::from(speaker_left),
+            "local {local_left}s > speaker {speaker_left}s"
+        );
+        assert_eq!(keeper.health().state, LeaseState::RenewalFailing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn add_joins_the_shortened_deadline_before_the_renewal_reply() {
+        let speaker = LostRenewal::new();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        let mut renewal = std::pin::pin!(keeper.renew_once(&speaker));
+        tokio::select! {
+            _ = speaker.inner.renewed.notified() => {}
+            _ = &mut renewal => panic!("renewal finished before its reply was released"),
+        }
+        keeper.observe_add(speaker.inner.generation);
+        assert_eq!(keeper.health().remaining_seconds, Some(60));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        speaker.release.notify_one();
+        renewal.await;
+        assert_eq!(keeper.health().remaining_seconds, Some(55));
+        assert_eq!(keeper.health().last_renewal_result, Some("error"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_renewal_cannot_extend_a_short_adoption() {
+        let speaker = LostRenewal::new();
+        tokio::time::advance(Duration::from_secs(150)).await;
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        // The speaker accepts the renewal, but the controller never gets proof.
+        keeper.renew_once(&speaker).await;
+        assert_eq!(keeper.health().last_renewal_result, Some("error"));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(keeper.health().state, LeaseState::Expired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adoption_caps_failed_renewal_without_refreshing_overdue_age() {
         let speaker = FaultyBlackholes::default();
         let generation = speaker
             .announce_leased_blackhole(&route(), 300, crate::fence::fixture::auth())
@@ -2623,10 +2753,13 @@ mod tests {
         keeper.recover(&speaker).await.unwrap();
         keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
         speaker.fail_renewals.store(true, SeqCst);
+        tokio::time::advance(Duration::from_secs(40)).await;
         keeper.renew_once(&speaker).await;
-        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(keeper.renewal_overdue());
         assert_eq!(keeper.health().state, LeaseState::RenewalFailing);
-        assert_eq!(keeper.health().remaining_seconds, Some(239));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(keeper.health().state, LeaseState::Expired);
+        assert_eq!(keeper.health().remaining_seconds, Some(0));
         keeper.observe_add(LeaseGeneration {
             sequence: generation.sequence + 1,
             ..generation
