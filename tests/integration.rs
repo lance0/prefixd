@@ -1482,9 +1482,9 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
     // and the failure exposes nothing about the session or the database.
     for path in ["/v1/health/detail", "/v1/auth/me", "/v1/mitigations"] {
         let (status, body) = read(send(path, Some(&cookie)).await.unwrap()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["code"], "internal_error", "{path}: {json}");
+        assert_eq!(json["code"], "lookup_unavailable", "{path}: {json}");
         let (status, body) = read(send(path, None).await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a cookie");
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

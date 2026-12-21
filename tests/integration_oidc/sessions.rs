@@ -677,7 +677,7 @@ issuer_test!(logout_ends_one_session_and_its_resolved_grant, |env| {
 });
 
 issuer_test!(
-    an_unresolved_grant_loses_its_session_and_account_deletion_finds_it,
+    grant_lookup_failure_preserves_the_session_but_configuration_mismatch_allows_replacement,
     |env| {
         let w = World::new(&env).await;
         let app = w.app().await;
@@ -713,13 +713,16 @@ issuer_test!(
                     Action::Logout => browser.logout(at).await.status,
                     Action::Password => browser.password(at, "local").await.status,
                 };
-                assert_eq!(status, StatusCode::OK, "{case}");
                 if cause == Cause::FailedLookup {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
                     w.execute("ALTER TABLE hidden RENAME TO oidc_grants").await;
+                    assert_eq!(browser.session(), old.session(), "{case}");
+                    assert_eq!(browser.me(&app).await, Some(me.clone()), "{case}");
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{case}");
+                    assert_eq!(stored(&w, &old.session().unwrap()).await, None, "{case}");
+                    assert!(old.clone().me(&app).await.is_none(), "{case}");
                 }
-                // The session is gone everywhere. Its grant is still there.
-                assert_eq!(stored(&w, &old.session().unwrap()).await, None, "{case}");
-                assert!(old.clone().me(&app).await.is_none(), "{case}");
                 assert_eq!(w.count("oidc_grants").await, 1, "{case}");
 
                 let mut admin = Browser::default();

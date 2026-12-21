@@ -315,6 +315,23 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
         )
     );
     assert_eq!(b.get(&app, "/v1/operators").await.status, StatusCode::OK);
+    // A stalled grant lookup must not sign the browser out.
+    let mut lock = w.ctx.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE oidc_grants IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        b.get(&app, "/v1/auth/me"),
+    )
+    .await
+    .expect("directory lookup remained blocked");
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(b.session(), Some(DIRECTORY.to_string()));
+    lock.rollback().await.unwrap();
+    assert!(b.me(&app).await.is_some());
+
     // The grant's deadline ends it, while the session row lasts for days.
     let expire = format!(
         "UPDATE oidc_grants SET created_at = NOW() - INTERVAL '2 hours', \
