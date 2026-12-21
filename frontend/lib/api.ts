@@ -638,6 +638,12 @@ export interface SafelistEntry {
   expires_at: string | null
 }
 
+export interface AddSafelistResponse {
+  withdrawn_mitigation_ids: string[]
+  /** Present when covered withdrawals did not all finish; the entry is still saved. */
+  withdrawal_error?: string
+}
+
 async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const headers: HeadersInit = {
     "Content-Type": "application/json",
@@ -1690,11 +1696,24 @@ export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
 }
 
-export async function addSafelist(prefix: string, reason: string): Promise<void> {
-  await fetchApi("/v1/safelist", {
+export async function addSafelist(prefix: string, reason: string): Promise<AddSafelistResponse> {
+  const value = await fetchApi<JsonValue>("/v1/safelist", {
     method: "POST",
     body: JSON.stringify({ prefix, reason }),
   })
+
+  if (!isRecord(value)) return { withdrawn_mitigation_ids: [] }
+
+  const withdrawn = Array.isArray(value.withdrawn_mitigation_ids)
+    ? value.withdrawn_mitigation_ids.filter(isText)
+    : []
+
+  const withdrawalError = isText(value.withdrawal_error) ? value.withdrawal_error : undefined
+  const response: AddSafelistResponse = { withdrawn_mitigation_ids: withdrawn }
+
+  if (withdrawalError !== undefined) response.withdrawal_error = withdrawalError
+
+  return response
 }
 
 export async function removeSafelist(prefix: string): Promise<void> {

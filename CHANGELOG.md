@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `degraded` when any enabled router peer is not Established. Health detail
   adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
   prints the reasons.
+- **[Handle exit code 9 from `prefixdctl safelist add`](docs/reference/cli.md#add-to-safelist).**
+  A safelist entry can be saved while `withdrawal_error` reports that covered
+  rules were not all withdrawn. The command now prints the warning on stderr,
+  lists withdrawn mitigation IDs on stdout, exits 9, and with `-f json` prints
+  the response body. Inspect active mitigations before treating the address as
+  clear.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -226,6 +232,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
+- **Safelist additions show when covered rules may remain in place.** The
+  dashboard and `prefixdctl safelist add` now surface `withdrawal_error` as a
+  warning instead of unqualified success, list withdrawn mitigation IDs, link
+  to mitigations of every status, and note that covered host FlowSpec rules are
+  not withdrawn. `prefixdctl` exits 9 on partial success and still accepts the
+  empty add body that older controllers send. See
+  [Add to Safelist](docs/reference/cli.md#add-to-safelist).
 - **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
   A pending answer includes the operation ID and still exits with status 1.
 - **Detector bans now report the standard database error** when the controller
