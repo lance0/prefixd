@@ -157,10 +157,7 @@ pub fn build_requests(alert: &Alert, region: &str) -> Vec<Request> {
 
 fn requests_at(alert: &Alert, base: &str) -> Vec<Request> {
     let alias = alias(alert);
-    let resolved = matches!(
-        alert.event_type,
-        AlertEventType::MitigationWithdrawn | AlertEventType::MitigationExpired
-    );
+    let resolved = alert.resolves();
     let mut requests = Vec::new();
     if !resolved {
         requests.push(Request {
@@ -186,10 +183,10 @@ fn base_url(region: &str) -> &'static str {
     }
 }
 
-/// The alert's stable identity in Opsgenie: the mitigation ID when there is
-/// one, so a close reaches the alert its creation opened.
+/// The alert's stable identity in Opsgenie: the operational incident ID or the
+/// mitigation ID, so a close reaches the alert its creation opened.
 fn alias(alert: &Alert) -> &str {
-    alert.mitigation_id.as_deref().unwrap_or(&alert.title)
+    alert.incident_key().unwrap_or(&alert.title)
 }
 
 pub fn close_url(base: &str, alias: &str) -> String {
@@ -232,6 +229,9 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
     if let Some(ref pop) = alert.pop {
         details.insert("pop".into(), serde_json::json!(pop));
     }
+    super::operations_details(alert, |key, value| {
+        details.insert(key.into(), value);
+    });
 
     serde_json::json!({
         "message": format!("{}: {}", alert.title, alert.message),

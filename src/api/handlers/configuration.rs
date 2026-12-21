@@ -407,7 +407,7 @@ pub async fn update_alerting_config(
     let mut new_config = match body {
         Ok(Json(AlertingUpdate::Valid(config))) => config,
         Ok(Json(AlertingUpdate::Invalid(value))) => {
-            let errors = crate::alerting::AlertingConfig::removed_escalated_event_errors(&value);
+            let errors = crate::alerting::AlertingConfig::refused_event_errors(&value);
             if errors.is_empty() {
                 return Err(invalid_payload());
             }

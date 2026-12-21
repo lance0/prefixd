@@ -168,3 +168,69 @@ describe("alerting panel options", () => {
     )
   })
 })
+
+describe("alerting panel operational incidents", () => {
+  it("opts one destination in with a labeled, keyboard-focusable checkbox", async () => {
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    renderApp(<AlertingConfigPanel />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
+
+    const toggle = screen.getByRole("checkbox", { name: "Operational incidents" })
+    expect(toggle).not.toBeChecked()
+    expect(toggle).toHaveAccessibleDescription(/operations\.degraded.*operations\.recovered.*Event filters do not apply/)
+    // A native button: in the tab order, and Space or Enter activates it.
+    expect(toggle.tagName).toBe("BUTTON")
+    expect(toggle).not.toHaveAttribute("tabindex", "-1")
+    act(() => toggle.focus())
+    expect(toggle).toHaveFocus()
+    fireEvent.click(toggle)
+    expect(toggle).toBeChecked()
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    expect(body.destinations[0].operations).toBe(true)
+    // The other destination is unchanged: no key, not `false`.
+    expect(body.destinations[1]).not.toHaveProperty("operations")
+  })
+
+  it("shows the opt-in and removes it cleanly when unchecked", async () => {
+    // The saved key comes first, so unchecking and checking again moves it to the end.
+    const opted: AlertingDestination[] = [{ operations: true, ...destinations[0]! }, destinations[1]!]
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [] }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    renderApp(<AlertingConfigPanel />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
+    const toggle = screen.getByRole("checkbox", { name: "Operational incidents" })
+    expect(toggle).toBeChecked()
+
+    // Unchecking and checking again leaves nothing to save, whatever the key order.
+    fireEvent.click(toggle)
+    expect(screen.getByText("Unsaved changes")).toBeVisible()
+    fireEvent.click(toggle)
+    expect(screen.queryByText("Unsaved changes")).toBeNull()
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
+
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    expect(body.destinations[0]).not.toHaveProperty("operations")
+  })
+
+  it("marks an opted-in destination in the read-only view", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    const opted: AlertingDestination[] = [{ ...destinations[0]!, operations: true }, destinations[1]!]
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [] }))
+    renderApp(<AlertingConfigPanel />)
+    await screen.findByText("PagerDuty")
+
+    expect(within(destinationRow("PagerDuty").parentElement!).getByText("operational incidents")).toBeVisible()
+    expect(within(destinationRow("Slack").parentElement!).queryByText("operational incidents")).toBeNull()
+  })
+})
