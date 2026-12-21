@@ -86,6 +86,17 @@ pub struct NewToken {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Only the new name and lifetime are caller-controlled. An omitted expiry
+/// must not silently turn a short-lived credential into a perpetual one.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateToken {
+    pub name: String,
+    #[schema(required = true)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
 fn valid_pop(pop: &str) -> bool {
     (1..=64).contains(&pop.len()) && pop.bytes().all(|c| c.is_ascii_graphic())
 }
@@ -106,6 +117,32 @@ fn audit(actor: &str, action: &str, token: &ApiToken) -> AuditEntry {
     )
 }
 
+fn validate_expiry(expiry: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<()> {
+    if expiry.is_some_and(|expires| expires <= now) {
+        return Err(PrefixdError::InvalidRequest(
+            "expires_at must be in the future".into(),
+        ));
+    }
+    let latest = now
+        .checked_add_signed(max_lifetime())
+        .ok_or_else(|| PrefixdError::Internal("clock outside the timestamp range".into()))?;
+    if expiry.is_some_and(|expires| expires > latest) {
+        return Err(PrefixdError::InvalidRequest(
+            "expires_at must be within 100 years".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    if !is_valid_token_name(name) {
+        return Err(PrefixdError::InvalidRequest(
+            "name must match ^[a-z0-9][a-z0-9-]{0,57}$".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate and store a new token with its `api_token.create` audit row, and
 /// return the record with the plaintext. `actor` is the Admin session's
 /// username or `prefixdctl`, and `writer` is that session or the CLI. A session
@@ -118,9 +155,7 @@ pub async fn create(
     now: DateTime<Utc>,
 ) -> Result<(ApiToken, String)> {
     let invalid = |message: &str| Err(PrefixdError::InvalidRequest(message.into()));
-    if !is_valid_token_name(&request.name) {
-        return invalid("name must match ^[a-z0-9][a-z0-9-]{0,57}$");
-    }
+    validate_name(&request.name)?;
     match (request.scope, &request.source) {
         (TokenScope::Ingest, None) => return invalid("an ingest token requires a source"),
         (TokenScope::Ingest, Some(source)) if !is_valid_token_source(source) => {
@@ -134,15 +169,7 @@ pub async fn create(
     if request.pop.as_deref().is_some_and(|pop| !valid_pop(pop)) {
         return invalid("pop must be 1 to 64 printable characters without spaces");
     }
-    if request.expires_at.is_some_and(|expires| expires <= now) {
-        return invalid("expires_at must be in the future");
-    }
-    let latest = now
-        .checked_add_signed(max_lifetime())
-        .ok_or_else(|| PrefixdError::Internal("clock outside the timestamp range".into()))?;
-    if request.expires_at.is_some_and(|expires| expires > latest) {
-        return invalid("expires_at must be within 100 years");
-    }
+    validate_expiry(request.expires_at, now)?;
     let (plaintext, hash) = generate()?;
     let token = ApiToken {
         token_id: Uuid::new_v4(),
@@ -166,6 +193,76 @@ pub async fn create(
     .await?;
     tracing::info!(token = %token.name, scope = %token.scope, created_by = %actor, "API token created");
     Ok((token, plaintext))
+}
+
+/// Called under the writer and original token locks. Expired predecessors
+/// permit recovery; explicit revocation always wins over rotation.
+pub(crate) fn replacement(
+    original: &ApiToken,
+    request: RotateToken,
+    actor: String,
+) -> Result<(ApiToken, AuditEntry)> {
+    if original.revoked_at.is_some() {
+        return Err(PrefixdError::InvalidRequest(
+            "cannot rotate a revoked token".into(),
+        ));
+    }
+    let now = Utc::now();
+    validate_expiry(request.expires_at, now)?;
+    let token = ApiToken {
+        token_id: Uuid::new_v4(),
+        name: request.name,
+        scope: original.scope,
+        source: original.source.clone(),
+        pop: original.pop.clone(),
+        created_at: now,
+        created_by: actor,
+        expires_at: request.expires_at,
+        last_used_at: None,
+        revoked_at: None,
+        revoked_by: None,
+    };
+    let mut entry = audit(&token.created_by, "api_token.create", &token);
+    entry.details["rotated_from"] = original.name.clone().into();
+    Ok((token, entry))
+}
+
+/// Return the replacement secret only after its record and audit have committed.
+pub async fn rotate(
+    repo: &dyn RepositoryTrait,
+    original: &str,
+    request: RotateToken,
+    session: crate::domain::ActingSession,
+) -> Result<(ApiToken, String)> {
+    if !is_valid_token_name(original) {
+        return Err(PrefixdError::NotFound("token not found".into()));
+    }
+    validate_name(&request.name)?;
+    validate_expiry(request.expires_at, Utc::now())?;
+    let (plaintext, hash) = generate()?;
+    let record = repo
+        .rotate_api_token(original, request, &hash, session)
+        .await
+        .map_err(|error| {
+            if super::sessions::is_outage(&error) {
+                // Constraint details can contain the entire row, including its hash.
+                tracing::error!(
+                    sqlstate = error.sqlstate().as_deref(),
+                    "token rotation storage unavailable"
+                );
+                PrefixdError::StorageUnavailable
+            } else {
+                error
+            }
+        })?;
+    tracing::info!(
+        token = %record.name,
+        scope = %record.scope,
+        rotated_from = %original,
+        created_by = %record.created_by,
+        "API token rotated"
+    );
+    Ok((record, plaintext))
 }
 
 /// Revoke the named token with an `api_token.revoke` audit row. Revoking an

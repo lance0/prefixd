@@ -3353,6 +3353,58 @@ revoked ones included, oldest first. No secret or hash is returned.
 | `last_used_at` | Last successful use, written at most once a minute |
 | `revoked_at`, `revoked_by` | Revocation time and actor, or null |
 
+### Rotate API Token
+
+```http
+POST /v1/tokens/fnm-pop1/rotate
+Content-Type: application/json
+
+{"name":"fnm-pop1-r2","expires_at":"2030-01-01T00:00:00Z"}
+```
+
+`POST /v1/tokens/{name}/rotate` requires an Admin session. The path names the
+original. The JSON object requires exactly two fields:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | A new, unused [token name](#create-api-token), even if the old credential has expired. |
+| `expires_at` | A future RFC 3339 timestamp within 100 years, or explicit `null` for no expiry. Omission is not allowed. |
+
+**201 Created:** the [token record](#token-record) plus `token`, as for
+creation. Save the secret immediately in the client's secret store. It is
+shown once. The scope, source and POP are copied, including an unbound POP.
+A binding to another POP stays restricted to that POP. Both ingest tokens
+count as one detector source. The new token has a separate ID and starts
+with no recorded use. Its `api_token.create` audit entry targets the new
+name and includes `rotated_from` with the original name. The entry and
+credential commit together.
+
+**Cutover:** the original keeps working until its own expiry or revocation.
+Install the replacement on every client, reload each and verify authenticated
+delivery before [revoking the original](#revoke-api-token). A last-use stamp
+does not prove every client switched. A failed rollout can use the old
+credential only while it is valid. Rotating an expired credential does not
+reactivate it. Revoke a compromised credential immediately instead of
+waiting for overlap. The dashboard rotation dialog comes separately.
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Invalid replacement name or expiry, or the original was revoked. |
+| 401 | Missing, invalid or ended session. |
+| 403 | Not an Admin session. A bearer credential takes precedence over a cookie. |
+| 404 | Original not found. |
+| 409 | Replacement name already used, including a prior successful request. No secret is returned. |
+| 422 | Wrong body shape, missing field, invalid timestamp encoding or extra field, including a binding override. |
+| 503 | Standby or storage unavailable. |
+
+**Lost reply or uncertain commit:** do not automatically retry, change the
+name or fall back to creation. Check the [list](#list-api-tokens), creator
+and audit for the proposed name. An absent row can still be in flight. If
+retrying, use the identical request. At most one issuance can commit under
+that name. If it committed and the secret was lost, confirm ownership before
+revoking that replacement, then issue under a fresh name. Never revoke an
+unrelated name collision. A different name creates another credential.
+
 ### Revoke API Token
 
 ```http

@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 use super::AppError;
 use crate::AppState;
 use crate::api::auth::{AuthPrincipal, require_admin_session};
-use crate::auth::token::NewToken;
+use crate::auth::token::{NewToken, RotateToken};
 use crate::domain::{AccessWriter, ApiToken};
 
 /// The created token. `token` is the only time the plaintext appears.
@@ -90,6 +90,53 @@ pub async fn list_tokens(
         count: tokens.len(),
         tokens,
     }))
+}
+
+/// Issue a replacement with the same scope, source and POP without revoking the original.
+#[utoipa::path(
+    post,
+    path = "/v1/tokens/{name}/rotate",
+    tag = "tokens",
+    params(("name" = String, Path, description = "Original token name")),
+    request_body = RotateToken,
+    responses(
+        (status = 201, description = "Replacement created; store the secret now", body = CreatedToken),
+        (status = 400, description = "Invalid name or expiry, or original revoked"),
+        (status = 401, description = "Not authenticated or session ended"),
+        (status = 403, description = "Requires an Admin session; every token is refused"),
+        (status = 404, description = "Original token not found"),
+        (status = 409, description = "Replacement name already used; no secret returned"),
+        (status = 422, description = "Expected only name and explicit expires_at"),
+        (status = 503, description = "Standby or storage unavailable; check the replacement name before retrying")
+    )
+)]
+pub async fn rotate_token(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(original): Path<String>,
+    Json(raw): Json<Box<serde_json::value::RawValue>>,
+) -> axum::response::Response {
+    let session = match require_admin_session(&principal) {
+        Ok((_, session)) => session,
+        Err(error) => return AppError(error).into_response(),
+    };
+    // Serde also accepts positional arrays for structs. Require an object
+    // and never echo unrecognized keys or values from a credential request.
+    let Some(request) = serde_json::from_str::<RotateToken>(raw.get())
+        .ok()
+        .filter(|_| raw.get().starts_with('{'))
+    else {
+        return crate::api::error::error_response(
+            crate::error::ApiErrorCode::InvalidBody,
+            "expected an object with only name and expires_at",
+        );
+    };
+    match crate::auth::token::rotate(state.repo.as_ref(), &original, request, session).await {
+        Ok((record, token)) => {
+            (StatusCode::CREATED, Json(CreatedToken { record, token })).into_response()
+        }
+        Err(error) => AppError(error).into_response(),
+    }
 }
 
 /// Revoke an API token (Admin session only)
