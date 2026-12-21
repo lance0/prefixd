@@ -29,6 +29,8 @@ pub enum FlowSpecObservationScope {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SpeakerRoutesResponse {
     pub backend: String,
+    /// Controller time immediately before the local speaker walk began.
+    pub read_at: chrono::DateTime<chrono::Utc>,
     pub observation_scope: FlowSpecObservationScope,
     /// Complete local FlowSpec inventory for both address families, not blackholes.
     pub routes: Vec<FlowSpecRule>,
@@ -65,6 +67,7 @@ pub async fn list_speaker_routes(
     };
     // One interactive deadline across every family's walk; a slow speaker
     // fails the read instead of holding the request for the walk budget.
+    let read_at = state.clock.now();
     let read = tokio::time::timeout(GUARDED_RPC_DEADLINE, reader.list_active()).await;
     let routes = match read {
         Ok(Ok(routes)) => routes,
@@ -104,6 +107,7 @@ pub async fn list_speaker_routes(
     };
     Ok(Json(SpeakerRoutesResponse {
         backend: backend.into(),
+        read_at,
         observation_scope,
         routes,
     })

@@ -90,10 +90,9 @@ pub async fn strip_cookie_for_bearer(
     {
         request.headers_mut().remove(COOKIE);
     }
-    if request.headers().contains_key(COOKIE) {
-        return crate::auth::with_lookup_status(next.run(request)).await;
-    }
-    next.run(request).await
+    // A password login can fail saving its first session without ever
+    // presenting a cookie.
+    crate::auth::with_session_status(next.run(request)).await
 }
 
 fn synthetic(username: &str) -> Operator {

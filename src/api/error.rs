@@ -5,7 +5,10 @@ use http_body::Body as _;
 use axum::{
     Router,
     body::Body,
-    extract::Request,
+    extract::{
+        Request,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -49,6 +52,12 @@ pub(crate) fn decode_failure(error: &serde_path_to_error::Error<serde_json::Erro
     if !error.inner().is_data() {
         return error.inner().to_string();
     }
+    data_failure(error)
+}
+
+// Both JSON and URL-encoded data use serde_path_to_error. Never pass
+// through the inner deserializer's text for a type or enum error.
+fn data_failure<E: std::fmt::Display>(error: &serde_path_to_error::Error<E>) -> String {
     let reason = error.inner().to_string();
     let detail = ["unknown field", "missing field", "duplicate field"]
         .into_iter()
@@ -173,6 +182,90 @@ impl<'de> serde::Deserialize<'de> for UniqueValue {
     }
 }
 
+/// Keep only the safe description, not the original rejection (even in Debug).
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub struct ParameterRejection {
+    status: StatusCode,
+    reason: String,
+}
+
+impl IntoResponse for ParameterRejection {
+    fn into_response(self) -> Response {
+        (self.status, self.reason).into_response()
+    }
+}
+
+#[derive(Debug, axum::extract::FromRequestParts)]
+#[from_request(via(axum::extract::Path), rejection(ParameterRejection))]
+pub struct Path<T>(pub T);
+
+impl<T> std::ops::Deref for Path<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Path<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl From<PathRejection> for ParameterRejection {
+    fn from(error: PathRejection) -> Self {
+        use axum::extract::path::ErrorKind;
+        let status = error.status();
+        // Only keys supplied by the route template are safe. In particular,
+        // custom deserializers (including UUID) may quote the value twice.
+        let reason = match error {
+            PathRejection::FailedToDeserializePathParams(e) => match e.kind() {
+                ErrorKind::DeserializeError { key, .. }
+                | ErrorKind::ParseErrorAtKey { key, .. } => {
+                    format!("Invalid URL: {key}: invalid type or value")
+                }
+                ErrorKind::InvalidUtf8InPathParam { key } => {
+                    format!("Invalid URL: {key}: invalid UTF-8")
+                }
+                _ => "Invalid URL: invalid path parameter".into(),
+            },
+            _ => "Invalid URL: missing path parameters".into(),
+        };
+        Self { status, reason }
+    }
+}
+
+#[derive(Debug, axum::extract::FromRequestParts)]
+#[from_request(via(axum::extract::Query), rejection(ParameterRejection))]
+pub struct Query<T>(pub T);
+
+impl<T> std::ops::Deref for Query<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Query<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl From<QueryRejection> for ParameterRejection {
+    fn from(error: QueryRejection) -> Self {
+        // serde_urlencoded uses serde's value error. If axum changes its
+        // source chain, lose the field name rather than exposing the value.
+        let detail = cause::<serde_path_to_error::Error<serde::de::value::Error>>(&error)
+            .map_or_else(|| "invalid type or value".into(), data_failure);
+        Self {
+            status: error.status(),
+            reason: format!("Failed to deserialize query string: {detail}"),
+        }
+    }
+}
+
 /// The JSON extractor and response for API handlers. It is `axum::Json`,
 /// except that a rejected body never echoes what the client sent.
 #[derive(Debug, Clone, Copy, Default)]
@@ -241,23 +334,23 @@ const DATA_ERROR_PREFIX: &str = "Failed to deserialize the JSON body into the ta
 #[derive(Debug)]
 pub struct JsonBodyRejection(axum::extract::rejection::JsonRejection);
 
-impl JsonBodyRejection {
-    fn cause<E: std::error::Error + 'static>(&self) -> Option<&E> {
-        let mut cause = std::error::Error::source(&self.0);
-        while let Some(error) = cause {
-            if let Some(found) = error.downcast_ref::<E>() {
-                return Some(found);
-            }
-            cause = error.source();
+fn cause<E: std::error::Error + 'static>(rejection: &dyn std::error::Error) -> Option<&E> {
+    let mut cause = rejection.source();
+    while let Some(error) = cause {
+        if let Some(found) = error.downcast_ref::<E>() {
+            return Some(found);
         }
-        None
+        cause = error.source();
     }
+    None
+}
 
+impl JsonBodyRejection {
     /// The `decode_failure` text of a body that parsed but did not decode.
     pub(crate) fn decode_failure(&self) -> Option<String> {
         use axum::extract::rejection::JsonRejection;
         matches!(self.0, JsonRejection::JsonDataError(_)).then(|| {
-            self.cause::<serde_path_to_error::Error<serde_json::Error>>()
+            cause::<serde_path_to_error::Error<serde_json::Error>>(&self.0)
                 .map_or_else(|| "invalid type or value".into(), decode_failure)
         })
     }
@@ -273,10 +366,9 @@ impl std::fmt::Display for JsonBodyRejection {
                 self.decode_failure().unwrap_or_default()
             ),
             JsonRejection::JsonSyntaxError(_) => {
-                let position = self
-                    .cause::<serde_path_to_error::Error<serde_json::Error>>()
+                let position = cause::<serde_path_to_error::Error<serde_json::Error>>(&self.0)
                     .map(|error| error.inner())
-                    .or_else(|| self.cause::<serde_json::Error>());
+                    .or_else(|| cause::<serde_json::Error>(&self.0));
                 match position {
                     Some(error) => write!(
                         formatter,
@@ -676,6 +768,111 @@ mod tests {
             "Failed to parse the request body as JSON: expected value at line 1 column 11",
             "{response}"
         );
+    }
+
+    #[tokio::test]
+    async fn parameter_rejections_name_only_the_field_and_category() {
+        let (app, _) = app();
+        for (uri, reason) in [
+            (
+                "/v1/mitigations/canaryzz",
+                "Invalid URL: id: invalid type or value",
+            ),
+            (
+                "/v1/events?limit=canaryzz",
+                "Failed to deserialize query string: limit: invalid type or value",
+            ),
+        ] {
+            let (status, response) = send(&app, Method::GET, uri, Body::empty()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response}");
+            assert_eq!(response["code"], "validation_failed", "{uri}: {response}");
+            assert_eq!(response["details"]["reason"], reason, "{uri}");
+        }
+    }
+
+    // Integer parsers need not echo the input. An enum's unknown-variant
+    // error does, so exercise it even when the API only uses numeric filters.
+    #[tokio::test]
+    async fn query_enum_rejection_does_not_echo_the_variant() {
+        #[derive(serde::Deserialize)]
+        enum Mode {
+            Live,
+        }
+        #[derive(serde::Deserialize)]
+        struct Filter {
+            mode: Mode,
+        }
+        let app = Router::new()
+            .route(
+                "/v1/filter",
+                axum::routing::get(|Query(filter): Query<Filter>| async move {
+                    match filter.mode {
+                        Mode::Live => StatusCode::OK,
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(error_boundary));
+        let (status, response) =
+            send(&app, Method::GET, "/v1/filter?mode=canaryzz", Body::empty()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(response["code"], "validation_failed");
+        assert_eq!(
+            response["details"]["reason"],
+            "Failed to deserialize query string: mode: invalid type or value"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_route_echoes_a_rejected_parameter() {
+        const CANARY: &str = "canary-walk-41c7";
+        let (app, _, _config_dir) = walk_app(AuthMode::None);
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let mut failures = Vec::new();
+        let mut paths = 0;
+        let mut queries = 0;
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            for (method, operation) in item.as_object().unwrap() {
+                let Some(params) = operation["parameters"].as_array() else {
+                    continue;
+                };
+                for param in params {
+                    let name = param["name"].as_str().unwrap();
+                    let uri = match param["in"].as_str().unwrap() {
+                        "path" => {
+                            paths += 1;
+                            // Strings accept any valid UTF-8, UUIDs reject the plain canary.
+                            let value = if name == "id" {
+                                CANARY.to_owned()
+                            } else {
+                                format!("{CANARY}%FF")
+                            };
+                            concrete_path(&path.replace(&format!("{{{name}}}"), &value))
+                        }
+                        "query" => {
+                            queries += 1;
+                            // Even a free-form string must reject a duplicate key.
+                            format!("{}?{name}={CANARY}&{name}={CANARY}", concrete_path(path))
+                        }
+                        _ => continue,
+                    };
+                    let (status, body, headers) = walk_request(&app, method, &uri, None).await;
+                    let redirect =
+                        path == "/v1/auth/oidc/callback" && status == StatusCode::SEE_OTHER;
+                    if (!redirect
+                        && (status != StatusCode::BAD_REQUEST
+                            || body["code"] != "validation_failed"))
+                        || body.to_string().contains(CANARY)
+                        || headers
+                            .values()
+                            .any(|v| v.to_str().is_ok_and(|s| s.contains(CANARY)))
+                    {
+                        failures.push(format!("{method} {path} {name}: {status} {body}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(paths > 0 && queries > 0);
     }
 
     /// A JSON string where a body object belongs makes serde quote the string,

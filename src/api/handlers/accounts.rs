@@ -1,6 +1,6 @@
-use crate::api::error::Json;
+use crate::api::error::{Json, Path};
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -140,7 +140,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
         (status = 401, description = "Invalid credentials"),
         (status = 403, description = "Login is disabled when authentication mode is none"),
         (status = 500, description = "The operator record is corrupt, such as an unknown role"),
-        (status = 503, description = "Session or operator lookup unavailable")
+        (status = 503, description = "Session or operator lookup unavailable, or session write unconfirmed. No new cookie.")
     )
 )]
 pub async fn login(
@@ -210,14 +210,22 @@ pub async fn login(
         }
     };
 
+    crate::auth::signing_in(username);
     crate::auth::establish_session(&auth_session, &session, &user)
         .await
         .map_err(|e| {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
-            AppError(PrefixdError::Internal("login failed".into()))
+            // Rotation may have deleted the old session. An encode error is
+            // not an outage.
+            AppError(match e {
+                axum_login::Error::Session(tower_sessions::session::Error::Store(
+                    tower_sessions::session_store::Error::Backend(_),
+                )) => PrefixdError::StorageUnavailable,
+                _ => PrefixdError::Internal("login failed".into()),
+            })
         })?;
 
-    clear_login_attempts(&username).await;
+    clear_login_attempts(&user.operator.username).await;
 
     Ok(Json(user.into()))
 }

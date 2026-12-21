@@ -32,8 +32,17 @@ route loads a session cookie in `none` or `mtls` mode. In `mtls` mode, a
 leftover session whose user cannot be read has no user; the client
 certificate still authenticates the request. `GET /v1/auth/me` and the
 WebSocket upgrade, which need a session user, then answer `401`. The directory sign-in
-browser routes still redirect on failure. A corrupt session record or a
-failure saving a session after a handler ran can still return `500`.
+browser routes still redirect on failure. A corrupt session record returns
+`500`. Outside password sign-in, a session save failure after a handler ran
+can still return `500`. Do not assume the handler made no changes.
+
+Each session write has three seconds, including pool wait. Idle session
+refreshes and the last-login and token-use timestamps are advisory. Each runs
+only if it can take a connection without queueing and still leave one free;
+otherwise it is skipped and a later request retries. A refresh that is skipped
+or fails keeps the request's original response without a renewed cookie. The
+timestamps get one second each. They can lag without preventing sign-in or
+token use and do not prove a session was saved.
 
 ### API tokens
 
@@ -3085,8 +3094,10 @@ an unknown username looks the same as a wrong password. See
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
 
-**Response (503 Service Unavailable):** The controller could not read the
-session or operator. Check PostgreSQL before retrying.
+**Response (503 Service Unavailable):** `lookup_unavailable` means the
+controller could not read the session or operator. `storage_unavailable`
+means it could not confirm session rotation or save. No new cookie is issued.
+The previous session may already have ended. Check PostgreSQL before retrying.
 
 ### Directory Sign-in
 
@@ -3526,11 +3537,17 @@ read-only endpoint is available in dry-run and standby, without an active
 controller fence or mitigation database query. It observes the selected
 speaker directly, without a health preflight or a route mutation.
 
+Every successful response includes `read_at`, the controller's RFC 3339
+timestamp just before it started reading the speaker. Compare it with a
+mitigation's `created_at`, not the time the response arrived. A read can
+start while the announcement is still in flight.
+
 **Response (200):**
 
 ```json
 {
   "backend": "rustbgpd",
+  "read_at": "2026-12-21T09:15:00.500Z",
   "observation_scope": "retained_local_flow_spec_intent",
   "routes": [
     {
@@ -5251,12 +5268,14 @@ Standard `ErrorResponse` bodies follow this flat format:
 `code` is a required stable snake_case value from the [error codes](#error-codes)
 table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
-optional bounded context. Boundary rejections include `details.reason`, a
-control-stripped, 200-character-bounded framework message for JSON, query, path
-and body rejections; `details.field` is reserved for a later slice. A request
-body that does not decode names the JSON path and decode category, such as
-`ttl_seconds: invalid type or value`, never the submitted value, and a syntax
-error keeps only its position. Detector events, single or per
+optional bounded context. The API strips control characters from
+`details.reason` and limits it to 200 characters. `details.field` is reserved
+for a later slice. If a path or query parameter cannot be decoded, JSON
+routes return `400` `validation_failed`. The reason names the parameter and
+category, for example `Invalid URL: id: invalid type or value`, without
+repeating the submitted value. A JSON body that does not decode likewise
+names the field and category, such as `ttl_seconds: invalid type or value`.
+A JSON syntax error keeps only its position. Detector events, single or per
 batch item, corroborator signals and the Alertmanager, FastNetMon and generic
 webhook payloads refuse a repeated object key at any depth with
 `duplicate field`, instead of reading the last one. That includes
