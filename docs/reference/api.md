@@ -1013,7 +1013,10 @@ withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration` it matches the response `reason`.
 For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
-`warning`. For a refused or failed event it carries the ranked error and any
+`warning`. When a different playbook extends a recorded owner, the extended
+rule's `reason` names both playbooks. `outcome_reason` includes that notice
+with the mitigation ID. The owner's original decision stays unchanged.
+For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
 
 `port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
@@ -1251,7 +1254,17 @@ treat `null` as unknown, never as enforced. The field is always present.
 `deferred_at`; it is `null` otherwise, including on terminal rows. A deferral
 lowers `expires_at` to `unban_hold_until`.
 
-When a mitigation was created via multi-source corroboration (correlation engine enabled), the `correlation` field contains context about the decision:
+For detector mitigations admitted since migration 032, `policy_decision`
+has `status: "recorded"` with `version`, `selection` and a short `reason`.
+The list omits the decision's correlation snapshot. [Get Mitigation](#get-mitigation)
+returns the full decision. Manual and older mitigations omit `policy_decision`:
+the controller cannot recover a decision from the current playbooks. A stored
+decision this controller cannot read, from a newer controller or damaged, is
+`{"status": "unreadable"}`; the row itself still expires, withdraws and
+reconciles normally.
+
+For correlated mitigations, the separate `correlation` field summarizes
+the group at admission. Older rows can show the group's last known values:
 
 ```json
 {
@@ -1259,9 +1272,7 @@ When a mitigation was created via multi-source corroboration (correlation engine
     "signal_group_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "derived_confidence": 0.75,
     "source_count": 2,
-    "corroboration_met": true,
-    "contributing_sources": ["fastnetmon", "alertmanager"],
-    "explanation": "Corroboration met: 2 distinct source(s) (min=2) with derived confidence 0.75 (threshold=0.50). Sources: fastnetmon(conf=0.90, w=1.0), alertmanager(conf=0.60, w=0.8)"
+    "corroboration_met": true
   }
 }
 ```
@@ -1877,7 +1888,53 @@ GET /v1/mitigations/{id}
 ```
 
 **Response:** Same as list item, including the `correlation` field when present and
-`withdrawal_pending` while a durable deletion has not completed. For correlated mitigations, the correlation object includes:
+`withdrawal_pending` while a durable deletion has not completed.
+
+`policy_decision` explains the original selection, including dry-run and
+blackhole admissions. An extension, a playbook reload or a withdrawal does
+not change it. The top-level `reason` can change on withdrawal.
+
+```json
+{
+  "policy_decision": {
+    "status": "recorded",
+    "version": "v1",
+    "selection": {
+      "playbook": "udp_flood_police",
+      "step_index": 0,
+      "rule_index": null,
+      "chunk_index": 0,
+      "original_vector": "udp_amplification",
+      "effective_vector": "udp_flood",
+      "fallback_reason": "no_reflector_ports"
+    },
+    "reason": "udp_amplification fell back to udp_flood: no reflector source ports",
+    "correlation": {"status": "disabled"}
+  }
+}
+```
+
+Indices start at zero. The engine runs the first step. `rule_index` is the
+position in `rules`, or `null` for a single action. `chunk_index` identifies
+the port group before ranking, not the order of admission. For prefix
+reflector rules it counts fixed library groups, including skipped groups.
+`fallback_reason` is `null`, `no_matching_playbook` or `no_reflector_ports`.
+
+With correlation enabled, `policy_decision.correlation` has `status: "recorded"`,
+`min_sources`, `confidence_threshold`, `gate_playbook`, `signal_group_id`,
+`derived_confidence`, `source_count`, `contributing_sources` and
+`explanation`. These are the thresholds and evidence at admission, not a fresh
+evaluation. The gate uses the correlation override of the playbook that
+matches the event's original vector, which can differ from `selection.playbook`
+after a fallback. `gate_playbook` names that playbook when its override sets
+`min_sources` or `confidence_threshold`. It is `null` when neither threshold
+is overridden and both come from the global settings.
+`contributing_sources` and the explanation name at most eight sources, first
+seen first; `source_count` counts them all. A group can remain corroborated
+after confidence falls below the threshold.
+
+The separate top-level `correlation` object includes these fields when
+available. Older mitigations have no recorded explanation:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -3909,7 +3966,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 31, "expected": 31},
+  "schema": {"applied": 32, "expected": 32},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -4145,7 +4202,7 @@ announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
 failed but the lease may still be live), `expired` (the generation was lost
-or one lease has passed since this controller's last live observation),
+or the estimated lease deadline passed),
 `not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
@@ -4155,22 +4212,26 @@ reports `standby` with `renewal_stopped: "ttl_bound"`, not `expired`, even
 after rustbgpd has removed the routes; detect that from `renewal_stopped`
 together with `prefixd_controller_fence_active`. `generation` is held in memory and changes after a speaker restart.
 A lapse based on elapsed time is a local estimate, not a speaker read.
-Another controller's renewal or an earlier run's longer lease can keep the
-generation live. Refreshing the TTL bound allows renewal to resume but leaves
+Another controller can renew the generation without this controller seeing
+it. Refreshing the TTL bound allows renewal to resume but leaves
 a lapsed lease `expired` until a renewal or leased add succeeds.
-`remaining_seconds` is a local monotonic estimate: whole seconds from the last
-live observation until one configured lease has elapsed, zero for `expired`,
-and null for `none`, `not_renewing` or `standby`. It counts down across failed
-renewals; `last_renewal_at` records attempts, including failures, and must not
-be used to reset a countdown. Startup adoption knows that a generation was
-live but not its remaining remote duration, and RPC delay also limits this
-estimate. It proves neither route installation nor router forwarding.
+`remaining_seconds` estimates whole seconds left on a monotonic clock. At
+startup it counts down from the time rustbgpd reports for the adopted
+generation. This can be longer or shorter than the current `lease_seconds`.
+A renewal attempt can shorten the estimate to the configured duration
+because rustbgpd may apply it even if the reply is lost. The attempt alone
+never extends the estimate. A successful renewal resets it to the configured
+duration. A leased add can extend the same generation but cannot shorten it.
+`last_renewal_at` records attempts,
+including failures. The estimate is zero for `expired` and null for `none`,
+`not_renewing` or `standby`. RPC delay limits its accuracy. It proves
+neither route installation nor router forwarding.
 `renewal_overdue` is true for a held `live` or `renewal_failing` lease when two
 renewal intervals have passed since the last live observation, or renewal
 stopped at the TTL bound. It is sampled when health is read, so a stalled
 renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not prove remote expiry. Once one lease has passed since
-the last live observation, the state becomes `expired` and `renewal_overdue`
+This warning does not prove remote expiry. Once the estimated deadline
+passes, the state becomes `expired` and `renewal_overdue`
 reads `false`. A successful renewal or leased add refreshes the observation.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a
@@ -4834,7 +4895,10 @@ Requires session authentication (send session cookie).
 `mitigation` uses the [mitigation response](#get-mitigation) shape, including
 the `blackhole` object for blackholes. Every new mitigation, from a detector
 or from `POST /v1/mitigations` (including a manual blackhole), broadcasts
-`mitigation_created`.
+`mitigation_created`. `mitigation_created` carries the full top-level
+`correlation`; other mitigation messages carry its list form. Every mitigation
+message carries the list form of `policy_decision` when available. Fetch the
+detail for the admission snapshot.
 
 `diversion_updated` carries a [diversion](#manual-scrubber-diversion) after
 admission, withdrawal and each durable lifecycle transition, including

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::AttackVector;
+use super::{AttackVector, PolicyDecisionRecord, StoredPolicyDecision};
 use crate::config::OperationMode;
 use crate::error::{PrefixdError, Result};
 
@@ -481,6 +481,8 @@ pub struct MitigationRow {
     pub escalated_from_id: Option<Uuid>,
     pub reason: Option<String>,
     pub rejection_reason: Option<String>,
+    #[sqlx(json(nullable))]
+    pub policy_decision: Option<StoredPolicyDecision>,
     pub acknowledged_at: Option<DateTime<Utc>>,
     pub acknowledged_by: Option<String>,
     pub signal_group_id: Option<Uuid>,
@@ -496,7 +498,7 @@ pub struct MitigationRow {
 }
 
 /// Domain model for mitigation
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mitigation {
     pub mitigation_id: Uuid,
     pub scope_hash: String,
@@ -517,6 +519,9 @@ pub struct Mitigation {
     pub last_event_id: Uuid,
     pub escalated_from_id: Option<Uuid>,
     pub reason: String,
+    /// Immutable detector admission evidence. Manual and pre-032 rows have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<StoredPolicyDecision>,
     /// Legacy column and response field: set only on `rejected` rows stored by
     /// 0.19 and earlier; current rows leave it null.
     pub rejection_reason: Option<String>,
@@ -576,6 +581,7 @@ impl Mitigation {
             last_event_id: intent.event_id,
             escalated_from_id: None,
             reason: intent.reason,
+            policy_decision: None,
             rejection_reason: None,
             acknowledged_at: None,
             acknowledged_by: None,
@@ -681,6 +687,7 @@ impl Mitigation {
             last_event_id: row.last_event_id,
             escalated_from_id: row.escalated_from_id,
             reason: row.reason.unwrap_or_default(),
+            policy_decision: row.policy_decision,
             rejection_reason: row.rejection_reason,
             acknowledged_at: row.acknowledged_at,
             acknowledged_by: row.acknowledged_by,
@@ -689,6 +696,16 @@ impl Mitigation {
             deferred_by,
             origin_mode,
         })
+    }
+
+    pub(crate) fn record_policy(&mut self, decision: Box<PolicyDecisionRecord>) {
+        self.signal_group_id = decision.correlation.signal_group_id();
+        self.policy_decision = Some(StoredPolicyDecision::Recorded(decision));
+    }
+
+    /// The readable admission record; `None` for manual, legacy and unreadable rows.
+    pub fn policy_record(&self) -> Option<&PolicyDecisionRecord> {
+        self.policy_decision.as_ref()?.record()
     }
 
     pub fn is_active(&self) -> bool {

@@ -1751,6 +1751,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         unban_hold_until: None,
         deferred_by: None,
         origin_mode: None,
+        policy_decision: None,
     };
 
     ctx.repo
@@ -1864,6 +1865,7 @@ async fn test_ttl_expiry() {
         unban_hold_until: None,
         deferred_by: None,
         origin_mode: None,
+        policy_decision: None,
     };
 
     // Insert the expired mitigation
@@ -12817,5 +12819,99 @@ mod destination_chunks {
             json!({"omitted":[9],"refused":[5,1,8,3,7],"unknown":[]}),
         )
         .await;
+    }
+}
+
+/// A decision this binary cannot read never fails a row: detail and list
+/// show it as unreadable, and withdrawal keeps the stored value.
+#[tokio::test]
+async fn unreadable_policy_decision_never_fails_reads_or_withdrawal() {
+    use serde_json::{Value, json};
+    let ctx = TestContext::new().await;
+    let app = ctx.router().await;
+    let send = |request: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let get = |path: String| Request::get(path).body(Body::empty()).unwrap();
+    for (victim, stored) in [
+        (
+            "203.0.113.20",
+            json!({"version": "v2", "selection": {"playbook": "future"}}),
+        ),
+        ("203.0.113.21", json!("damaged")),
+    ] {
+        let event = json!({
+            "timestamp": "2026-01-17T10:00:00Z",
+            "source": "integration_test",
+            "victim_ip": victim,
+            "vector": "udp_flood",
+            "bps": 500000000,
+            "pps": 100000,
+            "top_dst_ports": [53],
+            "confidence": 0.95
+        });
+        let (status, _) = send(
+            Request::post("/v1/events")
+                .header("content-type", "application/json")
+                .body(Body::from(event.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id: uuid::Uuid =
+            sqlx::query_scalar("SELECT mitigation_id FROM mitigations WHERE victim_ip = $1")
+                .bind(victim)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        let (_, before) = send(get(format!("/v1/mitigations/{id}"))).await;
+        assert_eq!(before["policy_decision"]["status"], "recorded", "{before}");
+        sqlx::query("UPDATE mitigations SET policy_decision = $2 WHERE mitigation_id = $1")
+            .bind(id)
+            .bind(&stored)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+        let (status, detail) = send(get(format!("/v1/mitigations/{id}"))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["policy_decision"], json!({"status": "unreadable"}));
+        assert!(detail.get("correlation").is_none(), "{detail}");
+        let (status, list) = send(get("/v1/mitigations".into())).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let listed = list["mitigations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["mitigation_id"] == id.to_string())
+            .unwrap();
+        assert_eq!(listed["policy_decision"]["status"], "unreadable");
+
+        let (status, withdrawn) = send(
+            Request::post(format!("/v1/mitigations/{id}/withdraw"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"operator_id": "test_operator", "reason": "unreadable decision"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{withdrawn}");
+        assert_eq!(withdrawn["status"], "withdrawn", "{withdrawn}");
+        let kept: Value =
+            sqlx::query_scalar("SELECT policy_decision FROM mitigations WHERE mitigation_id = $1")
+                .bind(id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, stored);
     }
 }

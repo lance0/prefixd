@@ -956,8 +956,12 @@ it already logs.
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
 same owner as the [controller fence](../adr/042-controller-fence.md).
-At startup `ListInjectionLeases(owner)` recovers a live generation. Failure
-stops startup; a lease with no time left is not adopted. Every leased add
+At startup `ListInjectionLeases(owner)` recovers a live generation and its
+remaining milliseconds. A failed read, multiple rows, another owner's row
+or a missing generation stops startup, even for a row with zero time left.
+An empty listing or a valid row with zero time left gives prefixd no lease
+to adopt. The sampled time sets the initial health countdown, not the
+renewal interval or TTL bound. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A
 dedicated task sends `RenewLease(owner, generation, lease_seconds)` about
 every `lease_seconds / 3`, each with that interval as its deadline. It takes

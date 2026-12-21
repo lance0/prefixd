@@ -1523,6 +1523,7 @@ fn leased_config() -> prefixd::config::BlackholeConfig {
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     use prefixd::{
+        bgp::InjectionLeases,
         config::{Customer, Inventory, PolicyProfile},
         db::RepositoryTrait,
         domain::{ActionParams, ActionType, MatchCriteria, MitigationIntent, MitigationStatus},
@@ -1642,6 +1643,25 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     keeper.take_readd();
     reconciler.reconcile().await.unwrap();
     assert_eq!(foreign_rows().await, expected_foreign);
+
+    let raw_ms = harness.ours().await[0].3;
+    let sample = harness
+        .speaker
+        .observe_lease(&owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sample.generation, generation);
+    assert!(sample.remaining_ms <= raw_ms);
+    assert!(sample.remaining_ms < TEST_LEASE_SECONDS * 1000);
+
+    // A different local configuration must not reset the speaker's countdown.
+    let changed = prefixd::domain::LeaseKeeper::new(owner.clone(), 60);
+    changed.recover(harness.speaker.as_ref()).await.unwrap();
+    let adopted = changed.health();
+    assert_eq!(adopted.generation, Some(generation));
+    assert_eq!(adopted.state, prefixd::domain::LeaseState::Live);
+    assert!(adopted.remaining_seconds.unwrap() <= u64::from(TEST_LEASE_SECONDS));
 
     // prefixd restarts within the lease: the probe recovers the live generation,
     // and the startup re-add joins it with no duplicate state.
