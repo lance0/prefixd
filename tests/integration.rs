@@ -1584,7 +1584,9 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
             "renewal_failing",
             "expired",
             "idle_expired",
-            "unknown_expired",
+            // A stored bound exists, then the speaker restarts before renewal:
+            // the renewal RPC reports not_live and the lease is expired.
+            "restart_not_live",
             "overdue",
             "overdue_lapsed",
             "not_renewing",
@@ -1622,12 +1624,12 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 );
                 if case == "standby" {
                     tokio::time::advance(Duration::from_secs(41)).await;
-                } else if case != "unknown_expired" {
+                } else {
                     keeper.observe_intent_expiry(Some(
                         chrono::Utc::now() + chrono::Duration::minutes(10),
                     ));
                 }
-                if matches!(case, "idle_expired" | "unknown_expired") {
+                if matches!(case, "idle_expired" | "restart_not_live") {
                     speaker.inner.restart().await;
                     keeper.renew_once(speaker.as_ref()).await;
                     assert_eq!(keeper.health().last_renewal_result, Some("not_live"));
@@ -1687,7 +1689,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 "standby"
             } else if matches!(
                 case,
-                "renewal_failing" | "expired" | "overdue" | "overdue_lapsed" | "unknown_expired"
+                "renewal_failing" | "expired" | "overdue" | "overdue_lapsed" | "restart_not_live"
             ) {
                 "degraded"
             } else {
@@ -1708,7 +1710,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                     lease["state"],
                     if case.starts_with("overdue") {
                         "live"
-                    } else if matches!(case, "idle_expired" | "unknown_expired") {
+                    } else if matches!(case, "idle_expired" | "restart_not_live") {
                         "expired"
                     } else {
                         case
@@ -1721,7 +1723,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 );
                 let remaining = match case {
                     "live" | "renewal_failing" => serde_json::json!(60),
-                    "expired" | "overdue_lapsed" | "idle_expired" | "unknown_expired" => {
+                    "expired" | "overdue_lapsed" | "idle_expired" | "restart_not_live" => {
                         serde_json::json!(0)
                     }
                     "overdue" => serde_json::json!(20),
@@ -1729,7 +1731,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 };
                 assert_eq!(lease["remaining_seconds"], remaining, "{case}");
                 let intent = match case {
-                    "none" | "standby" | "unknown_expired" => serde_json::Value::Null,
+                    "none" | "standby" => serde_json::Value::Null,
                     "idle_expired" => serde_json::json!(false),
                     _ => serde_json::json!(true),
                 };

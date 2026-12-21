@@ -30,7 +30,9 @@ pub enum LeaseState {
     /// The last renewal failed, but the lease may still be live.
     RenewalFailing,
     /// The daemon refused the generation, renewals failed for a whole lease,
-    /// or a lease has passed since renewal stopped at the TTL bound.
+    /// or renewal stopped at the TTL bound and a lease has passed since this
+    /// controller's last live observation. The last is a local estimate:
+    /// another controller, or an earlier run's longer lease, can keep it live.
     Expired,
     /// Dry-run: renewal is a speaker mutation, so the lease is never renewed
     /// and leased routes lapse within one lease.
@@ -84,12 +86,14 @@ pub struct LeaseHealth {
     pub last_renewal_result: Option<&'static str>,
     /// Latest `expires_at` of the routes this owner holds, from the last
     /// successful leased-intent read and every leased admission or extension
-    /// committed since; renewal stops one margin after it. An empty leased set
-    /// reports the read, and `None` means nothing has refreshed it since
-    /// startup, when renewal is bounded to one margin after startup.
+    /// committed since; a runtime read stops renewal one margin after it, while
+    /// the startup seed stops at once when its expiry is already past or the
+    /// stored set is empty. An empty leased set reports the read, and `None`
+    /// means no stored read or leased write has established a bound yet;
+    /// renewal does not run without one.
     pub renew_until: Option<DateTime<Utc>>,
-    /// `ttl_bound` once renewal of a held generation stopped one margin after
-    /// `renew_until`; `None` while renewal continues, with no generation held
+    /// `ttl_bound` once renewal of a held generation stopped at or after its
+    /// lease TTL bound; `None` while renewal continues, with no generation held
     /// and in dry-run, which never renews at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renewal_stopped: Option<&'static str>,
@@ -101,19 +105,25 @@ pub struct LeaseHealth {
 struct RenewUntil {
     deadline: Instant,
     at: DateTime<Utc>,
+    /// The startup seed found an already-past expiry or an empty leased set,
+    /// so renewal stops at once until a read or a leased write confirms active
+    /// intent and replaces this bound.
+    stop_now: bool,
 }
 
 impl RenewUntil {
     /// `None` (an empty leased set) bounds renewal to now. A past expiry, such
     /// as a row awaiting withdrawal, keeps its past deadline, so rereading it
     /// never grants a fresh margin; one older than the monotonic clock can
-    /// represent falls back to `floor`.
+    /// represent falls back to `floor`. Runtime reads keep the margin; only
+    /// [`Self::startup_stop`] stops immediately.
     fn from_expiry(expires_at: Option<DateTime<Utc>>, floor: Instant) -> Self {
         let (now, instant) = (Utc::now(), Instant::now());
         let Some(expires_at) = expires_at else {
             return Self {
                 deadline: instant,
                 at: now,
+                stop_now: false,
             };
         };
         let deadline = match (expires_at - now).to_std() {
@@ -128,11 +138,22 @@ impl RenewUntil {
         Self {
             deadline,
             at: expires_at,
+            stop_now: false,
         }
+    }
+
+    /// The startup seed stops renewal at once for an already-past expiry or an
+    /// empty leased set, without granting the runtime margin.
+    fn startup_stop(expires_at: Option<DateTime<Utc>>, floor: Instant) -> Self {
+        let mut bound = Self::from_expiry(expires_at, floor);
+        bound.stop_now = true;
+        bound
     }
 
     fn later(self, other: Option<Self>) -> Self {
         match other {
+            Some(other) if self.stop_now && !other.stop_now => other,
+            Some(other) if !self.stop_now && other.stop_now => self,
             Some(other) if other.deadline > self.deadline => other,
             _ => self,
         }
@@ -147,8 +168,8 @@ struct Held {
     live_at: Option<Instant>,
     last_renewal: Option<(DateTime<Utc>, &'static str)>,
     /// Latest leased-intent expiry a successful read saw, raised by every
-    /// leased write since. Renewal stops one margin after it; `None` before
-    /// the first read or write bounds it to startup.
+    /// leased write since. Renewal stops one margin after it. `None` means no
+    /// stored read or write has established a bound, so renewal must not run.
     renew_until: Option<RenewUntil>,
     /// Leased writes since the last read was observed, so a read whose
     /// snapshot predates a write cannot lower the bound below it.
@@ -168,13 +189,15 @@ struct Held {
 pub struct LeaseKeeper {
     owner: String,
     lease_seconds: u32,
-    /// How long renewal continues after `renew_until`:
-    /// `max(lease, reconciliation interval + lease / 3)`, so a healthy
+    /// How long a runtime read or leased write continues renewal after its
+    /// expiry: `max(lease, reconciliation interval + lease / 3)`, so a healthy
     /// reconciler always reads, and withdraws an expired row, before it stops.
+    /// The startup seed grants no margin for an already-past expiry or an empty
+    /// stored leased set.
     margin: Duration,
-    /// Process start: renewal without a successful read is bounded to one
-    /// margin after it.
-    started: Instant,
+    /// Monotonic floor for a persisted expiry older than the clock can
+    /// represent; never a renewal bound.
+    floor: Instant,
     held: Mutex<Held>,
     readd: AtomicBool,
     readd_requested: tokio::sync::Notify,
@@ -193,7 +216,7 @@ impl LeaseKeeper {
             owner,
             lease_seconds,
             margin: Duration::from_secs(u64::from(lease_seconds)),
-            started: Instant::now(),
+            floor: Instant::now(),
             held: Mutex::new(Held {
                 generation: None,
                 state: LeaseState::None,
@@ -283,7 +306,7 @@ impl LeaseKeeper {
     // ponytail: one reader (the reconciliation task) observes at a time; a
     // second concurrent reader would need per-read write tokens.
     pub fn observe_intent_expiry(&self, latest_expiry: Option<DateTime<Utc>>) {
-        let read = RenewUntil::from_expiry(latest_expiry, self.started);
+        let read = RenewUntil::from_expiry(latest_expiry, self.floor);
         let mut held = self.held.lock().unwrap();
         self.publish_read(&mut held, read, latest_expiry);
         self.resume(held);
@@ -305,7 +328,7 @@ impl LeaseKeeper {
         generation: u64,
         latest_expiry: Option<DateTime<Utc>>,
     ) -> bool {
-        let read = RenewUntil::from_expiry(latest_expiry, self.started);
+        let read = RenewUntil::from_expiry(latest_expiry, self.floor);
         let mut held = self.held.lock().unwrap();
         if held.intent_generation != generation {
             return false;
@@ -324,7 +347,16 @@ impl LeaseKeeper {
     ) {
         let written = held.written_since_read.take();
         held.has_leased_intent = Some(latest_expiry.is_some() || written.is_some());
-        held.renew_until = Some(read.later(written));
+        let mut bound = read.later(written);
+        if latest_expiry.is_none()
+            && written.is_none()
+            && held.renew_until.is_some_and(|bound| bound.stop_now)
+        {
+            // An empty runtime read does not confirm active intent; keep the
+            // startup stop until a read or a leased write sees active intent.
+            bound.stop_now = true;
+        }
+        held.renew_until = Some(bound);
     }
 
     /// A committed leased admission or TTL extension raises the bound to its
@@ -334,7 +366,7 @@ impl LeaseKeeper {
         if !leased_by(mitigation, &self.owner) {
             return;
         }
-        let written = RenewUntil::from_expiry(Some(mitigation.expires_at), self.started);
+        let written = RenewUntil::from_expiry(Some(mitigation.expires_at), self.floor);
         let mut held = self.held.lock().unwrap();
         held.has_leased_intent = Some(true);
         held.written_since_read = Some(written.later(held.written_since_read));
@@ -352,7 +384,7 @@ impl LeaseKeeper {
     /// deferred route against its old deadline. `None`, as for an empty read,
     /// stops renewal one margin after the commit.
     pub fn observe_deferred_expiry(&self, latest_expiry: Option<DateTime<Utc>>) {
-        let observed = RenewUntil::from_expiry(latest_expiry, self.started);
+        let observed = RenewUntil::from_expiry(latest_expiry, self.floor);
         let mut held = self.held.lock().unwrap();
         // Invalidate every inventory read that sampled the pre-deferral bound.
         held.intent_generation = held.intent_generation.wrapping_add(1);
@@ -391,36 +423,87 @@ impl LeaseKeeper {
     /// The outage has outlasted every leased route's TTL, so renewal stops
     /// rather than propping the routes up. A renewal is sent only if its own
     /// deadline ends by `renew_until + margin`, so no renewal the speaker
-    /// accepts lands after that cutoff. Without a read or write, the bound is
-    /// one margin after startup.
+    /// accepts lands after that cutoff. Without a stored read or write there is
+    /// no bound, so renewal stops immediately.
     fn stopped_at_bound(&self, held: &Held) -> bool {
-        Instant::now() + self.renew_interval() > self.cutoff(held)
+        if held.renew_until.is_some_and(|bound| bound.stop_now) {
+            return true;
+        }
+        self.cutoff(held)
+            .is_none_or(|cutoff| Instant::now() + self.renew_interval() > cutoff)
     }
 
-    /// One lease after the cutoff has also passed: no leased route can still
-    /// be within an accepted renewal, whatever the speaker held.
+    /// One lease after this controller's last confirmed-live observation has
+    /// passed since it stopped renewing, so the lease is expected to have
+    /// lapsed. A local estimate, not a speaker read: a standby with a later
+    /// bound can still renew it, and an adopted generation's remote remaining
+    /// time is unknown.
     fn lapsed_at_bound(&self, held: &Held) -> bool {
-        Instant::now() > self.cutoff(held) + self.lease_duration()
+        self.stopped_at_bound(held)
+            && held
+                .live_at
+                .is_none_or(|at| at.elapsed() >= self.lease_duration())
     }
 
-    fn cutoff(&self, held: &Held) -> Instant {
-        held.renew_until
-            .map_or(self.started, |bound| bound.deadline)
-            + self.margin
+    fn cutoff(&self, held: &Held) -> Option<Instant> {
+        held.renew_until.map(|bound| bound.deadline + self.margin)
     }
 
     /// One warning per outage, naming the bound rather than a renewal failure.
     fn report_ttl_bound(&self) {
-        let renew_until = {
+        let (renew_until, startup) = {
             let mut held = self.held.lock().unwrap();
+            // A read or leased write may have refreshed the bound after the
+            // caller's stop check; its resume saw no recorded stop to wake, so
+            // wake renewal here instead of recording a stale stop.
+            if !self.stopped_at_bound(&held) {
+                drop(held);
+                self.renew_requested.notify_one();
+                return;
+            }
             if std::mem::replace(&mut held.ttl_bound, true) {
                 return;
             }
-            held.renew_until.map(|bound| bound.at)
+            (
+                held.renew_until.map(|bound| bound.at),
+                held.renew_until.is_some_and(|bound| bound.stop_now),
+            )
         };
-        tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
-            "injection lease renewal stopped at the TTL bound: no successful database read \
-             refreshed leased intent, so the speaker removes leased routes within one lease");
+        if startup {
+            tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
+                "injection lease renewal stopped at startup: the stored active leased rows have \
+                 no future expiry, so this controller stopped renewing; leased routes lapse \
+                 within one lease unless another controller renews them");
+        } else {
+            tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
+                "injection lease renewal stopped at the TTL bound: no successful database read \
+                 refreshed leased intent, so this controller stopped renewing; leased routes \
+                 lapse within one lease unless another controller renews them");
+        }
+    }
+
+    /// Seed the startup renewal bound from the POP's active leased rows read
+    /// once by startup validation. A future latest expiry uses the normal
+    /// margin; an already-past latest expiry, and an empty leased set, stop
+    /// renewal at once until a later read or leased write confirms active
+    /// intent.
+    pub fn seed_from_active_rows(&self, rows: &[Mitigation]) {
+        let latest_expiry = leased_expiry(rows, &self.owner);
+        let read = match latest_expiry {
+            Some(expiry) if expiry > Utc::now() => {
+                RenewUntil::from_expiry(Some(expiry), self.floor)
+            }
+            Some(expiry) => RenewUntil::startup_stop(Some(expiry), self.floor),
+            None => RenewUntil::startup_stop(None, self.floor),
+        };
+        let mut held = self.held.lock().unwrap();
+        let written = held.written_since_read.take();
+        held.has_leased_intent = Some(latest_expiry.is_some() || written.is_some());
+        held.renew_until = Some(if read.stop_now {
+            written.unwrap_or(read)
+        } else {
+            read.later(written)
+        });
     }
 
     /// `ListInjectionLeases(owner)`: recovers the live generation after a
@@ -601,8 +684,8 @@ impl LeaseKeeper {
             {
                 LeaseState::Expired
             }
-            // Renewal stopped at the TTL bound and even the last possible
-            // renewal has lapsed: the speaker holds none of the leased routes.
+            // Renewal stopped at the TTL bound and a lease has passed since the
+            // last live observation: the lease is expected to have lapsed.
             LeaseState::Live | LeaseState::RenewalFailing if self.lapsed_at_bound(held) => {
                 LeaseState::Expired
             }
@@ -727,6 +810,21 @@ pub async fn announce_flowspec(
     Ok(())
 }
 
+/// Seed the renewal bound from the stored active leased rows already read by
+/// startup validation, then start the renewal loop when the keeper renews.
+/// A dry-run keeper neither seeds nor renews.
+pub fn start_lease_renewals_from_rows(
+    keeper: std::sync::Arc<LeaseKeeper>,
+    announcer: std::sync::Arc<dyn FlowSpecAnnouncer>,
+    active_rows: &[Mitigation],
+) {
+    if !keeper.renewing {
+        return;
+    }
+    keeper.seed_from_active_rows(active_rows);
+    tokio::spawn(run_lease_renewals(keeper, announcer));
+}
+
 /// Independent renewal and restart-probe loops, for the life of the process.
 /// Neither waits for reconciliation, the lifecycle mutex or the database;
 /// a stalled renewal cannot delay restart detection.
@@ -763,6 +861,7 @@ pub async fn run_lease_renewals(
 mod tests {
     use super::*;
     use crate::bgp::{BlackholeRoute, BlackholeSpeaker, FaultyBlackholes};
+    use crate::db::RepositoryTrait as _;
     use std::sync::atomic::Ordering::SeqCst;
 
     const OWNER: &str = "prefixd.pop-a.0123456789abcdef";
@@ -1032,6 +1131,7 @@ mod tests {
                 .unwrap()
                 .0,
         );
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         speaker.fail_renewals.store(true, SeqCst);
         keeper.renew_once(&speaker).await;
         let before = keeper.health();
@@ -1043,6 +1143,565 @@ mod tests {
         assert_eq!(keeper.health().last_renewal_result, Some("error"));
         assert_eq!(keeper.held.lock().unwrap().live_at, live_at);
         assert!(!keeper.take_readd());
+    }
+
+    #[derive(Debug)]
+    struct RestartLoopSpeaker {
+        owner: String,
+        generation: LeaseGeneration,
+        deadline: std::sync::Mutex<Option<Instant>>,
+        renewals: std::sync::atomic::AtomicUsize,
+        renewed: tokio::sync::Notify,
+    }
+
+    impl RestartLoopSpeaker {
+        fn live(&self) -> bool {
+            self.deadline
+                .lock()
+                .unwrap()
+                .is_some_and(|deadline| Instant::now() < deadline)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::bgp::FlowSpecWriter for RestartLoopSpeaker {
+        async fn announce(&self, _: &crate::domain::FlowSpecRule, _: AddAuth<'_>) -> Result<()> {
+            unreachable!("this reproduction only renews an existing lease")
+        }
+
+        async fn withdraw(
+            &self,
+            _: &crate::domain::FlowSpecRule,
+            _: &crate::fence::Turn,
+        ) -> Result<()> {
+            unreachable!("this reproduction only renews an existing lease")
+        }
+    }
+
+    impl FlowSpecAnnouncer for RestartLoopSpeaker {
+        fn backend(&self) -> &'static str {
+            "restart-loop-reproduction"
+        }
+
+        fn injection_leases(&self) -> Option<&dyn InjectionLeases> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl InjectionLeases for RestartLoopSpeaker {
+        async fn incarnation(&self) -> Result<u64> {
+            Ok(self.generation.incarnation)
+        }
+
+        async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
+            let mut deadline = self.deadline.lock().unwrap();
+            if owner == self.owner && deadline.is_some_and(|at| Instant::now() < at) {
+                Ok(Some(self.generation))
+            } else {
+                *deadline = None;
+                Ok(None)
+            }
+        }
+
+        async fn renew_lease(
+            &self,
+            owner: &str,
+            generation: LeaseGeneration,
+            lease_seconds: u32,
+        ) -> Result<bool> {
+            let now = Instant::now();
+            let mut deadline = self.deadline.lock().unwrap();
+            if owner != self.owner
+                || generation != self.generation
+                || !deadline.is_some_and(|at| now < at)
+            {
+                *deadline = None;
+                return Ok(false);
+            }
+            *deadline = Some(now + Duration::from_secs(u64::from(lease_seconds)));
+            self.renewals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.renewed.notify_one();
+            Ok(true)
+        }
+    }
+
+    /// Seed from the rows startup validation reads: the POP's active
+    /// mitigations, as `check_lease_startup_snapshot` returns them.
+    async fn seed(keeper: &LeaseKeeper, repo: &crate::db::MockRepository) {
+        keeper.seed_from_active_rows(&repo.active_mitigations_for_pop("pop-a").await.unwrap());
+    }
+
+    /// Regression: a crash loop after startup checks must not keep renewing past
+    /// the stored leased TTL. Every start seeds its bound from the database;
+    /// once the bound is reached, renewal stops and the speaker lease laps
+    /// within one more lease.
+    #[tokio::test(start_paused = true)]
+    async fn restart_loop_renews_adopted_lease_only_to_stored_ttl_bound() {
+        const LEASE_SECONDS: u32 = 60;
+        const RULE_TTL_SECONDS: i64 = 300;
+        const RESTART_GAP: Duration = Duration::from_secs(5);
+        const STARTS: usize = 90;
+        let test_start = Instant::now();
+        let max_ttl_deadline = test_start + Duration::from_secs(300);
+        // Lease 60 with a 30 s reconcile interval gives a 60 s margin; the
+        // speaker may hold the lease for at most one more lease past the bound.
+        let max_speaker_deadline = test_start + Duration::from_secs(300 + 60 + 60);
+        let expires_at = Utc::now() + chrono::Duration::seconds(RULE_TTL_SECONDS);
+        let first = LeaseGeneration {
+            incarnation: 7,
+            sequence: 1,
+        };
+        let speaker = std::sync::Arc::new(RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: first,
+            deadline: std::sync::Mutex::new(Some(test_start + Duration::from_secs(30))),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        });
+        let mut previous_deadline = speaker.deadline.lock().unwrap().unwrap();
+
+        for start in 0..STARTS {
+            // Paused Tokio time advances `Instant` but not `Utc::now`; shift
+            // the stored expiry by the same elapsed time so the seed sees the
+            // remaining wall time a real restart would see.
+            let elapsed = chrono::Duration::from_std(test_start.elapsed()).unwrap();
+            let repo = crate::db::MockRepository::new();
+            let mut row = leased_rule(300);
+            row.expires_at = expires_at - elapsed;
+            repo.insert_mitigation(&row).await.unwrap();
+            let keeper = std::sync::Arc::new(
+                LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
+            );
+            keeper.recover(speaker.as_ref()).await.unwrap();
+            seed(&keeper, &repo).await;
+            if keeper.generation().is_none() {
+                assert!(!speaker.live(), "start {start} did not adopt a dead lease");
+                if let Some(deadline) = *speaker.deadline.lock().unwrap() {
+                    assert_eq!(
+                        deadline, previous_deadline,
+                        "start {start} changed the deadline after the lease lapsed"
+                    );
+                }
+                if start + 1 < STARTS {
+                    tokio::time::advance(RESTART_GAP).await;
+                }
+                continue;
+            }
+            assert_eq!(
+                keeper.generation(),
+                Some(first),
+                "start {start} recovers the adopted lease"
+            );
+            let renewed = speaker.renewed.notified();
+            let task = tokio::spawn(run_lease_renewals(keeper.clone(), speaker.clone()));
+            let renewed_this_start = {
+                tokio::pin!(renewed);
+                let mut yields = 0;
+                loop {
+                    tokio::select! {
+                        _ = &mut renewed => break true,
+                        _ = tokio::task::yield_now() => {
+                            if keeper.health().renewal_stopped.is_some() {
+                                break false;
+                            }
+                            yields += 1;
+                            assert!(
+                                yields < 10_000,
+                                "start {start} neither renewed nor stopped at the bound"
+                            );
+                        }
+                    }
+                }
+            };
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let deadline = speaker.deadline.lock().unwrap().unwrap();
+            assert!(
+                deadline <= max_speaker_deadline,
+                "start {start} moved the speaker deadline to {:?}, past the stored TTL bound {:?}",
+                deadline.duration_since(test_start),
+                max_speaker_deadline.duration_since(test_start)
+            );
+            if renewed_this_start {
+                assert!(
+                    deadline > previous_deadline,
+                    "start {start} renewed without extending {:?}",
+                    previous_deadline.duration_since(test_start)
+                );
+            } else {
+                assert_eq!(
+                    deadline, previous_deadline,
+                    "start {start} renewed after the bound"
+                );
+            }
+            previous_deadline = deadline;
+            if start + 1 < STARTS {
+                tokio::time::advance(RESTART_GAP).await;
+            }
+        }
+
+        assert!(
+            Instant::now() > max_ttl_deadline,
+            "the restart loop must outlast the leased rule TTL"
+        );
+        assert!(
+            previous_deadline <= max_speaker_deadline,
+            "the speaker lease deadline {:?} must stay within the stored TTL bound {:?}",
+            previous_deadline.duration_since(test_start),
+            max_speaker_deadline.duration_since(test_start)
+        );
+        assert!(
+            !speaker.live(),
+            "after the bound, the speaker lease lapses within one lease"
+        );
+        let renewals = speaker.renewals.load(SeqCst);
+        assert!(renewals > 0, "the restart loop renewed before the bound");
+        assert!(
+            renewals < STARTS,
+            "the restart loop stopped renewing at the stored bound"
+        );
+        println!(
+            "RESTART_LOOP_BOUNDED starts={STARTS} rule_ttl={:?} speaker_deadline={:?}",
+            max_ttl_deadline.duration_since(test_start),
+            previous_deadline.duration_since(test_start)
+        );
+    }
+
+    /// A normal restart with live leased rules renews at once, even at the 5 s
+    /// minimum lease with only the normal remaining time before expiry.
+    #[tokio::test(start_paused = true)]
+    async fn normal_restart_at_minimum_lease_renews_immediately() {
+        const LEASE_SECONDS: u32 = 5;
+        let test_start = Instant::now();
+        let repo = std::sync::Arc::new(crate::db::MockRepository::new());
+        let mut row = leased_rule(30);
+        row.expires_at = Utc::now() + chrono::Duration::seconds(30);
+        repo.insert_mitigation(&row).await.unwrap();
+        let first = LeaseGeneration {
+            incarnation: 7,
+            sequence: 1,
+        };
+        let initial_deadline = test_start + Duration::from_secs(4);
+        let speaker = std::sync::Arc::new(RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: first,
+            deadline: std::sync::Mutex::new(Some(initial_deadline)),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        });
+        let keeper = std::sync::Arc::new(
+            LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
+        );
+        keeper.recover(speaker.as_ref()).await.unwrap();
+        assert_eq!(keeper.generation(), Some(first));
+        let start = Instant::now();
+        let renewed = speaker.renewed.notified();
+        start_lease_renewals_from_rows(
+            keeper.clone(),
+            speaker.clone(),
+            &repo.active_mitigations_for_pop("pop-a").await.unwrap(),
+        );
+        tokio::pin!(renewed);
+        let mut yields = 0;
+        loop {
+            tokio::select! {
+                _ = &mut renewed => break,
+                _ = tokio::task::yield_now() => {
+                    yields += 1;
+                    assert!(yields < 10_000, "restart did not renew at once");
+                }
+            }
+        }
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "the first renewal must not advance paused time"
+        );
+        assert_eq!(
+            keeper.health().has_leased_intent,
+            Some(true),
+            "an active leased row seeds stored intent"
+        );
+        assert!(
+            Instant::now() < initial_deadline,
+            "renewal happened before the adopted lease could lapse"
+        );
+        let first_deadline = speaker.deadline.lock().unwrap().unwrap();
+        assert!(first_deadline > initial_deadline);
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+        assert!(speaker.live());
+        // The renewal loop keeps it live across the old deadline.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let renewed = speaker.renewed.notified();
+        tokio::time::timeout(Duration::from_secs(1), renewed)
+            .await
+            .expect("renewal continues after restart");
+        assert!(speaker.live(), "the live lease is not dropped");
+    }
+
+    /// A dry-run keeper never renews: even with live leased rows in the
+    /// startup snapshot it neither seeds a bound nor spawns renewal.
+    #[tokio::test(start_paused = true)]
+    async fn dry_run_start_does_not_seed_or_renew() {
+        let speaker = std::sync::Arc::new(FaultyBlackholes::default());
+        speaker
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60).without_renewal());
+        keeper.recover(speaker.as_ref()).await.unwrap();
+        let mut row = leased_rule(300);
+        row.expires_at = Utc::now() + chrono::Duration::seconds(300);
+        start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &[row]);
+        assert_eq!(keeper.health().renew_until, None, "dry-run does not seed");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 0);
+    }
+
+    /// A startup stop logs its own reason: the startup read succeeded, so the
+    /// runtime wording about a missing database read would be wrong.
+    #[tokio::test(start_paused = true)]
+    async fn startup_stop_logs_the_startup_reason() {
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const STARTUP: &str = "injection lease renewal stopped at startup";
+        const RUNTIME: &str = "no successful database read refreshed leased intent";
+        const LAPSE: &str = "this controller stopped renewing; leased routes lapse within one \
+                             lease unless another controller renews them";
+        for startup in [true, false] {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let speaker = FaultyBlackholes::default();
+            speaker
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            let keeper = LeaseKeeper::new(OWNER.into(), 60);
+            keeper.recover(&speaker).await.unwrap();
+            if startup {
+                keeper.seed_from_active_rows(&[]);
+            } else {
+                keeper.observe_intent_expiry(None);
+                tokio::time::advance(Duration::from_secs(61)).await;
+            }
+            keeper.renew_once(&speaker).await;
+            assert_eq!(speaker.renewals.load(SeqCst), 0, "startup={startup}");
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(logs.contains(STARTUP), startup, "{logs}");
+            assert_eq!(logs.contains(RUNTIME), !startup, "{logs}");
+            assert!(logs.contains(LAPSE), "{logs}");
+        }
+    }
+
+    /// A renewal tick checks the bound and records the stop under two separate
+    /// locks. A read that refreshes the bound between them finds no recorded
+    /// stop, so its resume wakes nothing; recording must recheck and wake
+    /// renewal, or an adopted lease waits a whole interval and can lapse.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_between_the_stop_check_and_its_record_wakes_renewal() {
+        let speaker = FaultyBlackholes::default();
+        speaker
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.seed_from_active_rows(&[]);
+        // The tick's stop check, as in `renew_once`.
+        assert!(keeper.stopped_at_bound(&keeper.held.lock().unwrap()));
+        // A reconciliation read confirms active intent before the tick records.
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(5)));
+        // The tick records the stop.
+        keeper.report_ttl_bound();
+        let woken = tokio::time::timeout(Duration::ZERO, keeper.renew_requested.notified());
+        assert!(woken.await.is_ok(), "the refreshed bound must wake renewal");
+        assert_eq!(keeper.health().renewal_stopped, None);
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+    }
+
+    /// Empty stored leased state stops renewal at startup until a leased write
+    /// confirms active intent and raises the bound again.
+    #[tokio::test(start_paused = true)]
+    async fn empty_startup_seed_stops_until_a_leased_write() {
+        let repo = crate::db::MockRepository::new();
+        let speaker = FaultyBlackholes::default();
+        speaker
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        assert!(keeper.generation().is_some());
+        seed(&keeper, &repo).await;
+        assert_eq!(keeper.health().has_leased_intent, Some(false));
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 0);
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+        // An empty runtime read does not confirm active intent either.
+        keeper.observe_intent_expiry(None);
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 0);
+        let mut row = leased_rule(300);
+        row.expires_at = Utc::now() + chrono::Duration::seconds(120);
+        keeper.observe_leased_write(&row);
+        assert_eq!(keeper.health().renewal_stopped, None);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, keeper.renew_requested.notified())
+                .await
+                .is_ok(),
+            "a leased write wakes renewal"
+        );
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+    }
+
+    /// An overdue startup seed stops renewal at once, but health keeps
+    /// estimating the adopted lease's lapse from the confirmed-live observation
+    /// plus one lease, not from the old expiry plus unused margin.
+    #[tokio::test(start_paused = true)]
+    async fn overdue_startup_seed_health_lapses_one_lease_after_confirmed_live() {
+        const LEASE_SECONDS: u32 = 60;
+        for overdue in [chrono::Duration::seconds(1), chrono::Duration::minutes(10)] {
+            let now = Instant::now();
+            let repo = crate::db::MockRepository::new();
+            let mut row = leased_rule(LEASE_SECONDS);
+            row.expires_at = Utc::now() - overdue;
+            repo.insert_mitigation(&row).await.unwrap();
+            let speaker = RestartLoopSpeaker {
+                owner: OWNER.into(),
+                generation: LeaseGeneration {
+                    incarnation: 7,
+                    sequence: 1,
+                },
+                deadline: std::sync::Mutex::new(Some(now + Duration::from_secs(60))),
+                renewals: std::sync::atomic::AtomicUsize::new(0),
+                renewed: tokio::sync::Notify::new(),
+            };
+            let keeper = LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30);
+            keeper.recover(&speaker).await.unwrap();
+            seed(&keeper, &repo).await;
+            let health = keeper.health();
+            assert_eq!(health.state, LeaseState::Live, "overdue={overdue:?}");
+            assert_eq!(
+                health.remaining_seconds,
+                Some(u64::from(LEASE_SECONDS)),
+                "overdue={overdue:?}"
+            );
+            assert_eq!(health.renewal_stopped, Some("ttl_bound"));
+            tokio::time::advance(Duration::from_secs(u64::from(LEASE_SECONDS - 1))).await;
+            let health = keeper.health();
+            assert_eq!(health.state, LeaseState::Live, "overdue={overdue:?}");
+            assert_eq!(health.remaining_seconds, Some(1));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let health = keeper.health();
+            assert_eq!(health.state, LeaseState::Expired, "overdue={overdue:?}");
+            assert_eq!(health.remaining_seconds, Some(0));
+        }
+    }
+
+    /// A restart loop with only a terminal row and its still-live speaker route
+    /// must not renew the leftover route when the stored lease set is empty.
+    #[tokio::test(start_paused = true)]
+    async fn restart_loop_with_only_terminal_row_never_renews_leftover_route() {
+        const LEASE_SECONDS: u32 = 60;
+        const RESTART_GAP: Duration = Duration::from_secs(5);
+        const STARTS: usize = 20;
+        let test_start = Instant::now();
+        let repo = crate::db::MockRepository::new();
+        let mut row = leased_rule(300);
+        row.status = crate::domain::MitigationStatus::Withdrawn;
+        row.expires_at = Utc::now() + chrono::Duration::seconds(300);
+        repo.insert_mitigation(&row).await.unwrap();
+        let speaker = std::sync::Arc::new(RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: LeaseGeneration {
+                incarnation: 7,
+                sequence: 1,
+            },
+            deadline: std::sync::Mutex::new(Some(
+                test_start + Duration::from_secs(u64::from(LEASE_SECONDS)),
+            )),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        });
+        for start in 0..STARTS {
+            let keeper = std::sync::Arc::new(
+                LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
+            );
+            keeper.recover(speaker.as_ref()).await.unwrap();
+            seed(&keeper, &repo).await;
+            if keeper.generation().is_some() {
+                assert_eq!(
+                    keeper.health().renewal_stopped,
+                    Some("ttl_bound"),
+                    "start {start}"
+                );
+                keeper.renew_once(speaker.as_ref()).await;
+            }
+            assert_eq!(speaker.renewals.load(SeqCst), 0, "start {start}");
+            if start + 1 < STARTS {
+                tokio::time::advance(RESTART_GAP).await;
+            }
+        }
+        assert_eq!(speaker.renewals.load(SeqCst), 0);
+        assert!(
+            !speaker.live(),
+            "the leftover route lapses within one lease"
+        );
+    }
+
+    /// Stored leased rows all past their TTL stop renewal at once, so the
+    /// speaker withdraws the routes within one lease.
+    #[tokio::test(start_paused = true)]
+    async fn startup_seed_with_all_ttls_past_stops_renewal_at_once() {
+        const LEASE_SECONDS: u32 = 60;
+        let test_start = Instant::now();
+        let repo = std::sync::Arc::new(crate::db::MockRepository::new());
+        let mut row = leased_rule(LEASE_SECONDS);
+        row.expires_at = Utc::now() - chrono::Duration::seconds(10);
+        repo.insert_mitigation(&row).await.unwrap();
+        let first = LeaseGeneration {
+            incarnation: 7,
+            sequence: 1,
+        };
+        let speaker = RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: first,
+            deadline: std::sync::Mutex::new(Some(test_start + Duration::from_secs(60))),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        };
+        let keeper = LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30);
+        keeper.recover(&speaker).await.unwrap();
+        seed(&keeper, &repo).await;
+        assert_eq!(keeper.health().renew_until, Some(row.expires_at));
+        let deadline = *speaker.deadline.lock().unwrap();
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 0);
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+        assert_eq!(*speaker.deadline.lock().unwrap(), deadline);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!speaker.live(), "the speaker withdraws within one lease");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1057,6 +1716,7 @@ mod tests {
                 .unwrap()
                 .0,
         );
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         speaker.block_renewals.store(true, SeqCst);
         let task = tokio::spawn(run_lease_renewals(keeper.clone(), speaker.clone()));
         speaker.renewal_entered.notified().await;
@@ -1106,6 +1766,7 @@ mod tests {
             .unwrap()
             .0;
         keeper.observe_add(generation);
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         assert!(!keeper.take_readd(), "a first add adopts without a re-add");
         for _ in 0..3 {
             keeper.renew_once(&speaker).await;
@@ -1130,6 +1791,7 @@ mod tests {
             .unwrap()
             .0;
         keeper.observe_add(generation);
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         // The daemon restarted: renewal is refused and never resurrects the lease.
         speaker.inner.restart().await;
         keeper.renew_once(&speaker).await;
@@ -1191,6 +1853,7 @@ mod tests {
             .unwrap()
             .0;
         keeper.observe_add(generation);
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         speaker.fail_renewals.store(true, SeqCst);
         keeper.renew_once(&speaker).await;
         assert_eq!(keeper.health().state, LeaseState::RenewalFailing);
@@ -1239,8 +1902,8 @@ mod tests {
         let health = keeper.health();
         assert_eq!(health.renewal_stopped, Some("ttl_bound"));
         assert_eq!(health.last_renewal_result, Some("success"));
-        assert_eq!(health.state, LeaseState::Live);
-        // One lease after the last possible renewal, the speaker holds none.
+        // One lease after the last successful renewal, expect the lease lapsed.
+        assert_eq!(health.state, LeaseState::Expired);
         tokio::time::advance(Duration::from_secs(61)).await;
         assert_eq!(keeper.health().state, LeaseState::Expired);
     }
@@ -1525,6 +2188,32 @@ mod tests {
         assert_ne!(keeper.health().renew_until, Some(hold));
     }
 
+    /// A runtime read of an overdue expiry keeps the margin: a standby that
+    /// reads just before the active controller installs a rule must not stop
+    /// renewal with no margin. Only the startup seed stops at once.
+    #[tokio::test(start_paused = true)]
+    async fn runtime_overdue_read_keeps_the_margin() {
+        let speaker = FaultyBlackholes::default();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.take_readd();
+        keeper.observe_add(
+            speaker
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap()
+                .0,
+        );
+        let overdue = Utc::now() - chrono::Duration::seconds(10);
+        keeper.observe_intent_expiry(Some(overdue));
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+        assert_eq!(keeper.health().renewal_stopped, None);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+    }
+
     /// A row past its TTL but not yet withdrawn keeps its past deadline:
     /// rereading it never grants a fresh margin.
     #[tokio::test(start_paused = true)]
@@ -1579,6 +2268,7 @@ mod tests {
                 .unwrap()
                 .0,
         );
+        keeper.observe_intent_expiry(None);
         tokio::time::advance(Duration::from_secs(61)).await;
         keeper.renew_once(&speaker).await;
         assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
@@ -1644,6 +2334,7 @@ mod tests {
                 .unwrap()
                 .0,
         );
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         fence.set(false);
         for _ in 0..3 {
             keeper.renew_once(fenced.injection_leases().unwrap()).await;
@@ -1764,6 +2455,72 @@ mod tests {
         assert_eq!(keeper.health().state, LeaseState::None);
     }
 
+    /// A standby seeds the same bound from stored leased state and renews
+    /// within it while the fence is inactive.
+    #[tokio::test(start_paused = true)]
+    async fn standby_seed_renews_within_stored_bound() {
+        let repo = crate::db::MockRepository::new();
+        let mut row = leased_rule(60);
+        row.expires_at = Utc::now() + chrono::Duration::seconds(30);
+        repo.insert_mitigation(&row).await.unwrap();
+        let inner = std::sync::Arc::new(FaultyBlackholes::default());
+        let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(false));
+        let fenced = crate::fence::FencedAnnouncer::new(inner.clone(), fence.clone());
+        let keeper = LeaseKeeper::new(OWNER.into(), 60).with_fence(fence.clone());
+        keeper.take_readd();
+        keeper.observe_add(
+            inner
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap()
+                .0,
+        );
+        seed(&keeper, &repo).await;
+        let leases = fenced.injection_leases().unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        keeper.renew_once(leases).await;
+        assert_eq!(
+            inner.renewals.load(SeqCst),
+            1,
+            "standby renews inside the stored bound"
+        );
+        tokio::time::advance(Duration::from_secs(61)).await;
+        keeper.renew_once(leases).await;
+        assert_eq!(inner.renewals.load(SeqCst), 1);
+        let health = keeper.health();
+        assert_eq!(health.renewal_stopped, Some("ttl_bound"));
+        assert_eq!(health.state, LeaseState::Standby);
+    }
+
+    /// Startup seeding uses the same owner predicate as reconciliation: an
+    /// unleased, dry-run or foreign row never raises the renewal bound.
+    #[tokio::test]
+    async fn startup_seed_ignores_rows_not_leased_by_this_owner() {
+        let repo = crate::db::MockRepository::new();
+        let mut unleased = leased_rule(300);
+        unleased.action_params.injection_owner.clear();
+        let mut dry_run = leased_rule(300);
+        dry_run.origin_mode = Some(crate::config::OperationMode::DryRun);
+        let mut foreign = leased_rule(300);
+        foreign.action_params.injection_owner = "prefixd.pop-b.0123456789abcdef".into();
+        for row in [&unleased, &dry_run, &foreign] {
+            repo.insert_mitigation(row).await.unwrap();
+        }
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        seed(&keeper, &repo).await;
+        let observed = keeper
+            .health()
+            .renew_until
+            .expect("the empty read records a bound");
+        assert!(observed <= Utc::now());
+        let mut leased = leased_rule(300);
+        leased.expires_at = Utc::now() + chrono::Duration::seconds(120);
+        repo.insert_mitigation(&leased).await.unwrap();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        seed(&keeper, &repo).await;
+        assert_eq!(keeper.health().renew_until, Some(leased.expires_at));
+    }
+
     /// A renewal of g1 in flight while an add adopts g2: g1's late refusal
     /// neither drops g2 nor requests a second re-add.
     #[tokio::test]
@@ -1808,6 +2565,7 @@ mod tests {
             .unwrap()
             .0;
         keeper.observe_add(first);
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
         let readd = async {
             speaker.entered.notified().await;
             speaker.inner.expire_lease(OWNER).await;
