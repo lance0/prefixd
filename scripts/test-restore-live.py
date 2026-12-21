@@ -348,12 +348,15 @@ class Drill:
         )
         return rule
 
-    def event_outcomes(self, database, event):
+    def event_outcomes(self, database, event, column="outcome"):
         return self.sql(
             database,
-            "SELECT outcome FROM events WHERE source='fastnetmon' "
+            f"SELECT {column} FROM events WHERE source='fastnetmon' "
             f"AND external_event_id='{event['event_id']}'",
         )
+
+    def event_absent(self, database, event):
+        return self.event_outcomes(database, event, "count(*)") == "0"
 
     def drill(self, old, new):
         self.configure(old[0])
@@ -384,6 +387,8 @@ class Drill:
         event = ban("203.0.113.10")
         with self.controller(new, "source", "upgrade"):
             self.health(probe)
+            expires = self.api(rule, admin)["expires_at"]
+            self.note(f"withdrawing {rule}: expires_at={expires} (lab TTL 300 s)")
             self.api(f"{rule}/withdraw", admin, {"reason": "restore drill"})
             require(self.api(rule, admin)["status"] == "withdrawn", "withdrawal not committed")
             self.note(f"after upgrade: {rule} withdrawn")
@@ -424,7 +429,7 @@ class Drill:
         self.pg("createdb", "-U", "postgres", "restored")
         self.pg("pg_restore", "--exit-on-error", "-U", "postgres", "-d", "restored", dump)
         self.schema("restored", old[2])
-        require(not self.event_outcomes("restored", event), "event survived restore")
+        require(self.event_absent("restored", event), "event survived restore")
         require(not self.paused("restored"), "pause survived restore")
         with self.controller(old, "restored", "restored"):
             self.health(probe)
@@ -437,7 +442,7 @@ class Drill:
             self.active_rule(ingest, event, admin)
             require(self.event_outcomes("restored", event) == "dry_run", "replayed ID not stored")
             if pause:
-                require(not self.event_outcomes("restored", held), "paused ID survived restore")
+                require(self.event_absent("restored", held), "paused ID survived restore")
                 replay = self.active_rule(ingest, held, admin)
                 require(
                     self.event_outcomes("restored", held) == "dry_run", "paused replay not stored"
