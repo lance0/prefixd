@@ -61,7 +61,7 @@ manual input.
 
 Every rule has an application expiry. The running controller performs expiry
 cleanup. The shipped rustbgpd config adds FlowSpec rules under the controller's
-[injection lease](../reference/configuration.md#leased-flowspec), so a speaker
+[injection lease](../reference/configuration.md#leased-flowspec), so rustbgpd
 can remove them without the controller; unleased rules, including every GoBGP
 rule, can outlive their deadlines while prefixd is down. Recovering
 reconciliation and successful deletion are required for their cleanup.
