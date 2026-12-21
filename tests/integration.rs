@@ -2717,6 +2717,33 @@ async fn test_update_playbooks_validation_error_returns_400() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn test_update_playbooks_rejects_invalid_correlation_override() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let path = "/v1/config/playbooks";
+    let (status, before) = correlation_config_request(&app, "GET", path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let body = serde_json::json!({"playbooks": [{
+        "name": "invalid_override", "match": {"vector": "syn_flood", "require_top_ports": true},
+        "correlation": {"min_sources": 0},
+        "steps": [{"action": "discard", "ttl_seconds": 240}],
+    }]});
+    let (status, refused) = correlation_config_request(&app, "PUT", path, &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("correlation.min_sources"),
+        "{refused}"
+    );
+    let (status, after) = correlation_config_request(&app, "GET", path, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["playbooks"], before["playbooks"]);
+    assert!(!directory.path().join("playbooks.yaml").exists());
+}
+
 /// The editor applies the hold checks startup and reload apply (ADR 036 §7),
 /// and keeps an accepted override.
 #[tokio::test]
@@ -7448,6 +7475,31 @@ async fn test_webhook_mapped_confidence_missing_awaiting_corroboration() {
         MISSING_CONFIDENCE_REASON,
     )
     .await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
+#[tokio::test]
+async fn test_webhook_distinguishes_unusable_and_null_scores() {
+    let mut adapter = basic_webhook_adapter("corr-mapped");
+    adapter.root_path = Some("$.alerts[*]".into());
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.5, test_playbooks(), vec![adapter]).await;
+    let body = r#"{"alerts":[
+        {"id":"unusable","ip":"203.0.113.10","vector":"udp_flood","score":"0.9"},
+        {"id":"null-score","ip":"203.0.113.11","vector":"udp_flood","score":null}
+    ]}"#;
+    let (status, json) = post_webhook(&app, "corr-mapped", body, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let unusable = "No mitigation: mapped webhook score was unusable, counts as 0.0; group confidence 0.0 is below the minimum 0.5.";
+    for (index, id, expected) in [
+        (0, "unusable", unusable),
+        (1, "null-score", MISSING_CONFIDENCE_REASON),
+    ] {
+        let result = &json["results"][index];
+        assert_eq!(result["status"], "awaiting_corroboration", "{json}");
+        assert_eq!(result["reason"], expected, "{json}");
+        assert_corroboration_awaiting_outcome(&repo, Some(id), expected).await;
+    }
     assert_no_corroboration_action(&repo, &speaker).await;
 }
 
