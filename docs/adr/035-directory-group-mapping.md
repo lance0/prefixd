@@ -282,13 +282,15 @@ restore the layer's seven-day limit. The grant still ends on time.
 The callback claims the pending row, calls the issuer, verifies the token and
 maps the role before it writes to the dashboard session. One transaction then:
 
-1. inserts the identity, or on an `(issuer, subject)` conflict updates its
-   display name and last sign-in and clears `deleted_at`, but only
-   `WHERE oidc_identities.sign_in_cutoff < $start_order`; PostgreSQL checks this
-   after it locks the row, and the lock is held until the transaction ends;
+1. inserts the identity with `ON CONFLICT (issuer, subject) DO NOTHING`. On a
+   conflict, a separate statement locks the identity with `FOR UPDATE`, but
+   only `WHERE sign_in_cutoff < $start_order`, reads `deleted_at` under that
+   lock, then updates the display name and last sign-in and clears
+   `deleted_at`. PostgreSQL checks the cutoff again after any wait for the
+   lock, and the lock is held until the transaction ends;
 2. inserts the grant.
 
-If step 1 returns no row, the transaction rolls back and nothing changes. The
+If step 1 updates no row, the transaction rolls back and nothing changes. The
 sign-in fails as `login_expired`, at stage `grant` with reason
 `account_deleted`.
 
@@ -866,6 +868,21 @@ below is a practical minimum, not a guarantee.
    connections. To end every feed, restart each controller that could have one,
    following the upgrade guide's lease guidance. Leases are limited while a
    controller is stopped, and unleased rules can outlive their TTL.
+
+### 2026-12-21 amendment: audit directory account creation and restoration
+
+Section 7 now distinguishes first sign-in from restoration. Insert the identity
+with `ON CONFLICT DO NOTHING RETURNING identity_id`. On conflict, use a separate
+statement so `READ COMMITTED` sees a concurrent first sign-in that just committed.
+Lock the identity with `FOR UPDATE`, apply the same start-order cutoff and read
+`deleted_at` under that lock before clearing it. Keep the identity locked through
+grant creation, audit and commit, in the order in section 12.
+
+Write `sso_account.create` for an insert and `sso_account.restore` for a deleted
+account that becomes active. Both use the permanent `oidc:<account_id>` as actor
+and target, with empty details. A sign-in to an active account writes neither.
+A failed audit insert rolls back the identity change and grant. These rows record
+the account transition, not the later save of a browser session.
 
 ## Alternatives
 

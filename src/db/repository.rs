@@ -4346,28 +4346,53 @@ impl RepositoryTrait for Repository {
 
     async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
         let mut tx = self.begin_startup_or_access_write().await?;
-        // Either branch holds the row lock until commit, so a concurrent
-        // account deletion sees this grant or runs entirely before it.
-        // PostgreSQL locks the row before it checks the WHERE, so a deletion
-        // that ran first has already raised the cutoff.
-        let identity_id: Option<Uuid> = sqlx::query_scalar(
+        let inserted: Option<Uuid> = sqlx::query_scalar(
             r#"
             INSERT INTO oidc_identities (issuer, subject, display_name)
             VALUES ($1, $2, $3)
-            ON CONFLICT (issuer, subject) DO UPDATE SET
-                display_name = EXCLUDED.display_name, last_login_at = NOW(), deleted_at = NULL
-            WHERE oidc_identities.sign_in_cutoff < $4
+            ON CONFLICT (issuer, subject) DO NOTHING
             RETURNING identity_id
             "#,
         )
         .bind(grant.issuer)
         .bind(grant.subject)
         .bind(grant.display_name)
-        .bind(grant.start_order)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(identity_id) = identity_id else {
-            return Ok(None);
+        let (identity_id, audit) = if let Some(id) = inserted {
+            (id, Some(AuditEntry::sso_account_activated(id, false)))
+        } else {
+            // A new statement sees a concurrent first sign-in that won the
+            // insert. Lock before reading the old state: PostgreSQL rechecks
+            // the cutoff after a wait, and only one callback can restore it.
+            let updated: Option<(Uuid, bool)> = sqlx::query_as(
+                r#"
+                WITH locked AS (
+                    SELECT identity_id, deleted_at IS NOT NULL AS restored
+                    FROM oidc_identities
+                    WHERE issuer = $1 AND subject = $2 AND sign_in_cutoff < $4
+                    FOR UPDATE
+                )
+                UPDATE oidc_identities AS account
+                SET display_name = $3, last_login_at = NOW(), deleted_at = NULL
+                FROM locked
+                WHERE account.identity_id = locked.identity_id
+                RETURNING account.identity_id, locked.restored
+                "#,
+            )
+            .bind(grant.issuer)
+            .bind(grant.subject)
+            .bind(grant.display_name)
+            .bind(grant.start_order)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((id, restored)) = updated else {
+                return Ok(None);
+            };
+            (
+                id,
+                restored.then(|| AuditEntry::sso_account_activated(id, true)),
+            )
         };
         let grant_id: Uuid = sqlx::query_scalar(
             r#"
@@ -4389,6 +4414,9 @@ impl RepositoryTrait for Repository {
             .fetch_one(&mut *tx)
             .await?;
         let row = row.try_into()?;
+        if let Some(audit) = audit {
+            Self::insert_audit_on(&mut tx, &audit).await?;
+        }
         tx.commit().await?;
         Ok(Some(row))
     }

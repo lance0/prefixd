@@ -58,28 +58,94 @@ pub async fn check_blackhole_startup(
     Ok(())
 }
 
-/// Owners recorded on this POP's live blackhole rows and pending blackhole
-/// withdrawals, by identity: the ledger's leased intent.
-async fn ledger_owners(
+/// The POP's active blackhole and FlowSpec ledger intent, plus pending
+/// withdrawals of either kind, by identity and recorded owner.
+struct LedgerOwners {
+    blackhole: Vec<(String, String)>,
+    flowspec: Vec<(String, String)>,
+}
+
+fn ledger_from_rows(
     active: &[Mitigation],
-    repo: &dyn RepositoryTrait,
-    pop: &str,
-) -> Result<Vec<(String, String)>> {
-    let mut owners = Vec::new();
+    pending: &[crate::domain::WithdrawalRequest],
+) -> LedgerOwners {
+    let mut owners = LedgerOwners {
+        blackhole: Vec::new(),
+        flowspec: Vec::new(),
+    };
     for mitigation in active {
         // A row without a frozen route has no recorded owner; reconciliation reports it.
         if mitigation.action_type == ActionType::Blackhole
             && let Ok(rule) = crate::domain::blackhole_rule(mitigation)
         {
-            owners.push((rule.identity(), rule.owner));
+            owners.blackhole.push((rule.identity(), rule.owner));
+        }
+        if let MitigationRoute::FlowSpec(rule) = MitigationRoute::of(mitigation) {
+            owners.flowspec.push((rule.nlri_hash(), rule.owner));
         }
     }
-    for request in repo.pending_withdrawals(Some(pop)).await? {
+    for request in pending {
         if let Some(rule) = request.blackhole_rule() {
-            owners.push((rule.identity(), rule.owner));
+            owners.blackhole.push((rule.identity(), rule.owner));
+        }
+        if let Ok(rule) = request.flowspec_rule() {
+            owners.flowspec.push((rule.nlri_hash(), rule.owner));
         }
     }
-    Ok(owners)
+    owners
+}
+
+/// Read the POP's active rows, then its pending withdrawals, in that order: a
+/// row that moves from active to withdrawing between the two reads is seen in
+/// one of them. Where leased intent can exist, an unreadable pending
+/// withdrawal fails closed: its owner might make the lease settings unsafe.
+async fn read_ledger(
+    repo: &dyn RepositoryTrait,
+    pop: &str,
+    require_readable: bool,
+) -> Result<(Vec<Mitigation>, LedgerOwners)> {
+    let active = repo.active_mitigations_for_pop(pop).await?;
+    let pending = repo.pending_withdrawals(Some(pop)).await?;
+    if require_readable {
+        pending.iter().try_for_each(readable)?;
+    }
+    let ledger = ledger_from_rows(&active, &pending);
+    Ok((active, ledger))
+}
+
+/// Leased intent that is live or awaiting withdrawal needs its lease setting,
+/// or nothing renews it.
+fn check_ledger_lease_settings(
+    ledger: &LedgerOwners,
+    config: &BlackholeConfig,
+    leased_flowspec: bool,
+    pop: &str,
+) -> Result<()> {
+    let leased = ledger
+        .blackhole
+        .iter()
+        .filter(|(_, owner)| !owner.is_empty())
+        .count();
+    if leased > 0 && !(config.enabled && config.leased) {
+        return Err(PrefixdError::Config(format!(
+            "{leased} leased blackhole(s) at POP {pop} are active or awaiting withdrawal; \
+             keep blackhole.enabled and blackhole.leased until they are withdrawn or expire"
+        )));
+    }
+    let leased_rules = ledger
+        .flowspec
+        .iter()
+        .filter(|(_, owner)| !owner.is_empty())
+        .count();
+    if leased_rules > 0 && !leased_flowspec {
+        return Err(PrefixdError::Config(format!(
+            "{leased_rules} leased FlowSpec rule(s) at POP {pop} are active or awaiting withdrawal; \
+             set bgp.rustbgpd.leased_flowspec back to true and keep it until they are withdrawn \
+             or expire. While startup is refused nothing renews the lease, so rustbgpd withdraws \
+             them within one lease"
+        )));
+    }
+    Ok(())
 }
 
 /// A pending withdrawal whose recorded route cannot be read might hold leased
@@ -123,26 +189,6 @@ async fn is_terminal_leftover(
                 && crate::domain::blackhole_rule(row)
                     .is_ok_and(|rule| rule.route().is_ok_and(|frozen| frozen == *route))
         }))
-}
-
-/// FlowSpec counterpart of `ledger_owners`: (identity, recorded owner).
-async fn flowspec_ledger_owners(
-    active: &[Mitigation],
-    repo: &dyn RepositoryTrait,
-    pop: &str,
-) -> Result<Vec<(String, String)>> {
-    let mut owners = Vec::new();
-    for mitigation in active {
-        if let MitigationRoute::FlowSpec(rule) = MitigationRoute::of(mitigation) {
-            owners.push((rule.nlri_hash(), rule.owner));
-        }
-    }
-    for request in repo.pending_withdrawals(Some(pop)).await? {
-        if let Ok(rule) = request.flowspec_rule() {
-            owners.push((rule.nlri_hash(), rule.owner));
-        }
-    }
-    Ok(owners)
 }
 
 /// Lease refusals at startup (ADR 027, "Owner and lease"). Leased intent that
@@ -191,33 +237,10 @@ pub async fn check_lease_startup_snapshot(
     }
     // Where leased intent can exist, an unreadable pending withdrawal fails
     // closed: its owner might make the settings below unsafe to change.
-    if speaker.injection_leases().is_some() || blackholes_leased || leased_flowspec {
-        for request in repo.pending_withdrawals(Some(pop)).await? {
-            readable(&request)?;
-        }
-    }
-    let active = repo.active_mitigations_for_pop(pop).await?;
-    let ledger = ledger_owners(&active, repo, pop).await?;
-    let leased = ledger.iter().filter(|(_, owner)| !owner.is_empty()).count();
-    if leased > 0 && !(config.enabled && config.leased) {
-        return Err(PrefixdError::Config(format!(
-            "{leased} leased blackhole(s) at POP {pop} are active or awaiting withdrawal; \
-             keep blackhole.enabled and blackhole.leased until they are withdrawn or expire"
-        )));
-    }
-    let flowspec_ledger = flowspec_ledger_owners(&active, repo, pop).await?;
-    let leased_rules = flowspec_ledger
-        .iter()
-        .filter(|(_, owner)| !owner.is_empty())
-        .count();
-    if leased_rules > 0 && !leased_flowspec {
-        return Err(PrefixdError::Config(format!(
-            "{leased_rules} leased FlowSpec rule(s) at POP {pop} are active or awaiting withdrawal; \
-             set bgp.rustbgpd.leased_flowspec back to true and keep it until they are withdrawn \
-             or expire. While startup is refused nothing renews the lease, so rustbgpd withdraws \
-             them within one lease"
-        )));
-    }
+    let require_readable =
+        speaker.injection_leases().is_some() || blackholes_leased || leased_flowspec;
+    let (active, ledger) = read_ledger(repo, pop, require_readable).await?;
+    check_ledger_lease_settings(&ledger, config, leased_flowspec, pop)?;
     let lease = speaker.capabilities().blackhole_lease;
     if leased_flowspec && !lease {
         return Err(PrefixdError::Config(format!(
@@ -226,56 +249,94 @@ pub async fn check_lease_startup_snapshot(
             speaker.backend()
         )));
     }
+    let mut flowspec_unexplained = Vec::new();
     if leased_flowspec && let Some(reader) = speaker.reader() {
         // A failed read refuses startup; it is never an empty speaker.
-        let unexplained: Vec<_> = reader
-            .list_active()
-            .await?
-            .into_iter()
-            .filter(|rule| {
-                rule.owner == owner
-                    && !flowspec_ledger.iter().any(|(identity, recorded)| {
-                        recorded == owner && *identity == rule.nlri_hash()
-                    })
-            })
-            .map(|rule| rule.nlri.dst_prefix)
-            .collect();
-        if !unexplained.is_empty() {
-            return Err(PrefixdError::Config(format!(
-                "the speaker holds FlowSpec rules under injection owner {owner} that this \
-                 controller's ledger neither desires nor is withdrawing (for {}); another \
-                 controller with POP {pop} may be using this speaker. Stop it, or let its lease expire",
-                unexplained.join(", ")
-            )));
+        for rule in reader.list_active().await? {
+            if rule.owner != owner
+                || ledger
+                    .flowspec
+                    .iter()
+                    .any(|(identity, recorded)| recorded == owner && *identity == rule.nlri_hash())
+            {
+                continue;
+            }
+            flowspec_unexplained.push((rule.nlri_hash(), rule.nlri.dst_prefix));
         }
     }
-    if !(config.enabled && config.leased && lease) {
+    let mut blackhole_unexplained = Vec::new();
+    if config.enabled
+        && config.leased
+        && lease
+        && let Some(blackholes) = speaker.blackhole()
+    {
+        // A failed read refuses startup; it is never an empty speaker.
+        for route in blackholes.list_blackholes().await?.routes {
+            if route.owner() != owner {
+                continue;
+            }
+            let identity = crate::domain::blackhole_identity(&route.prefix().to_string());
+            if ledger
+                .blackhole
+                .iter()
+                .any(|(recorded_identity, recorded)| {
+                    recorded == owner && *recorded_identity == identity
+                })
+                || is_terminal_leftover(repo, pop, &route).await?
+            {
+                continue;
+            }
+            blackhole_unexplained.push((identity, route));
+        }
+    }
+    if flowspec_unexplained.is_empty() && blackhole_unexplained.is_empty() {
         return Ok(active);
     }
-    let Some(blackholes) = speaker.blackhole() else {
-        return Ok(active);
-    };
-    // A failed read refuses startup; it is never an empty speaker.
-    let mut unexplained = Vec::new();
-    for route in blackholes.list_blackholes().await?.routes {
-        if route.owner() != owner
-            || ledger.iter().any(|(identity, recorded)| {
-                recorded == owner
-                    && *identity == crate::domain::blackhole_identity(&route.prefix().to_string())
+    // A rule committed after the first ledger read can be announced before the
+    // speaker list. Re-read active rows, then pending withdrawals, once, and
+    // hold the fresh ledger to the same lease settings and terminal-leftover
+    // rule; only what it still cannot explain is an owner collision. A failed
+    // re-read refuses startup.
+    let (active, fresh_ledger) = read_ledger(repo, pop, require_readable).await?;
+    check_ledger_lease_settings(&fresh_ledger, config, leased_flowspec, pop)?;
+    flowspec_unexplained.retain(|(identity, _)| {
+        !fresh_ledger
+            .flowspec
+            .iter()
+            .any(|(recorded_identity, recorded)| recorded == owner && recorded_identity == identity)
+    });
+    let mut routes = Vec::new();
+    for (identity, route) in blackhole_unexplained {
+        if fresh_ledger
+            .blackhole
+            .iter()
+            .any(|(recorded_identity, recorded)| {
+                recorded == owner && *recorded_identity == identity
             })
-            // Our own leftover of a terminal row: reconciliation deletes it.
             || is_terminal_leftover(repo, pop, &route).await?
         {
             continue;
         }
-        unexplained.push(route.prefix().to_string());
+        routes.push(route.prefix().to_string());
     }
-    if !unexplained.is_empty() {
+    let mut held = Vec::new();
+    if !flowspec_unexplained.is_empty() {
+        let rules: Vec<_> = flowspec_unexplained
+            .into_iter()
+            .map(|(_, prefix)| prefix)
+            .collect();
+        held.push(format!("FlowSpec rules for {}", rules.join(", ")));
+    }
+    if !routes.is_empty() {
+        held.push(format!("routes {}", routes.join(", ")));
+    }
+    if !held.is_empty() {
         return Err(PrefixdError::Config(format!(
-            "the speaker holds routes under injection owner {owner} that this controller's ledger \
-             neither desires nor is withdrawing ({}); another controller with POP {pop} may be \
-             using this speaker. Stop it, or let its lease expire",
-            unexplained.join(", ")
+            "the speaker holds {} under injection owner {owner} that this controller's ledger \
+             neither desires nor is withdrawing, still unexplained after re-reading the ledger; \
+             another controller with POP {pop} may be using this speaker. Stop it, or let its \
+             lease expire",
+            held.join(" and ")
         )));
     }
     Ok(active)
@@ -748,10 +809,11 @@ pub fn extend_blackhole(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::{BlackholeSpeaker, FaultyBlackholes};
+    use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecWriter};
     use crate::config::{Customer, PolicyProfile};
     use crate::db::MockRepository;
     use crate::domain::{ActionParams, MatchCriteria, MitigationStatus};
+    use std::sync::Arc;
     use std::sync::atomic::Ordering::SeqCst;
 
     fn settings() -> Settings {
@@ -2098,6 +2160,100 @@ mod tests {
         settings
     }
 
+    fn leased_flowspec_settings() -> Settings {
+        let mut settings = enforced();
+        settings.blackhole.leased = false;
+        settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
+            leased_flowspec: true,
+            ..Default::default()
+        });
+        settings
+    }
+
+    fn leased_blackhole_settings() -> Settings {
+        let mut config = enforced().blackhole;
+        config.leased = true;
+        lease_settings(&config)
+    }
+
+    fn leased_flowspec_row(prefix: &str) -> Mitigation {
+        let mut row = Mitigation::from_intent(
+            MitigationIntent {
+                match_criteria: MatchCriteria {
+                    dst_prefix: prefix.into(),
+                    protocol: Some(17),
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                unban_hold_seconds: 0,
+                ..intent(prefix)
+            },
+            prefix.split('/').next().unwrap().into(),
+            AttackVector::UdpFlood,
+        );
+        row.action_params.injection_owner = OWNER.into();
+        row.activate();
+        row
+    }
+
+    fn owned_blackhole_route(prefix: &str) -> crate::bgp::BlackholeRoute {
+        crate::bgp::BlackholeRoute::new(
+            prefix.parse().unwrap(),
+            "192.0.2.99".parse().unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .with_owner(OWNER)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StartupRuleKind {
+        Flowspec,
+        Blackhole,
+    }
+
+    fn startup_settings(kind: StartupRuleKind) -> Settings {
+        match kind {
+            StartupRuleKind::Flowspec => leased_flowspec_settings(),
+            StartupRuleKind::Blackhole => leased_blackhole_settings(),
+        }
+    }
+
+    async fn announce_unexplained(kind: StartupRuleKind, speaker: &FaultyBlackholes, prefix: &str) {
+        match kind {
+            StartupRuleKind::Flowspec => {
+                let rule = crate::domain::mitigation_rule(&leased_flowspec_row(prefix)).unwrap();
+                speaker
+                    .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            }
+            StartupRuleKind::Blackhole => {
+                speaker
+                    .inner
+                    .announce_leased_blackhole(
+                        &owned_blackhole_route(prefix),
+                        60,
+                        crate::fence::fixture::auth(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// Runs `then` after the next `skip` POP active-mitigation reads.
+    fn after_owner_read(repo: &Arc<MockRepository>, skip: usize, then: Box<dyn FnOnce() + Send>) {
+        let hook: Box<dyn FnOnce() + Send> = if skip == 0 {
+            then
+        } else {
+            let next = repo.clone();
+            Box::new(move || after_owner_read(&next, skip - 1, then))
+        };
+        *repo.on_owner_read.lock().unwrap() = Some(hook);
+    }
+
     /// Startup refuses to drop the lease under outstanding leased intent, and
     /// refuses routes under this owner that the ledger cannot explain.
     #[tokio::test]
@@ -2249,6 +2405,415 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Startup pauses after the first active ledger read; a concurrent writer
+    /// commits and announces an owned leased FlowSpec rule before the speaker
+    /// list. The fresh ledger explains it and startup succeeds.
+    #[tokio::test]
+    async fn startup_recheck_accepts_leased_flowspec_committed_after_the_first_active_read() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_flowspec_settings();
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.after_active_read.lock().unwrap() = Some(pause.clone());
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            let settings = settings.clone();
+            tokio::spawn(async move {
+                check_lease_startup_snapshot(&settings, speaker.as_ref(), repo.as_ref(), OWNER)
+                    .await
+            })
+        };
+        pause.entered.notified().await;
+        let committed = leased_flowspec_row("203.0.113.10/32");
+        repo.insert_mitigation(&committed).await.unwrap();
+        let rule = crate::domain::mitigation_rule(&committed).unwrap();
+        speaker
+            .announce_leased(&rule, 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        pause.release.notify_one();
+        let active = task.await.unwrap().unwrap();
+        assert_eq!(repo.active_pop_reads.load(SeqCst), 2);
+        assert!(
+            active
+                .iter()
+                .any(|row| row.mitigation_id == committed.mitigation_id)
+        );
+    }
+
+    /// Same interleaving for a leased blackhole: the row commits and the route
+    /// is announced after the first active read, before the speaker list.
+    #[tokio::test]
+    async fn startup_recheck_accepts_leased_blackhole_committed_after_the_first_active_read() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_blackhole_settings();
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.after_active_read.lock().unwrap() = Some(pause.clone());
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            let settings = settings.clone();
+            tokio::spawn(async move {
+                check_lease_startup_snapshot(&settings, speaker.as_ref(), repo.as_ref(), OWNER)
+                    .await
+            })
+        };
+        pause.entered.notified().await;
+        let lease = LeaseKeeper::new(OWNER.into(), 60);
+        let admission = admit_leased(
+            repo.as_ref(),
+            speaker.as_ref(),
+            Some(&lease),
+            "203.0.113.10/32",
+        )
+        .await
+        .unwrap();
+        let reads_before_recheck = repo.active_pop_reads.load(SeqCst);
+        pause.release.notify_one();
+        let active = task.await.unwrap().unwrap();
+        assert_eq!(repo.active_pop_reads.load(SeqCst), reads_before_recheck + 1);
+        assert!(
+            active
+                .iter()
+                .any(|row| row.mitigation_id == admission.mitigation.mitigation_id)
+        );
+        assert!(
+            speaker
+                .routes()
+                .await
+                .iter()
+                .any(|route| route.prefix().to_string() == "203.0.113.10/32")
+        );
+    }
+
+    /// A rule or route the fresh ledger still cannot explain is refused after
+    /// exactly one recheck.
+    #[tokio::test]
+    async fn startup_recheck_refuses_rules_and_routes_still_unexplained() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        for (kind, prefix) in [
+            (StartupRuleKind::Flowspec, "203.0.113.20/32"),
+            (StartupRuleKind::Blackhole, "203.0.113.40/32"),
+        ] {
+            let repo = MockRepository::new();
+            let speaker = FaultyBlackholes::default();
+            let settings = startup_settings(kind);
+            announce_unexplained(kind, &speaker, prefix).await;
+            let error = check_lease_startup(&settings, &speaker, &repo, OWNER)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(prefix), "{kind:?}: {error}");
+            assert_eq!(repo.active_pop_reads.load(SeqCst), 2, "{kind:?}");
+        }
+    }
+
+    /// A failed active or pending ledger re-read refuses startup; it never
+    /// counts as explaining the rule.
+    #[tokio::test]
+    async fn failed_startup_reread_refuses_instead_of_explaining_owned_rules() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        for (kind, prefix) in [
+            (StartupRuleKind::Flowspec, "203.0.113.20/32"),
+            (StartupRuleKind::Blackhole, "203.0.113.40/32"),
+        ] {
+            for failure in ["active", "pending"] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = FaultyBlackholes::default();
+                let settings = startup_settings(kind);
+                announce_unexplained(kind, &speaker, prefix).await;
+                let hooks = repo.clone();
+                after_owner_read(
+                    &repo,
+                    usize::from(failure == "pending"),
+                    Box::new(move || match failure {
+                        "active" => hooks.fail_active_reads.store(true, SeqCst),
+                        "pending" => hooks.fail_pending_reads.store(true, SeqCst),
+                        _ => unreachable!(),
+                    }),
+                );
+                let error = check_lease_startup(&settings, &speaker, repo.as_ref(), OWNER)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                let expected = if failure == "active" {
+                    "mitigation inventory unavailable"
+                } else {
+                    "withdrawal ledger unavailable"
+                };
+                assert!(error.contains(expected), "{kind:?} {failure}: {error}");
+                assert_eq!(repo.active_pop_reads.load(SeqCst), 2, "{kind:?} {failure}");
+            }
+        }
+    }
+
+    /// The recheck holds the fresh ledger to the lease settings. Startup pauses
+    /// after the first active read; the triggering rule commits and is
+    /// announced, and leased intent of the other kind that this configuration
+    /// rejects commits too. The fresh ledger explains the trigger, but the
+    /// newly visible leased intent refuses startup.
+    #[tokio::test]
+    async fn startup_recheck_refuses_newly_visible_leased_intent_the_settings_reject() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut blackholes_disabled = leased_flowspec_settings();
+        blackholes_disabled.blackhole.enabled = false;
+        blackholes_disabled.blackhole.leased = true;
+        let mut refusals = Vec::new();
+        for (case, kind, settings, expected) in [
+            (
+                "blackhole.leased off",
+                StartupRuleKind::Flowspec,
+                leased_flowspec_settings(),
+                "leased blackhole(s)",
+            ),
+            (
+                "blackhole.enabled off",
+                StartupRuleKind::Flowspec,
+                blackholes_disabled,
+                "leased blackhole(s)",
+            ),
+            (
+                "leased_flowspec off",
+                StartupRuleKind::Blackhole,
+                leased_blackhole_settings(),
+                "leased FlowSpec rule(s)",
+            ),
+        ] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let pause = Arc::new(crate::db::MockPause::default());
+            *repo.after_active_read.lock().unwrap() = Some(pause.clone());
+            let task = {
+                let repo = repo.clone();
+                let speaker = speaker.clone();
+                tokio::spawn(async move {
+                    check_lease_startup(&settings, speaker.as_ref(), repo.as_ref(), OWNER).await
+                })
+            };
+            pause.entered.notified().await;
+            let lease = LeaseKeeper::new(OWNER.into(), 60);
+            let flowspec = leased_flowspec_row(match kind {
+                StartupRuleKind::Flowspec => "203.0.113.10/32",
+                StartupRuleKind::Blackhole => "203.0.113.30/32",
+            });
+            repo.insert_mitigation(&flowspec).await.unwrap();
+            let blackhole = match kind {
+                StartupRuleKind::Flowspec => "203.0.113.30/32",
+                StartupRuleKind::Blackhole => "203.0.113.10/32",
+            };
+            admit_leased(repo.as_ref(), speaker.as_ref(), Some(&lease), blackhole)
+                .await
+                .unwrap();
+            if let StartupRuleKind::Flowspec = kind {
+                let rule = crate::domain::mitigation_rule(&flowspec).unwrap();
+                speaker
+                    .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            }
+            // Admission reads the POP's active rows too.
+            let reads_before_recheck = repo.active_pop_reads.load(SeqCst);
+            pause.release.notify_one();
+            let outcome = task.await.unwrap().map_err(|error| error.to_string());
+            let rechecks = repo.active_pop_reads.load(SeqCst) - reads_before_recheck;
+            refusals.push((
+                case,
+                outcome.is_err_and(|error| error.contains(expected)),
+                rechecks,
+            ));
+        }
+        // Every case is reported before any assertion fails.
+        assert!(
+            refusals
+                .iter()
+                .all(|&(_, refused, rechecks)| refused && rechecks == 1),
+            "{refusals:?}"
+        );
+    }
+
+    /// A route that is unexplained on the first pass, then left behind by a
+    /// local withdrawal before the recheck, is a terminal leftover for
+    /// reconciliation in the recheck too, not a collision.
+    #[tokio::test]
+    async fn startup_recheck_accepts_a_terminal_leftover_completed_before_the_reread() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_blackhole_settings();
+        let first = Arc::new(crate::db::MockPause::default());
+        *repo.after_active_read.lock().unwrap() = Some(first.clone());
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            tokio::spawn(async move {
+                check_lease_startup_snapshot(&settings, speaker.as_ref(), repo.as_ref(), OWNER)
+                    .await
+            })
+        };
+        first.entered.notified().await;
+        let lease = LeaseKeeper::new(OWNER.into(), 60);
+        let admitted = admit_leased(
+            repo.as_ref(),
+            speaker.as_ref(),
+            Some(&lease),
+            "203.0.113.10/32",
+        )
+        .await
+        .unwrap()
+        .mitigation;
+        let reread = Arc::new(crate::db::MockPause::default());
+        *repo.before_active_read.lock().unwrap() = Some(reread.clone());
+        first.release.notify_one();
+        // The first pass listed the route while its row was still active.
+        reread.entered.notified().await;
+        let request = crate::domain::request_withdrawal(
+            repo.as_ref(),
+            &admitted,
+            false,
+            "system",
+            "test",
+            "local only".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        crate::domain::complete_local_withdrawal(repo.as_ref(), &request, None, None)
+            .await
+            .unwrap();
+        let reads_before_recheck = repo.active_pop_reads.load(SeqCst);
+        reread.release.notify_one();
+        let active = task.await.unwrap().unwrap();
+        assert_eq!(repo.active_pop_reads.load(SeqCst), reads_before_recheck + 1);
+        assert!(active.is_empty());
+        assert!(
+            speaker
+                .routes()
+                .await
+                .iter()
+                .any(|route| route.prefix().to_string() == "203.0.113.10/32")
+        );
+    }
+
+    /// The recheck reads active rows before pending withdrawals. Startup pauses
+    /// between the two re-reads; a row that commits and enters withdrawal
+    /// there is missing from the active snapshot but explained by the pending
+    /// re-read that follows.
+    #[tokio::test]
+    async fn startup_recheck_reads_active_rows_before_pending_withdrawals() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_flowspec_settings();
+        announce_unexplained(StartupRuleKind::Flowspec, &speaker, "203.0.113.20/32").await;
+        let between = Arc::new(crate::db::MockPause::default());
+        {
+            let next = repo.clone();
+            let between = between.clone();
+            after_owner_read(
+                &repo,
+                0,
+                Box::new(move || *next.after_active_read.lock().unwrap() = Some(between)),
+            );
+        }
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            tokio::spawn(async move {
+                check_lease_startup(&settings, speaker.as_ref(), repo.as_ref(), OWNER).await
+            })
+        };
+        between.entered.notified().await;
+        assert_eq!(repo.active_pop_reads.load(SeqCst), 2);
+        assert_eq!(repo.lifecycle_read_counts().1, 1, "pending not yet re-read");
+        let row = leased_flowspec_row("203.0.113.20/32");
+        repo.insert_mitigation(&row).await.unwrap();
+        crate::domain::request_withdrawal(
+            repo.as_ref(),
+            &row,
+            false,
+            "operator",
+            "alice",
+            "attack over".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        between.release.notify_one();
+        task.await.unwrap().unwrap();
+        assert_eq!(repo.lifecycle_read_counts().1, 2);
+    }
+
+    /// An unreadable pending withdrawal first seen in the re-read refuses
+    /// startup. The row and its withdrawal commit after the first pass read
+    /// the pending withdrawals and before the re-read, so only the re-read's
+    /// readability check can see it.
+    #[tokio::test]
+    async fn startup_recheck_refuses_an_unreadable_withdrawal_first_seen_in_the_reread() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_flowspec_settings();
+        announce_unexplained(StartupRuleKind::Flowspec, &speaker, "203.0.113.20/32").await;
+        let reread = Arc::new(crate::db::MockPause::default());
+        {
+            let next = repo.clone();
+            let reread = reread.clone();
+            after_owner_read(
+                &repo,
+                0,
+                Box::new(move || *next.before_active_read.lock().unwrap() = Some(reread)),
+            );
+        }
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            tokio::spawn(async move {
+                check_lease_startup(&settings, speaker.as_ref(), repo.as_ref(), OWNER).await
+            })
+        };
+        reread.entered.notified().await;
+        assert_eq!(repo.lifecycle_read_counts().1, 1, "first pass read pending");
+        let row = leased_flowspec_row("203.0.113.20/32");
+        repo.insert_mitigation(&row).await.unwrap();
+        let mut request = crate::domain::WithdrawalRequest::new(
+            &row,
+            false,
+            "operator",
+            "alice",
+            "attack over".into(),
+            true,
+        )
+        .unwrap();
+        request.rule_json = "{not json".into();
+        repo.begin_withdrawal(&request, None).await.unwrap();
+        reread.release.notify_one();
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("unreadable"), "{error}");
+        assert_eq!(repo.lifecycle_read_counts().1, 2);
     }
 
     /// main.rs order: the guardrail snapshot, then renewal seeded from it.
