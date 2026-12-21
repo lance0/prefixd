@@ -2957,9 +2957,12 @@ Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
 the lifecycle mutex, with the system reason `safelisted after admission`
 (ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
-covered. Dry-run rules are retired locally without a speaker call. Already
-pending withdrawals keep their original actor, reason and operation ID and are
-not this request's completions.
+covered. Dry-run rules are retired locally without a speaker call. Withdraw a
+host FlowSpec or source-only FlowSpec rule by hand with
+`POST /v1/mitigations/{id}/withdraw` or
+`prefixdctl mitigations withdraw <id> --reason <reason>`. Already pending
+withdrawals keep their original actor, reason and operation ID and are not this
+request's completions.
 
 All covered withdrawal intents are saved in one transaction before any delete.
 Owners are checked against the active mitigations read under the lifecycle
