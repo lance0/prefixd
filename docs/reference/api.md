@@ -852,10 +852,15 @@ success: if some events fail, the rest are still processed. Each result's
 | 400 | Empty batch or exceeds 100 event limit |
 | 401 | Authentication required |
 
-Rejected batch items and rejected rules include `code` beside `error`.
-A malformed item uses `invalid_body`, an invalid field `validation_failed`;
-admission failures carry the same cause as `POST /v1/events`. The item code
-identifies the cause, not the aggregate HTTP status.
+Rejected batch items include `code` beside `error`. Rejected entries in an
+item's `rules` list include `code` beside `reason`; they have no `error` field.
+A malformed item uses `invalid_body`, and its `error` names the JSON path and
+the decode category, such as ``missing field `victim_ip` `` or
+`bps: invalid type or value`, without the submitted value. An invalid field
+uses `validation_failed`; admission failures carry the same cause as
+`POST /v1/events`. Item codes in batch, signal and bulk envelopes carry no HTTP
+status of their own: the item code identifies the cause, and the aggregate
+status stays `200`, `202`, `207` or `503` as documented for each route.
 
 A result whose event created or extended several rules also lists them in
 `mitigation_ids` (omitted when empty). An `awaiting_corroboration` item counts
@@ -1973,6 +1978,8 @@ Single and bulk refusals use `invalid_reason` (400), `not_found` (404),
 `conflict_wrong_pop` or another specific conflict (409), `standby`, `fence_lost`
 or `storage_unavailable` (503), or `internal_error` for stored-data failures
 (500). Authentication and body errors use the [standard codes](#error-codes).
+A refusal that carries no typed cause falls back to the generic code for its
+status, such as `conflict` (409) or `unavailable` (503).
 On error, scripts must read `withdrawal`, not infer the outcome from HTTP
 status. A `429` includes `retry_after_seconds`.
 
@@ -2126,7 +2133,7 @@ Content-Type: application/json
 
 Acknowledging marks a mitigation as reviewed by a human without changing its status. Re-acknowledging an already-acknowledged mitigation returns an error. A stored legacy `rejected` row cannot be acknowledged.
 
-A failed item includes `error` and `code: "acknowledgement_rejected"`.
+A failed item includes `error` and `code: "acknowledgment_rejected"`.
 The result does not distinguish missing from ineligible IDs.
 Results preserve request order, including duplicate IDs. `acknowledged` and
 `failed` count request entries, matching the corresponding result statuses.
@@ -2630,7 +2637,9 @@ evaluated as a new event on every resend. Client and policy refusals keep the
 existing `200` aggregate response with per-item errors. Both webhook and Alertmanager
 items with `status: "error"` include `code`, for example `validation_failed`,
 `safelisted`, `storage_unavailable` or `withdrawal_incomplete`. A mapping
-configuration error uses `config_invalid`. FastNetMon and corroborator
+configuration error uses `config_invalid`. An item code carries no HTTP status
+of its own: a `config_invalid` item sits inside the `200` envelope (or `503`
+when another item hit a server error), not a `422`. FastNetMon and corroborator
 requests return a single [standard error](#error-responses) on failure.
 
 **Response:**
@@ -4326,7 +4335,10 @@ guardrails. Warnings do not change the response; see
 ```
 
 A body that does not decode, such as an unknown key at any level of a
-playbook, also returns `400` with the decoder's reason as the only entry in `details.errors`. The
+playbook, also returns `400` with one sanitized entry in `details.errors`:
+the JSON path and `unknown field`, `missing field` or `duplicate field` with
+the key, such as ``playbooks[0]: unknown field `source` ``, or
+`<path>: invalid type or value`. Submitted values are never echoed. The
 dashboard's playbook editors show these entries verbatim.
 
 ### Alerting Config
@@ -5245,7 +5257,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
-| `acknowledgement_rejected` | 409 | Bulk acknowledgement item missing or ineligible |
+| `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 
 OIDC browser routes return `303` redirects with `sso_error` values rather than
 a JSON error body.
@@ -5581,7 +5593,7 @@ them. A later request still needs a valid reason, which is not recorded.
 | `404` | Unknown profile, or unknown diversion in this POP |
 | `409` | `conflict_scrubber_state` or another specific conflict such as `conflict_wrong_pop`: scrubbers disabled, profile not ready and armed, stale readiness, revision changed, victim held by other intent, or a diversion from another POP |
 | `422` | Guardrail or quota rejection, or a malformed body, including an arbitrary `target` or `owner` |
-| `503` | Controller in standby |
+| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, or `storage_unavailable` when the database could not complete it |
 | `500` | `mutation_outcome_unknown` on arm, create or withdraw; `internal_error` on reads |
 
 See the [workflow and payloads](../how-to/scrubber-diversion.md).

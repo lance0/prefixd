@@ -118,9 +118,14 @@ Upgrade the dashboard and `prefixdctl` with the controller. In scripts, replace
 `not_active` with `mitigation_not_active` and `wrong_pop` with `conflict_wrong_pop`.
 Handle specific `conflict_*` codes, distinguish `fence_lost` from `standby`,
 and expect `storage_unavailable` for storage outages. `withdrawal_not_saved`
-is no longer a catch-all. A session failure can return `500` with
-`mutation_outcome_unknown` and `"withdrawal": "unknown"`; check state before
-retrying. Configuration clients now read validation lists from `details.errors`.
+is no longer a catch-all. Refusals before the handler no longer use
+`unauthorized` or `invalid_request`. A `401` carries `authentication_required`
+or the specific credential code, such as `invalid_token`, `token_expired`,
+`token_revoked` or `session_ended`. A rejected body carries `validation_failed`,
+`malformed_json`, `invalid_body` or `unsupported_media_type`. A session failure
+can return `500` with `mutation_outcome_unknown` (formerly `withdrawal_unknown`)
+and `"withdrawal": "unknown"`; check state before retrying. Configuration
+clients now read validation lists from `details.errors`.
 
 Operator withdrawals now report whether completion was confirmed. A `200` is
 the terminal mitigation response and the only answer that means done. A `202`
