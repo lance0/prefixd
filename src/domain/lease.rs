@@ -205,6 +205,9 @@ pub struct LeaseKeeper {
     fence: Option<std::sync::Arc<crate::fence::ControllerFence>>,
     /// False in dry-run, which sends no speaker mutation.
     renewing: bool,
+    /// The registered `prefixd_injection_lease_state` gauge; a clone shares
+    /// the metric. Tests may swap in an unregistered one.
+    state_gauge: prometheus::GaugeVec,
 }
 
 impl LeaseKeeper {
@@ -232,6 +235,7 @@ impl LeaseKeeper {
             renew_requested: tokio::sync::Notify::new(),
             fence: None,
             renewing: true,
+            state_gauge: crate::observability::metrics::INJECTION_LEASE_STATE.clone(),
         };
         keeper.publish(LeaseState::None);
         keeper
@@ -243,6 +247,15 @@ impl LeaseKeeper {
     pub fn with_reconcile_interval(mut self, interval_seconds: u32) -> Self {
         let lease = Duration::from_secs(u64::from(self.lease_seconds));
         self.margin = lease.max(Duration::from_secs(u64::from(interval_seconds)) + lease / 3);
+        self
+    }
+
+    /// Publish to `gauge` instead of the registered state gauge, so a test can
+    /// read its own keeper's state while other tests publish in parallel.
+    #[cfg(test)]
+    fn with_state_gauge(mut self, gauge: prometheus::GaugeVec) -> Self {
+        self.state_gauge = gauge;
+        self.publish(self.state());
         self
     }
 
@@ -685,7 +698,7 @@ impl LeaseKeeper {
 
     fn publish(&self, current: LeaseState) {
         for state in LeaseState::ALL {
-            crate::observability::metrics::INJECTION_LEASE_STATE
+            self.state_gauge
                 .with_label_values(&[state.as_str()])
                 .set(f64::from(u8::from(state == current)));
         }
@@ -920,19 +933,22 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn scrape_publishes_expired_state_for_a_stalled_renewal_task() {
         use crate::observability::metrics::{
-            INJECTION_LEASE_RENEWAL_OVERDUE, INJECTION_LEASE_STATE, METRICS_TEST_LOCK,
-            update_lease_metrics,
+            INJECTION_LEASE_RENEWAL_OVERDUE, METRICS_TEST_LOCK, update_lease_metrics,
         };
         let _metrics = METRICS_TEST_LOCK.lock().await;
+        // Other keepers publish to the registered gauge without the lock.
+        let gauge = prometheus::GaugeVec::new(
+            prometheus::Opts::new("test_lease_state", "test"),
+            &["state"],
+        )
+        .unwrap();
         let one_hot = |current: LeaseState| {
             for state in LeaseState::ALL {
-                let value = INJECTION_LEASE_STATE
-                    .with_label_values(&[state.as_str()])
-                    .get();
+                let value = gauge.with_label_values(&[state.as_str()]).get();
                 assert_eq!(value, f64::from(u8::from(state == current)), "{state:?}");
             }
         };
-        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        let keeper = LeaseKeeper::new(OWNER.into(), 60).with_state_gauge(gauge.clone());
         keeper.observe_add(LeaseGeneration {
             incarnation: 1,
             sequence: 1,
@@ -949,6 +965,11 @@ mod tests {
         assert_eq!(health.renewal_stopped, None);
         assert!(!health.renewal_overdue);
         update_lease_metrics(Some(&keeper));
+        // A parallel keeper publishing `live` globally cannot reach this gauge.
+        LeaseKeeper::new(OWNER.into(), 60).observe_add(LeaseGeneration {
+            incarnation: 2,
+            sequence: 1,
+        });
         one_hot(LeaseState::Expired);
         assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 1.0, "independent");
     }
