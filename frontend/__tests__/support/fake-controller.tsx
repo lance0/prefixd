@@ -80,6 +80,9 @@ export function useFakeController(): FakeController {
     const path = url.pathname.replace(/^\/api\/prefixd/, "")
     const request: ApiRequest = { method, path, query: url.searchParams, body: init?.body ? String(init.body) : null }
     controller.requests.push(request)
+
+    // A deferred refresh can start after its test ended; left pending, it would answer the next test's read.
+    if (aborted.signal.aborted) throw new DOMException("test ended", "AbortError")
     const handler = routes.get(`${method} ${path}`)
 
     if (!handler) return failure(404, `no fake route for ${method} ${path}`)

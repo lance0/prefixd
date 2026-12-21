@@ -48,12 +48,74 @@ function initialApiBase(): string {
   }
 }
 
-type TokenState = "active" | "expired" | "revoked"
+/** Expiry warnings look this far ahead and this far back. A last use this recent is "recently used". */
+const EXPIRY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
 
-function tokenState(token: ApiToken, now: number): TokenState {
-  if (token.revoked_at) return "revoked"
+type TokenState = "active" | "soon" | "expired-recently-used" | "expired" | "revoked"
 
-  return token.expires_at && new Date(token.expires_at).getTime() <= now ? "expired" : "active"
+interface TokenExpiry {
+  state: TokenState
+  /** Needs an operator's attention. */
+  warns: boolean
+}
+
+/**
+ * A token's state at `now`, and whether it needs attention. An expired token stops warning
+ * once its expiry is more than 14 days old, whatever its last recorded use.
+ */
+export function tokenExpiry(token: Pick<ApiToken, "expires_at" | "last_used_at" | "revoked_at">, now: number): TokenExpiry {
+  if (token.revoked_at) return { state: "revoked", warns: false }
+
+  if (!token.expires_at) return { state: "active", warns: false }
+  const remaining = Date.parse(token.expires_at) - now
+
+  if (remaining > EXPIRY_WINDOW_MS) return { state: "active", warns: false }
+
+  if (remaining > 0) return { state: "soon", warns: true }
+  const recentlyUsed = token.last_used_at !== null && now - Date.parse(token.last_used_at) <= EXPIRY_WINDOW_MS
+
+  return { state: recentlyUsed ? "expired-recently-used" : "expired", warns: -remaining <= EXPIRY_WINDOW_MS }
+}
+
+interface TokenRow extends TokenExpiry {
+  token: ApiToken
+}
+
+/** An expired ingest token that was in use: its detector may be locked out. */
+function isUrgent({ token, state }: TokenRow): boolean {
+  return state === "expired-recently-used" && token.scope === "ingest"
+}
+
+const STATE_ORDER: Record<TokenState, number> = { soon: 1, active: 2, "expired-recently-used": 3, expired: 3, revoked: 4 }
+
+function compareRows(a: TokenRow, b: TokenRow): number {
+  const rank = (row: TokenRow) => isUrgent(row) ? 0 : STATE_ORDER[row.state]
+  const byRank = rank(a) - rank(b)
+
+  if (byRank !== 0) return byRank
+  const byExpiry = a.state === "soon" ? Date.parse(a.token.expires_at ?? "") - Date.parse(b.token.expires_at ?? "") : 0
+
+  return byExpiry || a.token.name.localeCompare(b.token.name)
+}
+
+/** A stale list cannot vouch for a token, so "Active" loses its healthy color and says so. */
+function TokenStatePill({ row: { token, state }, stale }: { row: TokenRow; stale: boolean }) {
+  switch (state) {
+    case "revoked":
+      return <StatusPill tone="neutral">Revoked{token.revoked_by ? ` by ${token.revoked_by}` : ""}</StatusPill>
+    case "expired-recently-used":
+      return <StatusPill tone="danger">Expired · recently used</StatusPill>
+    case "expired":
+      return <StatusPill tone="warning">Expired</StatusPill>
+    case "soon":
+      return <StatusPill tone="warning">Expires within 14 days</StatusPill>
+    case "active":
+      return stale ? <StatusPill tone="neutral">Active when last read</StatusPill> : <StatusPill tone="success">Active</StatusPill>
+  }
+}
+
+function countTokens(count: number, verb: [one: string, many: string]): string {
+  return count === 1 ? `1 token ${verb[0]}` : `${count} tokens ${verb[1]}`
 }
 
 export interface TokenSnippet {
@@ -83,9 +145,10 @@ export function tokenSnippets(token: Pick<ApiToken, "name" | "scope" | "source">
 
   const fileSetup = [
     "# Paste the token, press Enter, then Ctrl-D. Only CLIENT_USER can read the file.",
+    "# An existing file is never overwritten. If an earlier try left it empty, remove it first.",
     `CLIENT_USER="${user}"`,
     "sudo install -d -m 0755 /etc/prefixd",
-    `sudo sh -c 'umask 077 && cat > ${file}'`,
+    `sudo sh -c 'set -C; umask 077; cat > ${file}'`,
     `sudo chown "$CLIENT_USER" ${file}`,
     `sudo chmod 0400 ${file}`,
   ]
@@ -105,7 +168,7 @@ export function tokenSnippets(token: Pick<ApiToken, "name" | "scope" | "source">
       text: [
         "# As CLIENT_USER, which owns the token file:",
         `export PREFIXD_API=${origin}`,
-        `export PREFIXD_TOKEN="$(cat ${file})"`,
+        `export PREFIXD_TOKEN_FILE=${file}`,
         "prefixdctl status",
       ].join("\n"),
     }, {
@@ -186,7 +249,7 @@ async function copy(text: string, what: string): Promise<boolean> {
 /** API tokens (ADR 034 §9). Rendered only for an Admin session; the controller refuses everyone else. */
 export function ApiTokensPanel() {
   const { formatTime, timeZone } = useTimeFormat()
-  const { data: tokens, error, isLoading, mutate } = useApiTokens()
+  const { tokens, receivedAt, now, isLoading, isStale, mutate } = useApiTokens()
   const { data: correlation } = useCorrelationConfig()
   const [createOpen, setCreateOpen] = useState(false)
   const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null)
@@ -194,8 +257,8 @@ export function ApiTokensPanel() {
   const [isRevoking, setIsRevoking] = useState(false)
   const [creator, setCreator] = useState(ANY_CREATOR)
   const createButton = useRef<HTMLButtonElement | null>(null)
+  const creatorFilter = useRef<HTMLButtonElement | null>(null)
   const revoked = useRef(false)
-  const now = Date.now()
 
   const bearerAdapters = (correlation?.webhook_adapters ?? [])
     .filter((adapter) => adapter.enabled && adapter.auth.type === "bearer")
@@ -205,11 +268,16 @@ export function ApiTokensPanel() {
     .filter((source) => SOURCE_PATTERN.test(source))
 
   const creators = [...new Set((tokens ?? []).map((token) => token.created_by))].sort()
-  const order: Record<TokenState, number> = { active: 0, expired: 1, revoked: 2 }
+  const allRows = (tokens ?? []).map((token): TokenRow => ({ token, ...tokenExpiry(token, now) })).sort(compareRows)
+  const isShown = ({ token }: TokenRow) => creator === ANY_CREATOR || token.created_by === creator
+  const rows = allRows.filter(isShown)
 
-  const rows = (tokens ?? [])
-    .filter((token) => creator === ANY_CREATOR || token.created_by === creator)
-    .sort((a, b) => order[tokenState(a, now)] - order[tokenState(b, now)] || a.name.localeCompare(b.name))
+  // Counted before the creator filter, so a filter cannot hide a warning.
+  const warnings = allRows.filter((row) => row.warns)
+  const urgent = warnings.filter(isUrgent).length
+  const soon = warnings.filter((row) => row.state === "soon").length
+  const otherExpired = warnings.length - urgent - soon
+  const hiddenWarnings = warnings.filter((row) => !isShown(row)).length
 
   const handleRevoke = async () => {
     if (!revokeTarget) return
@@ -245,11 +313,53 @@ export function ApiTokensPanel() {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
+        {/* Always mounted, so a warning or a failed refresh that appears later is announced. */}
+        <div role="status" className="space-y-3 text-sm empty:hidden">
+          {isStale && (
+            <div className="space-y-1 rounded-md border border-warning/60 bg-warning/10 px-3 py-2 text-pretty">
+              <p className="font-medium">This token list is stale. It could not be refreshed.</p>
+              <p>
+                Last received {receivedAt ? formatTime(receivedAt, now) : MISSING}. Tokens may have been used, created or
+                revoked since, so a missing warning does not mean all is well.
+              </p>
+            </div>
+          )}
+          {warnings.length > 0 && (
+            <div className={`space-y-1 rounded-md border px-3 py-2 text-pretty ${urgent > 0 ? "border-destructive/60 bg-destructive/10" : "border-warning/60 bg-warning/10"}`}>
+              <p className="font-medium">{countTokens(warnings.length, ["needs", "need"])} attention{creators.length > 1 ? " across all creators" : ""}</p>
+              <ul className="list-disc space-y-1 pl-5">
+                {urgent > 0 && (
+                  <li>
+                    {urgent === 1 ? "1 expired ingest token was" : `${urgent} expired ingest tokens were`} used in the last 14 days.
+                    This is a possible detector outage, not proof of lost events: check that the detector can still deliver.
+                  </li>
+                )}
+                {soon > 0 && <li>{countTokens(soon, ["expires", "expire"])} within 14 days.</li>}
+                {otherExpired > 0 && <li>{countTokens(otherExpired, ["has", "have"])} expired recently.</li>}
+              </ul>
+              {hiddenWarnings > 0 && <p>{countTokens(hiddenWarnings, ["is", "are"])} hidden by the creator filter.</p>}
+            </div>
+          )}
+        </div>
+        {(isStale || hiddenWarnings > 0) && (
+          <div className="flex flex-wrap gap-2">
+            {isStale && <Button variant="outline" size="sm" onClick={() => { void mutate() }}>Retry</Button>}
+            {hiddenWarnings > 0 && (
+              <Button variant="outline" size="sm" onClick={() => {
+                setCreator(ANY_CREATOR)
+                // This button disappears, so focus moves to the filter it cleared.
+                creatorFilter.current?.focus()
+              }}>
+                Clear creator filter
+              </Button>
+            )}
+          </div>
+        )}
         {creators.length > 1 && (
           <div className="flex items-center gap-2 text-sm">
             <Label htmlFor="token-creator">Created by</Label>
             <Select value={creator} onValueChange={setCreator}>
-              <SelectTrigger id="token-creator" className="h-8 w-48"><SelectValue /></SelectTrigger>
+              <SelectTrigger ref={creatorFilter} id="token-creator" className="h-8 w-48"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value={ANY_CREATOR}>Anyone</SelectItem>
                 {creators.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
@@ -259,7 +369,7 @@ export function ApiTokensPanel() {
         )}
         {isLoading ? (
           <LoadingRows label="Loading API tokens" rows={3} />
-        ) : error ? (
+        ) : !tokens ? (
           <ErrorState
             title="Unable to load API tokens"
             detail="Tokens keep working; this view could not be refreshed. Retry before creating or revoking one."
@@ -272,42 +382,41 @@ export function ApiTokensPanel() {
               <thead>
                 <tr className="border-b border-border text-left text-xs text-muted-foreground">
                   <th className="h-9 px-2 font-medium">Name</th>
+                  <th className="h-9 px-2 font-medium">State</th>
+                  <th className="h-9 px-2 font-medium">Expires ({timeZone})</th>
+                  <th className="h-9 px-2 font-medium">Last used ({timeZone})</th>
                   <th className="h-9 px-2 font-medium">Scope</th>
                   <th className="h-9 px-2 font-medium">Source</th>
                   <th className="h-9 px-2 font-medium">POP</th>
                   <th className="h-9 px-2 font-medium">Created by</th>
                   <th className="h-9 px-2 font-medium">Created ({timeZone})</th>
-                  <th className="h-9 px-2 font-medium">Last used</th>
-                  <th className="h-9 px-2 font-medium">Expires</th>
-                  <th className="h-9 px-2 font-medium">State</th>
                   <th className="w-10"><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((token) => {
-                  const state = tokenState(token, now)
+                {rows.map((row) => {
+                  const { token, state } = row
 
                   return (
                     <tr key={token.token_id} className="border-b border-border/50">
-                      <td className="px-2 py-2 font-mono">{token.name}</td>
+                      <td className="whitespace-nowrap px-2 py-2 font-mono">{token.name}</td>
+                      <td className="px-2 py-2"><TokenStatePill row={row} stale={isStale} /></td>
+                      <td className="whitespace-nowrap px-2 py-2 text-xs tabular-nums text-muted-foreground">
+                        {token.expires_at ? <time dateTime={token.expires_at}>{formatTime(token.expires_at, now)}</time> : "never"}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2 text-xs tabular-nums text-muted-foreground">
+                        {token.last_used_at ? (
+                          <>
+                            <time dateTime={token.last_used_at}>{formatTime(token.last_used_at, now)}</time>
+                            {" "}({formatRelative(token.last_used_at, now)})
+                          </>
+                        ) : "not recorded"}
+                      </td>
                       <td className="px-2 py-2"><Tag>{token.scope}</Tag></td>
                       <td className="px-2 py-2 font-mono">{token.source ?? MISSING}</td>
                       <td className="px-2 py-2 font-mono">{token.pop ?? "any"}</td>
                       <td className="px-2 py-2 text-muted-foreground">{token.created_by}</td>
                       <td className="px-2 py-2 text-xs tabular-nums text-muted-foreground"><time dateTime={token.created_at}>{formatTime(token.created_at)}</time></td>
-                      <td className="px-2 py-2 text-xs tabular-nums text-muted-foreground">
-                        {token.last_used_at ? <time dateTime={token.last_used_at} title={formatTime(token.last_used_at)}>{formatRelative(token.last_used_at, now)}</time> : "never"}
-                      </td>
-                      <td className="px-2 py-2 text-xs tabular-nums text-muted-foreground">
-                        {token.expires_at ? <time dateTime={token.expires_at}>{formatTime(token.expires_at)}</time> : "never"}
-                      </td>
-                      <td className="px-2 py-2">
-                        {state === "revoked" ? (
-                          <StatusPill tone="neutral">
-                            Revoked{token.revoked_by ? ` by ${token.revoked_by}` : ""}
-                          </StatusPill>
-                        ) : state === "expired" ? <StatusPill tone="warning">Expired</StatusPill> : <StatusPill tone="success">Active</StatusPill>}
-                      </td>
                       <td className="px-2 py-2">
                         {state !== "revoked" && (
                           <Button
@@ -335,6 +444,11 @@ export function ApiTokensPanel() {
             />
           </div>
         )}
+        {rows.length > 0 && (
+          <p className="text-xs text-muted-foreground text-pretty">
+            Last use is approximate. No recorded use does not mean a token is unused.
+          </p>
+        )}
       </CardContent>
 
       <CreateTokenDialog
@@ -358,7 +472,7 @@ export function ApiTokensPanel() {
               <div className="space-y-2 text-pretty">
                 <p>
                   {revokeTarget?.scope === "ingest" ? <>Bound to source <span className="font-mono">{revokeTarget.source}</span>. </> : <>Scope {revokeTarget?.scope}. </>}
-                  Last used {revokeTarget?.last_used_at ? <time dateTime={revokeTarget.last_used_at}>{formatTime(revokeTarget.last_used_at)}</time> : "never"}.
+                  Last used {revokeTarget?.last_used_at ? <time dateTime={revokeTarget.last_used_at}>{formatTime(revokeTarget.last_used_at)}</time> : "not recorded"}.
                 </p>
                 <p>Every request with this token gets 401 from its next request on. Revoking cannot be undone, and the name is never reused.</p>
               </div>

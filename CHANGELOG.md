@@ -231,6 +231,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See API tokens that are about to expire.** Administration → API tokens
+  labels tokens that expire within 14 days, and expired tokens that were
+  recently used, with the exact expiry and last use. Expired ingest tokens in
+  recent use come first, since their detector may be locked out. A count above
+  the table ignores the creator filter. The table refreshes every minute, and a
+  failed refresh marks the list stale. The setup commands in the dashboard and
+  docs no longer overwrite an existing token file. See
+  [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
 - **The Overview health strip expands per-peer BGP session state for every
   operator role.** The new authenticated `GET /v1/health/peers` projection
   reports peer address, FSM state, administrative state and optional session age,
@@ -568,6 +576,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `prefixdctl` setup for a new API token keeps the secret out of the
+  environment.** The dashboard's snippet and the CLI reference set
+  `PREFIXD_TOKEN_FILE` to the token file instead of exporting its contents in
+  `PREFIXD_TOKEN`. If you used the old snippet, unset `PREFIXD_TOKEN` when you
+  switch; setting both is a usage error.
 - **The login page explains why the dashboard is unavailable in `mtls`
   mode.** When it can read the mode, it no longer offers a password or SSO
   form. Use `credentials` for the dashboard and reserve `mtls` for direct API
