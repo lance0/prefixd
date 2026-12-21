@@ -447,8 +447,7 @@ pub async fn update_alerting_config(
 
     // Rebuild service and hot-swap
     let old_count = current_config.destinations.len();
-    let new_service = crate::alerting::AlertingService::new(new_config.clone());
-    *alerting_guard = new_service;
+    *alerting_guard = alerting_guard.reconfigured(new_config.clone());
     drop(alerting_guard);
     *state.alerting_loaded_at.write().await = chrono::Utc::now();
 

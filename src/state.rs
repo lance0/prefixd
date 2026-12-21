@@ -384,7 +384,7 @@ impl AppState {
             "correlation".to_string(),
         ];
         if let Some(alerting) = alerting {
-            *alerting_guard = AlertingService::new(alerting);
+            *alerting_guard = alerting_guard.reconfigured(alerting);
             *alerting_loaded_at = now;
             reloaded.push("alerting".to_string());
         }
@@ -506,8 +506,108 @@ fn diff_keys(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut
 
 #[cfg(test)]
 mod tests {
-    use super::diff_keys;
+    use super::{AppState, diff_keys};
+    use crate::alerting::{AlertingConfig, AlertingService};
+    use crate::api::auth::{AuthPrincipal, Credential, Principal};
+    use crate::config::{BgpMode, Inventory, Playbooks, Settings};
+    use crate::domain::{Operator, OperatorRole};
     use serde_json::json;
+    use std::sync::Arc;
+
+    const ALERTING: &str = "destinations:\n  - type: pagerduty\n    routing_key: ordering-key\n";
+
+    /// State over a complete, writable reload directory whose `alerting.yaml`
+    /// names the destination already running.
+    fn reload_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let mut settings: Settings =
+            crate::config::parse_yaml(include_str!("../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        let (alerting, _) = AlertingConfig::from_yaml(ALERTING).unwrap();
+        settings.alerting = alerting;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
+            ("inventory.yaml", "customers: []\n".into()),
+            (
+                "playbooks.yaml",
+                include_str!("../configs/playbooks.yaml").into(),
+            ),
+            ("alerting.yaml", ALERTING.into()),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let state = AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(crate::db::MockRepository::new()),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        (dir, state)
+    }
+
+    async fn running_alerting(state: &AppState) -> Arc<AlertingService> {
+        state.alerting.read().await.clone()
+    }
+
+    // Each published service must keep trigger/resolve ordering, so a resolve
+    // after a reload still stops a trigger retry from before it.
+    #[tokio::test]
+    async fn reload_config_keeps_alerting_order_map() {
+        let (_dir, state) = reload_state();
+        let before = running_alerting(&state).await;
+        let report = state.reload_config().await.unwrap();
+        assert!(report.reloaded.contains(&"alerting".to_string()));
+        let after = running_alerting(&state).await;
+        assert!(!Arc::ptr_eq(&before, &after), "reload kept the old service");
+        assert!(
+            after.shares_orders_with(&before),
+            "reload dropped pending alert ordering"
+        );
+    }
+
+    #[tokio::test]
+    async fn alerting_put_keeps_alerting_order_map() {
+        use crate::api::error::Json;
+        use axum::extract::State;
+        let (_dir, state) = reload_state();
+        let before = running_alerting(&state).await;
+        let admin = AuthPrincipal(Some(Principal::Operator(
+            Operator {
+                operator_id: uuid::Uuid::new_v4(),
+                username: "admin".into(),
+                password_hash: Default::default(),
+                role: OperatorRole::Admin,
+                created_at: chrono::Utc::now(),
+                created_by: None,
+                last_login_at: None,
+            },
+            Credential::Token,
+        )));
+        let update = serde_json::from_value(json!({
+            "destinations": [{ "type": "pagerduty", "routing_key": "ordering-key" }]
+        }))
+        .unwrap();
+        let response = axum::response::IntoResponse::into_response(
+            crate::api::handlers::update_alerting_config(
+                State(Arc::clone(&state)),
+                admin,
+                Ok(Json(update)),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let after = running_alerting(&state).await;
+        assert!(!Arc::ptr_eq(&before, &after), "PUT kept the old service");
+        assert!(
+            after.shares_orders_with(&before),
+            "PUT dropped pending alert ordering"
+        );
+    }
 
     fn diff(a: serde_json::Value, b: serde_json::Value) -> Vec<String> {
         let mut out = Vec::new();

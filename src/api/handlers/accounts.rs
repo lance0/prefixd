@@ -138,7 +138,9 @@ impl From<crate::auth::SessionUser> for LoginResponse {
     responses(
         (status = 200, description = "Login successful", body = LoginResponse),
         (status = 401, description = "Invalid credentials"),
-        (status = 403, description = "Login is disabled when authentication mode is none")
+        (status = 403, description = "Login is disabled when authentication mode is none"),
+        (status = 500, description = "The operator record is corrupt, such as an unknown role"),
+        (status = 503, description = "Session or operator lookup unavailable")
     )
 )]
 pub async fn login(
@@ -198,7 +200,14 @@ pub async fn login(
                 "invalid username or password",
             )));
         }
-        Err(_) => return Err(AppError(PrefixdError::Internal("login failed".into()))),
+        Err(axum_login::Error::Backend(PrefixdError::CredentialStoreUnavailable)) => {
+            return Err(AppError(PrefixdError::CredentialStoreUnavailable));
+        }
+        // A corrupt operator record, such as an unknown role, is not an outage.
+        Err(e) => {
+            tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
+            return Err(AppError(PrefixdError::Internal("login failed".into())));
+        }
     };
 
     crate::auth::establish_session(&auth_session, &session, &user)
@@ -221,7 +230,7 @@ pub async fn login(
     responses(
         (status = 200, description = "Logout successful, or there was no session to end"),
         (status = 500, description = "The session could not be deleted; it may still be valid"),
-        (status = 503, description = "The session store is unavailable; the session may still be valid")
+        (status = 503, description = "The session store is unavailable while loading or deleting the session; the session may still be valid")
     )
 )]
 pub async fn logout(auth_session: crate::auth::AuthSession) -> Result<StatusCode, AppError> {
@@ -257,7 +266,8 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> Result<StatusCode
     tag = "auth",
     responses(
         (status = 200, description = "Current operator", body = LoginResponse),
-        (status = 401, description = "Not authenticated")
+        (status = 401, description = "Not authenticated. In mtls mode, also a leftover session whose user could not be read"),
+        (status = 503, description = "Session lookup unavailable")
     )
 )]
 pub async fn get_me(

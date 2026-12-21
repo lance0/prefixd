@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Expect new alert rules to fire.** The shipped
+  [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
+  `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
+  `PrefixdQuotaRefused`. Existing deployments may begin receiving these alerts;
+  configure routing or thresholds before loading the updated file. No metric
+  was renamed or removed, but zero-valued `prefixd_alerts_sent_total{status="error"}`,
+  `prefixd_alerts_dropped_total`, and bounded
+  `prefixd_event_rule_quota_rejections_total` series are now exported from
+  startup. Every controller adds `prefixd_build_info`; active controllers add
+  quota gauges.
+- **Handle `503` during sign-in and session restoration.** Keep the session
+  cookie and check PostgreSQL before asking the operator to sign in again.
+  See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -39,8 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a generic `500`), and `500` `internal_error` when the delete fails for
   another reason. In both cases the session
   stays valid; treat it as still signed in and retry. A store failure while
-  loading the session, before logout runs, is answered by the session layer
-  and is currently a `500`. See [Logout](docs/reference/api.md#logout).
+  loading the session or its user, before logout runs, is now also `503`,
+  with no cookie change. See [Logout](docs/reference/api.md#logout).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -134,6 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
+  reports the running package version on active and standby scrapes. Active
+  controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
+  FlowSpec and blackhole POP/global budgets, plus `prefixd_quota_read_ok` and
+  `prefixd_quota_last_success_timestamp_seconds`, from one bounded concurrent
+  read every 15 seconds using admission's predicates. The shipped rules add
+  webhook delivery failures and drops, BGP session down on an active enforced
+  controller with a fresh error-free observation, quota near-limit warnings
+  and event-rule quota refusals. See
+  [metrics](docs/reference/api.md#self-observability-and-quota-series) and
+  [alert rules](docs/how-to/grafana.md#operational-alerts).
 - **Operational incidents in health, the dashboard and the WebSocket feed.**
   The active enforced controller records one durable incident per POP for
   withdrawal, speaker observation and reconciliation degradation, with
@@ -225,6 +249,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal and bulk items include a `code` without changing aggregate statuses.
   Refused or unavailable previews, scrubber and report errors and unavailable
   readiness, automation and health-detail responses also identify the cause.
+- **Alert and quota refusal counters start at zero per bounded label set.**
+  `prefixd_alerts_sent_total{status="error"}` and
+  `prefixd_alerts_dropped_total` are exported at zero for every destination
+  type, and `prefixd_event_rule_quota_rejections_total` at zero for bounded
+  quota, match-kind and action combinations, so the first failure or refusal is
+  visible to `increase()`.
 - **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
   required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
   conflict, unauthorized and forbidden errors carry typed causes so rewording a
@@ -355,6 +385,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Reloading alerting settings no longer lets a trigger retry reopen a
+  resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
+  triggers and stop pending trigger retries across reloads, for both
+  mitigations and operational incidents. Removing or replacing a destination
+  stops its pending trigger retries.
+- **A stalled controller no longer holds write locks indefinitely between
+  statements.** PostgreSQL ends an idle repository write transaction after
+  at most five seconds of inactivity, releasing its locks for the next
+  controller. Running statements and commits keep their existing limits.
+- **A session check outage keeps you signed in.** A signed-in operator is
+  never signed out by a 5xx or an unreachable session check; 401, 403 and
+  other client errors still sign out. Retries use bounded exponential backoff
+  (1 s up to 30 s) until the check succeeds or the session is rejected. At
+  first load, the dashboard shows an accessible "Can't confirm your session
+  with the controller. Retrying automatically." state with a "Retry now"
+  button instead of redirecting to sign-in. The header's controller health
+  banner covers an outage after sign-in. OIDC deployments behave the same.
+- **Canceled authentication reads no longer tie up connections behind table
+  locks.** PostgreSQL now limits session, operator, directory grant and API
+  token lookups even after a client disconnects. `GET /v1/scrubbers` returns
+  `503` if it cannot read the profile snapshot within three seconds. A burst
+  of requests with one API token now writes one `last_used_at` stamp at a
+  time, and a stamp is skipped rather than waiting for a connection, so
+  `last_used_at` can lag under load.
 - **Other rules from an event say when they could not be loaded.** If the
   first lookup for a mitigation's sibling rules fails, the "Other rules from
   this event" card now shows a short error and no list instead of disappearing

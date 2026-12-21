@@ -92,7 +92,7 @@ issuer_test!(
         w.logs.clear();
         let reply = browser.get(&app, &callback).await;
         correlated(&reply, "SSO sign-in failed");
-        assert_eq!(check(&reply, "request", "http_status")["http_status"], 500);
+        assert_eq!(check(&reply, "request", "http_status")["http_status"], 503);
         assert_eq!(
             reply.headers["x-frame-options"], "DENY",
             "other headers are kept"
@@ -106,13 +106,13 @@ issuer_test!(
         // Every other route keeps its own failure.
         assert_eq!(
             browser.get(&app, "/v1/auth/me").await.status,
-            StatusCode::INTERNAL_SERVER_ERROR
+            StatusCode::SERVICE_UNAVAILABLE
         );
         w.execute("ALTER TABLE tower_sessions.hidden RENAME TO session")
             .await;
 
         // Allow session rotation, but fail the middleware's final write of the
-        // signed-in session. The earlier pre-handler 500 must not mask either one.
+        // signed-in session. The earlier pre-handler 503 must not mask either one.
         w.execute(
             "ALTER TABLE tower_sessions.session ADD CONSTRAINT reject_sign_in
                    CHECK (position('prefixd.signed_in_at'::bytea in data) = 0) NOT VALID",

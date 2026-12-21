@@ -167,6 +167,16 @@ pub struct ActiveMitigationCounts {
     pub non_dry_run: u32,
 }
 
+/// One bounded read of the active quotas for the configured POP and globally.
+/// Counts use the same predicates and return-leg weighting as admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuotaUsage {
+    pub flowspec_pop: u32,
+    pub flowspec_global: u32,
+    pub blackhole_pop: u32,
+    pub blackhole_global: u32,
+}
+
 #[async_trait]
 pub trait RepositoryTrait: Send + Sync {
     async fn list_diversions(&self, _pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
@@ -229,8 +239,8 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist, health counts, schema version and FlowSpec quota/rate reads by an absolute
-    /// deadline. The implementation must bound server work and must not hand
+    /// safelist, health counts, schema version, FlowSpec quota/rate reads and
+    /// active quota usage snapshots by an absolute deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
     /// this contract; persistence must use the original repository. Unsupported
@@ -539,6 +549,14 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_flowspec_global(&self) -> Result<u32>;
+    /// One bounded read of active FlowSpec POP/global and blackhole POP/global
+    /// usage for the observer. The predicates match `admit_mitigation` and
+    /// `admit_diversion`; this reserves no capacity and takes no admission lock.
+    async fn active_quota_usage(&self, _pop: &str) -> Result<QuotaUsage> {
+        Err(crate::error::PrefixdError::Config(
+            "active quota usage snapshots are unsupported by this repository".into(),
+        ))
+    }
     /// Active non-host FlowSpec rows a detector event created for one customer,
     /// for the separate detector prefix budget. Manual CIDRs are not counted.
     async fn count_active_detector_prefix_by_customer(&self, customer_id: &str) -> Result<u32>;
@@ -811,6 +829,8 @@ pub trait RepositoryTrait: Send + Sync {
         audit: &AuditEntry,
         writer: &AccessWriter,
     ) -> Result<()>;
+    /// The MessagePack record of an unexpired browser session.
+    async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>>;
     /// The token whose SHA-256 is `token_hash`, revoked and expired ones included.
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>>;
     /// Every token, revoked ones included, optionally only those `created_by`
@@ -828,7 +848,9 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Option<ApiToken>>;
     /// Stamp `last_used_at = now` unless the stored stamp is later than
     /// `stale_before`, so concurrent requests write at most once per interval.
-    /// Never waits on a locked row and never stamps a revoked token.
+    /// Never waits on a locked row and never stamps a revoked token. The stamp
+    /// is advisory: it is skipped, returning `Ok`, unless it can take a
+    /// connection without queueing and still leave one free.
     async fn touch_api_token(
         &self,
         token_id: Uuid,

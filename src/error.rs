@@ -607,7 +607,7 @@ pub enum PrefixdError {
     #[error("{0}")]
     AutomationStateUnavailable(&'static str),
 
-    /// The API token store could not be read. Distinct from 401 so a storage
+    /// The credential store could not be read. Distinct from 401 so a storage
     /// outage does not look like a credential problem.
     #[error("credential store unavailable; retry")]
     CredentialStoreUnavailable,
