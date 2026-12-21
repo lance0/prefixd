@@ -663,6 +663,10 @@ pub enum PrefixdError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
+    /// PostgreSQL canceled a read at the statement limit this client imposed.
+    #[error("database error: {0}")]
+    ReadStatementLimit(#[source] sqlx::Error),
+
     #[error("migration error: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
 
@@ -813,6 +817,7 @@ impl PrefixdError {
     pub fn public_message(&self) -> String {
         match self {
             Self::Database(_)
+            | Self::ReadStatementLimit(_)
             | Self::WithdrawalCommitUnknown(_)
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
@@ -860,6 +865,7 @@ impl PrefixdError {
             Self::NoPlaybookFound(_) => ApiErrorCode::NoPlaybookFound,
             Self::Internal(_)
             | Self::Database(_)
+            | Self::ReadStatementLimit(_)
             | Self::DatabaseBudgetExceeded
             | Self::Json(_)
             | Self::Config(_) => ApiErrorCode::InternalError,

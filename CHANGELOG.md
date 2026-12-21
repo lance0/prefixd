@@ -254,6 +254,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Lifecycle database timeout logs distinguish client deadlines from pool
+  timeouts.** When the lifecycle deadline expires during connection checkout,
+  the log now reports `cause=client_deadline`. A timeout from the pool still
+  reports `cause=pool_timeout`.
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
   category instead.

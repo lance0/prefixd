@@ -16,6 +16,14 @@ use crate::fence::Turn;
 /// retry budget; repair belongs to reconciliation.
 pub const GUARDED_RPC_DEADLINE: Duration = Duration::from_secs(3);
 
+/// Shared by the speaker decoder, diagnostic roster and CLI expectations.
+pub(crate) fn valid_peer_interface(interface: &str) -> bool {
+    !interface.is_empty()
+        && !interface
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// How a mutation may spend time against the speaker, chosen by who is waiting.
 ///
 /// Every intent this controller sends is durable, so a transient failure is

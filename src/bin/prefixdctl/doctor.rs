@@ -13,7 +13,7 @@ pub(super) struct ExpectedPeer {
 }
 
 pub(super) fn parse_expect_peer(value: &str) -> Result<ExpectedPeer, &'static str> {
-    let (peer, family) = value.split_once('=').ok_or("expected ADDR=FAMILY")?;
+    let (peer, family) = value.rsplit_once('=').ok_or("expected ADDR=FAMILY")?;
     let family = FAMILIES
         .into_iter()
         .find(|&f| f == family)

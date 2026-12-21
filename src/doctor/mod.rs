@@ -27,17 +27,13 @@ pub const FAMILIES: [&str; 4] = [
 
 /// Normalize the address without losing a link-local zone or interface-only identity.
 pub fn peer_identity(value: &str) -> Option<String> {
-    let interface = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-    };
+    use crate::bgp::valid_peer_interface;
     if let Some(name) = value.strip_prefix("interface:") {
-        return interface(name).then(|| value.into());
+        return valid_peer_interface(name).then(|| value.into());
     }
     if let Some((ip, zone)) = value.split_once('%') {
         let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
-        return interface(zone).then(|| format!("{ip}%{zone}"));
+        return valid_peer_interface(zone).then(|| format!("{ip}%{zone}"));
     }
     value
         .parse::<std::net::IpAddr>()
@@ -173,13 +169,16 @@ async fn read<T>(
         if let Ok(answer) = result
             && Instant::now() < until
         {
-            // A bounded SQL read can run out of usable statement time
-            // before the timer fires because it reserves time for release.
-            if !matches!(
-                answer,
-                Err(crate::error::PrefixdError::DatabaseBudgetExceeded)
-            ) {
-                return answer.map_err(|_| ReadError::Failed);
+            use crate::error::PrefixdError;
+            match answer {
+                Ok(value) => return Ok(value),
+                // SQL reserves release time, so either cut can arrive before
+                // the client timer. Only a shortened probe is unobserved.
+                Err(PrefixdError::DatabaseBudgetExceeded) => {}
+                Err(PrefixdError::ReadStatementLimit(_)) if request < own => {
+                    return Err(ReadError::Deadline);
+                }
+                Err(_) => return Err(ReadError::Failed),
             }
         }
     }

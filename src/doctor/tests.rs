@@ -363,6 +363,7 @@ enum Fault {
     Empty,
     Daemon,
     Noncanonical,
+    Interfaces,
 }
 #[async_trait::async_trait]
 impl FlowSpecWriter for Fault {
@@ -402,6 +403,7 @@ impl PeerObserver for Fault {
             Self::Stalled => std::future::pending().await,
             Self::Empty | Self::Daemon => Ok(vec![]),
             Self::Noncanonical => Ok(vec![peer("2001:0db8::1")]),
+            Self::Interfaces => Ok(vec![peer("interface:wan+1"), peer("fe80::1%uplink@1")]),
             Self::Unsupported => panic!("unsupported observer called"),
         }
     }
@@ -503,6 +505,23 @@ async fn canonical_peer_identity_keeps_unread_scope_distinct_from_missing() {
 }
 
 #[tokio::test]
+async fn roster_preserves_adapter_interface_names() {
+    let s = state(Arc::new(Fault::Interfaces), Arc::new(MockRepository::new()));
+    let report = observe(&s, Some(0), Instant::now() + Duration::from_secs(5)).await;
+    let rows = &report.checks;
+    assert_eq!(find(rows, "roster").state, Pass);
+    for name in ["interface:wan+1", "fe80::1%uplink@1"] {
+        assert!(
+            rows.iter()
+                .any(|r| r.check == "peer" && r.peer.as_deref() == Some(name))
+        );
+    }
+    for name in ["interface:", "interface:wan 1", "fe80::1%wan\n1"] {
+        assert!(peer_identity(name).is_none());
+    }
+}
+
+#[tokio::test]
 async fn mock_observer_reports_addresses_instead_of_display_names() {
     let rows = MockAnnouncer::new().doctor_peers().await.unwrap();
     assert_eq!(rows.sessions[0].name, "127.0.0.1");
@@ -528,6 +547,89 @@ async fn short_request_budget_is_not_a_database_outage() {
         );
     }
     assert_eq!(report.result, Unobserved);
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn statement_limits_distinguish_request_from_server_and_probe() {
+    let (_container, pool) = crate::db::turn_tests::postgres().await;
+    let mut s = fixture();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    // 57014 also means administrator cancellation. Interrupt a blocked query
+    // before its request-installed statement limit; it must remain a failure.
+    Arc::get_mut(&mut s).unwrap().repo = Arc::new(crate::db::Repository::new(pool.clone()));
+    let (report, ()) = tokio::join!(
+        observe(&s, Some(0), Instant::now() + Duration::from_secs(2)),
+        async {
+            for query in [
+                "SELECT COUNT(*)%FROM mitigations%",
+                "SELECT * FROM mitigations WHERE%",
+            ] {
+                let pid = crate::db::turn_tests::lock_waiter(&pool, query).await;
+                assert!(
+                    sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+    );
+    for name in ["database", "export"] {
+        let row = find(&report.checks, name);
+        assert_eq!((row.state, row.reason.as_str()), (Fail, "read_failed"));
+    }
+
+    // Both the nested health count and the export inventory block on this lock.
+    // A stricter setting from the server must win even on a short request.
+    for (limit, seconds, expected) in [
+        ("100ms", 1, (Fail, "read_failed")),
+        ("0", 5, (Fail, "read_failed")),
+        ("0", 1, (Unobserved, "deadline_exceeded")),
+    ] {
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("statement_timeout", limit)]);
+        let reads = sqlx::postgres::PgPoolOptions::new()
+            .min_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap();
+        Arc::get_mut(&mut s).unwrap().repo = Arc::new(crate::db::Repository::new(reads.clone()));
+        let report = observe(&s, Some(0), Instant::now() + Duration::from_secs(seconds)).await;
+        for name in ["database", "export"] {
+            let row = find(&report.checks, name);
+            assert_eq!(
+                (row.state, row.reason.as_str()),
+                expected,
+                "{limit} {seconds}s {name}"
+            );
+        }
+        reads.close().await;
+    }
+    lock.rollback().await.unwrap();
+
+    // The schema read is inside a savepoint and returns its own nested result.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    Arc::get_mut(&mut s).unwrap().repo = Arc::new(crate::db::Repository::new(pool.clone()));
+    let report = observe(&s, Some(0), Instant::now() + Duration::from_secs(1)).await;
+    let row = find(&report.checks, "database");
+    assert_eq!(
+        (row.state, row.reason.as_str()),
+        (Unobserved, "deadline_exceeded")
+    );
 }
 
 struct Observed;
@@ -627,6 +729,25 @@ async fn committed_fixture() -> (
         .into(),
     );
     (s, repo, clock)
+}
+
+#[tokio::test]
+async fn inventory_failure_does_not_follow_evidence_into_a_new_epoch() {
+    let (s, _, _) = committed_fixture().await;
+    s.flowspec_export_evidence
+        .inventory_failed("seeded_failure".into());
+    for expected in [(Fail, "read_failed"), (Unobserved, "historical")] {
+        let report = observe(
+            &s,
+            s.fence.epoch().ok(),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+        let row = find(&report.checks, "export");
+        assert_eq!((row.state, row.reason.as_str()), expected);
+        s.fence.set(false);
+        s.fence.set(true);
+    }
 }
 
 #[tokio::test(start_paused = true)]

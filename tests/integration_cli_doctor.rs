@@ -130,6 +130,32 @@ async fn doctor_expected_peers_compare_scope_not_session_state() {
 }
 
 #[tokio::test]
+async fn doctor_accepts_adapter_interface_names_in_roster_and_expectations() {
+    let names = ["interface:wan+1", "fe80::1%uplink@1", "interface:wan=1"];
+    let rows = names.map(|peer| json!({"check":"scope","peer":peer,"family":"ipv6_flowspec","state":"pass","reason":"intended"}));
+    let text = run(
+        report("pass", json!(rows)),
+        &[
+            "doctor",
+            "--expect-peer",
+            "interface:wan+1=ipv6_flowspec",
+            "--expect-peer",
+            "fe80::1%uplink@1=ipv6_flowspec",
+            "--expect-peer",
+            "interface:wan=1=ipv6_flowspec",
+        ],
+        0,
+    )
+    .await;
+    for name in names {
+        assert!(
+            text.contains(&format!("pass expected_peer {name} ipv6_flowspec intended")),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn doctor_no_report_preserves_cli_errors() {
     for (status, code) in [
         (200, 1),

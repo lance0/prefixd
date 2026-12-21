@@ -329,7 +329,30 @@ pub(crate) fn unknown_origin_audit(
 /// An ordinary pooled connection, or a bounded read's read-only transaction.
 enum ReadConnection {
     Pooled(sqlx::pool::PoolConnection<sqlx::Postgres>),
-    ReadOnly(sqlx::Transaction<'static, sqlx::Postgres>),
+    ReadOnly(sqlx::Transaction<'static, sqlx::Postgres>, Option<Duration>),
+}
+
+impl ReadConnection {
+    /// statement_timeout starts again on each statement. Only track a limit
+    /// that we installed, never a server limit that was already as strict.
+    fn client_limit(&self) -> Option<Duration> {
+        match self {
+            Self::ReadOnly(_, limit) => *limit,
+            Self::Pooled(_) => None,
+        }
+    }
+
+    fn statement_error(cutoff: Option<Instant>, error: sqlx::Error) -> PrefixdError {
+        // An administrator can also cancel a query with 57014. A cancellation
+        // before our limit could have fired is not a deadline cut.
+        if cutoff.is_some_and(|at| Instant::now() >= at)
+            && matches!(&error, sqlx::Error::Database(e) if e.code().as_deref() == Some("57014"))
+        {
+            PrefixdError::ReadStatementLimit(error)
+        } else {
+            error.into()
+        }
+    }
 }
 
 impl std::ops::Deref for ReadConnection {
@@ -337,7 +360,7 @@ impl std::ops::Deref for ReadConnection {
     fn deref(&self) -> &PgConnection {
         match self {
             Self::Pooled(connection) => connection,
-            Self::ReadOnly(transaction) => transaction,
+            Self::ReadOnly(transaction, _) => transaction,
         }
     }
 }
@@ -346,7 +369,7 @@ impl std::ops::DerefMut for ReadConnection {
     fn deref_mut(&mut self) -> &mut PgConnection {
         match self {
             Self::Pooled(connection) => connection,
-            Self::ReadOnly(transaction) => transaction,
+            Self::ReadOnly(transaction, _) => transaction,
         }
     }
 }
@@ -1266,28 +1289,30 @@ impl Repository {
             let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
             let budget =
                 Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
-            Self::limit_read_statement(&mut transaction, budget).await?;
-            Ok(ReadConnection::ReadOnly(transaction))
+            let limit = Self::limit_read_statement(&mut transaction, budget).await?;
+            Ok(ReadConnection::ReadOnly(transaction, limit))
         })
         .await
         .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     /// Lower the transaction's `statement_timeout` without raising a stricter limit.
-    async fn limit_read_statement(connection: &mut PgConnection, milliseconds: i32) -> Result<()> {
-        // pg_settings stores this GUC in milliseconds. Preserve a stricter
-        // server limit; zero means disabled and must never be our new limit.
-        let _: String = sqlx::query_scalar(
-            r#"SELECT pg_catalog.set_config(
-                'statement_timeout',
-                LEAST($1::int, COALESCE(NULLIF(setting::int, 0), $1::int))::text,
-                true
-            ) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"#,
+    async fn limit_read_statement(
+        connection: &mut PgConnection,
+        milliseconds: i32,
+    ) -> Result<Option<Duration>> {
+        // pg_settings reports milliseconds. Keep a stricter server setting
+        // (including ties) and require the setting to exist.
+        let installed: bool = sqlx::query_scalar(
+            r#"SELECT CASE WHEN setting::int = 0 OR setting::int > $1
+                 THEN pg_catalog.set_config('statement_timeout', $1::int::text, true) IS NOT NULL
+                 ELSE false END
+               FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"#,
         )
         .bind(milliseconds)
         .fetch_one(&mut *connection)
         .await?;
-        Ok(())
+        Ok(installed.then(|| Duration::from_millis(milliseconds as u64)))
     }
 
     async fn insert_mitigation_on(connection: &mut PgConnection, m: &Mitigation) -> Result<()> {
@@ -2533,12 +2558,13 @@ impl RepositoryTrait for Repository {
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
         self.read_phase("active_mitigation_inventory", async |db| {
         let mut connection = db.bounded_read_connection().await?;
+        let cutoff = connection.client_limit().map(|limit| Instant::now() + limit);
         let rows = sqlx::query_as::<_, MitigationRow>(
             "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')",
         )
         .bind(pop)
         .fetch_all(&mut *connection)
-        .await?;
+        .await.map_err(|error| ReadConnection::statement_error(cutoff, error))?;
         rows.into_iter().map(Mitigation::from_row).collect()
         }).await
     }
@@ -3572,30 +3598,36 @@ impl RepositoryTrait for Repository {
             let mut connection = db.bounded_read_connection().await?;
             // The version comes first so a failed count still reports it. Its
             // savepoint keeps the transaction usable for the count if it fails.
+            let limit = connection.client_limit();
             let mut savepoint = sqlx::Connection::begin(&mut *connection).await?;
+            let cutoff = limit.map(|limit| Instant::now() + limit);
             let schema = sqlx::query_scalar::<_, Option<i32>>("SELECT MAX(version) FROM schema_migrations")
                 .fetch_one(&mut *savepoint)
-                .await;
+                .await.map_err(|error| ReadConnection::statement_error(cutoff, error));
             if schema.is_ok() {
                 savepoint.commit().await?;
             } else {
                 savepoint.rollback().await?;
             }
-            let schema = schema.map_err(Into::into);
             let counts: Result<super::ActiveMitigationCounts> = async {
-                if let Some(deadline) = db.read_deadline {
+                if let ReadConnection::ReadOnly(tx, limit) = &mut connection
+                    && let Some(deadline) = db.read_deadline {
                     // Spend only what is left: a slow version read must not
                     // push the count past the request deadline.
                     let budget = Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
-                    Self::limit_read_statement(&mut connection, budget).await?;
+                    // If the setting didn't change, retain its original source.
+                    if let Some(shorter) = Self::limit_read_statement(tx, budget).await? {
+                        *limit = Some(shorter);
+                    }
                 }
+                let cutoff = connection.client_limit().map(|limit| Instant::now() + limit);
                 let (total, non_dry_run): (i64, i64) = sqlx::query_as(
                     "SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run') \
                      FROM mitigations WHERE status IN ('active', 'escalated')",
                 )
                 .bind(pop)
                 .fetch_one(&mut *connection)
-                .await?;
+                .await.map_err(|error| ReadConnection::statement_error(cutoff, error))?;
                 Ok(super::ActiveMitigationCounts {
                     total: u32::try_from(total).unwrap_or(u32::MAX),
                     non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),

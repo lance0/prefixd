@@ -2103,11 +2103,7 @@ fn scoped_peer_address(address: &str, interface: &str) -> Result<String> {
 }
 
 fn validate_peer_interface(interface: &str) -> Result<()> {
-    if interface.is_empty()
-        || interface
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-    {
+    if !super::valid_peer_interface(interface) {
         return Err(invalid("invalid peer interface"));
     }
     Ok(())
