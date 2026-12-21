@@ -3085,6 +3085,12 @@ Content-Type: application/json
 Sets a session cookie for subsequent requests. Every sign-in gets a new session
 ID, including when it replaces an existing session.
 
+**Response (400 Bad Request):** `validation_failed` with the message
+`invalid username or password` when the username is not 1 to 64 letters,
+digits, `_` or `-`, or is reserved, or when the password is empty or longer
+than 256 bytes. The request is rejected before operator lookup and the username
+login throttle, so the same input always fails.
+
 **Response (401 Unauthorized):** Invalid credentials. A refusal logs
 `password sign-in failed` at most once every 60 seconds, with the transport peer
 and a `suppressed` count. It never logs the attempted username or password, and
@@ -5374,6 +5380,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `login_disabled` | 403 | Password login is disabled in auth mode `none` |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
+| `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
