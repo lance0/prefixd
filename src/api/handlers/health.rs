@@ -40,6 +40,8 @@ pub struct HealthResponse {
     mode: &'static str,
     /// Controller (prefixd) version
     version: String,
+    /// Controller build metadata, independent of its package version.
+    build: crate::BuildIdentity,
     /// POP identifier
     pop: String,
     /// Seconds since the controller (prefixd) started
@@ -805,6 +807,7 @@ pub async fn health_detail(
         status: status.into(),
         mode: state.settings.mode.as_str(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        build: crate::BuildIdentity::current(),
         pop: state.settings.pop.clone(),
         uptime_seconds: state.start_time.elapsed().as_secs(),
         bgp_sessions: peers.bgp_map,

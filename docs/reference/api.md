@@ -3850,6 +3850,20 @@ and gRPC code, not the remote message.
 `database` is `connected` when the mitigation count succeeds, or
 `error: unavailable` if it fails or times out.
 
+`version` is the package version. `build` identifies the controller binary, not
+the dashboard or BGP speaker. Only health detail includes it. Older controllers
+omit the object.
+
+| Field | Meaning |
+|-------|---------|
+| `build.channel` | `release` for a clean build stamped with the matching release tag and a commit, `main` for a main build, `dev` for other development builds, or `unknown` without a recognized ref |
+| `build.commit` | First 12 lowercase hexadecimal digits of the source commit, or `null` if unavailable |
+| `build.dirty` | `true` for local changes, `false` for a clean tree, `null` if unknown |
+
+These values are self-reported, not a signature check. Missing metadata does
+not degrade health. Public liveness and update checks still use the package
+version alone.
+
 `schema.applied` is the highest version recorded in `schema_migrations`.
 Each request reads it first, then the mitigation count, on one bounded
 connection under the same deadline. A failed count still reports the version,
@@ -3877,6 +3891,7 @@ unchanged.
   "status": "healthy",
   "mode": "enforced",
   "version": "<prefixd-version>",
+  "build": {"channel": "main", "commit": "faa8f701847f", "dirty": false},
   "pop": "iad1",
   "uptime_seconds": 86400,
   "bgp_sessions": {

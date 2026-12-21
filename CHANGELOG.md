@@ -162,6 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tell main and release builds apart.** `prefixdctl status`, the dashboard
+  and authenticated health detail show the controller's build channel, short
+  commit and dirty state when known. `prefixdctl version` describes the local
+  CLI. [Identify the running build](docs/how-to/upgrading.md#identify-the-running-build)
+  before reporting a problem.
 - **See why a router peer is disabled or held down.** Health detail, doctor,
   `prefixdctl status`, `prefixdctl peers` and the dashboard distinguish a
   rustbgpd operator disable from a configuration disable and identify prefix

@@ -26,7 +26,10 @@ RUN cargo build --locked --release --bins && rm -rf src
 COPY src ./src
 COPY migrations ./migrations
 
-# Build the application
+# Stamp only the application layer. Git metadata is not in this build context.
+ARG PREFIXD_BUILD_REF
+ARG PREFIXD_BUILD_SHA
+ARG PREFIXD_BUILD_DIRTY
 RUN touch src/lib.rs src/main.rs src/bin/prefixdctl.rs && \
     cargo build --locked --release --bins
 
