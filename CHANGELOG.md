@@ -567,6 +567,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code and HTTP status confirm a refusal for that withdrawal. For example,
   `503 withdrawal_unknown` cannot confirm that a diversion withdrawal saved
   nothing. Check the outcome before retrying.
+- **Export checks account for fixed request latency.** With 20 peers, a
+  three-second round trip and negligible row cost, steady passes in a
+  controlled test refreshed 150 rules instead of three. If a multi-key walk
+  predicted to fit times out, prefixd returns to measured cost per row. A
+  much faster walk starts a fresh estimate. Coverage can drop while the
+  estimate adjusts. See
+  [export evidence](docs/reference/speaker-backends.md#export-evidence).
 - **Injection lease expiry is confirmed by the speaker, not inferred from an
   elapsed estimate.** Health and `prefixd_injection_lease_state{state}` add
   `estimate_lapsed` (the local estimate passed and confirmation is pending,
