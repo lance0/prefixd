@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, PgPool, Row};
+use sqlx::{Connection as _, FromRow, PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -213,6 +213,8 @@ pub struct Repository {
     pool: PgPool,
     read_deadline: Option<Instant>,
     budget: Option<Arc<super::DbBudget>>,
+    /// Shared by every view of this repository; see `credential_read`.
+    credential_reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// The stored reason of a paused event. It names the pause but not the operator's
@@ -794,10 +796,13 @@ impl Repository {
     }
 
     pub fn new(pool: PgPool) -> Self {
+        let max = pool.options().get_max_connections() as usize;
         Self {
             pool,
             read_deadline: None,
             budget: None,
+            // A serial pool has no slot to spare. Its single read queues.
+            credential_reads: Arc::new(tokio::sync::Semaphore::new(max.saturating_sub(1).max(1))),
         }
     }
 
@@ -806,6 +811,7 @@ impl Repository {
             pool: self.pool.clone(),
             read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
             budget: None,
+            credential_reads: self.credential_reads.clone(),
         }
     }
 
@@ -920,45 +926,48 @@ impl Repository {
         Ok(milliseconds)
     }
 
-    /// As in the withdrawal sampler, leave room for a writer. Check again
-    /// after checkout: another reader may have taken the spare in between.
-    /// A canceled client drops the transaction, not the server's time limit.
+    /// Credential reads wait, within their deadline, for one of `max - 1`
+    /// permits, so at most `max - 1` of them hold or wait for a connection and
+    /// they never queue ahead of a writer for the last one. Writers can still
+    /// fill the pool: as in the withdrawal sampler, check after checkout and
+    /// before any SQL that this read did not take the last slot.
+    ///
+    /// A finished read returns its connection before it releases its permit,
+    /// so the next read finds it idle. A canceled read releases its permit at
+    /// once, and its connection holds a slot until the server's statement
+    /// limit ends the query and the rollback finishes. That limit, not the
+    /// client, bounds it.
     async fn credential_read<T>(
         &self,
         read: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
     ) -> Result<T> {
-        let max = self.pool.options().get_max_connections();
-        // A serial pool cannot reserve a slot and still authenticate. It
-        // queues on the same bounded deadline instead.
-        let no_spare = |needed: u32| {
-            max > 1 && self.pool.size().saturating_sub(self.pool.num_idle() as u32) >= max - needed
-        };
-        if no_spare(1) {
-            return Err(PrefixdError::CredentialStoreUnavailable);
-        }
         let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
         tokio::time::timeout_at(deadline, async {
-            let mut connection = self.at_deadline(deadline).bounded_read_connection().await?;
-            if no_spare(0) {
+            let _permit = self
+                .credential_reads
+                .acquire()
+                .await
+                .map_err(|_| PrefixdError::CredentialStoreUnavailable)?;
+            let mut connection = self.pool.acquire().await?;
+            let max = self.pool.options().get_max_connections();
+            let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
+            if max > 1 && in_use >= max {
+                connection.return_to_pool().await;
                 return Err(PrefixdError::CredentialStoreUnavailable);
             }
-            Ok(read(&mut connection).await?)
+            let result = async {
+                let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
+                Self::limit_read_statement(&mut tx, deadline).await?;
+                Ok(read(&mut tx).await?)
+            }
+            .await;
+            // Dropping the transaction queued its rollback. The release ping
+            // flushes it.
+            connection.return_to_pool().await;
+            result
         })
         .await
         .map_err(|_| PrefixdError::CredentialStoreUnavailable)?
-    }
-
-    pub(crate) async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        self.credential_read(async |conn| {
-            sqlx::query_scalar(
-                "SELECT data FROM tower_sessions.session WHERE id = $1 AND expiry_date > $2",
-            )
-            .bind(id)
-            .bind(tower_sessions::cookie::time::OffsetDateTime::now_utc())
-            .fetch_optional(conn)
-            .await
-        })
-        .await
     }
 
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
@@ -1349,6 +1358,7 @@ impl RepositoryTrait for Repository {
             pool: self.pool.clone(),
             read_deadline: None,
             budget: Some(Arc::new(budget)),
+            credential_reads: self.credential_reads.clone(),
         }))
     }
 
@@ -3896,6 +3906,19 @@ impl RepositoryTrait for Repository {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.credential_read(async |conn| {
+            sqlx::query_scalar(
+                "SELECT data FROM tower_sessions.session WHERE id = $1 AND expiry_date > $2",
+            )
+            .bind(id)
+            .bind(tower_sessions::cookie::time::OffsetDateTime::now_utc())
+            .fetch_optional(conn)
+            .await
+        })
+        .await
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {

@@ -5,8 +5,9 @@
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
-`401` for a password or a session's user, or `500` for a session storage
-failure. Keep the cookie and check database availability and pool pressure.
+`401` or `500`. A database failure while loading a session or its user is
+`503`. Only a corrupt record or a failed session save after the handler ran
+is `500`. Keep the cookie and check database availability and pool pressure.
 A `503` from `GET /v1/scrubbers` can also mean a busy controller. Retry the
 read rather than treating the profile list as empty. See
 [authentication](../reference/api.md#authentication).

@@ -1,4 +1,4 @@
-use std::{cell::Cell, fmt};
+use std::{cell::Cell, fmt, sync::Arc};
 
 use axum::{http::StatusCode, response::Response};
 use sqlx::PgPool;
@@ -9,7 +9,7 @@ use tower_sessions::{
 };
 use tower_sessions_sqlx_store::PostgresStore;
 
-use crate::{db::Repository, error::PrefixdError};
+use crate::{db::RepositoryTrait, error::PrefixdError};
 
 // axum-login converts both session and get_user errors into empty 500s.
 // Only a failed credential read is a known pre-handler refusal. In particular
@@ -39,17 +39,19 @@ pub(crate) async fn with_lookup_status(request: impl Future<Output = Response>) 
 
 /// PostgresStore loads through a pool, not a caller-supplied transaction.
 /// Keep its record format and all its writes, including collision handling.
+/// Loads go through the controller's repository so they share its limit on
+/// concurrent credential reads.
 #[derive(Clone)]
 pub struct BoundedSessionStore {
     store: PostgresStore,
-    repo: Repository,
+    repo: Arc<dyn RepositoryTrait>,
 }
 
 impl BoundedSessionStore {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(pool: PgPool, repo: Arc<dyn RepositoryTrait>) -> Self {
         Self {
-            store: PostgresStore::new(pool.clone()),
-            repo: Repository::new(pool),
+            store: PostgresStore::new(pool),
+            repo,
         }
     }
 }

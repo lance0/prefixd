@@ -60,7 +60,7 @@ fn state(ctx: &TestContext, mode: AuthMode, secure: Option<bool>, standby: bool)
 /// on what each request left behind, so nothing else may delete them.
 fn layer(ctx: &TestContext, state: &AppState) -> AuthLayer<BoundedSessionStore> {
     AuthLayer::new(
-        BoundedSessionStore::new(ctx.pool.clone()),
+        BoundedSessionStore::new(ctx.pool.clone(), ctx.repo.clone()),
         AuthBackend::new(ctx.repo.clone(), state.settings.http.auth.clone()),
         SessionCookie::new(state.settings.http.secure_cookies()),
     )

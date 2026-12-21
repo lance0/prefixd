@@ -11,15 +11,22 @@ prefixd exposes a REST API for event ingestion, mitigation management, and opera
 ## Authentication
 
 The controller allows three seconds per PostgreSQL lookup of a session,
-operator, directory grant or API token, including ingest tokens. It checks
-for a spare connection before running a lookup, so credential reads can use
-up to nine of the ten pool connections. Other work, including session writes
-and cleanup, shares the pool. This check does not reserve a connection for
-a particular writer.
+operator, directory grant or API token, including ingest tokens. At most
+nine credential lookups hold or wait for the ten pool connections at once.
+More lookups wait for a turn within their three seconds. A lookup that
+still gets the last free connection, because other work holds the rest,
+returns it and answers `503` without running a query. A connection that
+other work is still returning counts as busy. A canceled lookup can hold its
+connection until PostgreSQL ends the query, within the three seconds. Other
+work, including session writes and cleanup, shares the pool. This limit does
+not reserve a connection for a particular writer.
 
-A failed lookup or lack of spare capacity returns `503`. Keep the cookie:
+A failed lookup or a full pool returns `503`. A corrupt operator or
+directory account row, such as an unknown role, returns `500`. Keep the cookie:
 the controller could not verify the credential. This also applies when a
-route loads a session cookie in `none` or `mtls` mode. The directory sign-in
+route loads a session cookie in `none` or `mtls` mode. In `mtls` mode, a
+leftover session whose user cannot be read has no user; the client
+certificate still authenticates the request. The directory sign-in
 browser routes still redirect on failure. A corrupt session record or a
 failure saving a session after a handler ran can still return `500`.
 
@@ -3088,9 +3095,9 @@ session that was already authorized can still finish.
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
 
-**Response (503 Service Unavailable):** A session or user lookup failed
-before logout. The session may still be valid. Retry logout when storage
-recovers.
+**Response (503 Service Unavailable):** Loading the cookie's session or its
+user failed before the logout handler ran. The response sets no cookie, and
+the session may still be valid. Retry logout when storage recovers.
 
 ### Current User
 

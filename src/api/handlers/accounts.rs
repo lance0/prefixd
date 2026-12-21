@@ -184,7 +184,13 @@ pub async fn login(
             }
             return Err(StatusCode::UNAUTHORIZED);
         }
-        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(axum_login::Error::Backend(crate::error::PrefixdError::CredentialStoreUnavailable)) => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(e) => {
+            tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     };
 
     crate::auth::establish_session(&auth_session, &session, &user)

@@ -249,7 +249,7 @@ pub async fn create_auth_layer(
         Duration::from_secs(60),
     ));
     AuthLayer::new(
-        BoundedSessionStore::new(pool),
+        BoundedSessionStore::new(pool, repo.clone()),
         AuthBackend::new(repo, config),
         SessionCookie::new(secure_cookies),
     )
