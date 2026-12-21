@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted 2026-12-20 (design only). Extends [ADR 010](010-signal-driven-architecture.md),
+Accepted 2026-12-20; section 6's first PR is built, with the
+[amendment](#amendment-2026-12-20-as-built) below. Extends [ADR 010](010-signal-driven-architecture.md),
 [ADR 011](011-reconciliation-loop.md), [ADR 027](027-blackhole-mitigations.md),
 [ADR 036](036-unban-hold.md) and [ADR 038](038-lifecycle-database-budget.md).
 
@@ -160,3 +161,55 @@ explicitly re-authorizing detectors before reopening ingest.
 - **Separate post-insert outcome update:** A crash or timeout leaves `outcome`
   `NULL`, allowing a resend after resume to actuate a supposedly paused ID.
 - **Automatic pause expiry timer:** Silently resumes bad detectors mid-incident.
+
+## Amendment 2026-12-20: As built
+
+Building the first PR settled these points. They replace the text above where it
+differs.
+
+- **Paused events have their own link table.** `automation_paused_events`
+  (`pop`, `revision`, `event_id`) names the events that one pause refused. A
+  filter on `paused_at` misses a ban that failed before the pause and was finished
+  as `paused` by a resend: its `ingested_at` is older than the pause. The table has
+  no foreign key, so migration `029` takes no lock on `events`.
+- **The first read takes no lock on the control row.** The dedup read locks the
+  event row first, then reads the control row without a lock. A `FOR SHARE` here
+  would reverse the lock order of section 1. Every write of the ban checks the
+  state and revision again under `FOR SHARE`, so the plain read decides nothing
+  alone.
+- **A missing control row means never paused.** It reads as revision 0 and the
+  first lock creates it. Only a failed read is `unknown`.
+- **Corroboration is gated where it is written.** The transition to
+  `corroboration_met` holds control rows `FOR SHARE` to `COMMIT`. A corroborating
+  signal holds the rows of every POP stored on the group, in POP order, so a shared
+  group stays open while any of them is paused. The POP that received the signal
+  counts only for a group without POPs. When a POP joined after the signal read
+  the group, the write changes nothing and the signal reads the group again.
+  POPs only join a group: every group write stores the union of the stored and
+  written POPs, so a write based on an older read never drops one. A primary
+  ban holds only its own POP's row: a pause at one POP must not stop a ban at
+  another, so that ban can still corroborate a shared group.
+- **The event's reason names the pause revision**, not the administrator's text,
+  which needs the Operator role. The audit log and the control endpoint hold the
+  text.
+- **A ban that was interrupted before its outcome was stored** has no `paused`
+  row, because nothing told its detector so. A resend during the pause is finished
+  as `paused`; a resend after resume acts.
+- **A repeated pause or resume changes nothing and writes no audit entry.**
+  Section 1 asks for an audit row with every pause; a repeat is not a change, so
+  the row of the first pause stands, with its time, actor and reason.
+- **A pause answers before correlation.** A ban at a paused POP is `paused`
+  even when it is also below its corroboration threshold: the pause is what an
+  operator can act on, and nothing is created either way. Such a ban joins no
+  signal group. A pause that commits after the ban read the state but before
+  correlation found the threshold unmet leaves that ban `awaiting_corroboration`:
+  it created nothing and did not corroborate its group.
+- **A paused event stays evidence.** A ban can join its signal group before a
+  pause commits, and storing it as `paused` leaves that membership alone. The
+  pause decides admission, not evidence: the gate keeps a paused POP's groups
+  open, and after resume the event counts like any other, as a refused event
+  does. Removing the membership would race with a membership insert still in
+  flight and leave the group's stored aggregates and its sticky flag describing
+  an event that is gone.
+- **`corroboration_met` is sticky in storage.** Every group update keeps a stored
+  `true`, so a write based on an older read never clears it.

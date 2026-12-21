@@ -48,6 +48,14 @@ pub use safelist::{
     AddSafelistResponse, add_safelist, list_safelist, remove_safelist,
 };
 
+mod automation;
+pub use automation::{
+    __path_get_automation, __path_pause_automation, __path_resume_automation,
+    __path_review_automation, AutomationChangeResponse, AutomationReview, AutomationState,
+    AutomationStatus, LocalDrain, PauseAutomationRequest, ResumeAutomationRequest,
+    ReviewMitigation, get_automation, pause_automation, resume_automation, review_automation,
+};
+
 mod signals;
 pub use signals::{
     __path_get_corroborator_activity, __path_get_signal_group, __path_ingest_alertmanager,
@@ -213,8 +221,9 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
-    /// Partial destination coverage, ports omitted by policy, or an unconfirmed
-    /// admission. Resend advice applies only to unconfirmed rules.
+    /// Partial destination coverage, ports omitted by policy, an unconfirmed
+    /// admission, or rules a pause that began during the event refused. Resend
+    /// advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -649,9 +658,11 @@ fn validate_string_len(value: &str, field: &str, max: usize) -> Result<(), Prefi
     }
 }
 
-/// A withdrawal records why the operator acted, so its reason must contain text.
+/// A withdrawal or a pause records why the operator acted, so its reason must
+/// contain text.
 fn valid_withdrawal_reason(reason: &str) -> bool {
-    !reason.trim().is_empty() && reason.len() <= MAX_STRING_LEN
+    // PostgreSQL text cannot hold NUL, so a resend would fail the same way.
+    !reason.trim().is_empty() && reason.len() <= MAX_STRING_LEN && !reason.contains('\0')
 }
 
 fn validate_ip(ip: &str) -> Result<IpAddr, PrefixdError> {
@@ -1812,6 +1823,9 @@ struct BanTrace {
     /// The first rule whose new row was committed and then retired locally,
     /// because the speaker refused its add.
     retired: Option<String>,
+    /// The event was committed as `paused`; its answer stands like a committed
+    /// mitigation's, and nothing writes another outcome.
+    paused: bool,
     outcome: Option<EventOutcomeRecord>,
     /// Written together after the lifecycle mutex is released.
     refusal_audits: Vec<crate::observability::AuditEntry>,
@@ -1886,12 +1900,12 @@ async fn handle_ban_with_adapter(
         trace.refusal_audits.push(entry);
     }
     write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
-    // A committed mitigation, also one already retired, keeps its answer
-    // whatever happens to the fence. A refusal, or a decision to do nothing,
-    // read in a turn that ended is not this controller's to give: the detector
-    // resends it to the active one.
+    // A committed mitigation, also one already retired, and a committed paused
+    // event keep their answer whatever happens to the fence. A refusal, or a
+    // decision to do nothing, read in a turn that ended is not this controller's
+    // to give: the detector resends it to the active one.
     let undecided = match &result {
-        Ok((_, Json(response))) => response.mitigation_ids.is_empty(),
+        Ok((_, Json(response))) => response.mitigation_ids.is_empty() && !trace.paused,
         Err(AppError(error)) => {
             trace.retired.is_none()
                 && (EventOutcome::of_refusal(error).is_some() || trace.refusal.is_some())
@@ -2061,6 +2075,37 @@ async fn record_event_outcome(
     }
 }
 
+/// Commit this ban as `paused` and answer it. A failure leaves the answer
+/// retryable: the event is never reported paused before its row is.
+async fn finish_paused_ban(
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+    trace: &mut BanTrace,
+    turn: &Turn,
+) -> Result<(StatusCode, Json<EventResponse>), AppError> {
+    repo.store_paused_ban(event, trace.stored, Some(turn.held()))
+        .await
+        .map_err(AppError)?;
+    trace.paused = true;
+    if !trace.stored {
+        trace.stored = true;
+        crate::observability::metrics::EVENTS_INGESTED
+            .with_label_values(&[&event.source, &event.attack_vector().to_string()])
+            .inc();
+    }
+    tracing::info!(event_id = %event.event_id, source = %event.source,
+        "ban recorded as paused; automatic mitigations are paused at this POP");
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(EventResponse::new(
+            event.event_id,
+            event.external_event_id.clone(),
+            "paused",
+            None,
+        )),
+    ))
+}
+
 async fn admit_ban(
     state: Arc<AppState>,
     repo: &dyn crate::db::RepositoryTrait,
@@ -2075,13 +2120,16 @@ async fn admit_ban(
     validate_confidence(input.confidence).map_err(AppError)?;
     validate_top_src_ports(input.top_src_ports.as_deref()).map_err(AppError)?;
     state.verified_speaker_binding().map_err(AppError)?;
-    let previous = if let Some(ref ext_id) = input.event_id {
-        repo.find_ban_event_by_external_id(&input.source, ext_id)
-            .await
-            .map_err(AppError)?
-    } else {
-        None
-    };
+    // The pause state comes with the dedup lookup (ADR 039). An error here is
+    // unknown, so nothing is stored and the detector resends.
+    let (automation, previous) = repo
+        .begin_ban_admission(
+            &state.settings.pop,
+            &input.source,
+            input.event_id.as_deref(),
+        )
+        .await
+        .map_err(AppError)?;
     let event = if let Some(event) = previous {
         if event
             .ban_admission_pop
@@ -2122,6 +2170,12 @@ async fn admit_ban(
     trace.event = Some(event.clone());
 
     let destination = validate_event_destination(&event.victim_ip).map_err(AppError)?;
+    if automation.paused {
+        if state.is_shutting_down() {
+            return Err(AppError(PrefixdError::ShuttingDown));
+        }
+        return finish_paused_ban(repo, &event, trace, turn).await;
+    }
     let is_prefix = EventScope::for_destination(&destination) == EventScope::Prefix;
     // Every prefix refusal before persistence is logged and counted like the
     // host path's guardrail refusals.
@@ -2558,9 +2612,26 @@ async fn admit_ban(
         updated_group.source_count = source_count;
         updated_group.corroboration_met = corroboration_met;
         turn.ensure().map_err(AppError)?;
-        repo.update_signal_group(&updated_group, Some(turn.held()))
-            .await
-            .map_err(AppError)?;
+        if corroboration_met && !group.corroboration_met {
+            // A pause that committed since the first read keeps the group open.
+            let gate = crate::domain::AutomationGate {
+                pop: &state.settings.pop,
+                revision: Some(automation.revision),
+            };
+            match repo
+                .corroborate_signal_group(&updated_group, &[gate], false, Some(turn.held()))
+                .await
+            {
+                Err(PrefixdError::AutomationPaused) => {
+                    return finish_paused_ban(repo, &event, trace, turn).await;
+                }
+                result => result.map_err(AppError)?,
+            }
+        } else {
+            repo.update_signal_group(&updated_group, Some(turn.held()))
+                .await
+                .map_err(AppError)?;
+        }
 
         // Record correlation metrics
         crate::observability::metrics::CORRELATION_CONFIDENCE
@@ -2701,7 +2772,7 @@ async fn admit_ban(
             .await
             .map_err(AppError)?,
     };
-    let actor = grant.creation_actor();
+    let actor = grant.creation_actor(automation.revision);
 
     // Each rule is admitted on its own, in policy priority order (ADR 028): every
     // admitted rule is narrower than the all-UDP alternative and stands alone.
@@ -2928,17 +2999,34 @@ async fn admit_ban(
 
     let mitigation_ids: Vec<Uuid> = rules.iter().filter_map(|rule| rule.mitigation_id).collect();
     if mitigation_ids.is_empty() {
+        // A pause committed during this ban and it admitted nothing. Any server
+        // error keeps the event retryable instead: the resend is stored as paused.
+        if trace.retired.is_none()
+            && errors
+                .iter()
+                .any(|error| matches!(error, PrefixdError::AutomationPaused))
+            && !errors
+                .iter()
+                .any(|error| error.status_code().is_server_error())
+        {
+            return finish_paused_ban(repo, &event, trace, turn).await;
+        }
         // A later transient failure cannot be hidden by a permanent first refusal.
         let error = errors
             .into_iter()
             .min_by_key(ban_failure_rank)
             .unwrap_or_else(|| PrefixdError::Internal("policy produced no rules".into()));
-        // The turn ended before a later rule. `Standby` would say that nothing
-        // was committed, and the retired row already uses up the event ID.
+        // The turn ended, the pause state changed, or the selected row changed
+        // before a later rule. Each would say that nothing was committed, or ask
+        // for a resend, but the retired row already uses up the event ID.
         let error = match (error, &trace.retired) {
-            (PrefixdError::Standby, Some(message)) => {
-                PrefixdError::RetiredAtAdmission(message.clone())
-            }
+            (
+                PrefixdError::Standby
+                | PrefixdError::AutomationPaused
+                | PrefixdError::AutomationChanged
+                | PrefixdError::BanAdmissionChanged,
+                Some(message),
+            ) => PrefixdError::RetiredAtAdmission(message.clone()),
             (error, _) => error,
         };
         if matches!(error, PrefixdError::GuardrailViolation(_)) {
@@ -2957,8 +3045,13 @@ async fn admit_ban(
         return Err(AppError(error));
     }
 
+    // Rules a pause refused after an earlier one committed. Not a failure, so
+    // they get their own text (ADR 039 section 2).
+    let is_paused = |error: &PrefixdError| matches!(error, PrefixdError::AutomationPaused);
+    let paused = errors.iter().filter(|error| is_paused(error)).count();
     let first_reason = errors
-        .first()
+        .iter()
+        .find(|error| !is_paused(error))
         .and_then(|error| EventOutcomeRecord::from_error(error, Vec::new()).outcome_reason);
     // Only failures on this side. What a quota or guardrail refused is policy,
     // and nobody should create it by hand.
@@ -2989,6 +3082,25 @@ async fn admit_ban(
     } else {
         None
     };
+    if paused > 0 {
+        let remedy = if event.external_event_id.is_some() {
+            "a resend of the same event does not create them; create them by hand, or send a new event ID after resume"
+        } else {
+            "create them by hand, or send the event again after resume"
+        };
+        let notice = format!(
+            "{paused} rule(s) not created or extended because automatic mitigations were paused during this event; {remedy}"
+        );
+        tracing::info!(
+            event_id = %event.event_id,
+            admitted_mitigation_ids = ?mitigation_ids,
+            "partial ban admission: {notice}"
+        );
+        warning = Some(match warning {
+            Some(earlier) => format!("{earlier}; {notice}"),
+            None => notice,
+        });
+    }
     if !decision.omitted_dst_ports.is_empty()
         || (!errors.is_empty() && rules.iter().any(|rule| !rule.scope.dst_ports.is_empty()))
     {
@@ -2998,14 +3110,11 @@ async fn admit_ban(
             let status = match rule.outcome {
                 RuleOutcome::Created => "created",
                 RuleOutcome::Extended => "extended",
-                RuleOutcome::Rejected
-                    if refusals
-                        .next()
-                        .is_some_and(|e| e.status_code().is_server_error()) =>
-                {
-                    "unconfirmed"
-                }
-                RuleOutcome::Rejected => "refused",
+                RuleOutcome::Rejected => match refusals.next() {
+                    Some(error) if error.status_code().is_server_error() => "unconfirmed",
+                    Some(error) if is_paused(error) => "paused",
+                    _ => "refused",
+                },
             };
             parts.push(format!("{status} {:?}", rule.scope.dst_ports));
         }
@@ -3216,7 +3325,7 @@ async fn rule_owner(
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
@@ -6577,7 +6686,7 @@ mod tests {
                 &state,
                 state.repo.as_ref(),
                 intent,
-                &grant.creation_actor(),
+                &grant.creation_actor(0),
                 original.vector,
                 None,
                 &state.fence.begin_turn().unwrap(),
@@ -7066,6 +7175,59 @@ mod tests {
             assert_eq!(
                 rows[0].action_params.injection_owner,
                 "prefixd.test1.0123456789abcdef"
+            );
+        }
+
+        /// A pause and resume that land after a rule was retired still answer
+        /// with the retirement: the retired row uses up the event ID, so 503
+        /// would ask for a resend that is only a duplicate.
+        #[tokio::test]
+        async fn automation_change_after_a_retired_rule_answers_the_retirement() {
+            use crate::bgp::FlowSpecReader;
+            use std::sync::atomic::Ordering::SeqCst;
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let mut ban = flowspec_ban("203.0.113.11");
+            // Two rules: five ports, then one.
+            ban["top_dst_ports"] = json!([53, 123, 161, 389, 1900, 11211]);
+            // Unowned rules at both keys, from a ledger this one does not share.
+            let elsewhere = Arc::new(MockRepository::new());
+            let app = crate::api::create_test_router(
+                flowspec_state(elsewhere, speaker.clone(), None).await,
+            );
+            let (status, body) = send(&app, "/v1/events", None, ban.clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(speaker.inner.list_active().await.unwrap().len(), 2);
+
+            let repo = Arc::new(MockRepository::new());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(
+                "prefixd.test1.0123456789abcdef".into(),
+                60,
+            ));
+            let state = flowspec_state(repo.clone(), speaker.clone(), Some(lease)).await;
+            let pop = state.settings.pop.clone();
+            let app = crate::api::create_test_router(state);
+            ban["event_id"] = uuid::Uuid::new_v4().to_string().into();
+            speaker.block_flowspec_adds.store(true, SeqCst);
+            let interleave = async {
+                // The first rule is committed and its add is at the speaker.
+                speaker.flowspec_add_entered.notified().await;
+                repo.set_automation(&pop, true, "fixture-admin", Some("bad data"), None)
+                    .await
+                    .unwrap();
+                repo.set_automation(&pop, false, "fixture-admin", None, None)
+                    .await
+                    .unwrap();
+                speaker.release_flowspec_add.notify_one();
+            };
+            let ((status, body), ()) =
+                tokio::join!(send(&app, "/v1/events", None, ban), interleave);
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.to_string().contains("key_unowned"), "{body}");
+            assert_eq!(
+                speaker.leased_flowspec_adds.load(SeqCst),
+                1,
+                "the second rule stopped at the changed pause state"
             );
         }
 

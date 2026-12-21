@@ -1,6 +1,7 @@
 "use client"
 
 import { useState, useId } from "react"
+import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -125,6 +126,13 @@ export default function AdminPage() {
   const [newReason, setNewReason] = useState("")
   const [isAddingSafelist, setIsAddingSafelist] = useState(false)
   const [safelistError2, setSafelistError2] = useState<string | null>(null)
+
+  const [safelistNotice, setSafelistNotice] = useState<{
+    prefix: string
+    withdrawn: string[]
+    warning?: string
+  } | null>(null)
+
   const [isReloading, setIsReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
 
@@ -145,15 +153,23 @@ export default function AdminPage() {
 
   const handleAddSafelist = async () => {
     if (!newPrefix.trim()) return
-    
+
+    const prefix = newPrefix.trim()
     setIsAddingSafelist(true)
     setSafelistError2(null)
+    setSafelistNotice(null)
     
     try {
-      await addSafelist(newPrefix.trim(), newReason.trim())
-      await mutateSafelist()
+      const result = await addSafelist(prefix, newReason.trim())
+      // Show the answer before the list refresh, which can stall.
       setNewPrefix("")
       setNewReason("")
+      setSafelistNotice({
+        prefix,
+        withdrawn: result.withdrawn_mitigation_ids,
+        warning: result.withdrawal_error,
+      })
+      await mutateSafelist()
     } catch (err) {
       setSafelistError2(err instanceof Error ? err.message : "Failed to add prefix")
     } finally {
@@ -466,6 +482,32 @@ export default function AdminPage() {
                   <AlertCircle className="size-4" />
                   {safelistError2}
                 </div>
+              )}
+
+              {safelistNotice && (
+                safelistNotice.warning ? (
+                  <div role="alert" className="space-y-1.5 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm text-warning">
+                    <p className="font-medium">Safelist entry saved, but some covered rules may still be in place.</p>
+                    <p className="break-words">{safelistNotice.warning}</p>
+                    {safelistNotice.withdrawn.length > 0 && (
+                      <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
+                    )}
+                    <p>Covered host FlowSpec rules are not withdrawn.</p>
+                    {/* No ip filter: it is a substring match on victim_ip and hides covering rules.
+                        All statuses: withdrawal also covers legacy escalated rows, which the active filter hides. */}
+                    <Link href="/mitigations?status=all" className="inline-flex font-medium underline underline-offset-2">
+                      Review all mitigations
+                    </Link>
+                  </div>
+                ) : (
+                  <div role="status" className="space-y-1 rounded-md border border-success/50 bg-success/10 p-3 text-sm text-success">
+                    <p>Added {safelistNotice.prefix} to safelist.</p>
+                    {safelistNotice.withdrawn.length > 0 && (
+                      <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
+                    )}
+                    <p className="text-muted-foreground">Covered host FlowSpec rules are not withdrawn.</p>
+                  </div>
+                )
               )}
 
               {/* Safelist table */}
