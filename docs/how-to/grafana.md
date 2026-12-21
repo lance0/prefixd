@@ -151,7 +151,8 @@ controller restarts.
 ### Availability alerts
 
 [`grafana/prometheus-alerts.yml`](../../grafana/prometheus-alerts.yml) ships
-availability, [operational](#operational-alerts), [export](#export-alerts) and
+availability, [operational](#operational-alerts), [export](#export-alerts),
+[paused automation](#paused-automation-alert) and
 [replacement-conflict](#replacement-conflict-alert) rules, loaded by the Compose
 Prometheus through `rule_files` in
 `grafana/prometheus.yml`. They expect the scrape job to be named `prefixd`.
@@ -428,6 +429,23 @@ its mitigation detail shows every peer. The rule detects missing export only:
 a committed route is in a peer's Adj-RIB-Out, which does not prove the router
 installed or enforces it. See
 [export evidence](../reference/speaker-backends.md#export-evidence).
+
+### Paused automation alert
+
+The `prefixd-automation` group reports a forgotten
+[pause of automatic mitigations](../reference/api.md#automation-pause):
+
+| Alert | Fires when | Why it matters |
+| --- | --- | --- |
+| `PrefixdAutomationPaused` | `prefixd_automation_paused{pop}` is `1` for 30 minutes. A current sample wins; without one, the last sample of the past 10 minutes counts | Detector bans are recorded and not acted on, and a pause never ends by itself |
+
+A pause also stops new dry-run simulations, so the alert fires in dry-run mode
+too. A restart, a failover or a few failed reads do not
+restart the 30 minutes. The gauge is absent on standby and after a failed read:
+no series is unknown, never "not paused". When the state stays unreadable for
+10 minutes, the alert ends although the pause can still be in force; the
+database and availability alerts cover that case. See
+[automatic mitigations are paused](troubleshooting.md#automatic-mitigations-are-paused).
 
 ### Replacement conflict alert
 

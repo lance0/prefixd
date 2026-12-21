@@ -364,6 +364,32 @@ groups:
             withdrawals or repairs may be stalled; health liveness alone does
             not prove progress.
 
+  # The gauge is absent on a standby controller and after a failed read, so a
+  # missing series is unknown, never "not paused". A current sample wins; without
+  # one, the last value of the past 10 minutes keeps the hold through failed
+  # reads, a restart or a failover. max drops the instance, so the next active
+  # controller continues the hold, and its fresh 0 ends it at once.
+  # Until that controller has a sample, the old value can linger up to 10
+  # minutes after a failover.
+  - name: prefixd-automation
+    rules:
+      - alert: PrefixdAutomationPaused
+        expr: >-
+          (
+            max by (job, fence_domain, pop) (prefixd_automation_paused)
+            or max by (job, fence_domain, pop) (last_over_time(prefixd_automation_paused[10m]))
+          ) == 1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Automatic mitigations are still paused"
+          description: >-
+            Automatic mitigations at POP {{ $labels.pop }} have been paused for
+            30 minutes or more. Detector bans are recorded and not acted on, and
+            a pause has no end time. Read GET /v1/automation/review, then resume
+            or create the missing mitigations by hand.
+
   # Export evidence (rustbgpd only): committed means the route is in a peer's
   # Adj-RIB-Out, so this rule detects missing export and never proves
   # enforcement. See docs/reference/speaker-backends.md#export-evidence.

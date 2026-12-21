@@ -741,9 +741,24 @@ pub(crate) fn gather_controller_metrics(
     if let Some(run) = snapshot.reconciliation {
         stream!("prefixd_reconciliation", run);
     }
+    use prometheus::core::Collector;
     if let Some(peers) = snapshot.peers {
-        use prometheus::core::Collector;
         families.extend(peers.collect());
+    }
+    // Absent until read and after a failed read, so 0 always means "read as active".
+    if let Some(sample) = snapshot.automation {
+        let gauge = prometheus::GaugeVec::new(
+            prometheus::Opts::new(
+                "prefixd_automation_paused",
+                "1 while automatic mitigations are paused at this POP, 0 when the last read found them active",
+            ),
+            &["pop"],
+        )
+        .expect("valid automation gauge");
+        gauge
+            .with_label_values(&[&state.settings.pop])
+            .set(f64::from(sample.paused));
+        families.extend(gauge.collect());
     }
     encode_metrics(&families)
 }

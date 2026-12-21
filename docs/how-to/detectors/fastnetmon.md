@@ -349,7 +349,9 @@ its own event ID as `409` counts as recorded intent only when
 curl completes and the valid JSON identifies that event, `event_outcome` says
 `mitigated`, `extended` or `dry_run`, and every listed mitigation ID is a complete
 UUID. The list must not be empty. It logs `INTENT_RECORDED`, which does not prove
-current enforcement; refused or interrupted outcomes remain errors. It refuses
+current enforcement; refused or interrupted outcomes remain errors. A `409`
+whose outcome is `paused` is final too: it logs `PAUSED` and exits successfully,
+because a pause recorded the ban and a resend stays a duplicate. It refuses
 to run at all without a token, unless
 `PREFIXD_AUTH_MODE=none`. A `403` means the token
 is not bound to `fastnetmon`, or is bound to another POP. A `409` on a ban
@@ -418,6 +420,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `warning` and `mitigation_id` | Some rules were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | The script logs `SUCCESS` and does not retry; check active rules before creating missing ones by hand or sending a new event ID |
 | 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
+| 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `error` | invalid event, or a VPN default scope refused a blackhole | error text; `default_scope`/`vpn_scopes` |
 | 403 | `error` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |

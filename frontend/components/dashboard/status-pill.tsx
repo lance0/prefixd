@@ -88,6 +88,7 @@ export const EVENT_OUTCOME_LABELS: Record<EventOutcome, string> = {
   withdrawn: "Withdrawn",
   no_active_mitigation: "Nothing to withdraw",
   unban_deferred: "Unban deferred",
+  paused: "Automation paused",
   not_recorded: "Outcome not recorded",
 }
 
@@ -104,6 +105,7 @@ export function eventOutcomeTone(outcome: string): StatusTone {
       return "danger"
     case "safelisted":
     case "no_playbook":
+    case "paused":
       return "warning"
     case "mitigated":
     case "extended":

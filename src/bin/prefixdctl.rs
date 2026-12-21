@@ -539,6 +539,9 @@ struct HealthResponse {
     /// Router session summary; absent from older controllers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     router_sessions: Option<RouterSessionsHealth>,
+    /// Absent from controllers that predate the pause (ADR 039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<AutomationHealth>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -572,6 +575,35 @@ struct RouterDownPeer {
     state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct AutomationHealth {
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// The reason is operator text, so control characters are escaped.
+fn automation_summary(automation: &AutomationHealth) -> String {
+    let mut summary = automation.state.clone();
+    for (label, value) in [
+        (" since ", &automation.paused_at),
+        (" by ", &automation.paused_by),
+        (": ", &automation.reason),
+    ] {
+        if let Some(value) = value {
+            summary.push_str(label);
+            summary.push_str(value);
+        }
+    }
+    human_text(&summary)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -879,6 +911,14 @@ struct SafelistEntry {
     reason: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct AddSafelistResponse {
+    #[serde(default)]
+    withdrawn_mitigation_ids: Vec<uuid::Uuid>,
+    #[serde(default)]
+    withdrawal_error: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ErrorResponse {
     error: String,
@@ -891,6 +931,7 @@ enum ExitCategory {
     Auth,
     NotFound,
     BadRequest,
+    PartialSuccess,
 }
 
 impl ExitCategory {
@@ -901,6 +942,7 @@ impl ExitCategory {
             Self::Auth => 4,
             Self::NotFound => 5,
             Self::BadRequest => 6,
+            Self::PartialSuccess => 9,
         }
     }
 }
@@ -1007,11 +1049,16 @@ fn format_http_error(
 async fn response_json<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, CliError> {
+    let body = response_body(resp).await?;
+    serde_json::from_slice(&body)
+        .map_err(|error| CliError::failure(format!("parse error: {error}")))
+}
+
+async fn response_body(resp: reqwest::Response) -> Result<Vec<u8>, CliError> {
     let body = resp.bytes().await.map_err(|error| {
         CliError::new(ExitCategory::Connection, format!("request failed: {error}"))
     })?;
-    serde_json::from_slice(&body)
-        .map_err(|error| CliError::failure(format!("parse error: {error}")))
+    Ok(body.into())
 }
 
 fn preview_refusal(preview: &serde_json::Value) -> String {
@@ -1151,14 +1198,6 @@ impl Client {
             return Err(response_error(resp, self.credential()).await);
         }
         response_json(resp).await
-    }
-
-    async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), CliError> {
-        let resp = self.post_response(path, body).await?;
-        if !resp.status().is_success() {
-            return Err(response_error(resp, self.credential()).await);
-        }
-        Ok(())
     }
 
     async fn delete(&self, path: &str) -> Result<(), CliError> {
@@ -1350,6 +1389,10 @@ async fn main() -> ExitCode {
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.category == ExitCategory::PartialSuccess => {
+            eprintln!("warning: {}", e);
+            e.exit_code()
+        }
         Err(e) => {
             eprintln!("error: {}", e);
             e.exit_code()
@@ -1679,6 +1722,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 println!(
                     "  Pending withdrawals: {}",
                     withdrawal_backlog_summary(backlog)
+                );
+            }
+            if let Some(automation) = &health.automation {
+                println!(
+                    "  Automatic mitigations: {}",
+                    automation_summary(automation)
                 );
             }
             println!();
@@ -2157,13 +2206,58 @@ async fn cmd_safelist(
         }
 
         SafelistCommands::Add { prefix, reason, .. } => {
+            const HOST_FLOWSPEC_NOTE: &str = "Covered host FlowSpec rules are not withdrawn.";
             let body = serde_json::json!({
                 "prefix": prefix,
                 "reason": reason
             });
+            let resp = client.post_response("/v1/safelist", &body).await?;
+            if !resp.status().is_success() {
+                return Err(response_error(resp, client.credential()).await);
+            }
+            const MAY_BE_SAVED: &str =
+                "The safelist entry may be saved; check `prefixdctl safelist list`.";
+            // A body cut off after the 2xx keeps exit 3, but the entry may be saved.
+            let bytes = response_body(resp).await.map_err(|error| {
+                CliError::new(error.category, format!("{error}. {MAY_BE_SAVED}"))
+            })?;
+            // Controllers v0.20 and older answer an add with an empty body.
+            let (value, response) = if bytes.trim_ascii().is_empty() {
+                (serde_json::json!({}), AddSafelistResponse::default())
+            } else {
+                let saved = |error: serde_json::Error| {
+                    CliError::failure(format!("parse error: {error}. {MAY_BE_SAVED}"))
+                };
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(saved)?;
+                let response = serde_json::from_value(value.clone()).map_err(saved)?;
+                (value, response)
+            };
+            let partial = |warning: String| {
+                CliError::new(
+                    ExitCategory::PartialSuccess,
+                    format!("{}\n{HOST_FLOWSPEC_NOTE}", human_text(&warning)),
+                )
+            };
 
-            client.post_empty("/v1/safelist", &body).await?;
-            println!("Added {} to safelist", human_text(&prefix));
+            match format {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                    if let Some(warning) = response.withdrawal_error {
+                        return Err(partial(warning));
+                    }
+                    eprintln!("{HOST_FLOWSPEC_NOTE}");
+                }
+                OutputFormat::Table => {
+                    for id in &response.withdrawn_mitigation_ids {
+                        println!("Withdrawn mitigation {}", human_text(&id.to_string()));
+                    }
+                    if let Some(warning) = response.withdrawal_error {
+                        return Err(partial(warning));
+                    }
+                    println!("Added {} to safelist", human_text(&prefix));
+                    println!("{HOST_FLOWSPEC_NOTE}");
+                }
+            }
         }
 
         SafelistCommands::Remove { prefix } => {
@@ -3466,7 +3560,7 @@ mod tests {
     /// printing it, on every request method.
     #[tokio::test]
     async fn every_401_says_which_credential_to_send_or_replace() {
-        async fn every_method(client: &Client, path: &str) -> [String; 4] {
+        async fn every_method(client: &Client, path: &str) -> [String; 3] {
             let body = serde_json::json!({});
             [
                 client
@@ -3476,11 +3570,6 @@ mod tests {
                     .to_string(),
                 client
                     .post::<serde_json::Value>(path, &body)
-                    .await
-                    .unwrap_err()
-                    .to_string(),
-                client
-                    .post_empty(path, &body)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -3579,7 +3668,6 @@ mod tests {
                     .post::<serde_json::Value>(&path, &body)
                     .await
                     .unwrap_err(),
-                client.post_empty(&path, &body).await.unwrap_err(),
                 client.delete(&path).await.unwrap_err(),
             ];
             for error in errors {
@@ -3810,16 +3898,7 @@ mod tests {
 
         let (base, server) = body_response_server(201, "Created", b"{", 100, false).await;
         let client = Client::new(base, None).unwrap();
-        let result = cmd_safelist(
-            &client,
-            SafelistCommands::Add {
-                prefix: "203.0.113.10/32".into(),
-                reason: Some("test".into()),
-                operator: None,
-            },
-            OutputFormat::Table,
-        )
-        .await;
+        let result = client.delete("/body").await;
         server.abort();
         let _ = server.await;
         assert!(result.is_ok(), "{result:?}");
@@ -3900,6 +3979,23 @@ mod tests {
             );
             assert_eq!(*received.lock().unwrap(), paths);
         }
+    }
+
+    #[test]
+    fn automation_summary_shows_unknown_and_escapes_the_reason() {
+        let summary = |value| automation_summary(&serde_json::from_value(value).unwrap());
+        assert_eq!(summary(serde_json::json!({"state": "unknown"})), "unknown");
+        assert_eq!(
+            summary(serde_json::json!({"state": "active", "revision": 2})),
+            "active"
+        );
+        assert_eq!(
+            summary(serde_json::json!({
+                "state": "paused", "revision": 1, "paused_at": "2026-12-20T10:30:00Z",
+                "paused_by": "noc", "reason": "bad\u{1b}[2J data"
+            })),
+            "paused since 2026-12-20T10:30:00Z by noc: bad\\u{1b}[2J data"
+        );
     }
 
     #[test]

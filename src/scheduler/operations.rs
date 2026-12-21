@@ -45,6 +45,21 @@ pub(crate) struct BacklogSample {
     pub oldest_seconds: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AutomationSample {
+    revision: i64,
+    pub paused: bool,
+}
+
+impl From<&crate::domain::AutomationControl> for AutomationSample {
+    fn from(control: &crate::domain::AutomationControl) -> Self {
+        Self {
+            revision: control.revision,
+            paused: control.paused,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Snapshot {
     epoch: u64,
@@ -52,6 +67,11 @@ pub(crate) struct Snapshot {
     pub reconciliation: Option<Stream>,
     pub sample_success: Option<bool>,
     pub backlog: Option<BacklogSample>,
+    /// `None` until read, and again after a failed read: never "not paused".
+    pub automation: Option<AutomationSample>,
+    /// The newest revision published in this tenure. A failed read does not
+    /// lower it, so a late older reply cannot replace a newer state.
+    automation_revision: i64,
     pub peers: Option<prometheus::GaugeVec>,
 }
 
@@ -137,6 +157,20 @@ pub(super) fn reconciliation(state: &AppState, turn: &Turn, success: bool) {
     });
 }
 
+/// Publish this POP's pause state; `None` after a failed read (ADR 039). A read
+/// that started before a pause or resume cannot replace the newer state.
+pub(crate) fn automation(state: &AppState, turn: &Turn, read: Option<AutomationSample>) {
+    publish(state, turn, |snapshot, _| {
+        if let Some(read) = read {
+            if read.revision < snapshot.automation_revision {
+                return;
+            }
+            snapshot.automation_revision = read.revision;
+        }
+        snapshot.automation = read;
+    });
+}
+
 async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant>) {
     // A read already in flight when the first pass finishes can still see
     // pre-pass rows. Test before starting SQL, not when publishing its result.
@@ -175,6 +209,26 @@ async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant
     });
 }
 
+pub(crate) async fn sample_automation(state: &AppState, turn: &Turn) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let read = async {
+        let repo = state.repo.clone().for_bounded_reads(deadline)?;
+        repo.automation_control(&state.settings.pop).await
+    };
+    let sample = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(control)) => Some(AutomationSample::from(&control)),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "automation pause state sample failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("automation pause state sample timed out");
+            None
+        }
+    };
+    automation(state, turn, sample);
+}
+
 /// One non-overlapping read every 15 seconds, including immediately on acquisition.
 /// Fence changes cancel in-flight work, including a coalesced loss and regain.
 pub async fn run_withdrawal_observer(state: Arc<AppState>) {
@@ -201,7 +255,10 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
                 _ = &mut lost => break,
                 _ = async {
                     ticks.tick().await;
-                    sample(&state, &turn, &mut last_warning).await;
+                    tokio::join!(
+                        sample(&state, &turn, &mut last_warning),
+                        sample_automation(&state, &turn),
+                    );
                 } => {}
             }
         }

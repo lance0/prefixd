@@ -1371,3 +1371,91 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
         .await;
     assert!(partial.is_err(), "a deferral is stored whole or not at all");
 }
+
+/// 029 runs while other sessions hold and wait for `events` and `mitigations`,
+/// keeps every row, gives each bound POP an active control row, and a replay
+/// never ends a pause.
+#[tokio::test]
+async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let setup = connect(&fixture).await;
+    initialize_at(&setup, 28).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO speaker_targets (target_id, backend, endpoint, routing_namespace)
+         VALUES ('00000000-0000-4000-8000-0000000000a1', 'gobgp', 'speaker-a:50051', 'GLOBAL'),
+                ('00000000-0000-4000-8000-0000000000b1', 'gobgp', 'speaker-b:50051', 'GLOBAL');
+         INSERT INTO speaker_pop_bindings (pop, target_id)
+         VALUES ('pop-a', '00000000-0000-4000-8000-0000000000a1'), ('pop-b', '00000000-0000-4000-8000-0000000000b1');
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at, victim_ip, vector, action, outcome)
+         VALUES ('00000000-0000-4000-8000-000000000001', 'b1', 'fastnetmon', now(), now(), '203.0.113.10', 'udp_flood', 'ban', 'mitigated');
+         INSERT INTO mitigations (mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type, action_params_json, status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason)
+         VALUES ('00000000-0000-4000-8000-000000000010', 'scope', 'pop-a', '203.0.113.10', 'udp_flood',
+                '{"dst_prefix":"203.0.113.10/32","protocol":17,"dst_ports":[53]}', 'discard', '{}', 'active',
+                now(), now(), now() + interval '10 minutes',
+                '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000001', 'ban');"#,
+    )
+    .execute(&setup)
+    .await
+    .expect("seed a live 028 database");
+    let snapshot =
+        "SELECT (SELECT jsonb_agg(to_jsonb(m) ORDER BY mitigation_id) FROM mitigations m),
+                           (SELECT jsonb_agg(to_jsonb(e) ORDER BY event_id) FROM events e)";
+    let before: (serde_json::Value, serde_json::Value) =
+        sqlx::query_as(snapshot).fetch_one(&setup).await.unwrap();
+
+    // Admissions in flight for the whole migration.
+    let mut busy = setup.begin().await.unwrap();
+    sqlx::raw_sql(
+        "LOCK TABLE events, mitigations IN ROW EXCLUSIVE MODE;
+         SELECT 1 FROM mitigations FOR UPDATE; SELECT 1 FROM events FOR UPDATE;
+         SELECT 1 FROM speaker_pop_bindings FOR SHARE;",
+    )
+    .execute(&mut *busy)
+    .await
+    .expect("hold the busy rows");
+    let pool = tokio::time::timeout(
+        Duration::from_secs(30),
+        prefixd::db::init_postgres_pool(&fixture.url),
+    )
+    .await
+    .expect("the migration waits for no running admission")
+    .expect("migrate a database at 028");
+    busy.rollback().await.unwrap();
+
+    let after: (serde_json::Value, serde_json::Value) =
+        sqlx::query_as(snapshot).fetch_one(&setup).await.unwrap();
+    assert_eq!(after, before, "029 changed no event and no mitigation");
+    let seeded: Vec<(String, bool, i64)> =
+        sqlx::query_as("SELECT pop, paused, revision FROM automation_controls ORDER BY pop")
+            .fetch_all(&setup)
+            .await
+            .unwrap();
+    assert_eq!(
+        seeded,
+        [("pop-a".into(), false, 0), ("pop-b".into(), false, 0)]
+    );
+
+    let repo = prefixd::db::Repository::new(pool);
+    let (paused, changed) = repo
+        .set_automation("pop-a", true, "noc", Some("bad detector"), None)
+        .await
+        .unwrap();
+    assert!(changed && paused.paused);
+    let sql = include_str!("../migrations/029_automation_controls.sql");
+    sqlx::raw_sql(sql)
+        .execute(&setup)
+        .await
+        .expect("replay migration 029");
+    assert_eq!(repo.automation_control("pop-a").await.unwrap(), paused);
+    assert!(!repo.automation_control("pop-b").await.unwrap().paused);
+
+    // A half-written pause cannot exist.
+    assert!(
+        sqlx::query("UPDATE automation_controls SET reason = NULL WHERE pop = 'pop-a'")
+            .execute(&setup)
+            .await
+            .is_err()
+    );
+}

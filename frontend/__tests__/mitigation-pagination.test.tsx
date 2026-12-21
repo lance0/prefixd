@@ -340,6 +340,13 @@ describe("review regressions", () => {
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("q")).toBe("203.0.113.121")
   })
 
+  it("opens with no status filter from a status=all link", async () => {
+    renderApp(<MitigationsContentLive />, { url: "/mitigations?status=all" })
+    await screen.findByRole("link", { name: "203.0.113.1" })
+    expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBeNull()
+    expect(screen.getByRole("button", { name: "active" })).toHaveAttribute("aria-pressed", "false")
+  })
+
   it.each(["β".repeat(129), "x".repeat(257), "bad\0query"])("does not submit an invalid deep-link search (%#)", async (query) => {
     renderApp(<MitigationsContentLive initialSearch={query} />)
     await screen.findByRole("link", { name: "203.0.113.1" })
