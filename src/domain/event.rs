@@ -283,6 +283,17 @@ impl From<Option<String>> for EventOutcome {
     }
 }
 
+/// Gaps in destination rule admission, not an observation of router enforcement.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PortCoverage {
+    /// Distinct eligible destinations beyond the policy cap, in detector order.
+    pub omitted: Vec<u16>,
+    /// Ports in refused chunks, in admission order.
+    pub refused: Vec<u16>,
+    /// Ports in chunks with a server error. The rule may still exist.
+    pub unconfirmed: Vec<u16>,
+}
+
 /// The persisted outcome of an event. Final outcomes are write-once; a failed
 /// ban can recover. Mitigation IDs are committed with admission, before its RPC.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromRow, ToSchema)]
@@ -297,6 +308,10 @@ pub struct EventOutcomeRecord {
     /// Mitigations the event created, extended or withdrew.
     #[serde(default)]
     pub outcome_mitigation_ids: Vec<Uuid>,
+    /// Null if destination admission was not recorded, including historical events.
+    #[sqlx(json(nullable))]
+    #[serde(default)]
+    pub port_coverage: Option<Box<PortCoverage>>,
 }
 
 impl EventOutcomeRecord {
@@ -305,6 +320,7 @@ impl EventOutcomeRecord {
             outcome,
             outcome_reason: reason,
             outcome_mitigation_ids: mitigation_ids,
+            port_coverage: None,
         }
     }
 

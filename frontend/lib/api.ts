@@ -495,6 +495,8 @@ export interface Event {
   outcome?: EventOutcome
   outcome_reason?: string | null
   outcome_mitigation_ids?: string[]
+  /** Destination admission gaps. Null or absent means not recorded. */
+  port_coverage?: { omitted: number[]; refused: number[]; unconfirmed: number[] } | null
 }
 
 export const EVENT_OUTCOMES = [

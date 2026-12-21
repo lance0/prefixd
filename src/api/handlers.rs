@@ -116,8 +116,8 @@ use crate::db::{ListCursor, ListParams, MitigationCursor, MitigationListParams};
 use crate::domain::{
     ActionParams, ActionType, AttackEvent, AttackEventInput, EventOutcome, EventOutcomeRecord,
     FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation, MitigationIntent, MitigationRoute,
-    MitigationStatus, PacketLengthRange, TcpFlagsMatch, find_mitigation_owner, mitigation_rule,
-    validate_confidence, validate_top_src_ports,
+    MitigationStatus, PacketLengthRange, PortCoverage, TcpFlagsMatch, find_mitigation_owner,
+    mitigation_rule, validate_confidence, validate_top_src_ports,
 };
 use crate::error::{GuardrailError, PrefixdError};
 use crate::fence::Turn;
@@ -1912,6 +1912,54 @@ fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
     }
 }
 
+/// Classify each rejected chunk once, before ranking an all-failed request.
+/// Only partial admissions also need per-chunk text for the detector.
+fn destination_coverage(
+    rules: &[EventRuleOutcome],
+    errors: &[PrefixdError],
+    omitted: Vec<u16>,
+    admitted: bool,
+) -> (Option<Box<PortCoverage>>, Option<String>) {
+    use std::fmt::Write;
+
+    if !rules.iter().any(|rule| !rule.scope.dst_ports.is_empty()) {
+        return (None, None);
+    }
+    let mut gaps = Box::new(PortCoverage {
+        omitted,
+        ..Default::default()
+    });
+    if errors.is_empty() && gaps.omitted.is_empty() {
+        return (Some(gaps), None);
+    }
+    let mut notice = admitted.then(|| String::from("destination ports: "));
+    let mut refusals = errors.iter();
+    for (index, rule) in rules.iter().enumerate() {
+        let ports = &rule.scope.dst_ports;
+        let status = match rule.outcome {
+            RuleOutcome::Created => "created",
+            RuleOutcome::Extended => "extended",
+            RuleOutcome::Rejected => {
+                let error = refusals.next().expect("one error per rejected rule");
+                if error.status_code().is_server_error() {
+                    gaps.unconfirmed.extend_from_slice(ports);
+                    "unconfirmed"
+                } else {
+                    gaps.refused.extend_from_slice(ports);
+                    "refused"
+                }
+            }
+        };
+        if let Some(text) = &mut notice {
+            if index != 0 {
+                text.push_str(", ");
+            }
+            write!(text, "{status} {ports:?}").expect("writing to a String cannot fail");
+        }
+    }
+    (Some(gaps), notice)
+}
+
 fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
     use std::fmt::Write;
 
@@ -2905,6 +2953,12 @@ async fn admit_ban(
     }
 
     let mitigation_ids: Vec<Uuid> = rules.iter().filter_map(|rule| rule.mitigation_id).collect();
+    let (port_coverage, coverage_notice) = destination_coverage(
+        &rules,
+        &errors,
+        decision.omitted_dst_ports,
+        !mitigation_ids.is_empty(),
+    );
     if mitigation_ids.is_empty() {
         // A later transient failure cannot be hidden by a permanent first refusal.
         let error = errors
@@ -2924,12 +2978,10 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
-        if !decision.omitted_dst_ports.is_empty() {
+        if let Some(gaps) = port_coverage {
             let mut record = EventOutcomeRecord::from_error(&error, Vec::new());
-            append_omitted_ports(
-                record.outcome_reason.get_or_insert_default(),
-                &decision.omitted_dst_ports,
-            );
+            append_omitted_ports(record.outcome_reason.get_or_insert_default(), &gaps.omitted);
+            record.port_coverage = Some(gaps);
             trace.outcome = Some(record);
         }
         return Err(AppError(error));
@@ -2967,32 +3019,12 @@ async fn admit_ban(
     } else {
         None
     };
-    if !decision.omitted_dst_ports.is_empty()
-        || (!errors.is_empty() && rules.iter().any(|rule| !rule.scope.dst_ports.is_empty()))
-    {
-        let mut parts = Vec::new();
-        let mut refusals = errors.iter();
-        for rule in &rules {
-            let status = match rule.outcome {
-                RuleOutcome::Created => "created",
-                RuleOutcome::Extended => "extended",
-                RuleOutcome::Rejected
-                    if refusals
-                        .next()
-                        .is_some_and(|e| e.status_code().is_server_error()) =>
-                {
-                    "unconfirmed"
-                }
-                RuleOutcome::Rejected => "refused",
-            };
-            parts.push(format!("{status} {:?}", rule.scope.dst_ports));
-        }
-        let mut coverage = format!("destination ports: {}", parts.join(", "));
+    if let (Some(mut coverage), Some(gaps)) = (coverage_notice, &port_coverage) {
         if let Some(notice) = warning {
             coverage.push_str("; ");
             coverage.push_str(&notice);
         }
-        append_omitted_ports(&mut coverage, &decision.omitted_dst_ports);
+        append_omitted_ports(&mut coverage, &gaps.omitted);
         warning = Some(coverage);
     }
     let outcome_reason = match (first_reason, &warning) {
@@ -3001,7 +3033,7 @@ async fn admit_ban(
         (None, notice) => notice.clone(),
     };
 
-    trace.outcome = Some(EventOutcomeRecord::new(
+    let mut record = EventOutcomeRecord::new(
         if state.is_dry_run() {
             EventOutcome::DryRun
         } else if created_any {
@@ -3011,7 +3043,9 @@ async fn admit_ban(
         },
         outcome_reason,
         mitigation_ids.clone(),
-    ));
+    );
+    record.port_coverage = port_coverage;
+    trace.outcome = Some(record);
 
     if let (true, Some(group_id)) = (created_any, signal_group_id) {
         // A stale controller leaves the group open for the one that took over.

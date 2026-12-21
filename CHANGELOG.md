@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers together for migration 029](docs/how-to/upgrading.md#record-event-port-coverage).**
+  Back up PostgreSQL and stop all controllers sharing it first. The migration
+  is one-way. Older events show no port coverage.
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
   Startup and reload now reject `min_sources: 0` and non-finite or out-of-range
   `confidence_threshold` values. Use a finite score from 0.0 through 1.0.
@@ -68,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See gaps in destination port coverage.** `GET /v1/events` returns
+  `port_coverage`. The dashboard flags events with gaps and lists ports
+  omitted by policy, refused or unconfirmed in the event details.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

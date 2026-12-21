@@ -2,6 +2,18 @@
 
 ## After 0.30.0
 
+### Record event port coverage
+
+Back up PostgreSQL and stop all controllers sharing the database before
+upgrading them together. Migration 029 takes a brief `ACCESS EXCLUSIVE` lock
+on `events` to add a nullable JSONB column. It does not rewrite the table or
+backfill old events. Reads and writes can wait while the lock is held.
+
+The migration is one-way. Older controllers refuse the newer schema. To go
+back, follow the [database downgrade procedure](#database-schema-version-and-downgrade).
+Older events have no [recorded port coverage](../reference/api.md#destination-ports-and-splitting).
+A missing marker does not mean every port was covered.
+
 ### Check configuration symlinks
 
 Startup, reload and `prefixd --check` now refuse dangling configuration

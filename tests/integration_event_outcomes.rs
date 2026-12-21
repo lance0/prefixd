@@ -106,7 +106,12 @@ fn without_outcome(mut event: Value) -> Value {
     for key in ["event_id", "external_event_id", "ingested_at"] {
         fields.remove(key);
     }
-    for key in ["outcome", "outcome_reason", "outcome_mitigation_ids"] {
+    for key in [
+        "outcome",
+        "outcome_reason",
+        "outcome_mitigation_ids",
+        "port_coverage",
+    ] {
         fields.remove(key);
     }
     event
@@ -137,6 +142,14 @@ async fn refused_event_is_distinguishable_from_a_mitigated_one_and_audited() {
         json!([mitigated["mitigation_id"]])
     );
     assert_eq!(mitigated_row["outcome_reason"], Value::Null);
+    assert_eq!(
+        mitigated_row["port_coverage"],
+        json!({"omitted":[],"refused":[],"unconfirmed":[]})
+    );
+    assert_eq!(
+        refused_row["port_coverage"],
+        json!({"omitted":[],"refused":[53],"unconfirmed":[]})
+    );
     assert_eq!(refused_row["outcome"], "safelisted");
     assert_eq!(refused_row["outcome_reason"], refused["error"]);
     assert_eq!(refused_row["outcome_mitigation_ids"], json!([]));

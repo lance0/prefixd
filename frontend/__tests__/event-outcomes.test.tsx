@@ -50,6 +50,37 @@ function renderEvents() {
 }
 
 describe("event outcomes", () => {
+  it.each([
+    ["mitigated", { omitted: [9], refused: [1, 3, 5], unconfirmed: [80] }, ["Omitted by policy: 9", "Refused: 1, 3, 5", "Unconfirmed: 80"]],
+    ["extended", { omitted: [], refused: [123], unconfirmed: [] }, ["Refused: 123"]],
+    ["dry_run", { omitted: [80, 90], refused: [], unconfirmed: [] }, ["Omitted by policy: 80, 90"]],
+    ["failed", { omitted: [], refused: [], unconfirmed: [443] }, ["Unconfirmed: 443"]],
+    ["guardrail_rejected", { omitted: [], refused: [53], unconfirmed: [] }, ["Refused: 53"]],
+  ] as const)("shows recorded port gaps for %s without interpreting outcome text", async (outcome, coverage, labels) => {
+    const events = [
+      { ...rows[0], outcome, port_coverage: coverage, outcome_reason: "Controller explanation" },
+      { ...rows[1], port_coverage: null, outcome_reason: "destination ports: created [80], refused [443]" },
+      rows[2],
+      { ...rows[0], event_id: "covered", port_coverage: { omitted: [], refused: [], unconfirmed: [] } },
+    ]
+
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
+    renderEvents()
+    await screen.findByText("Controller explanation")
+    const [, affected, unknown, legacy, complete] = screen.getAllByRole("row")
+    const marker = outcome === "failed" || outcome === "guardrail_rejected" ? "Port gaps" : "Partial port coverage"
+    expect(within(affected).getByText(marker)).toBeVisible()
+
+    for (const row of [unknown, legacy, complete]) {
+      expect(within(row).queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
+    }
+
+    fireEvent.click(within(affected).getByRole("button", { name: "View event details" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText("Controller explanation")).toBeVisible()
+    expect(dialog.getAllByText(/^(Omitted by policy|Refused|Unconfirmed):/).map(el => el.textContent)).toEqual(labels)
+  })
+
   it("shows why each event did or did not mitigate", async () => {
     renderEvents()
     await screen.findByRole("link", { name: "203.0.113.10" })

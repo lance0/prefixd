@@ -219,7 +219,7 @@ retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
 Ban deduplication is per source and external `event_id`. A final outcome or
 any durably admitted mitigation returns `409` on resend. That response adds
-`event_outcome`, containing `outcome`, `outcome_reason` and
+`event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
 
@@ -309,6 +309,26 @@ For partial admission the same warning lists the ports created, extended,
 refused or unconfirmed. If all chunks fail, the error response has no
 `warning`. The stored `outcome_reason` includes the omissions alongside
 the ranked error or partial coverage when that write succeeds.
+
+Use `port_coverage` on the stored event rather than parsing `outcome_reason`.
+For example, if the first chunk was admitted, the second refused and two
+eligible ports exceeded the policy cap, the event can show:
+
+```json
+{"port_coverage": {"omitted": [10, 9], "refused": [6, 7, 8], "unconfirmed": []}}
+```
+
+- `omitted` lists distinct eligible ports beyond the cap in detector order.
+- `refused` lists ports in chunks rejected with a client error.
+- `unconfirmed` lists ports in chunks that hit a server error. A write may
+  have committed. Check the linked mitigations before acting.
+
+The last two lists follow admission order, with ports sorted within each
+chunk. Three empty lists mean no recorded gaps in the evaluated destination
+rules, not proof of router enforcement. The field is `null` when coverage
+was not recorded, including older events, events without destination ports
+and events that never reached destination rule admission. Older controllers
+omit the field. Neither case means full coverage.
 
 Manual creation is unchanged: manual `dst_ports` above `max_ports` returns 422
 and manual rules are never split. A static playbook source-port list with more
@@ -899,6 +919,7 @@ also retains visited pages for the app lifetime. Large-history memory and
       "action": "ban",
       "outcome": "mitigated",
       "outcome_reason": null,
+      "port_coverage": {"omitted": [], "refused": [], "unconfirmed": []},
       "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
     }
   ],

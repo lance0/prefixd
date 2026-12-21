@@ -372,6 +372,12 @@ async fn assert_replayed(fixture: &Fixture) {
         .await
         .expect("read the seeded event");
     assert_eq!(victims, ["203.0.113.9"], "the replay dropped stored events");
+    let coverage: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT port_coverage FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coverage, None, "replay must not infer historical coverage");
     let audits: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
         .fetch_all(&pool)
         .await
@@ -1332,7 +1338,11 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
             after.0,
             &["unban_hold_until", "deferred_unban_"][..],
         ),
-        (before.1, after.1, &["unban_deferred_ids"][..]),
+        (
+            before.1,
+            after.1,
+            &["unban_deferred_ids", "port_coverage"][..],
+        ),
     ] {
         for (old, new) in old
             .as_array()

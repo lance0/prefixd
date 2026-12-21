@@ -1432,7 +1432,7 @@ impl RepositoryTrait for Repository {
                 r#"
                 SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                        victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                       action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                       action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
                 FROM events
                 WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
                 ORDER BY ingested_at DESC, event_id DESC
@@ -1469,7 +1469,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR ingested_at >= $3)
@@ -1520,7 +1520,7 @@ impl RepositoryTrait for Repository {
                     let mut tx = db.write_transaction(3000, 4000).await?;
                     // A failed ban may recover; no final outcome or committed ID is erased.
                     sqlx::query(
-                        "UPDATE events SET outcome = $2, outcome_reason = $3,
+                        "UPDATE events SET outcome = $2, outcome_reason = $3, port_coverage = $5,
                              outcome_mitigation_ids = outcome_mitigation_ids || ARRAY(
                                  SELECT id FROM unnest($4::uuid[]) AS id
                                  WHERE NOT (id = ANY(outcome_mitigation_ids)))
@@ -1530,6 +1530,7 @@ impl RepositoryTrait for Repository {
                     .bind(record.outcome.as_str())
                     .bind(&record.outcome_reason)
                     .bind(&record.outcome_mitigation_ids)
+                    .bind(record.port_coverage.as_deref().map(sqlx::types::Json))
                     .execute(&mut *tx)
                     .await?;
                     Ok(tx)
@@ -2815,7 +2816,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events WHERE prefixd_victim_inet(victim_ip) = ANY($1::inet[])
             ORDER BY ingested_at DESC LIMIT $2
             "#,
@@ -4527,7 +4528,7 @@ mod checked_timestamp_rows {
         }
         check_row!(
             AttackEvent,
-            "gen_random_uuid() AS event_id, NULL::text AS external_event_id, 'test'::text AS source, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 17::integer AS protocol, NULL::bigint AS bps, NULL::bigint AS pps, '[]'::text AS top_dst_ports_json, NULL::text AS top_src_ports_json, NULL::real AS confidence, 'ban'::text AS action, NULL::jsonb AS raw_details, NULL::text AS outcome, NULL::text AS outcome_reason, '{}'::uuid[] AS outcome_mitigation_ids, NULL::text AS ban_admission_pop",
+            "gen_random_uuid() AS event_id, NULL::text AS external_event_id, 'test'::text AS source, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 17::integer AS protocol, NULL::bigint AS bps, NULL::bigint AS pps, '[]'::text AS top_dst_ports_json, NULL::text AS top_src_ports_json, NULL::real AS confidence, 'ban'::text AS action, NULL::jsonb AS raw_details, NULL::text AS outcome, NULL::text AS outcome_reason, '{}'::uuid[] AS outcome_mitigation_ids, NULL::jsonb AS port_coverage, NULL::text AS ban_admission_pop",
             [event_timestamp, ingested_at],
             []
         );
