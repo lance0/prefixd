@@ -10,6 +10,31 @@ prefixd exposes a REST API for event ingestion, mitigation management, and opera
 
 ## Authentication
 
+The controller allows three seconds per PostgreSQL lookup of a session,
+operator, directory grant or API token, including ingest tokens. At most
+nine credential lookups hold or wait for the ten pool connections at once.
+More lookups wait for a turn, then for a connection, within their three
+seconds. A lookup that gets the last free connection, because other work
+holds the rest, returns it and answers `503` without running a query. A
+waiting lookup can get a released connection before a writer that waited
+less; it returns that connection at once if the pool is still full. A
+connection that other work is still returning counts as busy. A canceled
+lookup can hold its connection until PostgreSQL ends the query, within the
+three seconds. Other work, including session writes and cleanup, shares the
+pool. This limit does not reserve a connection for a particular writer.
+
+A failed lookup or a full pool returns `503` with code
+`lookup_unavailable`. A corrupt operator or
+directory account row, such as an unknown role or a value that will not
+decode, returns `500`. Keep the cookie:
+the controller could not verify the credential. This also applies when a
+route loads a session cookie in `none` or `mtls` mode. In `mtls` mode, a
+leftover session whose user cannot be read has no user; the client
+certificate still authenticates the request. `GET /v1/auth/me` and the
+WebSocket upgrade, which need a session user, then answer `401`. The directory sign-in
+browser routes still redirect on failure. A corrupt session record or a
+failure saving a session after a handler ran can still return `500`.
+
 ### API tokens
 
 Detectors, automation and `prefixdctl` authenticate with a named API token in
@@ -41,7 +66,11 @@ Each token has a name, one scope and optional bindings:
   every POP that shares the database.
 - **Expiry.** `expires_at` is optional; tokens do not expire by default.
 - **Last used.** The active controller records `last_used_at` at most once a
-  minute per token. A standby records nothing.
+  minute per token. A standby records nothing. The stamp is advisory: one
+  runs per token at a time, and it runs only if it can get a connection
+  without queueing and still leave one free, so `last_used_at` can lag under
+  load. The next due
+  request stamps it.
 
 Only `Authorization: Bearer` (the scheme is case-insensitive) is a token
 credential, and it replaces the session:
@@ -3030,6 +3059,9 @@ an unknown username looks the same as a wrong password. See
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
 
+**Response (503 Service Unavailable):** The controller could not read the
+session or operator. Check PostgreSQL before retrying.
+
 ### Directory Sign-in
 
 ```http
@@ -3084,8 +3116,10 @@ A request with no session has nothing to delete and answers `200` in every mode.
 On an error the cookie is not cleared, and the response carries the standard
 JSON error body with its `code`.
 
-The session layer loads the session before logout runs. If the store fails
-during that load, the session layer answers, and that is currently a `500`.
+The session layer loads the session before logout runs. If loading the
+cookie's session or its user fails before the handler runs, logout answers
+`503` and sets no cookie. The session may still be valid; retry when storage
+recovers.
 
 ### Current User
 
@@ -3108,7 +3142,8 @@ actor `oidc:<account_id>` and `role` is this session's role. `display_name` is
 included if the issuer sent a usable name. It is never used for authorization.
 
 **Response (401 Unauthorized):** Not logged in, or authentication mode is `none`.
-Anonymous access does not create an authenticated operator profile.
+Anonymous access does not create an authenticated operator profile. In `mtls`
+mode, a leftover session whose user cannot be read also answers `401`.
 
 ---
 
@@ -3672,10 +3707,12 @@ cookie can replace; native mTLS requires a client certificate. `none` requires
 no credentials. An ingest token gets 403.
 
 In credentials mode, an unreadable token store returns `503` with
-`credential store unavailable; retry`, without operational details. A token
+`credential store unavailable; retry`, without operational details. A
+corrupt token record, such as a value that will not decode, returns `500`.
+A token
 can authenticate during an isolated session-store failure only if the token
-store remains readable. A failed cookie-only session load stays unauthenticated
-and returns `500`. Public liveness at `/v1/health` remains available; unknown
+store remains readable. A database failure loading a session cookie or its
+user returns `503`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
 The controller waits at most **5 seconds** for health detail, including
@@ -5489,7 +5526,7 @@ playbook requests cannot choose a scrubber target.
 
 | Method and path | Meaning |
 | --- | --- |
-| `GET /v1/scrubbers` | Configured targets/revisions, readiness and arm/latch state |
+| `GET /v1/scrubbers` | Configured targets/revisions, readiness and arm/latch state. Returns `503` if the profile lock stays busy for three seconds. |
 | `POST /v1/scrubbers/{profile}/arm` | Fresh readiness and completed withdrawal, with exact `revision` |
 | `POST /v1/diversions/preview` | Read-only controller checks and exact match/target confirmation |
 | `POST /v1/diversions` | Persist manual intent before guarded mutation; returns `202` |
