@@ -116,7 +116,9 @@ fn recorded_release_and_tampered_copies() {
     assert!(text.contains("unverified source") && text.contains("observed unknown"));
     assert!(text.contains("docker pull ghcr.io/lance0/prefixd@sha256:6bd9cf41"));
     assert!(text.contains("docker pull ghcr.io/lance0/prefixd-dashboard@sha256:a47f1a2d"));
-    assert!(text.contains("--check") && text.contains("private final backup"));
+    // No verified deployment here, so no command may run the new controller.
+    assert!(!text.contains("--check") && text.contains("no preflight command is printed"));
+    assert!(text.contains("private final backup"));
     assert_eq!(refused(&mut offline(release), 8)["signature"], "verified");
     let bad_root = dir.path().join("bad-root.json");
     fs::write(&bad_root, "{}").unwrap();

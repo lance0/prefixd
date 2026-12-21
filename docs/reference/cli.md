@@ -307,6 +307,10 @@ including a custom mirror set there.
   `COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml` in `.env`.
   Unset shell overrides for images, Compose project, files, profile, Docker
   host/context and database password. A different layout needs manual review.
+  The controller must use the image entrypoint, so `--check` reaches prefixd.
+  Each running container must still run as the user its service sets. If the
+  deployment is not verified, the plan omits the preflight command and points
+  to the upgrade guide.
 - For signed sources the verifier checks the running controller and dashboard
   image IDs against the signed **source** index digest, the selected platform
   manifest digest or that manifest's config digest. Docker image stores differ

@@ -90,6 +90,9 @@ fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
     }
 }
 
+const PREFLIGHT: &str =
+    r#"docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check"#;
+
 // Compare the live schema with the serving controller and the signed start
 // of the hop only; the target schema and this binary say nothing about it.
 fn schema(observed: Option<&SchemaHealth>, before: u32) -> String {
@@ -109,13 +112,15 @@ fn schema(observed: Option<&SchemaHealth>, before: u32) -> String {
     )
 }
 
+/// Returns whether the deployment was verified, including a controller
+/// entrypoint that passes `--check` to prefixd.
 pub(super) async fn observe(
     args: &Args,
     controller: &Client,
     manifest: &Manifest,
     upgrade: &Upgrade,
     report: &mut Report,
-) {
+) -> bool {
     let (health, platform) = tokio::join!(
         detail(controller, args.bundle_dir.is_some()),
         compose::platform()
@@ -158,9 +163,13 @@ pub(super) async fn observe(
         Err(error) => (*error).into(),
     };
     report.host = format!("{running}; {layout}; image-only compatibility not established");
+    deployment.is_ok()
 }
 
-pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
+// Print the preflight command only for a verified deployment. Under another
+// entrypoint, `--check` may not reach prefixd and `run` could start a
+// migrating controller before the stop and the final backup.
+pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade, verified: bool) -> Vec<String> {
     let mut steps = vec![format!("Manual guide: {}",upgrade.guide),
         "Freeze writes, drain diversions and check pending withdrawals. Leases can lapse during restart; unleased rules can outlive TTL.".into()];
     if upgrade.from == "0.29.1" && manifest.release.tag == "v0.30.0" {
@@ -180,7 +189,13 @@ pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
     }
     steps.extend([
         "Use the guide's profile and service variables. Do not recreate containers during preflight.",
-        r#"docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check"#,
+    ].map(String::from));
+    steps.push(if verified {
+        PREFLIGHT.into()
+    } else {
+        format!("Deployment not verified: no preflight command is printed. Run the preflight exactly as the manual guide describes: {}", upgrade.guide)
+    });
+    steps.extend([
         "If preflight fails, stop here. Coordinate the stop of every controller sharing the database, standbys first. Take and verify the guide's private final backup before starting a new controller.",
         r#"After all controllers stop, set a fresh private backup path per the guide. Run: ( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "${backup:?set backup}" )"#,
         r#"test -s "$backup" && grep -Fq 'PostgreSQL database dump' "$backup" && tail -n 20 "$backup" | grep -Fq 'PostgreSQL database dump complete'"#,
@@ -222,6 +237,34 @@ mod tests {
             assert_eq!(detail(&client, true).await.err(), Some(expected));
             server.abort();
         }
+    }
+
+    #[test]
+    fn preflight_command_needs_a_verified_deployment() {
+        let manifest = super::super::policy::parse(
+            &std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/update/prefixd-release-manifest.json"
+            ))
+            .unwrap(),
+            "v0.30.0",
+        )
+        .unwrap();
+        let upgrade = &manifest.upgrades[0];
+        let preflight = |verified| {
+            plan(&manifest, upgrade, verified)
+                .iter()
+                .filter(|s| s.contains("--check"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(preflight(true), [PREFLIGHT]);
+        assert!(preflight(false).is_empty());
+        assert!(
+            plan(&manifest, upgrade, false)
+                .iter()
+                .any(|s| s.contains(&upgrade.guide) && s.starts_with("Deployment not verified"))
+        );
     }
 
     #[test]

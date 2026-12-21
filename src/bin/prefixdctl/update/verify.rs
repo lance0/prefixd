@@ -346,8 +346,8 @@ async fn check(
     report.hop = "listed";
     let m = &upgrade.migration;
     report.schema = format!("{} → {} ({})", m.schema_before, m.schema_after, m.kind);
-    host::observe(args, controller, &manifest, upgrade, report).await;
-    report.plan = host::plan(&manifest, upgrade);
+    let verified = host::observe(args, controller, &manifest, upgrade, report).await;
+    report.plan = host::plan(&manifest, upgrade, verified);
     Ok(())
 }
 

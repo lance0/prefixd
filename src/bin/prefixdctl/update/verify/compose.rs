@@ -8,7 +8,7 @@ const BASE: &str = "docker-compose.yml";
 const INVENTORY: &str = "docker-compose.inventory.yml";
 const LAYOUT: &str = "drift: unsupported Compose layout or override";
 const PROFILE: &str = "drift: expected exactly one rustbgpd or gobgp profile in .env";
-const RUNNING: &str = "drift: running project, profile or image differs from Compose";
+const RUNNING: &str = "drift: running project, profile, image or user differs from Compose";
 const UNKNOWN: &str = "unknown: cannot inspect local containers";
 const OVERRIDES: &[&str] = &[
     "COMPOSE_PROJECT_NAME",
@@ -201,7 +201,11 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
     let controller = &services[&ctrl];
     let init = &services["init"];
     let speaker = &services[p.profile];
+    // The plan's preflight relies on `run <service> --check` reaching prefixd:
+    // the image entrypoint (no override) or exactly `prefixd`.
     if controller["user"] != "999:999"
+        || !(controller["entrypoint"].is_null()
+            || controller["entrypoint"] == serde_json::json!(["prefixd"]))
         || !matches!(
             controller["stop_grace_period"].as_str(),
             Some("1m5s" | "65s")
@@ -283,7 +287,7 @@ async fn running(config: &Value, p: &Project<'_>) -> Result<(String, String), &'
         return Err("unknown: no running Compose project found");
     }
     let mut inspect = docker();
-    inspect.args(["inspect","--type","container","--format",r#"[{{json (index .Config.Labels "com.docker.compose.service")}},{{json .Config.Image}},{{json .Image}},{{json .State.Running}}]"#]);
+    inspect.args(["inspect","--type","container","--format",r#"[{{json (index .Config.Labels "com.docker.compose.service")}},{{json .Config.Image}},{{json .Image}},{{json .State.Running}},{{json .Config.User}}]"#]);
     for id in ids.lines() {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(UNKNOWN);
@@ -291,24 +295,34 @@ async fn running(config: &Value, p: &Project<'_>) -> Result<(String, String), &'
         inspect.arg(id);
     }
     let data = capture(inspect).await.map_err(|_| UNKNOWN)?;
+    observed(config, p, &data, ids.lines().count())
+}
+
+// A container keeps the user it started with; a restored checkout does not
+// change it. Compare every service user the config sets explicitly.
+fn observed(
+    config: &Value,
+    p: &Project<'_>,
+    data: &[u8],
+    expected: usize,
+) -> Result<(String, String), &'static str> {
     let mut images = std::collections::BTreeMap::new();
     let mut count = 0;
     for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-        let (service, image, id, running): (String, String, String, bool) =
+        let (service, image, id, running, user): (String, String, String, bool, String) =
             serde_json::from_slice(line).map_err(|_| UNKNOWN)?;
+        let wanted = &config["services"][&service];
         if !running
             || !valid_digest(&id)
-            || config["services"][&service]["image"] != image
+            || wanted["image"] != image
+            || wanted["user"].as_str().is_some_and(|u| u != user)
             || images.insert(service, id).is_some()
         {
             return Err(RUNNING);
         }
         count += 1;
     }
-    if count != ids.lines().count()
-        || !images.contains_key(p.profile)
-        || !images.contains_key("postgres")
-    {
+    if count != expected || !images.contains_key(p.profile) || !images.contains_key("postgres") {
         return Err(RUNNING);
     }
     Ok((
@@ -390,6 +404,46 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn running_container_user_must_match_the_config() {
+        let p = Project {
+            name: "prefixd",
+            profile: "rustbgpd",
+            inventory: false,
+        };
+        let config = serde_json::json!({"services": {
+            "prefixd-rustbgpd": {"image": "ctrl", "user": "999:999"},
+            "rustbgpd": {"image": "speaker", "user": "999:999"},
+            "postgres": {"image": "db"},
+            "dashboard": {"image": "ui"},
+        }});
+        let digest = |n: u8| format!("sha256:{}", format!("{n:02x}").repeat(32));
+        let lines = |controller_user: &str| {
+            [
+                ("prefixd-rustbgpd", "ctrl", controller_user),
+                ("rustbgpd", "speaker", "999:999"),
+                ("postgres", "db", "postgres"),
+                ("dashboard", "ui", ""),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(n, (svc, image, user))| {
+                serde_json::json!([svc, image, digest(n as u8), true, user]).to_string() + "\n"
+            })
+            .collect::<String>()
+        };
+        let (controller, dashboard) =
+            observed(&config, &p, lines("999:999").as_bytes(), 4).unwrap();
+        assert_eq!((controller, dashboard), (digest(0), digest(3)));
+        for user in ["0:0", "", "999"] {
+            assert_eq!(
+                observed(&config, &p, lines(user).as_bytes(), 4),
+                Err(RUNNING),
+                "{user}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires Docker Compose"]
     async fn rendered_secret_stays_private_on_both_profiles() {
@@ -410,6 +464,18 @@ mod tests {
             let mut config = render(cwd, &p).await.unwrap();
             assert!(config["services"]["postgres"]["environment"]["POSTGRES_PASSWORD"] == secret);
             validate(&config, &p, "0.30.0").unwrap();
+            let ctrl = format!("prefixd-{profile}");
+            config["services"][&ctrl]["entrypoint"] = serde_json::json!(["prefixd"]);
+            validate(&config, &p, "0.30.0").unwrap();
+            for entrypoint in [
+                serde_json::json!(["/bin/sh", "-c", "prefixd"]),
+                serde_json::json!(["prefixd", "--config", "/etc/prefixd"]),
+                serde_json::json!([]),
+            ] {
+                config["services"][&ctrl]["entrypoint"] = entrypoint;
+                assert_eq!(validate(&config, &p, "0.30.0"), Err(LAYOUT));
+            }
+            config["services"][&ctrl]["entrypoint"] = Value::Null;
             config["services"]["init"]["image"] = secret.into();
             let error = validate(&config, &p, "0.30.0").unwrap_err();
             assert_eq!(error, LAYOUT);
