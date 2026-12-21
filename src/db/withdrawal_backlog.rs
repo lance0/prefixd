@@ -1,5 +1,5 @@
 //! Read-only observation. Never wait for a checkout or read a saved rule.
-use crate::error::Result;
+use crate::error::{PrefixdError, Result};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::time::Duration;
 use uuid::Uuid;
@@ -49,7 +49,7 @@ pub(super) async fn query(
         read(pool, pop, target, Duration::from_millis(500)),
     )
     .await
-    .map_err(|_| sqlx::Error::PoolTimedOut)?
+    .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
 }
 
 /// A pool connection that leaves one slot free for lifecycle work. It never
@@ -78,7 +78,7 @@ pub(super) async fn spare_connection(
                 }
                 std::task::Poll::Pending => tokio::time::timeout(open_timeout, opening)
                     .await
-                    .map_err(|_| sqlx::Error::PoolTimedOut)??,
+                    .map_err(|_| PrefixdError::DatabaseBudgetExceeded)??,
             }
         }
         None => return Err(sqlx::Error::PoolTimedOut.into()),
@@ -115,7 +115,6 @@ async fn read(
 mod tests {
     use super::*;
     use crate::db::{Repository, RepositoryTrait, turn_tests::postgres};
-    use crate::error::PrefixdError;
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]
@@ -227,6 +226,52 @@ mod tests {
             futures_util::poll!(Box::pin(query(&sparse, "pop", None))),
             std::task::Poll::Ready(Err(PrefixdError::Database(sqlx::Error::PoolTimedOut)))
         ));
+    }
+
+    #[tokio::test]
+    async fn deadline_cause_opening_a_spare_connection() {
+        let (_container, pool) = postgres().await;
+        let opening = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(2))
+            .after_connect(|_, _| Box::pin(std::future::pending()))
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        tokio::time::pause();
+        assert!(matches!(
+            query(&opening, "pop", None).await,
+            Err(PrefixdError::DatabaseBudgetExceeded)
+        ));
+        // The paused clock advances only to a timer, so two seconds pin the
+        // SQLx acquire timer, not an immediate refusal of a reserved slot.
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            spare_connection(&opening, Duration::from_secs(5)).await,
+            Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+        ));
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn deadline_cause_backlog_read_after_checkout() {
+        let (_container, pool) = postgres().await;
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE withdrawal_requests IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        pool.acquire().await.unwrap().return_to_pool().await;
+        let mut sample = std::pin::pin!(query(&pool, "pop", None));
+        tokio::time::pause();
+        assert!(futures_util::poll!(&mut sample).is_pending());
+        assert_eq!(pool.num_idle(), 0);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(matches!(
+            sample.await,
+            Err(PrefixdError::DatabaseBudgetExceeded)
+        ));
+        tokio::time::resume();
+        lock.rollback().await.unwrap();
     }
 
     #[tokio::test]

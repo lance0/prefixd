@@ -110,6 +110,26 @@ async fn canceled_session_load_releases_its_connection_before_unlock() {
 }
 
 #[tokio::test]
+async fn credential_deadline_keeps_lookup_unavailable_without_a_cookie_change() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 1).await;
+    let _held = pool.acquire().await.unwrap();
+    let app = router(&pool, AuthMode::Credentials);
+    tokio::time::pause();
+    let response = app.oneshot(cookie(Id::default())).await.unwrap();
+    tokio::time::resume();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+        "lookup_unavailable"
+    );
+}
+
+#[tokio::test]
 async fn cookie_storage_timeout_is_unavailable_in_every_mode() {
     let (_container, observer) = postgres().await;
     let pool = small_pool(&observer, 3).await;
