@@ -776,10 +776,10 @@ installed and every pass can fail. Check
 `client_deadline` means the client ran out of time, including the allowance
 for returning the connection. `pool_timeout` means the pool's own checkout
 timer expired. PostgreSQL lock waits and statement cancellations report
-`55P03` and `57014` respectively. A failed
-safelist read while checking a present blackhole is a run error and does not
-increment `prefixd_reconciliation_repairs_total`: only a speaker mutation
-attempt counts as a repair. A missing commit reply is logged as `database
+`55P03` and `57014` respectively. A failed safelist read while checking a
+present blackhole is a run error and does not increment
+`prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
+as a repair. A missing commit reply is logged as `database
 commit outcome unknown` with the `operation` and the mitigation, event or signal
 group ID; check the stored state and audit. During expiry work (a pass or the
 on-time tick), the warning `withdrawal completion not confirmed` can follow it

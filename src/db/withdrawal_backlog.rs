@@ -241,10 +241,14 @@ mod tests {
             query(&opening, "pop", None).await,
             Err(PrefixdError::DatabaseBudgetExceeded)
         ));
+        // The paused clock advances only to a timer, so two seconds pin the
+        // SQLx acquire timer, not an immediate refusal of a reserved slot.
+        let started = tokio::time::Instant::now();
         assert!(matches!(
             spare_connection(&opening, Duration::from_secs(5)).await,
             Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
         ));
+        assert!(started.elapsed() >= Duration::from_secs(2));
         tokio::time::resume();
     }
 

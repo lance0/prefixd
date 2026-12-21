@@ -60,6 +60,24 @@ has too little time left to start a statement. Keep the causes separate
 when diagnosing pool pressure. These are [log fields](../reference/speaker-backends.md#scheduler-database-waits),
 not new Prometheus metrics.
 
+Outside a lifecycle phase, a client deadline now logs `error=database work
+timed out before commit` instead of `database error: pool timed out while
+waiting for an open connection`. These lines carry no `operation`, `phase` or
+`cause`:
+
+- `withdrawal backlog health check failed`
+- `hostgroup unban ban lookup failed`
+- `detector unban storage access failed`
+- `API token lookup failed`
+- `operations incident evaluation failed`
+
+`prefixdctl token verify` reports the same text. Update alerts that match the
+SQLx text. A filter on `database work timed out before commit` now also
+matches these lines, so select lifecycle timeouts by `operation` or `cause`.
+The message names the client deadline, not the commit boundary: a credential
+read has no commit, and a session write's deadline includes its commit, so
+the write may have landed.
+
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of

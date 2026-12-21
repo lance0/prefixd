@@ -4720,7 +4720,8 @@ pub async fn require_active_controller(
 
 /// Logs a database driver failure once, where its public text replaces it in
 /// an answer. The display text stays in the log for diagnosis. A budget timeout
-/// was already logged with its operation, phase and cause.
+/// was already logged with its operation, phase and cause. Only a lifecycle
+/// phase logs it; a caller outside a phase must log it itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
         PrefixdError::Database(_) => {
@@ -4748,6 +4749,8 @@ pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
 /// the error text.
 pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
     match error {
+        // A lifecycle phase already logged a budget timeout. A caller outside
+        // a phase must log it itself.
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
         PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_) => {
             log_database_error(error, context)
