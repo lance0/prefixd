@@ -980,43 +980,78 @@ async fn an_undecodable_operator_row_is_an_internal_error_not_unavailable() {
 
 /// A credential read that queued for a full pool before a writer gets the
 /// next released connection first. The pool is still full, so it hands the
-/// connection to the writer without running SQL.
+/// connection to the writer without running SQL, queues again, and succeeds
+/// once a connection is spare.
 #[tokio::test]
 async fn a_queued_credential_read_hands_a_full_pool_back_to_a_writer() {
     let (_container, observer) = postgres().await;
     let pool = small_pool(&observer, 2).await;
     warm(&pool, 2).await;
     let repo = Repository::new(pool.clone());
+    // A read that ran its query would wait here, holding its connection.
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operators IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
     let first = pool.acquire().await.unwrap();
-    let _second = pool.acquire().await.unwrap();
+    let second = pool.acquire().await.unwrap();
     let mut read = std::pin::pin!(repo.get_operator_by_id(Uuid::new_v4()));
     assert!(futures_util::poll!(&mut read).is_pending());
     let mut writer = std::pin::pin!(pool.acquire());
     assert!(futures_util::poll!(&mut writer).is_pending());
     drop(first);
+    let written = timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            written = &mut writer => written.unwrap(),
+            result = &mut read => {
+                panic!("the read answered before the writer got its connection: {result:?}")
+            }
+        }
+    })
+    .await
+    .expect("the writer gets the connection");
+    assert_eq!(
+        lock_waiters(&observer, "%FROM operators WHERE operator_id%").await,
+        0,
+        "the read ran SQL on the last slot"
+    );
+    drop((written, second));
+    lock.rollback().await.unwrap();
     let result = timeout(Duration::from_secs(2), read)
         .await
-        .expect("the read answers");
-    assert!(
-        matches!(result, Err(PrefixdError::CredentialStoreUnavailable)),
-        "the read ran on the last slot: {result:?}"
-    );
-    timeout(Duration::from_secs(2), writer)
-        .await
-        .expect("the writer gets the connection")
-        .unwrap();
+        .expect("the read answers once a connection is spare");
+    assert!(matches!(result, Ok(None)), "{result:?}");
 }
 
 /// Another task takes the spare connection between the read's permit and its
-/// checkout. The read must notice after checkout, return the last
-/// slot and run no SQL.
+/// checkout. The read must notice after checkout, return the last slot
+/// without running SQL, and succeed once a connection is spare.
 #[tokio::test]
 async fn a_credential_read_returns_a_last_slot_taken_after_its_check() {
     use crate::db::checkout_hook::{HOOK, Hook};
     let (_container, observer) = postgres().await;
-    let pool = small_pool(&observer, 3).await;
+    // Count releases, so the test takes the last slot only after the read
+    // has had it and handed it back.
+    let (released, mut releases) = tokio::sync::watch::channel(0_usize);
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .after_release(move |_, _| {
+            released.send_modify(|count| *count += 1);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(observer.connect_options().as_ref().clone())
+        .await
+        .unwrap();
     warm(&pool, 3).await;
     let repo = Repository::new(pool.clone());
+    // A read that ran its query would wait here, holding its connection.
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operators IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
     let _first = pool.acquire().await.unwrap();
     let hook = Hook::default();
     let read = tokio::spawn(HOOK.scope(hook.clone(), async move {
@@ -1025,16 +1060,85 @@ async fn a_credential_read_returns_a_last_slot_taken_after_its_check() {
     timeout(Duration::from_secs(2), hook.paused.notified())
         .await
         .expect("the read reached checkout");
-    let _second = pool.acquire().await.unwrap();
+    let second = pool.acquire().await.unwrap();
+    let before = *releases.borrow_and_update();
     hook.resume.notify_one();
+    timeout(
+        Duration::from_secs(2),
+        releases.wait_for(|count| *count > before),
+    )
+    .await
+    .expect("the read handed the last slot back")
+    .unwrap();
+    let third = timeout(Duration::from_secs(2), pool.acquire())
+        .await
+        .expect("the read returned the last slot")
+        .unwrap();
+    assert_eq!(
+        lock_waiters(&observer, "%FROM operators WHERE operator_id%").await,
+        0,
+        "the read ran SQL on the last slot"
+    );
+    assert!(
+        !read.is_finished(),
+        "the read answered while the pool was full"
+    );
+    drop((second, third));
+    lock.rollback().await.unwrap();
     let result = timeout(Duration::from_secs(2), read)
         .await
-        .expect("the read answers")
+        .expect("the read answers once a connection is spare")
         .unwrap();
+    assert!(matches!(result, Ok(None)), "{result:?}");
+}
+
+/// A pool that stays full answers at the read's deadline, not before. Each
+/// time the read gets the last slot it hands it back without running SQL, and
+/// it pauses between attempts instead of spinning.
+#[tokio::test]
+async fn a_credential_read_answers_unavailable_when_the_pool_stays_full() {
+    let (_container, observer) = postgres().await;
+    let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = released.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .after_release(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(observer.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    warm(&pool, 2).await;
+    let _held = pool.acquire().await.unwrap();
+    // Long enough for a statement, so a read that ran one would answer.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let repo = Arc::new(Repository::new(pool.clone()))
+        .for_bounded_reads(deadline)
+        .unwrap();
+    let before = released.load(std::sync::atomic::Ordering::Relaxed);
+    let result = timeout(
+        Duration::from_secs(5),
+        repo.get_operator_by_id(Uuid::new_v4()),
+    )
+    .await
+    .expect("the read answers within its deadline");
     assert!(
-        matches!(result, Err(PrefixdError::CredentialStoreUnavailable)),
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
         "the read ran on the last slot: {result:?}"
     );
+    assert!(
+        tokio::time::Instant::now() >= deadline,
+        "the read answered before its deadline"
+    );
+    // Each attempt hands the slot back, and each release pings PostgreSQL. A
+    // paused retry makes a few hundred in 1.5 s; a spin makes thousands.
+    let attempts = released.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(
+        (1..=1000).contains(&attempts),
+        "{attempts} releases before the deadline"
+    );
+    // The read did not keep the slot it was handing back.
     warm(&pool, 1).await;
 }
 

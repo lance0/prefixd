@@ -178,6 +178,10 @@ macro_rules! api_token_columns {
     };
 }
 
+/// How long a credential read waits before checking out again after it found
+/// the pool full. A connection usually frees within milliseconds.
+const FULL_POOL_RETRY: Duration = Duration::from_millis(5);
+
 /// Live or pending outstanding diversions whose return leg selects a victim
 /// inside the source prefix `$2` at POP `$1` (ADR 030 R5).
 const PAIR_VICTIM_IN_SOURCE: &str = "SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND snapshot_json::jsonb->'return_rule' IS NOT NULL AND status IN ('pending','active','withdrawing'))";
@@ -1305,18 +1309,20 @@ impl Repository {
     /// Credential reads wait, within their deadline, for one of `max - 1`
     /// shared permits, so at most `max - 1` of them hold or wait for a
     /// connection at once. A read with a permit then waits in the pool's queue
-    /// within the same deadline. After checkout and before any SQL, it returns
-    /// the connection and answers 503 if it took the last one. The check
-    /// counts a connection that other work is still returning as busy.
+    /// within the same deadline. After checkout and before any SQL, a read
+    /// that took the last connection returns it and checks out again, still
+    /// within that deadline. It answers 503 only when the deadline ends. The
+    /// check counts a connection that other work is still returning as busy.
     ///
     /// There is no check before checkout, unlike the withdrawal sampler. A
     /// pool that is full for a moment, for example with token-use stamps,
-    /// would then refuse reads that a released connection serves within
+    /// would then hold back reads that a released connection serves within
     /// milliseconds. So a queued read can get a released connection ahead of
     /// a writer that queued after it. If the pool is still full, it hands the
-    /// connection back without running SQL, so at most `max - 1` reads each
-    /// delay that writer by one release. A serial pool has no spare; its reads
-    /// queue within the deadline.
+    /// connection back without running SQL and queues again behind that
+    /// writer, so at most `max - 1` reads each delay the writer by one
+    /// release. A serial pool has no spare; its reads queue within the
+    /// deadline.
     ///
     /// A finished read returns its connection before it releases its permit,
     /// so the next read finds it idle. A canceled read releases its permit at
@@ -1336,13 +1342,22 @@ impl Repository {
                 .map_err(|_| PrefixdError::CredentialStoreUnavailable)?;
             #[cfg(test)]
             checkout_hook::pause().await;
-            let mut connection = self.pool.acquire().await?;
             let max = self.pool.options().get_max_connections();
-            let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
-            if max > 1 && in_use >= max {
+            let mut connection = loop {
+                let mut connection = self.pool.acquire().await?;
+                let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
+                if max <= 1 || in_use < max {
+                    break connection;
+                }
+                // The last connection: hand it to any queued writer and run
+                // no SQL. The deadline above turns a pool that stays full
+                // into 503.
                 connection.return_to_pool().await;
-                return Err(PrefixdError::CredentialStoreUnavailable);
-            }
+                // ponytail: sqlx has no release notification, so poll. Each
+                // attempt runs no query but still costs a release ping to
+                // PostgreSQL; use a notification if sqlx exposes one.
+                tokio::time::sleep(FULL_POOL_RETRY).await;
+            };
             let result = async {
                 let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
                 let budget = Self::statement_budget(deadline)?;
