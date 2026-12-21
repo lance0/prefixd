@@ -450,6 +450,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **Compare controller stop behavior by rule kind and lease.**
+  [Controller stop and failure behavior](docs/reference/speaker-backends.md#controller-stop-and-failure-behavior)
+  covers FlowSpec and blackhole rules on rustbgpd and GoBGP across a controller
+  stop, a controller crash loop, a PostgreSQL outage and a speaker restart. It
+  states that `blackhole.leased` defaults to false and recommends enabling it
+  beside leased FlowSpec. README, quickstart, deployment and architecture link
+  to the table, and the lease and downgrade notes are linked from it.
 - **[VPN FlowSpec checks](docs/how-to/vpn-flowspec.md#check-the-rule-on-the-speaker-and-router).**
   Check the VPN family on the speaker, verify receipt and filtering on the
   router, and stop a bad rule. The IOS XR notes distinguish global validation
