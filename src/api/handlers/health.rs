@@ -209,8 +209,6 @@ pub struct PeerSessionEntry {
     /// Administrative or latch state reported by the speaker.
     #[schema(value_type = crate::bgp::PeerAdminState)]
     admin_state: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
     /// Age of the current session in seconds, when reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     session_age_seconds: Option<f64>,
@@ -924,11 +922,6 @@ pub async fn health_peers(
                 address: peer.address,
                 state: peer.state.to_string(),
                 admin_state: peer.admin_state.as_str(),
-                description: peer
-                    .description
-                    .as_deref()
-                    .filter(|description| !description.is_empty())
-                    .map(|description| description.chars().take(64).collect()),
                 session_age_seconds: peer
                     .session_age_seconds
                     .filter(|age| age.is_finite() && *age >= 0.0),

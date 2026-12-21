@@ -4403,8 +4403,8 @@ Authorization: Bearer <token>
 ```
 
 A narrow read-only projection of per-peer BGP session state for the Overview
-health strip. Any operator role (Viewer and up) may read it; missing credentials
-return `401`, ingest tokens return `403`, and a token bound to another POP
+health strip. Any operator role (Viewer and up) may read it. In `credentials`
+mode, missing credentials return `401`, ingest tokens return `403`, and a token bound to another POP
 returns `403`. It performs one bounded peer observation with the same
 three-second speaker deadline as health detail.
 
@@ -4415,12 +4415,12 @@ three-second speaker deadline as health detail.
 | `observed` | The speaker returned at least one peer; `peers` lists them. |
 | `no_peers` | The speaker read succeeded with an empty roster; `peers` is `[]`. |
 | `unsupported` | The selected speaker has no peer observer; `peers` is absent. |
-| `error` | The peer read failed or timed out; `peers` is absent. The error detail stays in the controller log. |
+| `error` | The peer read failed or timed out; `peers` and speaker error text are absent. |
 
 `observed_at` is the controller time when the read started. `peers` rows are
 sorted by peer name and contain `peer`, `address`, raw BGP `state`, the
-speaker-reported `admin_state`, and optional bounded `description` and
-`session_age_seconds` when reported. No peer row is historical: a stale
+speaker-reported `admin_state`, and `session_age_seconds` when reported.
+This endpoint omits free-text peer descriptions. A stale
 controller receipt is determined by the client from local receipt age, not a
 server timestamp, and must not present peers as established. Peer session state
 is not evidence that mitigations are installed or enforced.
@@ -4435,7 +4435,6 @@ is not evidence that mitigations are installed or enforced.
       "address": "192.0.2.1",
       "state": "established",
       "admin_state": "enabled",
-      "description": "edge1",
       "session_age_seconds": 43200
     }
   ]

@@ -1973,16 +1973,23 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
     #[async_trait::async_trait]
     impl PeerObserver for HealthSpeaker {
         async fn session_status(&self) -> prefixd::error::Result<Vec<PeerStatus>> {
-            self.peer_calls.fetch_add(1, SeqCst);
+            let call = self.peer_calls.fetch_add(1, SeqCst);
             match self.mode {
                 1 => Err(prefixd::error::PrefixdError::BgpAnnouncementFailed(
-                    "peer RPC failed".into(),
+                    if call == 0 {
+                        "peer RPC failed"
+                    } else {
+                        "private upstream diagnostic"
+                    }
+                    .into(),
                 )),
                 2 => Ok(vec![]),
                 3..=5 => Ok(vec![PeerStatus {
                     name: "router".into(),
                     address: "192.0.2.1".into(),
                     state: SessionState::Established,
+                    description: Some("https://example.invalid/hook/PRIVATE_LABEL".into()),
+                    session_age_seconds: Some(90.5),
                     ..PeerStatus::default()
                 }]),
                 6 => std::future::pending().await,
@@ -1999,7 +2006,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             }
             if self.mode == 1 {
                 return Err(prefixd::error::PrefixdError::Internal(
-                    "private upstream diagnostic".into(),
+                    "private daemon diagnostic".into(),
                 ));
             }
             Ok(prefixd::bgp::DaemonHealth {
@@ -2163,7 +2170,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 assert_eq!(daemon["version"], "actual-daemon-version");
             }
         }
-        assert!(!json.to_string().contains("private upstream diagnostic"));
+        assert!(!json.to_string().contains("private daemon diagnostic"));
         if (3..=5).contains(&mode) {
             assert_eq!(json["bgp_sessions"]["router"], "established");
         }
@@ -2181,6 +2188,10 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         .expect("peer projection must finish within the speaker deadline")
         .unwrap();
         assert_eq!(peer_response.status(), StatusCode::OK);
+        assert_eq!(
+            speaker.peer_calls.load(SeqCst),
+            if mode == 0 { 0 } else { 2 }
+        );
         let peer_body = axum::body::to_bytes(peer_response.into_body(), 1024 * 1024)
             .await
             .unwrap();
@@ -2213,6 +2224,9 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 assert_eq!(peers[0]["address"], "192.0.2.1");
                 assert_eq!(peers[0]["state"], "established");
                 assert_eq!(peers[0]["admin_state"], "enabled");
+                assert_eq!(peers[0]["session_age_seconds"], 90.5);
+                assert!(!peer_json.to_string().contains("PRIVATE_LABEL"));
+                assert!(peers[0].get("description").is_none());
             }
             _ => unreachable!(),
         }

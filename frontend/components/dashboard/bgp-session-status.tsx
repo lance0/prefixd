@@ -46,7 +46,7 @@ export function BgpSessionStatus() {
   const router = observed?.router_sessions
   const peerSessions = observed?.bgp_sessions ?? {}
   const peerProjection = peersQuery.data
-  const peerRows = peerProjection ? peerProjectionRows(peerProjection) : []
+  const observedAt = peerProjection?.observed_at
   const peerCount = router?.configured ?? Object.keys(peerSessions).length
   const routerConfigured = router?.configured ?? 0
   const routerDisabled = router?.disabled ?? 0
@@ -112,7 +112,7 @@ export function BgpSessionStatus() {
           <button
             type="button"
             aria-expanded={peersOpen}
-            aria-controls={peersId}
+            aria-controls={peersOpen ? peersId : undefined}
             onClick={() => setPeersOpen(open => !open)}
             className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -172,24 +172,27 @@ export function BgpSessionStatus() {
               ) : peersQuery.isStale ? (
                 <p role="status" className="text-xs text-destructive">Peer observation is stale. Retrying automatically.</p>
               ) : peerProjection.status === "unsupported" ? (
-                <p className="text-xs text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
+                <p aria-live="polite" className="text-xs text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
               ) : peerProjection.status === "error" ? (
                 <p role="alert" className="text-xs text-destructive">BGP peer observation failed</p>
               ) : peerProjection.status === "no_peers" ? (
-                <p className="text-xs text-muted-foreground">No BGP peers configured</p>
-              ) : peerRows.length > 0 ? (
+                <p aria-live="polite" className="text-xs text-muted-foreground">No BGP peers configured</p>
+              ) : (
                 <>
-                  <div tabIndex={0} aria-label="BGP peer sessions" className="max-h-64 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                  <div role="region" tabIndex={0} aria-label="BGP peer sessions" className="max-h-64 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                     <dl className="space-y-2">
-                      {peerRows.map(({ key, ...row }) => (
+                      {peerProjectionRows(peerProjection).map(({ key, ...row }) => (
                         <PeerStateRow key={key} {...row} />
                       ))}
                     </dl>
                   </div>
                   <p className="mt-2 text-xs text-muted-foreground">Peer sessions show BGP state only; they are not evidence that mitigations are installed or enforced.</p>
                 </>
-              ) : (
-                <p className="text-xs text-muted-foreground">No BGP peers configured</p>
+              )}
+              {observedAt && !peersQuery.error && !peersQuery.isStale && (
+                <time dateTime={observedAt} title={formatTime(observedAt)} className="text-xs tabular-nums text-muted-foreground">
+                  Observed {Math.max(0, Math.floor((Date.now() - Date.parse(observedAt)) / 1000))}s ago
+                </time>
               )}
             </div>
           )}

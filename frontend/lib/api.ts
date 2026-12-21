@@ -755,7 +755,6 @@ export interface PeerSessionEntry {
   state: string
   /** Administrative or latch state reported by the speaker. */
   admin_state: string
-  description?: string
   /** Age of the current session in seconds, when reported. */
   session_age_seconds?: number
 }
@@ -1097,8 +1096,61 @@ function parseControllerBuild(value: JsonValue | undefined): ControllerBuildIden
   }
 }
 
+const peerStates = new Set(["idle", "connect", "active", "opensent", "openconfirm", "established"])
+
+const peerAdminStates = new Set([
+  "enabled", "unspecified", "admin_disabled", "operator_disabled", "config_admin_down",
+  "max_prefix_latched", "session_crash_latched", "pfx_ct", "unknown",
+])
+
+function isSessionAge(value: JsonValue): value is number {
+  return Number.isFinite(value) && Number(value) >= 0
+}
+
+function invalidPeerObservation(): never {
+  throw new Error("Invalid peer observation")
+}
+
 export async function getPeerSessions(): Promise<PeerSessionsResponse> {
-  return fetchApi<PeerSessionsResponse>("/v1/health/peers")
+  const data = await fetchApi<JsonValue>("/v1/health/peers")
+
+  if (!isRecord(data)) return invalidPeerObservation()
+
+  const { status, observed_at, peers } = data
+
+  if (!nonEmptyString(observed_at) || !Number.isFinite(Date.parse(observed_at))) return invalidPeerObservation()
+
+  if (status === "unsupported" || status === "error") {
+    if (peers !== undefined) return invalidPeerObservation()
+
+    return { status, observed_at }
+  }
+
+  if (!Array.isArray(peers)) return invalidPeerObservation()
+
+  if (status === "no_peers" && peers.length === 0) return { status, observed_at, peers: [] }
+
+  if (status !== "observed" || peers.length === 0) return invalidPeerObservation()
+
+  // A partial roster is not a successful observation. Keep only display fields.
+  const identities = new Set<string>()
+  const addresses = new Set<string>()
+  const rows: PeerSessionEntry[] = []
+
+  for (const row of peers) {
+    if (!isRecord(row)) return invalidPeerObservation()
+    const { peer, address, state, admin_state, session_age_seconds } = row
+
+    if (!nonEmptyString(peer) || identities.has(peer) || !nonEmptyString(address) || addresses.has(address) ||
+        !isText(state) || !peerStates.has(state) || !isText(admin_state) || !peerAdminStates.has(admin_state) ||
+        (session_age_seconds !== undefined && !isSessionAge(session_age_seconds))) return invalidPeerObservation()
+
+    identities.add(peer)
+    addresses.add(address)
+    rows.push({ peer, address, state, admin_state, session_age_seconds })
+  }
+
+  return { status, observed_at, peers: rows }
 }
 
 export async function getHealthDetail(): Promise<HealthResponse> {

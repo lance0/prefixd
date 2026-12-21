@@ -1,12 +1,13 @@
 import type { HealthResponse, PeerSessionsResponse } from "@/lib/api"
 import { StatusPill, Tag, healthTone } from "@/components/dashboard/status-pill"
-import { heldPeerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
+import { heldPeerAdminState, peerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
 
 export interface PeerSessionRowData {
   key: string
   peer: string
   name: string
   address?: string
+  sessionAge?: number
   fsm?: string
   fallbackState?: string
   admin: PeerAdminStateDescription | null
@@ -42,25 +43,18 @@ export function peerSessionRows(health: HealthResponse): PeerSessionRowData[] {
 
 /** Rows from the narrow /v1/health/peers projection. */
 export function peerProjectionRows(data: PeerSessionsResponse): PeerSessionRowData[] {
-  const peers = data.peers ?? []
-  const adminStates = Object.fromEntries(peers.map(peer => [peer.peer, peer.admin_state]))
-
-  return peers.map(peer => {
-    const admin = heldPeerAdminState(adminStates, peer.peer)
-    const description = peer.description?.trim()
-
-    return {
-      key: `${peer.peer}:${peer.address}`,
-      peer: peer.peer,
-      address: peer.address,
-      name: description || peer.peer,
-      fsm: peer.state,
-      admin,
-    }
-  })
+  return (data.peers ?? []).map(peer => ({
+    key: peer.peer,
+    peer: peer.peer,
+    address: peer.address,
+    name: peer.peer,
+    fsm: peer.state,
+    sessionAge: peer.session_age_seconds,
+    admin: peerAdminState(peer.admin_state),
+  }))
 }
 
-export function PeerStateRow({ peer, name, address, fsm, fallbackState, admin }: Omit<PeerSessionRowData, "key">) {
+export function PeerStateRow({ peer, name, address, sessionAge, fsm, fallbackState, admin }: Omit<PeerSessionRowData, "key">) {
   const shownState = fsm ?? fallbackState
 
   return (
@@ -71,6 +65,7 @@ export function PeerStateRow({ peer, name, address, fsm, fallbackState, admin }:
         {address && address !== name && address !== peer ? <span className="block font-mono text-xs text-muted-foreground">{address}</span> : null}
       </dt>
       <dd className="flex flex-wrap items-center justify-end gap-1.5">
+        {sessionAge !== undefined && <span className="text-xs tabular-nums text-muted-foreground">Session age {Math.floor(sessionAge)}s</span>}
         {admin ? (
           <>
             {fsm ? <Tag>FSM {fsm}</Tag> : null}
