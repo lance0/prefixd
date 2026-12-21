@@ -1336,7 +1336,7 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
         (
             before.0,
             after.0,
-            &["unban_hold_until", "deferred_unban_"][..],
+            &["unban_hold_until", "deferred_unban_", "policy_decision"][..],
         ),
         (
             before.1,

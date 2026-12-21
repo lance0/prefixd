@@ -308,8 +308,8 @@ pub struct EventOutcomeRecord {
     #[sqlx(try_from = "Option<String>")]
     #[serde(default)]
     pub outcome: EventOutcome,
-    /// Why the event did not mitigate, or details of partial admission and
-    /// destination policy omissions. Internal errors are summarized, never quoted.
+    /// Refusals, partial coverage, or an extension under a different playbook.
+    /// Internal errors are summarized, never quoted.
     #[serde(default)]
     pub outcome_reason: Option<String>,
     /// Mitigations the event created, extended or withdrew.

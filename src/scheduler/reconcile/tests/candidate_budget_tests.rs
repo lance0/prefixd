@@ -491,3 +491,54 @@ async fn queued_orphan_stops_before_ledger_reads_after_fence_takeover() {
     run(Stage::Orphan, &scheduler).await.unwrap();
     assert_eq!(speaker.all_deletes(), 2);
 }
+
+/// Expiry never decodes the stored decision: a record from a newer
+/// controller or a damaged value is withdrawn on time and kept as stored.
+#[tokio::test]
+async fn unreadable_policy_decision_never_blocks_expiry() {
+    let (_container, pool) = postgres().await;
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(Repository::new(pool.clone()));
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let stored = [
+        serde_json::json!({"version": "v2", "selection": {"playbook": "future"}}),
+        serde_json::json!("damaged"),
+    ];
+    let mut rows = Vec::new();
+    for (ip, value) in ["192.0.2.7", "192.0.2.8"].into_iter().zip(&stored) {
+        let row = expired_mitigation(ip);
+        speaker
+            .inner
+            .announce(
+                &crate::domain::mitigation_rule(&row).unwrap(),
+                crate::fence::fixture::auth(),
+            )
+            .await
+            .unwrap();
+        repo.insert_mitigation(&row).await.unwrap();
+        sqlx::query("UPDATE mitigations SET policy_decision = $2 WHERE mitigation_id = $1")
+            .bind(row.mitigation_id)
+            .bind(value)
+            .execute(&pool)
+            .await
+            .unwrap();
+        rows.push(row);
+    }
+    let scheduler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+    scheduler.expire_mitigations().await.unwrap();
+    assert_eq!(speaker.all_deletes(), 2);
+    for (row, value) in rows.iter().zip(&stored) {
+        let after = repo
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, MitigationStatus::Expired);
+        assert_eq!(
+            after.policy_decision,
+            Some(crate::domain::StoredPolicyDecision::Unreadable(
+                value.clone()
+            ))
+        );
+    }
+}

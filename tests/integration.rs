@@ -5443,6 +5443,10 @@ async fn test_correlation_disabled_mitigation_no_correlation_field() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
+    assert_eq!(
+        json["policy_decision"]["correlation"],
+        serde_json::json!({"status":"disabled"})
+    );
     // correlation should be absent (skipped when None)
     assert!(
         json["correlation"].is_null(),
@@ -5547,7 +5551,205 @@ async fn test_correlation_mitigations_list_includes_summary() {
     );
 }
 
-/// List vs detail consistency: detail endpoint has contributing_sources and explanation
+#[tokio::test]
+async fn policy_decision_survives_reload_extension_and_withdrawal() {
+    let repo = Arc::new(MockRepository::new());
+    let mut playbooks = test_playbooks();
+    playbooks.playbooks[0].correlation = Some(prefixd::correlation::PlaybookCorrelationOverride {
+        min_sources: Some(1),
+        confidence_threshold: Some(0.75),
+        ..Default::default()
+    });
+    let state = AppState::new(
+        test_settings_with_correlation(true, 2, 0.5),
+        test_inventory(),
+        playbooks,
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state.clone());
+    let mut event: serde_json::Value =
+        serde_json::from_str(&make_event_json("detector_a", "203.0.113.10", 0.9)).unwrap();
+    event["raw_details"] = serde_json::json!({"note": "private-detector-payload"});
+    let (status, created) = post_event(&app, &event.to_string()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["mitigation_id"].as_str().unwrap();
+    let path = format!("/v1/mitigations/{id}");
+    let detail = async || {
+        let (status, detail) = correlation_config_request(&app, "GET", &path, "").await;
+        assert_eq!(status, StatusCode::OK);
+        detail
+    };
+    let first = detail().await;
+    let decision = &first["policy_decision"];
+    assert_eq!(decision["version"], "v1");
+    assert_eq!(
+        decision["selection"],
+        serde_json::json!({
+            "playbook": "udp_flood_test", "step_index": 0, "rule_index": null, "chunk_index": 0,
+            "original_vector": "udp_flood", "effective_vector": "udp_flood", "fallback_reason": null
+        })
+    );
+    let snapshot = &decision["correlation"];
+    assert_eq!(snapshot["status"], "recorded");
+    assert_eq!(snapshot["min_sources"], 1);
+    assert_eq!(snapshot["confidence_threshold"], 0.75);
+    assert_eq!(
+        snapshot["contributing_sources"],
+        serde_json::json!(["detector_a"])
+    );
+    assert_eq!(snapshot["explanation"], first["correlation"]["explanation"]);
+    assert!(
+        snapshot["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("threshold=0.75")
+    );
+    assert!(!decision.to_string().contains("private-detector-payload"));
+
+    {
+        let mut books = state.playbooks.write().await;
+        let book = &mut books.playbooks[0];
+        book.name = "renamed".into();
+        book.correlation.as_mut().unwrap().confidence_threshold = Some(0.25);
+    }
+    let reloaded = detail().await;
+    assert_eq!(&reloaded["policy_decision"], decision);
+    assert_eq!(reloaded["correlation"], first["correlation"]);
+
+    let (_, extended) = post_event(&app, &make_event_json("detector_b", "203.0.113.10", 0.8)).await;
+    assert_eq!(extended["status"], "extended", "{extended}");
+    let notice =
+        "extended an owner admitted by playbook udp_flood_test; this event selected renamed";
+    assert_eq!(extended["rules"][0]["reason"], notice);
+    let events = repo
+        .list_events(&prefixd::db::ListParams {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected = format!("{id}: {notice}");
+    assert!(
+        events
+            .iter()
+            .any(|row| row.outcome.outcome_reason.as_ref() == Some(&expected))
+    );
+    assert_eq!(&detail().await["policy_decision"], decision);
+
+    let (status, _) = correlation_config_request(
+        &app,
+        "POST",
+        &format!("{path}/withdraw"),
+        r#"{"operator_id":"test_operator","reason":"end of incident"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let withdrawn = detail().await;
+    assert_ne!(withdrawn["reason"], first["reason"]);
+    assert_eq!(&withdrawn["policy_decision"], decision);
+    assert_eq!(withdrawn["correlation"], first["correlation"]);
+}
+
+/// A correlated row stored before migration 032 has no decision. Detail and
+/// list read the live group for it, never recompute an explanation, and a
+/// recorded row beside it keeps its admission snapshot. An unreadable decision
+/// is not legacy: it shows no correlation.
+#[tokio::test]
+async fn legacy_correlated_rows_read_the_live_group_beside_recorded_and_unreadable_rows() {
+    let repo = Arc::new(MockRepository::new());
+    let state = AppState::new(
+        test_settings_with_correlation(true, 1, 0.5),
+        test_inventory(),
+        test_playbooks(),
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state);
+    let (_, created) = post_event(&app, &make_event_json("detector_a", "203.0.113.10", 0.9)).await;
+    let recorded_id: uuid::Uuid = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let recorded = repo.get_mitigation(recorded_id).await.unwrap().unwrap();
+    // The legacy row's group as stored now, unlike any admission snapshot.
+    let mut group =
+        prefixd::correlation::CorrelationEngine::create_group("203.0.113.11", "udp_flood", 300);
+    group.derived_confidence = 0.42;
+    group.source_count = 7;
+    group.corroboration_met = true;
+    let group_id = repo
+        .insert_signal_group(&group, None)
+        .await
+        .unwrap()
+        .group_id;
+
+    let mut legacy = recorded.clone();
+    legacy.mitigation_id = uuid::Uuid::new_v4();
+    legacy.victim_ip = "203.0.113.11".into();
+    legacy.match_criteria.dst_prefix = "203.0.113.11/32".into();
+    legacy.scope_hash = "legacy-scope".into();
+    legacy.policy_decision = None;
+    legacy.signal_group_id = Some(group_id);
+    repo.insert_mitigation(&legacy).await.unwrap();
+    // An unreadable decision is not legacy: it never falls back to the group.
+    let mut unreadable = legacy.clone();
+    unreadable.mitigation_id = uuid::Uuid::new_v4();
+    unreadable.victim_ip = "203.0.113.12".into();
+    unreadable.match_criteria.dst_prefix = "203.0.113.12/32".into();
+    unreadable.scope_hash = "unreadable-scope".into();
+    unreadable.policy_decision = Some(prefixd::domain::StoredPolicyDecision::Unreadable(
+        serde_json::json!({"version": "v2"}),
+    ));
+    repo.insert_mitigation(&unreadable).await.unwrap();
+
+    let get = |path: String| {
+        let app = app.clone();
+        async move {
+            let (status, body) = correlation_config_request(&app, "GET", &path, "").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let detail = get(format!("/v1/mitigations/{}", legacy.mitigation_id)).await;
+    assert!(detail.get("policy_decision").is_none(), "{detail}");
+    let correlation = &detail["correlation"];
+    assert_eq!(correlation["signal_group_id"], group_id.to_string());
+    assert_eq!(correlation["source_count"], 7);
+    assert!((correlation["derived_confidence"].as_f64().unwrap() - 0.42).abs() < 1e-6);
+    assert_eq!(correlation["contributing_sources"], serde_json::json!([]));
+    assert!(correlation["explanation"].is_null(), "{correlation}");
+
+    let detail = get(format!("/v1/mitigations/{}", unreadable.mitigation_id)).await;
+    assert_eq!(
+        detail["policy_decision"],
+        serde_json::json!({"status": "unreadable"})
+    );
+    assert!(detail.get("correlation").is_none(), "{detail}");
+
+    let list = get("/v1/mitigations".into()).await;
+    let rows = list["mitigations"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let row = |id: uuid::Uuid| {
+        rows.iter()
+            .find(|row| row["mitigation_id"] == id.to_string())
+            .unwrap()
+    };
+    let (legacy_row, recorded_row) = (row(legacy.mitigation_id), row(recorded_id));
+    assert!(legacy_row.get("policy_decision").is_none());
+    assert_eq!(legacy_row["correlation"]["source_count"], 7);
+    let unreadable_row = row(unreadable.mitigation_id);
+    assert_eq!(unreadable_row["policy_decision"]["status"], "unreadable");
+    assert!(
+        unreadable_row.get("correlation").is_none(),
+        "{unreadable_row}"
+    );
+    assert_eq!(recorded_row["policy_decision"]["status"], "recorded");
+    assert_eq!(recorded_row["correlation"]["source_count"], 1);
+    assert_eq!(recorded_row["correlation"]["corroboration_met"], true);
+}
+
 #[tokio::test]
 async fn test_correlation_detail_has_full_context_list_has_summary() {
     let app = setup_app_correlation(true, 1, 0.5).await;
@@ -5608,6 +5810,13 @@ async fn test_correlation_detail_has_full_context_list_has_summary() {
         .await
         .unwrap();
     let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let summary = &list["mitigations"][0]["policy_decision"];
+    assert_eq!(summary["selection"], detail["policy_decision"]["selection"]);
+    assert_eq!(
+        summary["reason"],
+        "udp_flood matched playbook udp_flood_test"
+    );
+    assert!(summary.get("correlation").is_none());
     let list_corr = &list["mitigations"][0]["correlation"];
     assert!(
         list_corr["signal_group_id"].is_string(),
@@ -13558,6 +13767,11 @@ async fn test_create_mitigation() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(manual.get("policy_decision").is_none());
 }
 
 /// A manual creation sends one `mitigation.created` alert, like a detector
