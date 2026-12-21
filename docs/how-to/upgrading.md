@@ -2552,7 +2552,9 @@ in-process speaker. It prints the directory containing the logs.
    IDs creates rules, including the ban previously held by the pause.
 
 In recovery, keep detectors and management clients isolated and follow the
-release-specific recovery procedure. The drill does not authorize reconnection.
+release-specific recovery procedure, such as
+[Schema 029 is one-way](#schema-029-is-one-way). The drill does not authorize
+reconnection.
 
 ### Rollback 0.30.0 to 0.29.1
 
