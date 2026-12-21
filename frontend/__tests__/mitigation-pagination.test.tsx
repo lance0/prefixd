@@ -178,6 +178,34 @@ describe("complete CSV input", () => {
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("limit")).toBe("1000")
   })
 
+  it("exports destination and source ports as the last two columns", async () => {
+    const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL }
+    const blobs: Blob[] = []
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      blobs.push(blob)
+
+      return "blob:test"
+    })
+    URL.revokeObjectURL = vi.fn()
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {})
+    served = [{ ...rows[0], dst_ports: [53, 123, 389], src_ports: [123] }, rows[1]]
+
+    try {
+      renderApp(<MitigationsContentLive />)
+      await screen.findByText("Page 1")
+      fireEvent.click(screen.getByRole("button", { name: "Export CSV" }))
+      await waitFor(() => expect(blobs).toHaveLength(1))
+      const [header, withPorts, withoutPorts] = (await blobs[0].text()).split("\n").map((line) => line.split(","))
+      expect(header.slice(-2)).toEqual(["dst_ports", "src_ports"])
+      expect(withPorts.slice(-2)).toEqual(["53 123 389", "123"])
+      expect(withoutPorts.slice(-2)).toEqual(["", ""])
+    } finally {
+      URL.createObjectURL = original.create
+      URL.revokeObjectURL = original.revoke
+      click.mockRestore()
+    }
+  })
+
   it("does not download a partial CSV when a later export page fails", async () => {
     const original = URL.createObjectURL
     URL.createObjectURL = vi.fn(() => "blob:test")

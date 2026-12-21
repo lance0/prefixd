@@ -48,6 +48,19 @@ describe("operator evidence formatting", () => {
 })
 
 describe("active mitigation worklist", () => {
+  it("distinguishes destination chunks without adding a match to portless rules", () => {
+    render(<ActiveMitigationsMini mitigations={[
+      mitigation,
+      { ...mitigation, mitigation_id: "rule-2", dst_ports: [80, 123, 443, 5353, 8080] },
+      { ...mitigation, mitigation_id: "rule-3", dst_ports: [] },
+    ]} />)
+    const [, first, second, third] = screen.getAllByRole("row")
+    expect(first).toHaveTextContent("dst 53")
+    expect(second).toHaveTextContent("dst 80, 123, 443 +2")
+    expect(screen.getByTitle("Destination ports: 80, 123, 443, 5353, 8080")).toBeVisible()
+    expect(third).not.toHaveTextContent(/dst |any/)
+  })
+
   it("shows actual reason, correlation, target, action and deadline with unobserved installation", () => {
     render(<ActiveMitigationsMini mitigations={[{
       ...mitigation,
