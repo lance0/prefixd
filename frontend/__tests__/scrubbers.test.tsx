@@ -348,11 +348,16 @@ describe("diversion withdrawal", () => {
   })
 
   it.each([
-    ["a 409 refusal before any write", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted" }, 409), "withdrawal not accepted"],
-    ["a standby refusal before the turn", () => json({ code: "standby", error: "controller is in standby" }, 503), "Controller standby."],
-    ["a fence loss after the intent was saved", () => json({ code: "fence_lost", error: "scrubber operation could not be confirmed" }, 503), "It may already be saved and in progress"],
-    ["a state conflict after deletes were sent", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed" }, 409), "It may already be saved and in progress"],
-    ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted" }, 500), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a 409 refusal before any write", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted", withdrawal: "not_saved" }, 409), "withdrawal not accepted"],
+    ["a standby refusal before the turn", () => json({ code: "standby", error: "controller is in standby", withdrawal: "not_saved" }, 503), "Controller standby."],
+    ["a fence loss before the intent was saved", () => json({ code: "fence_lost", error: "controller lost ownership", withdrawal: "not_saved" }, 503), "Controller lost the fence"],
+    ["a state conflict before any write", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "not_saved" }, 409), "scrubber intent changed"],
+    ["a fence loss after the intent was saved", () => json({ code: "fence_lost", error: "scrubber operation could not be confirmed", withdrawal: "pending" }, 503), "The withdrawal is saved and pending"],
+    ["a state conflict after deletes were sent", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "pending" }, 409), "The withdrawal is saved and pending"],
+    ["a pending marker with a refusal code", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted", withdrawal: "pending" }, 409), "The withdrawal is saved and pending"],
+    ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted", withdrawal: "unknown" }, 500), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a 409 unknown marker", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "unknown" }, 409), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a response without a marker", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted" }, 409), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 502", () => new Response("bad gateway", { status: 502 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 504", () => new Response("gateway timeout", { status: 504 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
   ])("shows a failed withdrawal (%s) and keeps the diversion row", async (_label, answer, shown) => {

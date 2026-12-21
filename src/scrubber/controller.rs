@@ -5,7 +5,7 @@ use crate::{
     config::OperationMode,
     db::{DbBudget, RepositoryTrait},
     domain::*,
-    error::{ConflictCause, PrefixdError, Result},
+    error::{ConflictCause, PrefixdError, Result, WithdrawalOutcome},
     fence::Turn,
 };
 use serde::{Deserialize, Serialize};
@@ -247,6 +247,42 @@ pub struct ScrubberController {
     runtime: Mutex<Runtime>,
     client: Option<reqwest::Client>,
     tokens: HashMap<String, String>,
+}
+
+/// A diversion withdrawal failure with the outcome the controller knows.
+#[derive(Debug)]
+pub(crate) struct DiversionWithdrawalError {
+    pub(crate) withdrawal: WithdrawalOutcome,
+    pub(crate) error: PrefixdError,
+}
+
+impl From<PrefixdError> for DiversionWithdrawalError {
+    fn from(error: PrefixdError) -> Self {
+        Self::unknown(error)
+    }
+}
+
+impl DiversionWithdrawalError {
+    fn not_saved(error: PrefixdError) -> Self {
+        Self {
+            withdrawal: WithdrawalOutcome::NotSaved,
+            error,
+        }
+    }
+
+    fn unknown(error: PrefixdError) -> Self {
+        Self {
+            withdrawal: WithdrawalOutcome::Unknown,
+            error,
+        }
+    }
+
+    fn pending(error: PrefixdError) -> Self {
+        Self {
+            withdrawal: WithdrawalOutcome::Pending,
+            error,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -591,8 +627,10 @@ impl ScrubberController {
         row: &Diversion,
         action: &str,
     ) -> Result<Option<PrefixdError>> {
-        let saved = db.repo.save_diversion(row, action, Some(turn.held())).await;
-        Self::ensure_request(db.state, runtime, turn)?;
+        let (saved, ensured) = Self::save_and_check(db, runtime, turn, row, action).await;
+        if let Some(error) = ensured {
+            return Err(error);
+        }
         match saved {
             Err(error @ PrefixdError::Database(_)) => {
                 Self::latch_all(runtime, "durable diversion outcome unknown");
@@ -600,6 +638,21 @@ impl ScrubberController {
             }
             result => Ok(result.err()),
         }
+    }
+
+    /// Save one diversion row and also report a post-save turn loss. Keeping
+    /// the repository result separate lets the withdrawal report whether its
+    /// first write committed.
+    async fn save_and_check(
+        db: &ScrubberDb<'_>,
+        runtime: &mut Runtime,
+        turn: &Turn,
+        row: &Diversion,
+        action: &str,
+    ) -> (Result<()>, Option<PrefixdError>) {
+        let saved = db.repo.save_diversion(row, action, Some(turn.held())).await;
+        let ensured = Self::ensure_request(db.state, runtime, turn).err();
+        (saved, ensured)
     }
 
     pub async fn profiles(&self) -> HashMap<String, ProfileState> {
@@ -1004,26 +1057,52 @@ impl ScrubberController {
         actor: &str,
         reason: String,
     ) -> Result<Diversion> {
+        self.withdraw_with_outcome(state, id, actor, reason)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) async fn withdraw_with_outcome(
+        &self,
+        state: &AppState,
+        id: Uuid,
+        actor: &str,
+        reason: String,
+    ) -> std::result::Result<Diversion, DiversionWithdrawalError> {
         if reason.trim().is_empty() || reason.len() > 1024 {
-            return Err(PrefixdError::InvalidReason(
-                "reason must contain text and be at most 1024 UTF-8 bytes",
+            return Err(DiversionWithdrawalError::not_saved(
+                PrefixdError::InvalidReason(
+                    "reason must contain text and be at most 1024 UTF-8 bytes",
+                ),
             ));
         }
         let mut runtime = self.runtime.lock().await;
-        let turn = state.fence.begin_turn()?;
-        Self::ensure_request(state, &mut runtime, &turn)?;
+        let turn = state
+            .fence
+            .begin_turn()
+            .map_err(DiversionWithdrawalError::not_saved)?;
+        Self::ensure_request(state, &mut runtime, &turn)
+            .map_err(DiversionWithdrawalError::not_saved)?;
         let _guard = state.mitigation_lock.lock().await;
-        Self::ensure_request(state, &mut runtime, &turn)?;
-        let db = ScrubberDb::interactive(state)?;
+        Self::ensure_request(state, &mut runtime, &turn)
+            .map_err(DiversionWithdrawalError::not_saved)?;
+        let db = ScrubberDb::interactive(state).map_err(DiversionWithdrawalError::not_saved)?;
         let found = db.repo.get_diversion(id).await;
         // Another controller may have finished this row since the turn ended.
-        Self::ensure_request(state, &mut runtime, &turn)?;
-        let mut row = found?.ok_or_else(|| PrefixdError::NotFound("unknown diversion".into()))?;
+        Self::ensure_request(state, &mut runtime, &turn)
+            .map_err(DiversionWithdrawalError::not_saved)?;
+        let mut row = found
+            .map_err(DiversionWithdrawalError::not_saved)?
+            .ok_or_else(|| {
+                DiversionWithdrawalError::not_saved(PrefixdError::NotFound(
+                    "unknown diversion".into(),
+                ))
+            })?;
         if row.pop != state.settings.pop {
-            return Err(PrefixdError::conflict(
+            return Err(DiversionWithdrawalError::not_saved(PrefixdError::conflict(
                 ConflictCause::WrongPop,
                 "diversion belongs to another POP",
-            ));
+            )));
         }
         if row.status.outstanding() {
             row.status = DiversionStatus::Withdrawing;
@@ -1031,30 +1110,60 @@ impl ScrubberController {
             row.withdrawal_reason.get_or_insert(reason);
             row.withdrawal_actor.get_or_insert(actor.into());
             let action = "scrubber_withdraw_requested";
-            if let Some(error) = Self::save(&db, &mut runtime, &turn, &row, action).await? {
-                return Err(error);
+            let (saved, ensured) =
+                Self::save_and_check(&db, &mut runtime, &turn, &row, action).await;
+            match (saved, ensured) {
+                (saved, Some(error)) => {
+                    let withdrawal = match saved {
+                        Ok(()) => WithdrawalOutcome::Pending,
+                        Err(PrefixdError::Database(_)) => WithdrawalOutcome::Unknown,
+                        Err(_) => WithdrawalOutcome::NotSaved,
+                    };
+                    return Err(DiversionWithdrawalError { withdrawal, error });
+                }
+                (Ok(()), None) => {}
+                (Err(error @ PrefixdError::Database(_)), None) => {
+                    Self::latch_all(&mut runtime, "durable diversion outcome unknown");
+                    return Err(DiversionWithdrawalError::unknown(error));
+                }
+                (Err(error), None) => {
+                    return Err(DiversionWithdrawalError::not_saved(error));
+                }
             }
             if let Err(error) = self.drive(&db, &mut runtime, &turn, &mut row).await {
-                Self::ensure_epoch(&mut runtime, &turn)?;
+                Self::ensure_epoch(&mut runtime, &turn)
+                    .map_err(DiversionWithdrawalError::pending)?;
                 if matches!(error, PrefixdError::Database(_)) {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
-                    return Err(error);
+                    return Err(DiversionWithdrawalError::pending(error));
                 }
                 let before = lifecycle(&row);
                 Self::failed(&mut runtime, &mut row, "withdrawal could not be confirmed");
                 tracing::warn!(code = %error.status_code(), routing_scope = ?row.rule.nlri.scope, route_targets = ?row.rule.route_targets, "scrubber withdrawal remains pending");
                 let action = "scrubber_withdraw_unconfirmed";
-                if before != lifecycle(&row)
-                    && let Some(error) = Self::save(&db, &mut runtime, &turn, &row, action).await?
-                {
-                    Self::latch_all(&mut runtime, "durable withdrawal unavailable");
-                    return Err(error);
+                if before != lifecycle(&row) {
+                    let (saved, ensured) =
+                        Self::save_and_check(&db, &mut runtime, &turn, &row, action).await;
+                    if let Some(error) = ensured {
+                        return Err(DiversionWithdrawalError::pending(error));
+                    }
+                    match saved {
+                        Ok(()) => {}
+                        Err(error @ PrefixdError::Database(_)) => {
+                            Self::latch_all(&mut runtime, "durable diversion outcome unknown");
+                            return Err(DiversionWithdrawalError::pending(error));
+                        }
+                        Err(error) => {
+                            Self::latch_all(&mut runtime, "durable withdrawal unavailable");
+                            return Err(DiversionWithdrawalError::pending(error));
+                        }
+                    }
                 }
                 if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                    return Err(error);
+                    return Err(DiversionWithdrawalError::pending(error));
                 }
             }
-            Self::ensure_epoch(&mut runtime, &turn)?;
+            Self::ensure_epoch(&mut runtime, &turn).map_err(DiversionWithdrawalError::pending)?;
         }
         let _ = state
             .ws_broadcast

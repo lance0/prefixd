@@ -3,8 +3,8 @@ mod withdrawal;
 use withdrawal::withdraw_one;
 pub(super) use withdrawal::withdrawal_errors;
 pub use withdrawal::{
-    BulkWithdrawResponse, BulkWithdrawResult, PendingWithdrawalAnswer, WithdrawalError,
-    WithdrawalJson,
+    BulkWithdrawResponse, BulkWithdrawResult, DiversionWithdrawalError, PendingWithdrawalAnswer,
+    WithdrawalError, WithdrawalJson,
 };
 #[cfg(all(test, feature = "test-utils"))]
 mod withdraw_budget_tests;

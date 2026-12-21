@@ -5561,7 +5561,8 @@ the controller has taken the fence back:
   `unknown`, and the controller stops before later items, reporting them
   `not_saved`.
 - A scrubber diversion creation or withdrawal answers `503`, even if it was
-  already saved. The active controller drains a saved diversion and completes a
+  already saved. A withdrawal error's `withdrawal` field says whether its intent
+  was saved. The active controller drains a saved diversion and completes a
   saved withdrawal, so list the diversions before you retry. In dry-run a saved
   simulation is not listed and needs no cleanup: create it again.
 - A [safelist addition](#add-to-safelist) still answers `201`. It lists the
@@ -5709,9 +5710,24 @@ audit retain the selected action target. A live/pending diversion
 excludes every other mitigation affecting its victim. Dry-run creates a
 simulation without any speaker mutation. `active` establishes exact local
 read-back; per-peer export and router forwarding remain distinct evidence.
-`export_observation` keeps `observed_at` while rechecks find the same peers. A
-failed or timed-out read sets `error` and keeps the earlier peers as historical
-evidence; an empty `peers` with no `error` is a successful empty observation.
+ `export_observation` keeps `observed_at` while rechecks find the same peers. A
+ failed or timed-out read sets `error` and keeps the earlier peers as historical
+ evidence; an empty `peers` with no `error` is a successful empty observation.
+
+Every error response from `POST /v1/diversions/{id}/withdraw` carries
+`withdrawal` using the [mitigation withdrawal](#withdraw-mitigation)
+vocabulary:
+
+| Value | Meaning |
+|---|---|
+| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, unknown ID, wrong POP, standby, and the fence or scrubber-state failures that happen before the first save. |
+| `unknown` | The initial withdrawal save's outcome is unconfirmed. Check the diversion and audit before retrying. |
+| `pending` | Withdrawal intent was saved and completion is unconfirmed. The controller reconciles the saved withdrawal and retains the diversion until exact absence is confirmed. Refresh before retrying; never create the same diversion again. |
+
+`fence_lost` and `conflict_scrubber_state` can occur before the save
+(`not_saved`) or after it (`pending`); read `withdrawal`, not the code alone.
+The response also carries `code` and `error`; a `429` includes
+`retry_after_seconds`.
 
 A profile with a [return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg)
 derives a second rule for TCP requests; `CreateDiversion` is unchanged. A

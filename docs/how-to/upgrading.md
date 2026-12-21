@@ -170,11 +170,20 @@ withdrawal COMMIT reply was lost; check the mitigation's `withdrawal_pending`,
 terminal status and audit before retrying, and never recreate the rule. Errors
 with `"withdrawal": "not_saved"` mean this attempt saved nothing and sent no
 delete; they do not prove the rule is still installed or that no earlier
-request exists. A repeat request while a withdrawal is pending returns `202`
-with the original ID, actor and reason and sends no second speaker RPC from
-that request. Stored-data decode failures still return `500`; storage outages
-return `503` with `not_saved`. See
-[Withdraw Mitigation](../reference/api.md#withdraw-mitigation).
+ request exists. A repeat request while a withdrawal is pending returns `202`
+ with the original ID, actor and reason and sends no second speaker RPC from
+ that request. Stored-data decode failures still return `500`; storage outages
+ return `503` with `not_saved`. See
+ [Withdraw Mitigation](../reference/api.md#withdraw-mitigation).
+
+Diversion withdrawals report the same outcome in every error response through
+`withdrawal`: `not_saved` before any durable write, `unknown` when the initial
+save's outcome is unconfirmed, and `pending` when withdrawal intent is saved
+but completion is unconfirmed. `fence_lost` and `conflict_scrubber_state` can
+arrive in either the `not_saved` or `pending` case, so read the marker. Upgrade
+the dashboard and `prefixdctl` with the controller; clients that do not know
+the field must treat a missing marker as unknown. See
+[manual scrubber diversion](../reference/api.md#manual-scrubber-diversion).
 
 The dashboard ships with the controller release. Upgrade any separately
 installed `prefixdctl` with the controller: an older CLI treats any `2xx` as
