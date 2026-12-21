@@ -255,9 +255,51 @@ export function useSsoAccounts(enabled = true) {
   return useSWR(enabled ? "sso-accounts" : null, api.getSsoAccounts, { refreshInterval: 0, revalidateOnFocus: true })
 }
 
-/** API tokens (Admin session only); `enabled: false` skips the request. The list never holds a secret. */
-export function useApiTokens(enabled = true) {
-  return useSWR(enabled ? "api-tokens" : null, api.getApiTokens, { refreshInterval: 0, revalidateOnFocus: true })
+const TOKEN_REFRESH_INTERVAL = 60_000
+const TOKENS_STALE_AFTER_MS = 3 * TOKEN_REFRESH_INTERVAL
+
+async function fetchApiTokensSnapshot() {
+  return { tokens: await api.getApiTokens(), receivedAt: Date.now() }
+}
+
+/**
+ * API tokens (Admin session only); the list never holds a secret. `now` advances every minute
+ * and on focus, so an expiry is crossed on screen even while refreshes fail or hang.
+ */
+export function useApiTokens() {
+  const [tick, setTick] = useState(() => Date.now())
+  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: 0, revalidateOnFocus: true })
+
+  useEffect(() => {
+    const update = () => setTick(Date.now())
+
+    // SWR's refreshInterval stops polling after an error, so the tick refreshes the list itself.
+    const timer = setInterval(() => {
+      update()
+
+      if (document.visibilityState !== "hidden") void mutate()
+    }, TOKEN_REFRESH_INTERVAL)
+
+    window.addEventListener("focus", update)
+    document.addEventListener("visibilitychange", update)
+
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener("focus", update)
+      document.removeEventListener("visibilitychange", update)
+    }
+  }, [mutate])
+
+  const now = Math.max(tick, data?.receivedAt ?? 0)
+
+  return {
+    tokens: data?.tokens,
+    receivedAt: data?.receivedAt,
+    now,
+    isLoading,
+    isStale: data !== undefined && (Boolean(error) || now - data.receivedAt > TOKENS_STALE_AFTER_MS),
+    mutate,
+  }
 }
 
 // Config endpoints (read-only, no auto-refresh)

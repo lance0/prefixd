@@ -423,6 +423,109 @@ groups:
             because an active quota was full in the last 5 minutes. Check the
             quota and refused rules in the event audit.
 
+  # API token expiry monitoring (credentials mode). Counts are exported per
+  # (scope, window) with explicit zeroes on success. Each instance's counts are
+  # gated on that same instance being up, enabled (active credentials, not
+  # draining or standby) and having a successful sample within 180 seconds
+  # before taking the active maximum per bucket. Replicas are never summed.
+  # A failed sample retains last-good counts and the success timestamp, so
+  # counts remain active within the 180-second freshness bound and clear as
+  # soon as it is lost. Missing counts or an absent success timestamp never
+  # count as zero. Only expiry buckets are alerted; no token name appears.
+  - name: prefixd-token-expiry
+    rules:
+      - alert: PrefixdApiTokenExpiredIngest
+        expr: |
+          max by (job, fence_domain, scope, window) (
+            (
+              prefixd_api_token_expiry_count{job="prefixd",scope="ingest",window="expired_recent_use"} > 0
+            )
+            and on (job, instance, fence_domain)
+            (up{job="prefixd"} == 1)
+            and on (job, instance, fence_domain)
+            (prefixd_api_token_expiry_monitoring_enabled == 1)
+            and on (job, instance, fence_domain)
+            (time() - prefixd_api_token_expiry_last_success_timestamp_seconds <= 180)
+          )
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Recently used ingest API token has expired"
+          description: >-
+            prefixd in fence domain {{ $labels.fence_domain }} reports
+            {{ $value }} recently used ingest API token(s) past expiry, based
+            on a fresh controller sample. Detectors using an expired credential
+            may fail to authenticate, though this does not prove events were
+            dropped. An Admin should review Administration → API tokens or run
+            prefixdctl tokens list, contact the detector owner, verify delivery,
+            issue a replacement, and retire the old token. Expiry is not a BGP
+            failure.
+
+      - alert: PrefixdApiTokenExpiring
+        expr: |
+          max by (job, fence_domain, scope, window) (
+            (
+              (
+                prefixd_api_token_expiry_count{job="prefixd",window="soon"} > 0
+              )
+              or
+              (
+                prefixd_api_token_expiry_count{job="prefixd",window="expired_other"} > 0
+              )
+              or
+              (
+                prefixd_api_token_expiry_count{job="prefixd",scope=~"operator|admin",window="expired_recent_use"} > 0
+              )
+            )
+            and on (job, instance, fence_domain)
+            (up{job="prefixd"} == 1)
+            and on (job, instance, fence_domain)
+            (prefixd_api_token_expiry_monitoring_enabled == 1)
+            and on (job, instance, fence_domain)
+            (time() - prefixd_api_token_expiry_last_success_timestamp_seconds <= 180)
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token expires soon or has expired"
+          description: >-
+            prefixd in fence domain {{ $labels.fence_domain }} reports
+            {{ $value }} {{ $labels.scope }} API token(s) that expire within 14
+            days or have expired, based on a fresh controller sample. An expired
+            credential can stop a detector or operator tool. An Admin should
+            review Administration → API tokens or run prefixdctl tokens list,
+            contact the affected owner, verify delivery, issue a replacement,
+            and retire the old token. Expiry is not a BGP failure.
+
+      # Active credentials mode with no fresh successful sample: first read
+      # still failing, success timestamp absent, or last success older than
+      # 180 seconds. A down target is covered by availability alerts, not this
+      # rule, and a standby or draining target reports enabled 0.
+      - alert: PrefixdApiTokenExpiryMonitoringUnavailable
+        expr: |
+          (
+            (up{job="prefixd"} == 1)
+            and on (job, instance, fence_domain)
+            (prefixd_api_token_expiry_monitoring_enabled == 1)
+          )
+          unless on (job, instance, fence_domain)
+          (
+            time() - prefixd_api_token_expiry_last_success_timestamp_seconds <= 180
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API token expiry monitoring is unavailable"
+          description: >-
+            prefixd on {{ $labels.instance }} is active in credentials mode but
+            has no fresh successful API token expiry sample. A failed or missing
+            database read leaves credential expiry unmonitored; check database
+            connectivity, migrations and the operational task. This is not a
+            BGP failure.
+
   # The gauge is absent on a standby controller and after a failed read, so a
   # missing series is unknown, never "not paused". The newest sample per POP in
   # the past 10 minutes keeps the hold through failed reads, a restart or a

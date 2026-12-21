@@ -210,17 +210,40 @@ rotation.
 
 An Admin signed in to the dashboard can manage tokens under
 **Administration → API tokens**: the table shows each token's scope, bound
-source, POP, creator, creation, last use, expiry and revocation, active tokens
-first, and can be filtered by creator. **Create token** takes a name, a scope, a
+source, POP, creator, creation, last use, expiry and revocation, and can be
+filtered by creator. Times use the display timezone. A state label marks each
+token:
+
+| State | Meaning |
+|-------|---------|
+| **Active** | No expiry, or more than 14 days left |
+| **Expires within 14 days** | Replace it before the expiry shown |
+| **Expired · recently used** | Expired, with a use recorded in the last 14 days |
+| **Expired** | Expired, with no use recorded in the last 14 days |
+| **Revoked** | Revoked, whatever its expiry |
+
+Expired ingest tokens that were recently used come first, then tokens that
+expire soon, earliest first. An expired ingest token that was recently used is a
+possible detector outage, not proof of lost events: check that the detector can
+still deliver. A missing last use does not mean a token is unused.
+
+A notice above the table counts tokens that expire within 14 days or expired at
+most 14 days ago; a recent use alone does not count. The count ignores the
+creator filter and offers to clear it when it hides a warning. The table refreshes every minute
+and when the window regains focus. If a refresh fails, the last list stays and
+is marked stale; do not read it as all clear. These labels use the browser's
+clock; the controller's clock decides when a token stops working.
+
+**Create token** takes a name, a scope, a
 source for an ingest token (it suggests `fastnetmon`, `fastnetmon-hostgroup`,
 `alertmanager`, the enabled bearer webhook adapters and the configured
 correlation sources), an optional POP and an optional expiry. The new token is
 shown once, with a copy button and ready-to-paste client setup. The setup stores
 the token in `/etc/prefixd/<name>.token`, owned by the client's account with
-mode 0400, and reads it from there: the FastNetMon script's
+mode 0400, never overwrites an existing file, and reads the token from there: the FastNetMon script's
 `/etc/default/prefixd` lines, a FastNetMon hostgroup shim, an Alertmanager
 receiver with `credentials_file`, a webhook or Grafana header, or `prefixdctl`
-with `PREFIXD_TOKEN`, plus a `curl -K -` test that keeps the token off the
+with `PREFIXD_TOKEN_FILE`, plus a `curl -K -` test that keeps the token off the
 command line. The snippets use the dialog's **Controller API URL**, prefilled with
 the page origin: set it to an address that reaches the controller API, such as
 the nginx ingress or the controller on port 8080, when the dashboard is served
@@ -1362,7 +1385,7 @@ printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
 # Reports database, peer observation, selected speaker/daemon metadata,
 # controller uptime and active mitigations; not router enforcement.
 
-# CLI status, with an operator token in PREFIXD_TOKEN
+# CLI status, with an operator token in the file PREFIXD_TOKEN_FILE names
 prefixdctl status
 prefixdctl peers
 ```
