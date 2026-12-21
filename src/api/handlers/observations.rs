@@ -932,6 +932,9 @@ mod tests {
         settings.bgp.mode = crate::config::BgpMode::Mock;
         settings.http.auth.mode = crate::config::AuthMode::None;
         let lease = Arc::new(crate::domain::LeaseKeeper::new("scrape-test".into(), 60));
+        // A stored future expiry keeps renewal inside its TTL bound, so only
+        // the missing renewal-task progress can turn the scrape overdue.
+        lease.observe_intent_expiry(Some(chrono::Utc::now() + chrono::Duration::minutes(10)));
         lease.observe_add(crate::bgp::LeaseGeneration {
             incarnation: 1,
             sequence: 1,
@@ -955,9 +958,12 @@ mod tests {
                 .await
                 .unwrap();
             let text = std::str::from_utf8(&body).unwrap();
-            assert!(text.contains(&format!(
-                "\nprefixd_injection_lease_renewal_overdue {expected}\n"
-            )));
+            assert!(
+                text.contains(&format!(
+                    "\nprefixd_injection_lease_renewal_overdue {expected}\n"
+                )),
+                "scrape expected renewal_overdue {expected}"
+            );
             tokio::time::advance(std::time::Duration::from_secs(40)).await;
         }
     }
