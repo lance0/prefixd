@@ -42,8 +42,6 @@ const correlation = {
     source_count: 2,
     corroboration_met: true,
     contributing_sources: ["fastnetmon", "alertmanager"],
-    explanation:
-      'Corroboration achieved: 2 of 2 required sources confirmed UDP flood on 203.0.113.10. Derived confidence 88% (threshold 50%). Sources: fastnetmon (95% × 1.0), alertmanager (80% × 0.8).',
 }
 
 const correlatedMitigation: Mitigation = { ...baseMitigation, correlation }
@@ -120,6 +118,87 @@ async function renderPage() {
 
 // ─── Tests ──────────────────────────────────────────────
 
+const selection = {
+  playbook: "flood_police", step_index: 0, rule_index: 2, chunk_index: 0,
+  original_vector: "udp_amplification", effective_vector: "udp_flood", fallback_reason: "no_reflector_ports",
+} as const
+
+const recorded = {
+  status: "recorded", version: "v1", selection,
+  reason: "udp_amplification fell back to udp_flood: no reflector source ports",
+} as const
+
+const snapshot = {
+  status: "recorded" as const, signal_group_id: "admission-group", gate_playbook: "amplification_gate",
+  min_sources: 3, confidence_threshold: 0.7, derived_confidence: 0.5, source_count: 10,
+  contributing_sources: ["dns", "edge", "flow", "core", "wan", "transit", "peer", "monitor"],
+  explanation: "Group already corroborated at admission.",
+}
+
+function decisionCard() {
+  return screen.getByRole("region", { name: "Decision" })
+}
+
+describe("Mitigation detail – Decision", () => {
+  it("keeps the original gate separate from the selected playbook and current events", async () => {
+    serve({ ...correlatedMitigation, policy_decision: { ...recorded, correlation: snapshot } },
+      { ...signalGroupDetailData, group_id: snapshot.signal_group_id })
+    await renderPage()
+
+    const card = decisionCard()
+    expect(card).toHaveTextContent(recorded.reason)
+    expect(card).toHaveTextContent("Playbookflood_police")
+    expect(card).toHaveTextContent("Step index0")
+    expect(card).toHaveTextContent("Rule index2")
+    expect(card).toHaveTextContent("FallbackNo reflector source ports")
+    expect(card).toHaveTextContent("amplification_gate · Minimum 3 sources · 70% threshold")
+    expect(within(card).getByRole("meter", { name: "Confidence" })).toHaveAttribute("aria-valuenow", "50")
+    expect(card).toHaveTextContent(snapshot.explanation)
+    expect(card).toHaveTextContent(snapshot.contributing_sources.join(", "))
+    expect(card).toHaveTextContent("+2 more")
+    expect(card).not.toHaveTextContent("fastnetmon")
+    expect(card).not.toHaveTextContent(baseMitigation.reason)
+    const link = within(card).getByRole("link", { name: "View signal group" })
+    link.focus()
+    expect(link).toHaveFocus()
+    expect(link).toHaveAttribute("href", "/correlation/groups/admission-group")
+    expect(screen.getByRole("table")).toHaveTextContent("fastnetmon")
+  })
+
+  it("shows global thresholds and distinguishes rule zero from a single action", async () => {
+    serve({ ...baseMitigation, policy_decision: {
+      ...recorded, selection: { ...selection, rule_index: 0 },
+      correlation: { ...snapshot, gate_playbook: null, source_count: 8 },
+    } })
+    await renderPage()
+    expect(decisionCard()).toHaveTextContent("Global thresholds")
+    expect(decisionCard()).toHaveTextContent("Rule index0")
+    expect(decisionCard()).not.toHaveTextContent("+0 more")
+  })
+
+  it("does not infer correlation from the group when disabled at admission", async () => {
+    serve({ ...correlatedMitigation, policy_decision: {
+      ...recorded, selection: { ...selection, rule_index: null, fallback_reason: "no_matching_playbook" },
+      correlation: { status: "disabled" },
+    } })
+    await renderPage()
+    expect(decisionCard()).toHaveTextContent("Correlation disabled at admission")
+    expect(decisionCard()).toHaveTextContent("Single action")
+    expect(decisionCard()).toHaveTextContent("No matching playbook")
+    expect(screen.queryByRole("meter")).toBeNull()
+    expect(controller.calls("GET", `/v1/signal-groups/${correlation.signal_group_id}`)).toHaveLength(0)
+  })
+
+  it("never substitutes the live group for an unreadable decision", async () => {
+    serve({ ...correlatedMitigation, policy_decision: { status: "unreadable" } }, signalGroupDetailData)
+    await renderPage()
+    expect(decisionCard()).toHaveTextContent("The stored decision can’t be read.")
+    expect(decisionCard()).not.toHaveTextContent("Current group")
+    expect(screen.queryByRole("meter")).toBeNull()
+    expect(controller.calls("GET", `/v1/signal-groups/${correlation.signal_group_id}`)).toHaveLength(0)
+  })
+})
+
 describe("Mitigation Detail – Correlation Section", () => {
   it("shows Correlation card with all fields for a correlated mitigation", async () => {
     serve(correlatedMitigation, signalGroupDetailData)
@@ -139,7 +218,7 @@ describe("Mitigation Detail – Correlation Section", () => {
     expect(screen.getByText("88%")).toBeTruthy()
 
     // Source count
-    expect(screen.getByText(/2 sources/)).toBeTruthy()
+    expect(within(screen.getByTestId("correlation-card")).getByText(/2 sources/)).toBeTruthy()
 
     // Contributing source names (badge + table)
     expect(screen.getAllByText("fastnetmon").length).toBeGreaterThanOrEqual(1)
@@ -148,8 +227,8 @@ describe("Mitigation Detail – Correlation Section", () => {
     // Corroboration badge
     expect(screen.getByText("Corroborated")).toBeTruthy()
 
-    // Why explanation text
-    expect(screen.getByText(/Corroboration achieved/)).toBeTruthy()
+    // A legacy row has no recorded explanation, so the card labels the group's current state.
+    expect(decisionCard()).toHaveTextContent("Decision not recorded at admission. Current group: Corroborated · 2 sources · 88% confidence")
   })
 
   // JSON cannot carry NaN, so the API's invalid confidence is an out-of-range fraction.
@@ -197,24 +276,12 @@ describe("Mitigation Detail – Correlation Section", () => {
     )
   })
 
-  it("shows muted message for non-correlated mitigation", async () => {
-    serve(nonCorrelatedMitigation)
-
+  it.each([nonCorrelatedMitigation, baseMitigation])("does not infer a single source without group data", async (row) => {
+    serve(row)
     await renderPage()
-
-    expect(screen.getByTestId("no-correlation-card")).toBeTruthy()
-    expect(screen.getByText(/Single-source mitigation/)).toBeTruthy()
+    expect(decisionCard()).toHaveTextContent("Decision not recorded at admission.")
+    expect(screen.queryByText(/Single-source mitigation/)).toBeNull()
     expect(screen.queryByTestId("correlation-card")).toBeNull()
-  })
-
-  it("hides correlation section when mitigation has no correlation field", async () => {
-    // No correlation field at all
-    serve({ ...baseMitigation })
-
-    await renderPage()
-
-    expect(screen.getByTestId("no-correlation-card")).toBeTruthy()
-    expect(screen.getByText(/Single-source mitigation/)).toBeTruthy()
   })
 
   it("renders pending corroboration badge when not met", async () => {
@@ -226,7 +293,6 @@ describe("Mitigation Detail – Correlation Section", () => {
         source_count: 1,
         corroboration_met: false,
         contributing_sources: ["fastnetmon"],
-        explanation: "Awaiting additional sources for corroboration.",
       },
     })
 

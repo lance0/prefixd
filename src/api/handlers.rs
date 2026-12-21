@@ -293,8 +293,9 @@ pub struct EventRuleOutcome {
 ///
 /// The list endpoint provides a lightweight summary with only the core fields
 /// (signal_group_id, derived_confidence, source_count, corroboration_met).
-/// The detail endpoint populates the full context including contributing_sources
-/// and explanation.
+/// For a recorded admission decision, the detail endpoint adds the recorded
+/// contributing_sources and explanation. For a legacy row without one, it adds
+/// the group's current contributing_sources and omits explanation.
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct CorrelationContext {
     /// Signal group ID that triggered this mitigation
@@ -308,7 +309,8 @@ pub struct CorrelationContext {
     /// List of contributing detection sources (populated on detail endpoint only)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contributing_sources: Option<Vec<String>>,
-    /// Human-readable explanation of the correlation decision (populated on detail endpoint only)
+    /// Human-readable explanation recorded at admission (detail endpoint only;
+    /// omitted for legacy rows without a recorded decision)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
 }

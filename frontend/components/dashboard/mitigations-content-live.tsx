@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { mitigationTargetHref } from "@/lib/destination"
+import { decisionReason } from "@/lib/decision"
 import { usePathname, useRouter, useSearchParams } from "next/navigation"
 import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Plus, Download, Trash2 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -1088,7 +1089,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                                 <Eye className="size-4" aria-hidden="true" />
                               </Button>
                             </TooltipTrigger>
-                            <TooltipContent>View details</TooltipContent>
+                            <TooltipContent className="max-w-xs whitespace-normal [overflow-wrap:anywhere]">
+                              {decisionReason(mitigation)}
+                              {/* The button's label already names this action for assistive technology. */}
+                              <span aria-hidden="true" className="mt-1 block opacity-70">Open details</span>
+                            </TooltipContent>
                           </Tooltip>
                           {permissions.canWithdraw && isSelectable && (
                             <Tooltip>

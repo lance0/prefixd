@@ -11,7 +11,8 @@ import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Check, Copy, FileText, AlertTriangle, Terminal, CheckCircle2, Info } from "lucide-react"
+import { Check, Copy, FileText, AlertTriangle, Terminal, CheckCircle2 } from "lucide-react"
+import { DecisionCard } from "@/components/dashboard/decision-card"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { WithdrawalPendingCard, WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { PageHeader } from "@/components/dashboard/page-header"
@@ -107,9 +108,11 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
     (other) => mitigation && other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id,
   )
 
-  const { data: signalGroupDetail, error: signalGroupError, isLoading: isSignalGroupLoading, mutate: mutateSignalGroup } = useSignalGroupDetail(
-    mitigation?.correlation?.signal_group_id ?? null
-  )
+  const decision = mitigation?.policy_decision
+  const legacyGroup = decision ? null : mitigation?.correlation
+  const snapshot = decision?.status === "recorded" ? decision.correlation : null
+  const groupId = snapshot?.status === "recorded" ? snapshot.signal_group_id : legacyGroup?.signal_group_id
+  const { data: signalGroupDetail, error: signalGroupError, isLoading: isSignalGroupLoading, mutate: mutateSignalGroup } = useSignalGroupDetail(groupId ?? null)
 
   const [copied, setCopied] = useState<string | null>(null)
   const [showWithdrawDialog, setShowWithdrawDialog] = useState(false)
@@ -269,6 +272,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
         />
 
         {mitigationError && mitigation && <RefreshFailureNotice />}
+        <DecisionCard mitigation={mitigation} />
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
@@ -378,38 +382,38 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
 
             <MitigationTimeline mitigation={mitigation} now={now} />
 
-            {mitigation.correlation ? (
+            {groupId && (
               <Card data-testid="correlation-card">
                 <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-                  <CardTitle>Correlation</CardTitle>
-                  {mitigation.correlation.corroboration_met ? (
+                  <CardTitle>Current signal group</CardTitle>
+                  {legacyGroup && (legacyGroup.corroboration_met ? (
                     <StatusPill tone="success" icon={<CheckCircle2 aria-hidden="true" />}>Corroborated</StatusPill>
                   ) : (
                     <StatusPill tone="warning" icon={<AlertTriangle aria-hidden="true" />}>Pending</StatusPill>
-                  )}
+                  ))}
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <FieldList>
+                  {legacyGroup && <FieldList>
                     <Field label="Signal group">
                       <Link
-                        href={`/correlation/groups/${mitigation.correlation.signal_group_id}`}
+                        href={`/correlation/groups/${groupId}`}
                         className="break-all rounded-sm font-mono hover:underline"
                       >
-                        {mitigation.correlation.signal_group_id}
+                        {groupId}
                       </Link>
                     </Field>
                     <Field label="Derived confidence">
-                      <ConfidenceBar value={mitigation.correlation.derived_confidence} />
+                      <ConfidenceBar value={legacyGroup.derived_confidence} />
                     </Field>
                     <Field label="Sources" className="sm:col-span-2">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span className="tabular-nums">{mitigation.correlation.source_count} source{mitigation.correlation.source_count !== 1 ? "s" : ""}</span>
-                        {mitigation.correlation.contributing_sources?.map((source) => (
+                        <span className="tabular-nums">{legacyGroup.source_count} source{legacyGroup.source_count !== 1 ? "s" : ""}</span>
+                        {legacyGroup.contributing_sources?.map((source) => (
                           <Tag key={source}>{source}</Tag>
                         ))}
                       </span>
                     </Field>
-                  </FieldList>
+                  </FieldList>}
 
                   {isSignalGroupLoading ? (
                     <div className="space-y-2">
@@ -421,7 +425,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                     <div className="rounded-md border">
                       <ErrorState
                         title="Unable to load contributing sources"
-                        detail="The correlation summary above is unaffected. Retry, or open the signal group."
+                        detail="Retry, or open the signal group."
                         onRetry={() => { void mutateSignalGroup() }}
                       />
                     </div>
@@ -449,20 +453,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                         </Table>
                       </div>
                     </div>
-                  ) : null}
-
-                  {mitigation.correlation.explanation && (
-                    <Field label="Why">
-                      <span className="text-pretty">{mitigation.correlation.explanation}</span>
-                    </Field>
-                  )}
-                </CardContent>
-              </Card>
-            ) : (
-              <Card data-testid="no-correlation-card">
-                <CardContent className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <Info className="size-4 shrink-0" aria-hidden="true" />
-                  Single-source mitigation — no correlation data available.
+                  ) : <p className="text-sm text-muted-foreground">No group events available.</p>}
                 </CardContent>
               </Card>
             )}
@@ -522,7 +513,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                     </Field>
                   )}
                   {mitigation.reason && (
-                    <Field label="Reason"><span className="text-pretty">{mitigation.reason}</span></Field>
+                    <Field label="Lifecycle reason"><span className="text-pretty">{mitigation.reason}</span></Field>
                   )}
                 </FieldList>
               </CardContent>
