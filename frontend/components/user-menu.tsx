@@ -1,6 +1,6 @@
 "use client"
 
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { toast } from "sonner"
 import { useAuth } from "@/hooks/use-auth"
@@ -37,11 +37,21 @@ export function UserMenu() {
   const preferencesTrigger = useRef<HTMLButtonElement | null>(null)
   // One sign-out at a time, so a late failure cannot raise the error after a success.
   const loggingOut = useRef(false)
+  // Bumped when the operator changes or the menu unmounts. A sign-out failure or Retry from an
+  // older generation would act on whoever holds the cookie now, so it does nothing.
+  const generation = useRef(0)
+  const operatorId = operator?.id ?? null
+
+  useEffect(() => () => {
+    generation.current += 1
+    toast.dismiss(LOGOUT_FAILED_TOAST)
+  }, [operatorId])
 
   const namedOperator = !authLoading && !healthLoading && health && health.auth_mode !== "none" ? operator : null
 
   const handleLogout = async () => {
     if (loggingOut.current) return
+    const attempt = generation.current
     loggingOut.current = true
     setIsLoggingOut(true)
 
@@ -50,6 +60,7 @@ export function UserMenu() {
       toast.dismiss(LOGOUT_FAILED_TOAST)
       router.push("/login")
     } catch {
+      if (attempt !== generation.current) return
       // The server session may still be valid, so stay signed in on screen.
       toast.error("Sign-out did not finish", {
         id: LOGOUT_FAILED_TOAST,
@@ -60,7 +71,8 @@ export function UserMenu() {
           onClick: (event) => {
             // Sonner removes the toast after an action unless prevented; a fast failure reuses this id.
             event.preventDefault()
-            void handleLogout()
+
+            if (attempt === generation.current) void handleLogout()
           },
         },
         cancel: { label: "Dismiss", onClick: () => {} },
