@@ -29,10 +29,9 @@ pub enum LeaseState {
     Live,
     /// The last renewal failed, but the lease may still be live.
     RenewalFailing,
-    /// The daemon refused the generation, renewals failed for a whole lease,
-    /// or renewal stopped at the TTL bound and a lease has passed since this
-    /// controller's last live observation. The last is a local estimate:
-    /// another controller, or an earlier run's longer lease, can keep it live.
+    /// The generation was lost, or a full lease has passed since this
+    /// controller's last live observation. The latter is a local estimate:
+    /// another controller or an earlier run's longer lease can keep it live.
     Expired,
     /// Dry-run: renewal is a speaker mutation, so the lease is never renewed
     /// and leased routes lapse within one lease.
@@ -433,18 +432,6 @@ impl LeaseKeeper {
             .is_none_or(|cutoff| Instant::now() + self.renew_interval() > cutoff)
     }
 
-    /// One lease after this controller's last confirmed-live observation has
-    /// passed since it stopped renewing, so the lease is expected to have
-    /// lapsed. A local estimate, not a speaker read: a standby with a later
-    /// bound can still renew it, and an adopted generation's remote remaining
-    /// time is unknown.
-    fn lapsed_at_bound(&self, held: &Held) -> bool {
-        self.stopped_at_bound(held)
-            && held
-                .live_at
-                .is_none_or(|at| at.elapsed() >= self.lease_duration())
-    }
-
     fn cutoff(&self, held: &Held) -> Option<Instant> {
         held.renew_until.map(|bound| bound.deadline + self.margin)
     }
@@ -677,16 +664,13 @@ impl LeaseKeeper {
             {
                 LeaseState::Standby
             }
-            LeaseState::RenewalFailing
+            // A refreshed TTL bound permits a retry, but only a successful
+            // renewal or leased add confirms the generation is live again.
+            LeaseState::Live | LeaseState::RenewalFailing
                 if held
                     .live_at
                     .is_none_or(|live_at| live_at.elapsed() >= lease) =>
             {
-                LeaseState::Expired
-            }
-            // Renewal stopped at the TTL bound and a lease has passed since the
-            // last live observation: the lease is expected to have lapsed.
-            LeaseState::Live | LeaseState::RenewalFailing if self.lapsed_at_bound(held) => {
                 LeaseState::Expired
             }
             state => state,
@@ -1934,6 +1918,65 @@ mod tests {
         keeper.renew_once(&speaker).await;
         assert_eq!(speaker.renewals.load(SeqCst), 1);
         assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshed_bound_keeps_lapsed_lease_expired_until_speaker_confirmation() {
+        for write in [false, true] {
+            let speaker = FaultyBlackholes::default();
+            let keeper = LeaseKeeper::new(OWNER.into(), 60);
+            let generation = speaker
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap()
+                .0;
+            keeper.observe_add(generation);
+            keeper.seed_from_active_rows(&[]);
+            keeper.renew_once(&speaker).await;
+            assert_eq!(keeper.health().renewal_stopped, Some(TTL_BOUND));
+            assert_eq!(speaker.renewals.load(SeqCst), 0);
+            tokio::time::advance(keeper.lease_duration()).await;
+            assert_eq!(keeper.health().state, LeaseState::Expired);
+
+            let row = leased_rule(600);
+            if write {
+                keeper.observe_leased_write(&row);
+            } else {
+                keeper.observe_intent_expiry(Some(row.expires_at));
+            }
+            let assert_lapsed = || {
+                let health = keeper.health();
+                assert_eq!(health.renewal_stopped, None);
+                assert_eq!(health.generation, Some(generation));
+                assert_eq!(health.state, LeaseState::Expired, "write={write}");
+                assert_eq!(health.remaining_seconds, Some(0));
+                assert!(keeper.renewal_overdue(), "the scrape alarm stays on");
+            };
+            assert_lapsed();
+            speaker.block_renewals.store(true, SeqCst);
+            let renewal = keeper.renew_once(&speaker);
+            tokio::pin!(renewal);
+            tokio::select! {
+                _ = &mut renewal => panic!("renewal did not wait for the speaker"),
+                _ = speaker.renewal_entered.notified() => {}
+            }
+            assert_lapsed();
+            if write {
+                // A missed deadline is not proof of either loss or recovery.
+                tokio::time::advance(keeper.renew_interval()).await;
+                renewal.await;
+                assert_eq!(keeper.health().last_renewal_result, Some("error"));
+                assert_lapsed();
+                keeper.observe_add(generation);
+            } else {
+                speaker.release_renewal.notify_one();
+                renewal.await;
+                assert_eq!(keeper.health().last_renewal_result, Some("success"));
+            }
+            assert_eq!(keeper.health().state, LeaseState::Live);
+            assert_eq!(keeper.health().remaining_seconds, Some(60));
+            assert!(!keeper.renewal_overdue());
+        }
     }
 
     /// A new successful read refreshes the bound, so recovery resumes normal

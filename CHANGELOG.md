@@ -445,6 +445,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Lease health no longer returns to `live` on a TTL refresh alone.**
+  After one lease without confirmation, `speaker.lease.state` stays `expired`
+  while renewal resumes. A successful renewal or leased add restores `live`.
+  This changes the timing of the health report, not the renewal schedule.
 - **A controller restart loop no longer keeps leased rules past their TTL.**
   Before its first renewal, an enforced controller seeds the renewal bound from
   the POP's stored active leased rows that the startup lease check already
