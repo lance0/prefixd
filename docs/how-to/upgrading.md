@@ -2472,7 +2472,41 @@ separate coordinated restoration of controller and speaker state, with an
 explicitly reviewed version/state recovery plan; do not restore a backup as the
 routine undo step for a speaker switch.
 
+### One-way restore drill
+
+For later releases that add migrations, rehearse a restore, not an in-place
+downgrade. Run `python3 scripts/test-restore-live.py v0.30.0` for the first
+such release after 0.30.0. For subsequent migrations pass the previous
+release tag. The script builds that tag and the candidate commit, uses a
+private PostgreSQL container and runs controllers in dry-run mode with the
+in-process speaker. It prints the directory containing the logs.
+
+1. Start the older release on an empty database and create a working token.
+   Stop all writers. Take a complete backup before upgrading and record its
+   digest and schema.
+2. Start the candidate on that database. Check readiness and migration through
+   the candidate's last version. Submit a detector ban and confirm a retry
+   conflicts. Revoke the original token and verify rejection. Pause automation
+   and check the stored pause if the table exists. A pre-pause development
+   run reports this step as skipped; it is not evidence for a pause release.
+3. Restart the candidate and check that the changes persist. Stop it.
+   **Only in this disposable drill**, verify that the older binary refuses
+   the upgraded database specifically because its schema is newer.
+4. Restore the backup into a fresh database with `pg_restore --exit-on-error`.
+   Check the original schema and start the older release there. Verify
+   readiness and authenticated health. The revoked token works again, the
+   pause is absent and the same detector event ID can be accepted again.
+
+In recovery, keep all inputs and management access isolated. Preserve the
+stopped upgraded database and audit history. Reapply revocations and block
+replays before reconnecting clients. If the older release cannot pause
+automation, keep detectors blocked externally. Review withdrawals and speaker
+ownership separately: restoring PostgreSQL does not restore the speaker.
+
 ### Rollback 0.30.0 to 0.29.1
+
+> Historical procedure for this release pair only. Later one-way migrations
+> use the [restore drill](#one-way-restore-drill), not `prefixdctl rollback`.
 
 The live rollback test covered rustbgpd 0.88.0 and GoBGP 4.10.0.
 The test ran the controller binaries on the host with a local scrubber readiness stub and no dashboard.

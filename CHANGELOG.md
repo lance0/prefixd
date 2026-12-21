@@ -116,6 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
+  for migrating releases. It checks which detector IDs, token revocations and
+  automation pauses are lost when the previous release starts from a backup.
 - **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
   The new `reason` gives the group's value and minimum for each unmet threshold
   and says when the detector sent no confidence. HTTP codes have not changed.
