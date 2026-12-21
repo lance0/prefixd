@@ -204,7 +204,9 @@ pub async fn login(
     path = "/v1/auth/logout",
     tag = "auth",
     responses(
-        (status = 200, description = "Logout successful")
+        (status = 200, description = "Logout successful, or there was no session to end"),
+        (status = 500, description = "The session could not be deleted; it may still be valid"),
+        (status = 503, description = "The session store is unavailable; the session may still be valid")
     )
 )]
 pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
@@ -218,10 +220,19 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
     if let Some(grant) = grant {
         auth_session.backend().revoke_grant(grant).await;
     }
-    if let Err(e) = auth_session.logout().await {
-        tracing::warn!(target: "prefixd::api::handlers", error = %e, "logout failed");
+    // A failed delete can leave the session valid, so never report success.
+    match auth_session.logout().await {
+        Ok(_) => StatusCode::OK,
+        Err(e) => {
+            tracing::error!(target: "prefixd::api::handlers", error = %e, "logout failed");
+            match e {
+                axum_login::Error::Session(tower_sessions::session::Error::Store(
+                    tower_sessions::session_store::Error::Backend(_),
+                )) => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
     }
-    StatusCode::OK
 }
 
 /// Get current authenticated operator
