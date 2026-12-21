@@ -279,6 +279,9 @@ async fn main() -> anyhow::Result<()> {
             &lease_rows,
         );
     }
+    // The snapshot only seeds renewal; do not hold every active row for the
+    // life of the process.
+    drop(lease_rows);
     let blackhole_lease = announcer.capabilities().blackhole_lease;
     prefixd::observability::metrics::update_speaker_metrics(announcer.as_ref());
     let detector_unleased =

@@ -4094,8 +4094,10 @@ present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
 failed but the lease may still be live), `expired` (the speaker refused the
 generation, no renewal succeeded for a whole lease, or renewal stopped at the
-TTL bound while this controller still held the fence and one more lease has
-passed, so the speaker holds none of the leased routes), `not_renewing`
+TTL bound while this controller still held the fence and one lease has passed
+since its last live observation, so the lease is expected to have lapsed; this
+is a local estimate, not a speaker read, and another controller's renewal or an
+earlier run's longer lease can keep it live), `not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
 intent; another controller may still keep the lease live). During a
