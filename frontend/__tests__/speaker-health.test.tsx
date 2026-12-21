@@ -288,14 +288,10 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(screen.getByLabelText("Peer administrative state")).toHaveTextContent("Max-prefix latched")
   })
 
-  const adminStateCases: [string, Record<string, string> | undefined][] = [["missing", undefined], ["empty", {}]]
-
-  it.each(adminStateCases)("keeps enabled peers healthy with %s admin_state", async (_label, adminState) => {
+  it("keeps enabled peers healthy when an older controller omits admin_state", async () => {
     const snapshot = health("connected", { router: "established" })
     snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
     snapshot.router_sessions = { status: "observed", configured: 1, disabled: 0, established: 1, down: [] }
-
-    if (adminState) snapshot.router_sessions.admin_state = adminState
     served = snapshot
     const view = await show(<BgpSessionStatus />)
     expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("Peers up")
@@ -303,6 +299,66 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     view.unmount()
     await show(<AdminPage />)
     expect(screen.getByText("established")).toHaveAttribute("data-tone", "success")
+  })
+
+  it("shows a peer missing from a present admin_state map as unknown, never healthy", async () => {
+    const snapshot = health("connected", { "192.0.2.4": "established" })
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.router_sessions = { status: "observed", configured: 1, disabled: 0, established: 1, down: [], admin_state: {} }
+    served = snapshot
+    const view = await show(<BgpSessionStatus />)
+    expect(screen.getByLabelText("Speaker and controller health")).not.toHaveTextContent("Peers up")
+    expect(screen.getByLabelText("Peer administrative state")).toHaveTextContent("Admin state unknown")
+    view.unmount()
+    await show(<AdminPage />)
+    expect(screen.getByText("Admin state unknown")).toBeInTheDocument()
+    expect(screen.getByText("FSM established")).toBeInTheDocument()
+    // The healthy FSM pill reads exactly "established"; a held peer shows the FSM as a tag.
+    expect(screen.queryByText("established")).not.toBeInTheDocument()
+  })
+
+  it("keeps an observed empty roster without admin notices", async () => {
+    const snapshot = health("connected", {})
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
+    served = snapshot
+    const view = await show(<BgpSessionStatus />)
+    expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("Peers no peers")
+    expect(screen.queryByLabelText("Peer administrative state")).not.toBeInTheDocument()
+    view.unmount()
+    await show(<AdminPage />)
+    expect(screen.getByText("No BGP peers configured")).toBeInTheDocument()
+  })
+
+  it("humanizes a latch named in down[] by an older controller on the Administration page", async () => {
+    const snapshot = health("connected", { "192.0.2.1": "established" })
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.router_sessions = {
+      status: "observed",
+      configured: 1,
+      disabled: 0,
+      established: 0,
+      down: [{ peer: "192.0.2.1", state: "max_prefix_latched" }],
+    }
+    served = snapshot
+    await show(<AdminPage />)
+    expect(screen.getByText("Max-prefix latched")).toBeInTheDocument()
+    expect(screen.getByText("Held down after reaching the maximum-prefix limit.")).toBeInTheDocument()
+    // The healthy FSM pill reads exactly "established"; a held peer shows the FSM as a tag.
+    expect(screen.queryByText("established")).not.toBeInTheDocument()
+    expect(screen.queryByText("max_prefix_latched")).not.toBeInTheDocument()
+  })
+
+  it("lets keyboard users scroll the overview notice list", async () => {
+    const snapshot = health("connected", { "192.0.2.1": "established" })
+    snapshot.router_sessions = {
+      status: "observed", configured: 1, disabled: 1, established: 0, down: [],
+      admin_state: { "192.0.2.1": "operator_disabled" },
+    }
+    served = snapshot
+    await show(<BgpSessionStatus />)
+    const list = screen.getByRole("list", { name: "Peers with an administrative state" })
+    expect(list).toHaveAttribute("tabindex", "0")
   })
 
   it("says clearly when no router session is established", async () => {

@@ -531,8 +531,6 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
     pair.remove().await;
 }
 
-/// The released daemon's effective scope resolves peer-group inheritance and
-/// the empty-list default; negotiation comes from its Established session.
 #[tokio::test]
 #[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
 async fn released_peer_disable_reports_operator_disabled() {
@@ -574,6 +572,8 @@ async fn released_peer_disable_reports_operator_disabled() {
     pair.remove().await;
 }
 
+/// The released daemon's effective scope resolves peer-group inheritance and
+/// the empty-list default; negotiation comes from its Established session.
 #[tokio::test]
 #[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
 async fn released_doctor_peers_report_effective_scope_and_negotiation() {

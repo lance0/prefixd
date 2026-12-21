@@ -25,7 +25,7 @@ function routerDownWarning(health: HealthResponse): string | null {
 
   const entries = down.map(peer => ({
     name: peer.description?.trim() || peer.peer,
-    held: heldPeerAdminState(router?.admin_state?.[peer.peer], peer.state),
+    held: heldPeerAdminState(router?.admin_state, peer.peer, peer.state),
   }))
 
   if (entries.every(entry => entry.held === null)) {

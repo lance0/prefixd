@@ -997,3 +997,15 @@ async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
     assert!(text.contains("idx_mitigations_expires"), "{text}");
     assert!(!text.contains("Seq Scan on mitigations"), "{text}");
 }
+
+/// Unknown and error are not observations: no counts and no `admin_state`,
+/// so an empty roster `{}` is never fabricated from a failed read.
+#[test]
+fn router_sessions_unknown_and_error_omit_counts_and_admin_state() {
+    for status in ["unknown", "error"] {
+        assert_eq!(
+            serde_json::to_value(RouterSessionsHealth::unavailable(status)).unwrap(),
+            serde_json::json!({"status": status, "down": []})
+        );
+    }
+}

@@ -82,9 +82,18 @@ export function heldPeerState(state?: string): PeerAdminStateDescription | null 
   return state && knownState(state) ? ADMIN_STATE_DESCRIPTIONS[state] : null
 }
 
+// A present map covers every peer, so a missing key is unknown, as in prefixdctl.
+// Older controllers omit the map; their peers fall back to the FSM view.
+export function peerAdminValue(adminStates: Record<string, string> | undefined, peer: string): string | undefined {
+  if (!adminStates) return undefined
+
+  return Object.hasOwn(adminStates, peer) ? adminStates[peer] : "unknown"
+}
+
 export function heldPeerAdminState(
-  adminValue: string | undefined,
+  adminStates: Record<string, string> | undefined,
+  peer: string,
   downState?: string,
 ): PeerAdminStateDescription | null {
-  return peerAdminState(adminValue) ?? heldPeerState(downState)
+  return peerAdminState(peerAdminValue(adminStates, peer)) ?? heldPeerState(downState)
 }

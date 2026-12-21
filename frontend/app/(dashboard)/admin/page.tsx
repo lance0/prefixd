@@ -391,7 +391,7 @@ export default function AdminPage() {
                       <dl className="space-y-2">
                         {sessionPeers.map(([peer, fsm]) => {
                           const down = downByPeer.get(peer)
-                          const admin = heldPeerAdminState(adminStates?.[peer], down?.state)
+                          const admin = heldPeerAdminState(adminStates, peer, down?.state)
                           const description = down?.description?.trim()
 
                           return (
@@ -399,7 +399,7 @@ export default function AdminPage() {
                           )
                         })}
                         {extraDownPeers.map(peer => {
-                          const admin = heldPeerAdminState(adminStates?.[peer.peer], peer.state)
+                          const admin = heldPeerAdminState(adminStates, peer.peer, peer.state)
                           const description = peer.description?.trim()
 
                           return (

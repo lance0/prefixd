@@ -4,7 +4,7 @@ import { useHealthDetail } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
 import { StatusPill, healthTone } from "@/components/dashboard/status-pill"
-import { heldPeerState, peerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
+import { heldPeerState, peerAdminState, peerAdminValue, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
 import { useTimeFormat } from "@/components/time-zone-provider"
 
 interface PeerAdminNotice {
@@ -47,8 +47,8 @@ export function BgpSessionStatus() {
   const downByPeer = new Map(routerDown.map(peer => [peer.peer, peer]))
 
   if (adminStates) {
-    for (const [peer, value] of Object.entries(adminStates)) {
-      const admin = peerAdminState(value)
+    for (const peer of new Set([...Object.keys(adminStates), ...Object.keys(peerSessions)])) {
+      const admin = peerAdminState(peerAdminValue(adminStates, peer))
 
       if (!admin) continue
 
@@ -118,7 +118,7 @@ export function BgpSessionStatus() {
           {adminNotices.length > 0 && (
             <div role="status" aria-label="Peer administrative state" className="flex w-full flex-wrap items-center gap-x-4 gap-y-2 border-t pt-2 text-xs">
               <span className="text-muted-foreground">Peer administrative state</span>
-              <ul className="flex max-h-32 flex-wrap gap-x-4 gap-y-2 overflow-y-auto">
+              <ul tabIndex={0} aria-label="Peers with an administrative state" className="flex max-h-32 flex-wrap gap-x-4 gap-y-2 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                 {adminNotices.map(notice => {
                   const name = notice.description && notice.description !== notice.peer ? notice.description : notice.peer
 

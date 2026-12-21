@@ -620,23 +620,28 @@ mod tests {
                     .contains(&"admin_state".into())
             );
         }
-        let values = &schemas["PeerAdminState"]["enum"];
-        for value in [
-            "unspecified",
-            "enabled",
-            "operator_disabled",
-            "config_admin_down",
-            "admin_disabled",
-            "max_prefix_latched",
-            "session_crash_latched",
-            "pfx_ct",
-            "unknown",
-        ] {
-            assert!(
-                values.as_array().unwrap().contains(&value.into()),
-                "{values}"
-            );
-        }
+        // The schema renames and as_str() are separate sources of the wire names.
+        use crate::bgp::PeerAdminState as S;
+        let mut wire: Vec<_> = [
+            S::Enabled,
+            S::Unspecified,
+            S::AdminDisabled,
+            S::OperatorDisabled,
+            S::ConfigAdminDown,
+            S::MaxPrefixLatched,
+            S::SessionCrashLatched,
+            S::PrefixCountLimit,
+            S::AdminStateUnknown,
+        ]
+        .map(|state| serde_json::Value::from(state.as_str()))
+        .to_vec();
+        let mut schema = schemas["PeerAdminState"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        wire.sort_by_key(ToString::to_string);
+        schema.sort_by_key(ToString::to_string);
+        assert_eq!(schema, wire);
     }
 
     #[test]
