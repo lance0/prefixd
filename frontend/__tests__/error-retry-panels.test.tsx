@@ -30,7 +30,7 @@ const mitigation: Mitigation = {
 }
 
 const READS = [
-  "/v1/health/detail", "/v1/stats", "/v1/pops", "/v1/safelist", "/v1/operators", "/v1/sso-accounts", "/v1/events",
+  "/v1/health/detail", "/v1/stats", "/v1/pops", "/v1/safelist", "/v1/operators", "/v1/sso-accounts", "/v1/tokens", "/v1/events",
   "/v1/audit", "/v1/mitigations", `/v1/mitigations/${mitigation.mitigation_id}`, "/v1/signal-groups", "/v1/signal-groups/group-1",
   "/v1/ip/203.0.113.10/history", "/v1/config/alerting", "/v1/config/correlation", "/v1/config/playbooks", "/v1/preferences",
   "/v1/signals/corroborator/cache", "/v1/config/inventory", "/v1/speaker/routes", "/v1/diversions",
@@ -72,6 +72,7 @@ const views: [string, number, () => ReactElement, string?][] = [
   ["admin status", 5, () => <AdminPage />, "/admin"],
   ["admin safelist", 1, () => <AdminPage />, "/admin?tab=safelist"],
   ["admin users and directory accounts", 2, () => <AdminPage />, "/admin?tab=users"],
+  ["admin API tokens", 1, () => <AdminPage />, "/admin?tab=tokens"],
   ["mitigation detail", 1, () => page(<MitigationDetailPage params={Promise.resolve({ id: mitigation.mitigation_id })} />)],
   ["signal group detail", 1, () => page(<SignalGroupDetailPage params={Promise.resolve({ id: "group-1" })} />)],
   ["alerting configuration", 1, () => <AlertingConfigPanel />],

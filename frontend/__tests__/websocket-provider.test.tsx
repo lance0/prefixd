@@ -273,6 +273,18 @@ describe("WebSocketProvider server frames", () => {
     expect(toasts()).toEqual([])
   })
 
+  it("does not refresh when StrictMode remounts before the feed opens", async () => {
+    controller.route("GET", "/v1/auth/me", () => json({ operator_id: "a", username: "alice", role: "admin" }))
+    renderApp(<WebSocketProvider><CacheProbe swrKey="stats" /></WebSocketProvider>, { reactStrictMode: true })
+    await waitFor(() => expect(fetches.get('"stats"')).toBeGreaterThan(0))
+    await settle()
+    expect(openSockets()).toHaveLength(1)
+    fetches.clear()
+    act(() => openSockets()[0].open())
+    await settle()
+    expect(fetches.size).toBe(0)
+  })
+
   it("keeps backing off when a feed opens and drops at once", async () => {
     const { socket } = await mountProvider()
     vi.useFakeTimers()

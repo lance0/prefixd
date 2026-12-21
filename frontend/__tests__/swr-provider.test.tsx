@@ -243,6 +243,84 @@ describe("SWR provider during an outage", () => {
     expect(calls).toHaveLength(10)
   })
 
+  it.each([0, 2 * second])("reads a failed key once when shown, and keeps backing off, when the read fails after %i ms", async (delay) => {
+    render(app(<><Panel /><Panel /></>))
+    await advance(second)
+    await show("hidden")
+    // The 10-second retry comes due while hidden.
+    await advance(30 * second)
+    calls = []
+
+    if (delay > 0) answer = () => new Promise((resolve) => { setTimeout(() => resolve(down()), delay) })
+
+    // A browser reports both events when its tab is shown.
+    await show("visible")
+    await advance(1)
+    window.dispatchEvent(new Event("focus"))
+    await advance(second)
+    expect(calls).toHaveLength(1)
+
+    await advance(55 * second)
+    expect(gaps()).toEqual([20 + delay / second, 30 + delay / second])
+  })
+
+  it.each(["hidden before the first read ends", "hidden with a panel's data on screen"])("recovers whichever component subscribed first: %s", async (when) => {
+    // Like the toast settings: the first subscriber opts out of polling and focus refreshes.
+    let answerRead = (_response: Response) => {}
+
+    if (when === "hidden with a panel's data on screen") answer = up
+    else answer = () => new Promise((resolve) => { answerRead = resolve })
+    const view = render(app(<><Panel refreshInterval={0} revalidateOnFocus={false} /><Panel refreshInterval={0} /></>))
+    await advance(6 * second)
+    await show("hidden")
+
+    if (answer === up) {
+      answer = down
+      await act(async () => { void mutate("panel") })
+    }
+
+    answerRead(down())
+    await advance(10 * minute)
+    expect(view.getAllByText("failed")).toHaveLength(2)
+
+    calls = []
+    answer = up
+    await show("visible")
+    expect(calls).toHaveLength(1)
+    expect(view.getAllByText("loaded")).toHaveLength(2)
+  })
+
+  it("drops the pending retry when a permanent answer arrives while hidden", async () => {
+    render(app(<Panel refreshInterval={0} revalidateOnFocus={false} />))
+    await advance(second)
+    await show("hidden")
+    answer = () => response(403, { code: "forbidden", error: "refused" })
+    await act(async () => { void mutate("panel") })
+    expect(calls).toHaveLength(2)
+    await show("visible")
+    await advance(5 * minute)
+    expect(calls).toHaveLength(2)
+  })
+
+  it.each(["panel", "provider"])("leaves no timer when a read fails after the last %s has unmounted", async (gone) => {
+    let fail = () => {}
+
+    answer = () => new Promise((resolve) => { fail = () => resolve(down()) })
+    const cache = new Map()
+    const view = render(app(<Panel refreshInterval={0} />, cache))
+    await advance(5 * second)
+
+    if (gone === "panel") view.rerender(app(null, cache))
+    else view.unmount()
+    const timers = vi.getTimerCount()
+    fail()
+    await advance()
+    expect(console.error).toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBeLessThanOrEqual(timers)
+    await advance(5 * minute)
+    expect(calls).toHaveLength(1)
+  })
+
   it("drops its timers with the provider", async () => {
     const view = render(app(<Panel />))
     await advance(second)

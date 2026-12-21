@@ -313,7 +313,9 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
   const disconnect = useCallback(() => {
     stoppedRef.current = true
-    gapRef.current = true
+
+    // Closing a feed that never opened, as StrictMode's remount does, misses nothing.
+    if (wsRef.current?.readyState === WebSocket.OPEN) gapRef.current = true
 
     if (reconnectTimeoutRef.current) {
       clearTimeout(reconnectTimeoutRef.current)
