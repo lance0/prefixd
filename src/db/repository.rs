@@ -21,7 +21,7 @@ use crate::domain::{
     NewOidcLogin, OidcGrant, OidcLoginSecrets, Operator, OperatorRole, PausedEvent, Sha256Hash,
     SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
 };
-use crate::error::{GuardrailError, PrefixdError, Result};
+use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
 
 pub(super) fn check_active_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
@@ -708,8 +708,9 @@ impl Repository {
         .fetch_optional(connection)
         .await?
         .ok_or_else(|| {
-            crate::error::PrefixdError::Conflict(
-                "mitigation changed before withdrawal was persisted".into(),
+            crate::error::PrefixdError::conflict(
+                ConflictCause::WithdrawalState,
+                "mitigation changed before withdrawal was persisted",
             )
         })?;
         Ok(WithdrawalStart {
@@ -1235,7 +1236,12 @@ impl RepositoryTrait for Repository {
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)").execute(&mut *tx).await?;
             let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mitigations m WHERE m.pop=$1 AND $2::inet <<= (CASE WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv4' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 4 THEN '0.0.0.0/0' WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv6' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 6 THEN '::/0' ELSE m.match_json::jsonb->>'dst_prefix' END)::inet AND (m.status IN ('active','escalated') OR EXISTS(SELECT 1 FROM withdrawal_requests w WHERE w.mitigation_id=m.mitigation_id AND w.completed_at IS NULL))) OR EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim=$2::inet AND status IN ('pending','active','withdrawing'))")
                 .bind(&intent.pop).bind(intent.victim()).fetch_one(&mut *tx).await?;
-            if conflict { return Err(PrefixdError::Conflict("victim has live or pending mitigation intent".into())); }
+            if conflict {
+                return Err(PrefixdError::conflict(
+                    ConflictCause::PairOverlap,
+                    "victim has live or pending mitigation intent",
+                ));
+            }
             // Victim as source (ADR 030 R5): a pair refuses any live or pending
             // rule whose source contains the victim, and while a pair is
             // outstanding such a rule is refused.
@@ -1245,7 +1251,12 @@ impl RepositoryTrait for Repository {
             } else if let Some(source) = &intent.rule.nlri.src_prefix {
                 sqlx::query_scalar(PAIR_VICTIM_IN_SOURCE).bind(&intent.pop).bind(source).fetch_one(&mut *tx).await?
             } else { false };
-            if source_conflict { return Err(PrefixdError::Conflict("victim is the source of live or pending mitigation intent".into())); }
+            if source_conflict {
+                return Err(PrefixdError::conflict(
+                    ConflictCause::PairOverlap,
+                    "victim is the source of live or pending mitigation intent",
+                ));
+            }
             let rules = u32::try_from(intent.legs().count()).unwrap_or(u32::MAX);
             let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrubber_diversions WHERE pop=$1 AND status IN ('pending','active','withdrawing')").bind(&intent.pop).fetch_one(&mut *tx).await?;
             check_active_quota("scrubber_inventory", u32::try_from(total).unwrap_or(u32::MAX),1000)?;
@@ -1291,7 +1302,10 @@ impl RepositoryTrait for Repository {
             let result = sqlx::query("UPDATE scrubber_diversions SET status=$2,snapshot_json=$3 WHERE id=$1 AND pop=$4 AND admission_revision=$5 AND (snapshot_json::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) = ($3::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) AND (status=$2 OR (status='pending' AND $2 IN ('active','withdrawing')) OR (status='active' AND $2='withdrawing') OR (status='withdrawing' AND $2='withdrawn')) AND COALESCE(snapshot_json::jsonb->'withdrawal_reason','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_reason') AND COALESCE(snapshot_json::jsonb->'withdrawal_actor','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_actor')")
                 .bind(intent.id).bind(intent.status.as_str()).bind(serde_json::to_string(intent)?).bind(&intent.pop).bind(i64::try_from(intent.rule.revision).unwrap_or(-1)).execute(&mut *tx).await?;
             if result.rows_affected() != 1 {
-                return Err(PrefixdError::Conflict("scrubber intent changed".into()));
+                return Err(PrefixdError::conflict(
+                    ConflictCause::ScrubberState,
+                    "scrubber intent changed",
+                ));
             }
             Self::insert_audit_on(&mut tx, &intent.audit(action)).await?;
             Ok::<_, PrefixdError>(tx)
@@ -1367,8 +1381,9 @@ impl RepositoryTrait for Repository {
             return Err(binding_mismatch());
         }
         if !adopt_legacy && ((assigned.is_none() && legacy) || unbound_requests) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "legacy speaker state requires explicit original-target adoption with --adopt-legacy-speaker".into(),
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::SpeakerTarget,
+                "legacy speaker state requires explicit original-target adoption with --adopt-legacy-speaker",
             ));
         }
         if assigned.is_none() {
@@ -1495,8 +1510,9 @@ impl RepositoryTrait for Repository {
             .await?
         {
             crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
-            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::Conflict(
-                "detector unban was already recorded".into(),
+            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::conflict(
+                ConflictCause::UnbanState,
+                "detector unban was already recorded",
             )),
         }
     }
@@ -1585,8 +1601,9 @@ impl RepositoryTrait for Repository {
                     || request.pop != pop
                     || request.detector_source.as_deref() != Some(event.source.as_str())
                 {
-                    return Err(PrefixdError::Conflict(
-                        "detector withdrawal target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector withdrawal target changed",
                     ));
                 }
                 crate::domain::validate_withdrawal_owner(request, current, &owners, now)?;
@@ -1596,13 +1613,15 @@ impl RepositoryTrait for Repository {
                     .get(&deferral.mitigation_id)
                     .ok_or(PrefixdError::MitigationNotFound(deferral.mitigation_id))?;
                 if current != &deferral.expected || current.pop != pop {
-                    return Err(PrefixdError::Conflict(
-                        "detector unban target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector unban target changed",
                     ));
                 }
                 if current.deferred_by.is_none() && deferral.deferred.source != event.source {
-                    return Err(PrefixdError::Conflict(
-                        "detector unban target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector unban target changed",
                     ));
                 }
                 let probe = WithdrawalRequest::new(
@@ -1689,7 +1708,9 @@ impl RepositoryTrait for Repository {
             .bind(&deferral.expected.pop)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| PrefixdError::Conflict("detector unban target changed".into()))?;
+            .ok_or_else(|| {
+                PrefixdError::conflict(ConflictCause::UnbanState, "detector unban target changed")
+            })?;
             let updated = Mitigation::from_row(updated)?;
             let mut entry = crate::observability::AuditEntry::unban_deferred(
                 &updated,
@@ -2425,12 +2446,22 @@ impl RepositoryTrait for Repository {
                 } else { &m.match_criteria.dst_prefix };
                 let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND status IN ('pending','active','withdrawing'))")
                     .bind(&m.pop).bind(destination).fetch_one(&mut *tx).await?;
-                if conflict { return Err(PrefixdError::Conflict("victim has live or pending scrubber diversion".into())); }
+                if conflict {
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::PairOverlap,
+                        "victim has live or pending scrubber diversion",
+                    ));
+                }
                 // A pair's return leg selects its victim as source (ADR 030 R5).
                 if let Some(source) = &m.match_criteria.src_prefix {
                     let conflict: bool = sqlx::query_scalar(PAIR_VICTIM_IN_SOURCE)
                         .bind(&m.pop).bind(source).fetch_one(&mut *tx).await?;
-                    if conflict { return Err(PrefixdError::Conflict("source contains the victim of a live or pending scrubber return leg".into())); }
+                    if conflict {
+                        return Err(PrefixdError::conflict(
+                            ConflictCause::PairOverlap,
+                            "source contains the victim of a live or pending scrubber return leg",
+                        ));
+                    }
                 }
                 if let Some(customer_id) = &m.customer_id {
                     let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"))
@@ -2457,7 +2488,12 @@ impl RepositoryTrait for Repository {
             if m.action_type == ActionType::Blackhole {
                 let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND status IN ('pending','active','withdrawing'))")
                     .bind(&m.pop).bind(&m.match_criteria.dst_prefix).fetch_one(&mut *tx).await?;
-                if conflict { return Err(PrefixdError::Conflict("victim has live or pending scrubber diversion".into())); }
+                if conflict {
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::PairOverlap,
+                        "victim has live or pending scrubber diversion",
+                    ));
+                }
                 let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')")
                     .bind(&m.pop).fetch_one(&mut *tx).await?;
                 check_active_quota("blackhole_pop", u32::try_from(count).unwrap_or(u32::MAX), blackhole.max_active_per_pop)?;
@@ -2621,8 +2657,9 @@ impl RepositoryTrait for Repository {
             ).bind(current.mitigation_id).bind(&protection_prefix)
                 .fetch_one(&mut *tx).await?;
             if withdrawing {
-                return Err(PrefixdError::Conflict(
-                    "mitigation has a pending withdrawal".into(),
+                return Err(PrefixdError::conflict(
+                    ConflictCause::PendingWithdrawal,
+                    "mitigation has a pending withdrawal",
                 ));
             }
             // Same 422 refusal as preparation for a safelist that landed meanwhile.
@@ -2688,8 +2725,9 @@ impl RepositoryTrait for Repository {
             ).bind(request.expected.expires_at).bind(updated.mitigation_id)
                 .bind(&protection_prefix).fetch_one(&mut *tx).await?;
             if !eligible {
-                return Err(PrefixdError::Conflict(
-                    "mitigation expired or began withdrawal during lifetime update".into(),
+                return Err(PrefixdError::conflict(
+                    ConflictCause::LifetimeState,
+                    "mitigation expired or began withdrawal during lifetime update",
                 ));
             }
             if safelisted {
@@ -3469,7 +3507,10 @@ impl RepositoryTrait for Repository {
         .await?;
         let Some(row) = row else {
             Self::check_access_writer(&mut tx, writer).await?;
-            return Err(PrefixdError::Conflict("username already exists".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                "username already exists",
+            ));
         };
         let operator: Operator = row.try_into()?;
         let role = operator.role.to_string();
@@ -3540,8 +3581,9 @@ impl RepositoryTrait for Repository {
             return Ok(false);
         };
         if locked.len() == 1 && locked[0].0 == id && locked[0].2.as_str() == "admin" {
-            return Err(PrefixdError::Conflict(
-                "the last local admin cannot be deleted".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::LastAdmin,
+                "the last local admin cannot be deleted",
             ));
         }
         sqlx::query("DELETE FROM notification_preferences WHERE operator_id = $1")
@@ -3837,10 +3879,13 @@ impl RepositoryTrait for Repository {
         }
         Self::check_access_writer(&mut tx, writer).await?;
         if !inserted {
-            return Err(PrefixdError::Conflict(format!(
-                "token name {:?} is already used; names are never reused",
-                token.name
-            )));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                format!(
+                    "token name {:?} is already used; names are never reused",
+                    token.name
+                ),
+            ));
         }
         tx.commit().await?;
         Ok(())
@@ -4832,7 +4877,10 @@ struct OperatorRow {
 }
 
 fn session_ended() -> PrefixdError {
-    PrefixdError::Unauthorized("the session has ended; sign in again".into())
+    PrefixdError::unauthorized(
+        UnauthorizedCause::SessionEnded,
+        "the session has ended; sign in again",
+    )
 }
 
 /// The one way to read a grant: both IDs, this controller's configuration and

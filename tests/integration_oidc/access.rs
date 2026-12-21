@@ -361,7 +361,7 @@ async fn created(ctx: &TestContext) -> (i64, i64, i64) {
 #[track_caller]
 fn ended(outcome: Result<bool>, case: &str) {
     assert!(
-        matches!(outcome, Err(PrefixdError::Unauthorized(_))),
+        matches!(outcome, Err(PrefixdError::Unauthorized { .. })),
         "{case}: {outcome:?}"
     );
 }
@@ -463,7 +463,7 @@ async fn each_fact_about_the_acting_session_is_checked() {
     for write in [Write::Operator, Write::Token] {
         let outcome = write.run(ctx.repo.as_ref(), &live).await;
         assert!(
-            matches!(outcome, Err(PrefixdError::Conflict(_))),
+            matches!(outcome, Err(PrefixdError::Conflict { .. })),
             "{write:?}: {outcome:?}"
         );
     }

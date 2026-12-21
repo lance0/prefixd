@@ -654,7 +654,7 @@ async fn victim_as_source_conflicts_refuse_both_admission_paths() {
         .create(&state, &confirmed(&state, "a", 20).await, "admin")
         .await
         .unwrap_err();
-    assert!(matches!(error, PrefixdError::Conflict(_)), "{error}");
+    assert!(matches!(error, PrefixdError::Conflict { .. }), "{error}");
     // Negative control: a profile without a return leg is unaffected.
     let row = state
         .scrubber
@@ -674,7 +674,7 @@ async fn victim_as_source_conflicts_refuse_both_admission_paths() {
     let error = admit_ordinary(&state, &repo, &sourced, &state.settings.quotas)
         .await
         .unwrap_err();
-    assert!(matches!(error, PrefixdError::Conflict(_)), "{error}");
+    assert!(matches!(error, PrefixdError::Conflict { .. }), "{error}");
     // A diversion sourced from the pair's victim is refused too.
     let mut diversion = request("b", 30);
     diversion.scope.src_prefix = Some("203.0.113.20/32".into());

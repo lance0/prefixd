@@ -1002,7 +1002,7 @@ async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
             assert!(
                 match &outcome {
                     Err(PrefixdError::FenceLost) => lost,
-                    Err(PrefixdError::Conflict(_)) =>
+                    Err(PrefixdError::Conflict { .. }) =>
                         !lost && matches!(result, "outstanding" | "held"),
                     Err(PrefixdError::Internal(_)) => !lost && result == "error",
                     Ok(()) => !lost && result == "clean",

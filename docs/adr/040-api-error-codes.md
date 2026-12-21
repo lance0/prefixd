@@ -3,9 +3,10 @@
 ## Status
 
 Accepted 2026-12-20. This ADR records the API error-code contract. The first
-implementation slice adds the shared code registry, `ErrorResponse` fields,
-boundary rejections and OpenAPI schema; route-specific shapes and existing
-consumers follow in subsequent slices.
+implementation slice adds the shared code registry with typed error causes,
+`ErrorResponse` fields, the `/v1` boundary conversion, OpenAPI schema and the
+guarded-call turn check; route-specific shapes and existing consumers follow in
+subsequent slices.
 
 ## Context
 
@@ -29,18 +30,21 @@ Use a flat JSON error body for API errors:
 
 ```json
 {
-  "code": "conflict_active_mitigation",
-  "error": "conflict: FlowSpec rule already has an active owner",
-  "details": {"reason": "active_owner"}
+  "code": "invalid_body",
+  "error": "invalid request body",
+  "details": {"reason": "Failed to deserialize the JSON body into the target type: missing field `protocol`"}
 }
 ```
 
 `code` is required, snake_case and drawn from the OpenAPI `ApiErrorCode` enum.
 `error` is the human-readable, allowlisted message and may change. `details` is
-optional bounded context. Existing optional fields stay at the top level where
-consumers rely on them: `retry_after_seconds`, `event_outcome` and `withdrawal`.
-Multi-error validation lists move under `details.errors` when their route is
-migrated.
+optional bounded context; boundary rejections put the framework message from
+the client's own JSON, query, path or body input in `details.reason`, stripped
+of control characters and bounded to 200 characters. `details.field` is
+reserved for a later slice. Existing optional fields stay at the top level
+where consumers rely on them: `retry_after_seconds`, `event_outcome` and
+`withdrawal`. Multi-error validation lists move under `details.errors` when
+their route is migrated.
 
 `ApiErrorCode::status()` is the single HTTP-status table; `PrefixdError::status_code`
 derives from it. Codes are stable and never reused. A code has one HTTP status.
@@ -48,18 +52,39 @@ New conditions receive a new code rather than overloading an existing one;
 renaming or removing a code or changing the envelope is a breaking change.
 Clients branch on `code`, not on `error` text.
 
+`PrefixdError::Conflict`, `Unauthorized` and `Forbidden` carry typed causes
+(`ConflictCause`, `UnauthorizedCause`, `ForbiddenCause`) set at every creation
+site; `code()` matches the cause, never the message text. Rewording a message
+cannot change its public code. Pending-withdrawal conflicts share
+`conflict_pending_withdrawal` whether they require enforced mode, a speaker
+deletion or a blackhole-capable speaker. Identity management maps a signed-in
+session requirement to `session_required` and an insufficient role to
+`forbidden`. Table tests pin every cause to its code.
+
 `standby` and `fence_lost` are distinct. `standby` means no active controller
 holds the POP fence; `fence_lost` means a request's fence tenure ended during
 work, even if the controller has since regained the fence. Both retain `503`.
+Guarded window issuance and guarded deletion are tied to the request's turn, so
+they return `fence_lost` after a mid-request loss rather than `standby`.
 
-The API error boundary always emits `ErrorResponse` with `code` for domain
-errors, standby, auth extractors, rate limiting, body deadlines, body limits,
-malformed JSON, query/path/body rejections, unknown routes and wrong methods.
-Responses that already use a route-specific JSON shape are left untouched in
-the first slice. Batch and adapter result envelopes will carry `code` on each
-failed item rather than changing their envelope contract; admission previews
-will gain `code` when refused or unavailable. OIDC browser routes keep their
-303 redirects and stable `sso_error` values.
+The API error boundary emits `ErrorResponse` with `code` for every empty or
+non-JSON `4xx` or `5xx` response on `/v1`, keeping the status, `Retry-After`
+and `Allow` headers, response extensions and any framework reason. It preserves
+the status of typed responses and leaves 2xx, 207, 303, 101, `/metrics`, static
+assets and route-specific JSON shapes untouched. A typed cause supplies the
+code where one exists; remaining status-only routes fall back to the
+status-derived generic codes `unauthorized`, `forbidden`, `not_found`,
+`rate_limited`, `internal` or `unavailable`. The auth guards remain an explicit
+fallback because their handlers return status codes; the mitigation lookup,
+login, account management and notification preferences use typed errors.
+Codes not yet emitted are documented as reserved: `invalid_reason`,
+`mitigation_not_active` and `mutation_outcome_unknown`. Scrubber API error
+envelopes keep their `error` field and gain the standard `code`. Withdrawal
+routes keep their legacy `code` values (`not_active`, `wrong_pop`, `conflict`,
+`unavailable`, `standby`) until slice 2. Batch and adapter result envelopes will
+carry `code` on each failed item rather than changing their envelope contract;
+admission previews will gain `code` when refused or unavailable. OIDC browser
+routes keep their 303 redirects and stable `sso_error` values.
 
 `docs/reference/api.md` lists the code table and the versioning policy treats
 adding a code as additive. Error messages and details never carry secrets,
@@ -71,9 +96,12 @@ database driver text, tokens, webhook URLs or untrusted speaker text.
   complete enum. `standby` and lost-fence failures no longer share one code.
 - `ErrorResponse` consumers receive an additive `code` (and optional `details`)
   without removing `error`, `retry_after_seconds` or `event_outcome`.
-- Boundary rejections that previously returned empty or plain-text bodies now
-  return JSON with a code; callers must parse the documented error shape.
+- Empty or plain-text error bodies on `/v1` now return JSON with a code while
+  keeping their status and headers; callers must parse the documented error
+  shape. Framework detail is retained in `details.reason`.
 - Route-specific shapes and their consumers are migrated separately. Until
-  then, those routes retain their documented bodies.
+  then, those routes retain their documented bodies and withdrawal routes keep
+  their legacy code strings.
 - Every new error path must choose a registered code and status; tests pin the
-  enum-to-status and enum-to-serde-name mapping and OpenAPI drift.
+  enum-to-status and enum-to-serde-name mapping, cause-to-code tables, OpenAPI
+  drift and the `/v1` route error-body walk.

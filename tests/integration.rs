@@ -1483,9 +1483,12 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
     for path in ["/v1/health/detail", "/v1/auth/me", "/v1/mitigations"] {
         let (status, body) = read(send(path, Some(&cookie)).await.unwrap()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
-        assert!(body.is_empty(), "{path} leaked {body:?}");
-        let (status, _) = read(send(path, None).await.unwrap()).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "internal", "{path}: {json}");
+        let (status, body) = read(send(path, None).await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a cookie");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["code"].is_string(), "{path}: {json}");
     }
 }
 
@@ -15645,7 +15648,9 @@ mod list_filter_validation {
             message.contains(&format!("invalid {field} filter")),
             "{path}: {json}"
         );
-        assert_eq!(json.as_object().unwrap().len(), 1);
+        let object = json.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{path}: {json}");
+        assert_eq!(json["code"], "validation_failed", "{path}: {json}");
     }
 
     fn mitigation(id: u128, at: DateTime<Utc>, status: MitigationStatus) -> Mitigation {

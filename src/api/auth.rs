@@ -24,7 +24,7 @@ use crate::config::AuthMode;
 use crate::domain::{
     ActingSession, ApiToken, Operator, OperatorRole, TOKEN_ACTOR_PREFIX, TokenScope,
 };
-use crate::error::PrefixdError;
+use crate::error::{ForbiddenCause, PrefixdError, UnauthorizedCause};
 use crate::observability::{ActorType, CreationActor};
 
 /// How an operator-equivalent principal authenticated.
@@ -169,8 +169,9 @@ impl AuthPrincipal {
                 }
                 .map(|user| Principal::Operator(user.operator, Credential::Session(user.session))),
                 Some(None) => {
-                    return Err(PrefixdError::Unauthorized(
-                        "send exactly one Authorization header".into(),
+                    return Err(PrefixdError::unauthorized(
+                        UnauthorizedCause::AmbiguousAuthorization,
+                        "send exactly one Authorization header",
                     ));
                 }
                 Some(Some(presented)) => {
@@ -244,9 +245,15 @@ impl FromRequestParts<Arc<AppState>> for AuthPrincipal {
             Some(Principal::Operator(..)) => return Ok(resolved),
             Some(Principal::Ingest { token, .. }) => {
                 tracing::warn!(token = %token, "ingest token refused outside the ingest routes");
-                PrefixdError::Forbidden("an ingest token reaches only the ingest routes".into())
+                PrefixdError::forbidden(
+                    ForbiddenCause::IngestTokenForbidden,
+                    "an ingest token reaches only the ingest routes",
+                )
             }
-            None => PrefixdError::Unauthorized("authentication required".into()),
+            None => PrefixdError::unauthorized(
+                UnauthorizedCause::AuthenticationRequired,
+                "authentication required",
+            ),
         };
         Err(AppError(refused).into_response())
     }
@@ -313,7 +320,10 @@ pub fn require_role(
 /// then binds the source.
 pub fn require_ingest(principal: &AuthPrincipal) -> Result<(), PrefixdError> {
     match &principal.0 {
-        None => Err(PrefixdError::Unauthorized("authentication required".into())),
+        None => Err(PrefixdError::unauthorized(
+            UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
+        )),
         Some(Principal::Ingest { .. }) => Ok(()),
         Some(Principal::Operator(operator, _))
             if operator.role.has_permission(&OperatorRole::Admin) =>
@@ -322,8 +332,9 @@ pub fn require_ingest(principal: &AuthPrincipal) -> Result<(), PrefixdError> {
         }
         Some(Principal::Operator(operator, _)) => {
             refused_operator(operator);
-            Err(PrefixdError::Forbidden(
-                "ingest routes need an ingest token bound to the event source, or an Admin".into(),
+            Err(PrefixdError::forbidden(
+                ForbiddenCause::Forbidden,
+                "ingest routes need an ingest token bound to the event source, or an Admin",
             ))
         }
     }
@@ -399,7 +410,10 @@ pub fn authorize_ingest(
     claimed: &str,
 ) -> Result<SourceGrant, PrefixdError> {
     match &principal.0 {
-        None => Err(PrefixdError::Unauthorized("authentication required".into())),
+        None => Err(PrefixdError::unauthorized(
+            UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
+        )),
         Some(Principal::Ingest { token, source, .. }) if source == claimed => Ok(SourceGrant {
             source: source.clone(),
             actor_type: ActorType::Detector,
@@ -445,11 +459,16 @@ pub fn authorize_webhook_hmac(
     body: &[u8],
     signature: Option<&str>,
 ) -> Result<SourceGrant, PrefixdError> {
-    let signature = signature
-        .ok_or_else(|| PrefixdError::Unauthorized("missing HMAC signature header".into()))?;
+    let signature = signature.ok_or_else(|| {
+        PrefixdError::unauthorized(
+            UnauthorizedCause::WebhookSignatureInvalid,
+            "missing HMAC signature header",
+        )
+    })?;
     if !crate::correlation::verify_hmac_sha256(secret, body, signature) {
-        return Err(PrefixdError::Unauthorized(
-            "HMAC signature verification failed".into(),
+        return Err(PrefixdError::unauthorized(
+            UnauthorizedCause::WebhookSignatureInvalid,
+            "HMAC signature verification failed",
         ));
     }
     Ok(SourceGrant {
@@ -477,7 +496,10 @@ pub fn require_session(
     required_role: OperatorRole,
 ) -> Result<(Operator, ActingSession), PrefixdError> {
     match &principal.0 {
-        None => Err(PrefixdError::Unauthorized("authentication required".into())),
+        None => Err(PrefixdError::unauthorized(
+            UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
+        )),
         Some(Principal::Operator(operator, Credential::Session(session)))
             if operator.role.has_permission(&required_role) =>
         {
@@ -490,12 +512,14 @@ pub fn require_session(
                 required = %required_role,
                 "insufficient permissions"
             );
-            Err(PrefixdError::Forbidden(format!(
-                "identity management requires a {required_role} session"
-            )))
+            Err(PrefixdError::forbidden(
+                ForbiddenCause::Forbidden,
+                format!("identity management requires a {required_role} session"),
+            ))
         }
-        Some(_) => Err(PrefixdError::Forbidden(
-            "identity management requires a signed-in session; tokens, mTLS clients and auth mode none cannot manage tokens, operators or passwords".into(),
+        Some(_) => Err(PrefixdError::forbidden(
+            ForbiddenCause::SessionRequired,
+            "identity management requires a signed-in session; tokens, mTLS clients and auth mode none cannot manage tokens, operators or passwords",
         )),
     }
 }
@@ -603,24 +627,24 @@ mod tests {
         assert!(require_ingest(&ingest).is_ok());
         assert!(matches!(
             require_admin_session(&ingest),
-            Err(PrefixdError::Forbidden(_))
+            Err(PrefixdError::Forbidden { .. })
         ));
 
         let none = AuthPrincipal(None);
         assert_eq!(require_auth(&none), Err(StatusCode::UNAUTHORIZED));
         assert!(matches!(
             require_ingest(&none),
-            Err(PrefixdError::Unauthorized(_))
+            Err(PrefixdError::Unauthorized { .. })
         ));
         let viewer = operator(OperatorRole::Viewer, session());
         assert!(matches!(
             require_ingest(&viewer),
-            Err(PrefixdError::Forbidden(_))
+            Err(PrefixdError::Forbidden { .. })
         ));
         for credential in [session(), Credential::Token] {
             assert!(matches!(
                 require_ingest(&operator(OperatorRole::Operator, credential)),
-                Err(PrefixdError::Forbidden(_))
+                Err(PrefixdError::Forbidden { .. })
             ));
         }
         for credential in [
@@ -640,14 +664,14 @@ mod tests {
             assert!(
                 matches!(
                     require_admin_session(&operator(OperatorRole::Admin, credential.clone())),
-                    Err(PrefixdError::Forbidden(_))
+                    Err(PrefixdError::Forbidden { .. })
                 ),
                 "{credential:?}"
             );
         }
         assert!(matches!(
             require_admin_session(&operator(OperatorRole::Operator, session())),
-            Err(PrefixdError::Forbidden(_))
+            Err(PrefixdError::Forbidden { .. })
         ));
     }
 

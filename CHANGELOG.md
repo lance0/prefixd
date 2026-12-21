@@ -174,10 +174,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
   required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
-  `PrefixdError` maps every variant to the same status table, `standby` and
-  `fence_lost` are distinct `503` codes, and malformed JSON, unknown routes,
-  wrong methods, body limits, body timeouts and rate limits use the JSON
-  boundary shape. See [Error Responses](docs/reference/api.md#error-responses).
+  conflict, unauthorized and forbidden errors carry typed causes so rewording a
+  message cannot change its code, `standby` and `fence_lost` are distinct `503`
+  codes, and every empty or non-JSON error body on `/v1` uses the JSON boundary
+  shape while preserving its status and headers. Framework rejection detail is
+  bounded in `details.reason`. See [Error Responses](docs/reference/api.md#error-responses).
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks for lost withdrawals, detector event IDs,
   token revocations and automation pauses when restoring a backup.

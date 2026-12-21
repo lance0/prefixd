@@ -127,7 +127,9 @@ use crate::domain::{
     MitigationStatus, PacketLengthRange, PortCoverage, TcpFlagsMatch, find_mitigation_owner,
     mitigation_rule, validate_confidence, validate_top_src_ports,
 };
-use crate::error::{ApiErrorCode, GuardrailError, PrefixdError};
+use crate::error::{
+    ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
+};
 use crate::fence::Turn;
 use crate::guardrails::Guardrails;
 use crate::observability::CreationActor;
@@ -597,6 +599,11 @@ impl ErrorResponse {
             retry_after_seconds: None,
             event_outcome: None,
         }
+    }
+
+    pub(crate) fn with_details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub(crate) fn with_retry_after_seconds(mut self, retry_after_seconds: u32) -> Self {
@@ -1465,22 +1472,25 @@ async fn read_unban_replay(
     let pop = state.settings.pop.as_str();
     let canonical = |victim: &str| crate::domain::canonical_destination(victim).ok();
     if canonical(&original.victim_ip).is_none_or(|stored| canonical(victim) != Some(stored)) {
-        return Err(PrefixdError::Conflict(format!(
-            "unban event ID {:?} was already sent for another victim",
-            original.external_event_id.as_deref().unwrap_or_default()
-        )));
+        return Err(PrefixdError::conflict(
+            ConflictCause::UnbanState,
+            format!(
+                "unban event ID {:?} was already sent for another victim",
+                original.external_event_id.as_deref().unwrap_or_default()
+            ),
+        ));
     }
     let pending = repo.pending_withdrawals(Some(pop)).await?;
     let mut requests = Vec::new();
     let mut any_deferred = false;
     for id in &original.target_ids {
-        let mitigation = repo
-            .get_mitigation(*id)
-            .await?
-            .ok_or_else(|| PrefixdError::Conflict("unban target no longer exists".into()))?;
+        let mitigation = repo.get_mitigation(*id).await?.ok_or_else(|| {
+            PrefixdError::conflict(ConflictCause::UnbanState, "unban target no longer exists")
+        })?;
         if mitigation.pop != pop {
-            return Err(PrefixdError::Conflict(
-                "unban target belongs to another POP".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::WrongPop,
+                "unban target belongs to another POP",
             ));
         }
         if !mitigation.is_active() {
@@ -1491,9 +1501,9 @@ async fn read_unban_replay(
         } else if !original.deferred_ids.contains(id) {
             // This event withdrew the target at once, or predates the stored
             // deferral set. A later unban's deferral is not its answer.
-            return Err(PrefixdError::Conflict(
-                "unban target has no recorded withdrawal intent; operator review is required"
-                    .into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::UnbanState,
+                "unban target has no recorded withdrawal intent; operator review is required",
             ));
         } else if mitigation.deferred_by.is_some() {
             any_deferred = true;
@@ -2247,8 +2257,9 @@ async fn admit_ban(
             .as_deref()
             .is_some_and(|pop| pop != state.settings.pop)
         {
-            return Err(AppError(PrefixdError::Conflict(
-                "ban event belongs to another POP; retry on its original POP or use a new event ID for a separate admission".into(),
+            return Err(AppError(PrefixdError::conflict(
+                ConflictCause::WrongPop,
+                "ban event belongs to another POP; retry on its original POP or use a new event ID for a separate admission",
             )));
         }
         if !matches!(
@@ -2266,8 +2277,9 @@ async fn admit_ban(
             }));
         }
         if event.ban_admission_pop.is_none() {
-            return Err(AppError(PrefixdError::Conflict(
-                "historical ban admission outcome is unknown; inspect the event and mitigations before authorizing a new event ID".into(),
+            return Err(AppError(PrefixdError::conflict(
+                ConflictCause::BanAdmissionUnknown,
+                "historical ban admission outcome is unknown; inspect the event and mitigations before authorizing a new event ID",
             )));
         }
         // A retry cannot replace the original request's destination or policy inputs.
@@ -2467,10 +2479,13 @@ async fn admit_ban(
             if let Ok(Some(existing)) = owner {
                 if existing.customer_id != intent.customer_id {
                     return Err(refuse(
-                        PrefixdError::Conflict(format!(
-                            "prefix {} ownership changed before mitigation extension",
-                            event.victim_ip
-                        )),
+                        PrefixdError::conflict(
+                            ConflictCause::OwnershipChanged,
+                            format!(
+                                "prefix {} ownership changed before mitigation extension",
+                                event.victim_ip
+                            ),
+                        ),
                         Some("PrefixOwnership"),
                     ));
                 }
@@ -2900,8 +2915,9 @@ async fn admit_ban(
                 let expected = existing.clone();
                 if is_prefix {
                     if existing.customer_id != intent.customer_id {
-                        return Err(PrefixdError::Conflict(
-                            "prefix ownership changed before mitigation extension".into(),
+                        return Err(PrefixdError::conflict(
+                            ConflictCause::OwnershipChanged,
+                            "prefix ownership changed before mitigation extension",
                         ));
                     }
                     guardrails.validate_rule(&intent, is_safelisted)?;
@@ -3393,14 +3409,18 @@ async fn rule_owner(
         crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
         // Extending a simulation in enforced mode would leave the attack unmitigated.
         if owner.is_dry_run_origin() && !state.is_dry_run() {
-            return Err(PrefixdError::Conflict(format!(
-                "FlowSpec rule is owned by a dry-run simulation; retire it with {}",
-                crate::domain::RETIRE_DRY_RUN_FLAG
-            )));
+            return Err(PrefixdError::conflict(
+                ConflictCause::DryRunOwner,
+                format!(
+                    "FlowSpec rule is owned by a dry-run simulation; retire it with {}",
+                    crate::domain::RETIRE_DRY_RUN_FLAG
+                ),
+            ));
         }
         if owner.action_type == ActionType::Mark {
-            return Err(PrefixdError::Conflict(
-                "manual marking intent cannot be extended by a detector".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ManualMarking,
+                "manual marking intent cannot be extended by a detector",
             ));
         }
         if owner.action_type != ActionType::Blackhole {
@@ -3731,16 +3751,19 @@ pub async fn get_mitigation(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
-) -> Result<Json<MitigationResponse>, StatusCode> {
-    require_auth(&principal)?;
+) -> Result<Json<MitigationResponse>, AppError> {
+    require_auth(&principal).map_err(|status| AppError(auth_status_error(status)))?;
 
     let Some(row) = state
         .repo
         .get_mitigation_with_pending(id)
         .await
-        .map_err(internal_error)?
+        .map_err(|error| {
+            log_server_error(&error, "get mitigation");
+            AppError(PrefixdError::Internal("failed to load mitigation".into()))
+        })?
     else {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(AppError(PrefixdError::MitigationNotFound(id)));
     };
     let crate::db::MitigationListRow {
         mitigation,
@@ -4676,13 +4699,29 @@ pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
     }
 }
 
+pub(crate) fn auth_status_error(status: StatusCode) -> PrefixdError {
+    match status {
+        StatusCode::UNAUTHORIZED => PrefixdError::unauthorized(
+            UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
+        ),
+        _ => PrefixdError::forbidden(ForbiddenCause::Forbidden, "forbidden"),
+    }
+}
+
 /// Logs the failure behind a status-only 500 answer, once.
 pub(crate) fn internal_error(error: PrefixdError) -> StatusCode {
     log_server_error(&error, "status-only request");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-pub(crate) struct AppError(pub(crate) PrefixdError);
+pub struct AppError(pub(crate) PrefixdError);
+
+impl From<PrefixdError> for AppError {
+    fn from(error: PrefixdError) -> Self {
+        Self(error)
+    }
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
@@ -4710,7 +4749,10 @@ mod error_response_tests {
                 500,
             ),
             (PrefixdError::Internal("invalid stored status".into()), 500),
-            (PrefixdError::Conflict("owner".into()), 409),
+            (
+                PrefixdError::conflict(crate::error::ConflictCause::ActiveMitigation, "owner"),
+                409,
+            ),
         ] {
             let name = format!("{error:?}");
             let mapped = ban_storage_error(error);

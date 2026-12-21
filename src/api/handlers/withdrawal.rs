@@ -196,7 +196,7 @@ pub(super) async fn withdraw_one(
                 "standby",
                 "Controller lost ownership. This request saved no withdrawal.",
             ),
-            PrefixdError::Conflict(_) => WithdrawalError::refused(
+            PrefixdError::Conflict { .. } => WithdrawalError::refused(
                 status,
                 "conflict",
                 "Mitigation or ownership changed. This request saved no withdrawal.",

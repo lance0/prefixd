@@ -2539,7 +2539,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 )
                 .await
                 .map_err(|e| match e {
-                    prefixd::error::PrefixdError::Conflict(_) => {
+                    prefixd::error::PrefixdError::Conflict { .. } => {
                         format!("operator '{}' already exists", username)
                     }
                     e => format!("failed to create operator: {}", e),

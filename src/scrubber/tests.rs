@@ -99,7 +99,7 @@ impl Fake {
             .get(&stamp.sequence)
             .filter(|(held, until)| held == owner && *until > Instant::now())
             .map(|(_, until)| *until)
-            .ok_or_else(|| PrefixdError::Conflict("window not live".into()))
+            .ok_or_else(|| PrefixdError::conflict(ConflictCause::ScrubberState, "window not live"))
     }
     fn release(&self) -> Result<()> {
         if let Some((rule, window)) = self.queued.lock().unwrap().take() {
@@ -171,7 +171,12 @@ impl ExportObserver for Fake {
 }
 #[async_trait]
 impl GuardedFlowSpecSpeaker for Fake {
-    async fn issue_window(&self, owner: &str, seconds: u32) -> Result<IssuedWindow> {
+    async fn issue_window(
+        &self,
+        owner: &str,
+        seconds: u32,
+        _turn: &crate::fence::Turn,
+    ) -> Result<IssuedWindow> {
         if self
             .windows
             .lock()
@@ -181,8 +186,9 @@ impl GuardedFlowSpecSpeaker for Fake {
             .count()
             >= 64
         {
-            return Err(PrefixdError::Conflict(
-                "live mutation window cap reached".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "live mutation window cap reached",
             ));
         }
         self.writes.fetch_add(1, SeqCst);
@@ -281,7 +287,7 @@ impl GuardedFlowSpecSpeaker for Fake {
         self.called()?;
         Ok(30_000)
     }
-    async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()> {
+    async fn delete_guarded(&self, rule: &GuardedRule, _turn: &crate::fence::Turn) -> Result<()> {
         self.writes.fetch_add(1, SeqCst);
         let mut rows = self.rows.lock().unwrap();
         let key = rule.nlri.compute_hash();
@@ -293,7 +299,10 @@ impl GuardedFlowSpecSpeaker for Fake {
             .get(&key)
             .is_some_and(|(held, _)| held.owner != rule.owner || held.revision != rule.revision)
         {
-            return Err(PrefixdError::Conflict("owner or revision mismatch".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "owner or revision mismatch",
+            ));
         }
         rows.remove(&key);
         self.called()

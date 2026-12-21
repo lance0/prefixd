@@ -1550,7 +1550,7 @@ pass the same checks as `udp_amplification` playbook rules, in `dry-run` and
   needs `guardrails.allow_packet_length_match: true`.
 
 A refusal returns `422` with the reason, for example
-`{"error": "guardrail violation: fragment matching not allowed (guardrails.allow_fragment_match=false)"}`,
+`{"code": "fragment_match_not_allowed", "error": "guardrail violation: fragment matching not allowed (guardrails.allow_fragment_match=false)"}`,
 and increments `prefixd_guardrail_rejections_total` with `reason`
 `InvalidMatch`, `TooManySourcePorts`, `FragmentMatchNotAllowed` or
 `PacketLengthMatchNotAllowed`. A component the selected speaker cannot encode
@@ -4531,6 +4531,7 @@ these files hold secrets.
 
 ```json
 {
+  "code": "config_invalid",
   "error": "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log"
 }
 ```
@@ -5030,22 +5031,28 @@ Standard `ErrorResponse` bodies follow this flat format:
 
 ```json
 {
-  "code": "validation_failed",
-  "error": "invalid request: destination prefix must be /32",
-  "details": {"field": "destination"}
+  "code": "invalid_body",
+  "error": "invalid request body",
+  "details": {"reason": "Failed to deserialize the JSON body into the target type: missing field `protocol`"}
 }
 ```
 
 `code` is a required stable snake_case value from the [error codes](#error-codes)
 table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
-optional bounded context. `retry_after_seconds` is present for rate limiting
-and `event_outcome` for a duplicate ban; withdrawal routes also carry
+optional bounded context. Boundary rejections include `details.reason`, a
+control-stripped, 200-character-bounded framework message for JSON, query, path
+and body rejections; `details.field` is reserved for a later slice. `retry_after_seconds`
+is present for rate limiting and `event_outcome` for a duplicate ban.
+`retry_after_seconds` and `Allow` headers are preserved on boundary rewrites.
+The withdrawal routes keep their own `code` values (`not_active`, `wrong_pop`,
+`conflict`, `unavailable`, `standby`) until their migration; they also carry
 `withdrawal` and retain their documented body. Route-specific shapes documented
 on other endpoints (for example batch-item results, config validation lists,
 the scrubber API and admission previews) keep their fields until their own
-migration; boundary rejections (malformed JSON, query/path/body rejection,
-body limits, unknown routes and wrong methods) use this standard shape.
+migration. Scrubber API errors keep their `error` field and add the standard
+`code`. Every empty or non-JSON error response on `/v1` is rewritten to this
+standard shape while keeping its status and headers.
 
 When the database could not complete a request, `error` is the fixed message:
 
@@ -5060,13 +5067,18 @@ The database's own error text stays in the controller log. Check current mitigat
 Every code below has one HTTP status from `ApiErrorCode::status()`. Codes are
 never reused; adding a code is additive. `standby` means no active controller
 holds the POP fence; `fence_lost` means a request's fence tenure ended during
-work and may be retried against the active controller.
+work and may be retried against the active controller. A status-only route that
+does not have a typed cause yet uses the status-derived fallback codes
+`unauthorized`, `forbidden`, `not_found`, `rate_limited`, `internal` or
+`unavailable`. Codes marked **reserved** are not emitted in the standard
+`ErrorResponse` by this slice; the legacy withdrawal envelope keeps its own
+codes until slice 2.
 
 | Code | HTTP | Meaning |
 |------|------|---------|
 | `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value |
-| `invalid_reason` | 400 | Withdrawal reason is blank, contains NUL or exceeds 1,024 bytes |
-| `mitigation_not_active` | 400 | Withdrawal targeted a mitigation that is not active |
+| `invalid_reason` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps this legacy string in its own shape until slice 2. Reason is blank, contains NUL or exceeds 1,024 bytes |
+| `mitigation_not_active` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps its legacy `not_active` string until slice 2. Withdrawal targeted a mitigation that is not active |
 | `malformed_json` | 400 | Request body is not valid JSON |
 | `invalid_body` | 422 | JSON body does not match the schema or has missing/unknown fields |
 | `config_invalid` | 422 | Configuration reload file is missing or invalid |
@@ -5105,6 +5117,7 @@ work and may be retried against the active controller.
 | `not_found` | 404 | Resource was not found |
 | `method_not_allowed` | 405 | HTTP method is not allowed for the route |
 | `authentication_required` | 401 | Missing credential or session |
+| `unauthorized` | 401 | Status-derived fallback for a status-only 401 route |
 | `invalid_credentials` | 401 | Password sign-in credentials are invalid |
 | `invalid_token` | 401 | API token is malformed or unknown |
 | `token_revoked` | 401 | API token was revoked |
@@ -5121,8 +5134,10 @@ work and may be retried against the active controller.
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row |
-| `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
+| `internal` | 500 | Status-derived fallback for a status-only 500 route |
+| `mutation_outcome_unknown` | 500 | **reserved** in standard `ErrorResponse` until slice 2; mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
 | `standby` | 503 | Controller is standby; another controller holds the fence |
 | `fence_lost` | 503 | Request's fence tenure ended during work |
@@ -5155,7 +5170,8 @@ work and may be retried against the active controller.
 
 OIDC browser routes return `303` redirects with `sso_error` values rather than
 a JSON error body. Batch, adapter and withdrawal result envelopes keep their
-documented per-item fields; those migrations and consumer updates follow.
+documented per-item fields; withdrawal routes also retain their legacy `code`
+values until slice 2, while the migrations and consumer updates follow.
 
 ### Request body timeout
 
@@ -5246,9 +5262,14 @@ validation:
 
 ```json
 {
+  "code": "standby",
   "error": "controller is in standby: another controller holds this POP's fence; retry against the active controller"
 }
 ```
+
+A request that began while this controller held the fence and then lost it
+answers `503` with code `fence_lost` instead of `standby`; retry against the
+active controller.
 
 `GET` requests, login, logout, `GET /v1/health` and `/metrics` keep working,
 `GET /v1/ready` returns `503` and `GET /v1/health/detail` reports
@@ -5462,7 +5483,8 @@ Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
 at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
 or overlong reason returns `400` with a JSON error and an omitted reason (`{}`)
 `422`. A request with no body and no JSON content type returns `415`, and an
-empty body with that content type `400`, both with plain-text bodies. The first withdrawal reason and requester are immutable; a
+empty body with that content type `400`; both return JSON errors in the
+withdrawal route's documented shape. The first withdrawal reason and requester are immutable; a
 later request, or a controller latch that already recorded a reason, keeps
 them. A later request still needs a valid reason, which is not recorded.
 

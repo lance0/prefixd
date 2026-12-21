@@ -1041,9 +1041,13 @@ async fn a_token_store_outage_is_503_not_401() {
         }
         let (status, _, body) = send(&app, "GET", path, &[("cookie", &cookie)], None).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
-        assert!(body.is_empty(), "{path} leaked {body}");
-        let (status, _, _) = send(&app, "GET", path, &[], None).await;
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["code"], "internal", "{path} leaked {body}");
+        assert!(!body.contains(&token[8..]));
+        let (status, _, body) = send(&app, "GET", path, &[], None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert!(json["code"].is_string(), "{path}: {body}");
     }
     let (status, _, body) = send(&app, "GET", "/v1/health", &[("cookie", &cookie)], None).await;
     assert_eq!(status, StatusCode::OK, "{body}");

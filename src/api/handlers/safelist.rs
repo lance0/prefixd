@@ -245,7 +245,7 @@ async fn finish_recorded_mitigations(
                         match super::complete_withdrawal(state, repo.as_ref(), &request, turn).await
                         {
                             Ok(mitigation) => Completion::Completed(mitigation.mitigation_id),
-                            Err(PrefixdError::Conflict(message))
+                            Err(PrefixdError::Conflict { message, .. })
                                 if message == crate::domain::WITHDRAWAL_NO_LONGER_PENDING =>
                             {
                                 // Reconciliation completed it between save and this turn.

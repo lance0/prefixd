@@ -271,7 +271,12 @@ pub struct IssuedWindow {
 /// deletes name the exact owner, rule and revision; reads change nothing.
 #[async_trait]
 pub trait GuardedFlowSpecSpeaker: Send + Sync {
-    async fn issue_window(&self, owner: &str, seconds: u32) -> Result<IssuedWindow>;
+    async fn issue_window(
+        &self,
+        owner: &str,
+        seconds: u32,
+        turn: &crate::fence::Turn,
+    ) -> Result<IssuedWindow>;
     async fn add_guarded(
         &self,
         rule: &GuardedRule,
@@ -287,7 +292,7 @@ pub trait GuardedFlowSpecSpeaker: Send + Sync {
         seconds: u32,
         auth: AddAuth<'_>,
     ) -> Result<u32>;
-    async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()>;
+    async fn delete_guarded(&self, rule: &GuardedRule, turn: &crate::fence::Turn) -> Result<()>;
     /// Complete dual-family retained inventory. Expired rows remain distinguishable.
     async fn guarded_inventory(&self) -> Result<GuardedInventory>;
 }

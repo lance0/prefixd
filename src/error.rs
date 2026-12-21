@@ -54,6 +54,7 @@ pub enum ApiErrorCode {
     RouteNotFound,
     MethodNotAllowed,
     AuthenticationRequired,
+    Unauthorized,
     InvalidCredentials,
     InvalidToken,
     TokenRevoked,
@@ -71,8 +72,10 @@ pub enum ApiErrorCode {
     SpeakerObservationUnsupported,
     SpeakerObservationFailed,
     InternalError,
+    Internal,
     MutationOutcomeUnknown,
     StorageUnavailable,
+    Unavailable,
     LookupUnavailable,
     Standby,
     FenceLost,
@@ -147,6 +150,7 @@ impl ApiErrorCode {
         Self::RouteNotFound,
         Self::MethodNotAllowed,
         Self::AuthenticationRequired,
+        Self::Unauthorized,
         Self::InvalidCredentials,
         Self::InvalidToken,
         Self::TokenRevoked,
@@ -164,8 +168,10 @@ impl ApiErrorCode {
         Self::SpeakerObservationUnsupported,
         Self::SpeakerObservationFailed,
         Self::InternalError,
+        Self::Internal,
         Self::MutationOutcomeUnknown,
         Self::StorageUnavailable,
+        Self::Unavailable,
         Self::LookupUnavailable,
         Self::Standby,
         Self::FenceLost,
@@ -269,6 +275,7 @@ impl ApiErrorCode {
             Self::RouteNotFound | Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::AuthenticationRequired
+            | Self::Unauthorized
             | Self::InvalidCredentials
             | Self::InvalidToken
             | Self::TokenRevoked
@@ -284,8 +291,11 @@ impl ApiErrorCode {
             | Self::LoginDisabled => StatusCode::FORBIDDEN,
             Self::SpeakerObservationUnsupported => StatusCode::NOT_IMPLEMENTED,
             Self::SpeakerObservationFailed => StatusCode::BAD_GATEWAY,
-            Self::InternalError | Self::MutationOutcomeUnknown => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::InternalError | Self::Internal | Self::MutationOutcomeUnknown => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Self::StorageUnavailable
+            | Self::Unavailable
             | Self::LookupUnavailable
             | Self::Standby
             | Self::FenceLost
@@ -319,14 +329,153 @@ impl ApiErrorCode {
     }
 }
 
+/// Why a conflict occurred. The API code comes from this cause, never from the
+/// human message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictCause {
+    ActiveMitigation,
+    PendingWithdrawal,
+    UntrackedRoute,
+    DryRunOwner,
+    ManualMarking,
+    WrongPop,
+    BanAdmissionUnknown,
+    OwnershipChanged,
+    SpeakerTarget,
+    UnbanState,
+    WithdrawalState,
+    LifetimeState,
+    SourceScope,
+    PairOverlap,
+    ScrubberState,
+    ResourceExists,
+    LastAdmin,
+}
+
+impl ConflictCause {
+    pub const ALL: &'static [Self] = &[
+        Self::ActiveMitigation,
+        Self::PendingWithdrawal,
+        Self::UntrackedRoute,
+        Self::DryRunOwner,
+        Self::ManualMarking,
+        Self::WrongPop,
+        Self::BanAdmissionUnknown,
+        Self::OwnershipChanged,
+        Self::SpeakerTarget,
+        Self::UnbanState,
+        Self::WithdrawalState,
+        Self::LifetimeState,
+        Self::SourceScope,
+        Self::PairOverlap,
+        Self::ScrubberState,
+        Self::ResourceExists,
+        Self::LastAdmin,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::ActiveMitigation => ApiErrorCode::ConflictActiveMitigation,
+            Self::PendingWithdrawal => ApiErrorCode::ConflictPendingWithdrawal,
+            Self::UntrackedRoute => ApiErrorCode::ConflictUntrackedRoute,
+            Self::DryRunOwner => ApiErrorCode::ConflictDryRunOwner,
+            Self::ManualMarking => ApiErrorCode::ConflictManualMarking,
+            Self::WrongPop => ApiErrorCode::ConflictWrongPop,
+            Self::BanAdmissionUnknown => ApiErrorCode::ConflictBanAdmissionUnknown,
+            Self::OwnershipChanged => ApiErrorCode::ConflictOwnershipChanged,
+            Self::SpeakerTarget => ApiErrorCode::ConflictSpeakerTarget,
+            Self::UnbanState => ApiErrorCode::ConflictUnbanState,
+            Self::WithdrawalState => ApiErrorCode::ConflictWithdrawalState,
+            Self::LifetimeState => ApiErrorCode::ConflictLifetimeState,
+            Self::SourceScope => ApiErrorCode::ConflictSourceScope,
+            Self::PairOverlap => ApiErrorCode::ConflictPairOverlap,
+            Self::ScrubberState => ApiErrorCode::ConflictScrubberState,
+            Self::ResourceExists => ApiErrorCode::ConflictResourceExists,
+            Self::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+        }
+    }
+}
+
+/// Why an authentication check failed. The API code comes from this cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnauthorizedCause {
+    AuthenticationRequired,
+    InvalidCredentials,
+    InvalidToken,
+    TokenRevoked,
+    TokenExpired,
+    AmbiguousAuthorization,
+    WebhookSignatureInvalid,
+    SessionEnded,
+}
+
+impl UnauthorizedCause {
+    pub const ALL: &'static [Self] = &[
+        Self::AuthenticationRequired,
+        Self::InvalidCredentials,
+        Self::InvalidToken,
+        Self::TokenRevoked,
+        Self::TokenExpired,
+        Self::AmbiguousAuthorization,
+        Self::WebhookSignatureInvalid,
+        Self::SessionEnded,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::AuthenticationRequired => ApiErrorCode::AuthenticationRequired,
+            Self::InvalidCredentials => ApiErrorCode::InvalidCredentials,
+            Self::InvalidToken => ApiErrorCode::InvalidToken,
+            Self::TokenRevoked => ApiErrorCode::TokenRevoked,
+            Self::TokenExpired => ApiErrorCode::TokenExpired,
+            Self::AmbiguousAuthorization => ApiErrorCode::AmbiguousAuthorization,
+            Self::WebhookSignatureInvalid => ApiErrorCode::WebhookSignatureInvalid,
+            Self::SessionEnded => ApiErrorCode::SessionEnded,
+        }
+    }
+}
+
+/// Why a forbidden check failed. The API code comes from this cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForbiddenCause {
+    Forbidden,
+    SessionRequired,
+    IngestTokenForbidden,
+    TokenPopMismatch,
+    LoginDisabled,
+}
+
+impl ForbiddenCause {
+    pub const ALL: &'static [Self] = &[
+        Self::Forbidden,
+        Self::SessionRequired,
+        Self::IngestTokenForbidden,
+        Self::TokenPopMismatch,
+        Self::LoginDisabled,
+    ];
+
+    pub const fn code(self) -> ApiErrorCode {
+        match self {
+            Self::Forbidden => ApiErrorCode::Forbidden,
+            Self::SessionRequired => ApiErrorCode::SessionRequired,
+            Self::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
+            Self::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
+            Self::LoginDisabled => ApiErrorCode::LoginDisabled,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum PrefixdError {
     // API errors
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
-    #[error("conflict: {0}")]
-    Conflict(String),
+    #[error("conflict: {message}")]
+    Conflict {
+        cause: ConflictCause,
+        message: String,
+    },
 
     /// The speaker refused an admitted row's add, and the row was retired
     /// locally. Unlike the other conflicts this reports committed work, so it
@@ -350,11 +499,17 @@ pub enum PrefixdError {
     #[error("rate limited, retry after {retry_after_seconds}s")]
     RateLimited { retry_after_seconds: u32 },
 
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
+    #[error("unauthorized: {message}")]
+    Unauthorized {
+        cause: UnauthorizedCause,
+        message: String,
+    },
 
-    #[error("forbidden: {0}")]
-    Forbidden(String),
+    #[error("forbidden: {message}")]
+    Forbidden {
+        cause: ForbiddenCause,
+        message: String,
+    },
 
     /// An ingest request claimed a source its credential is not bound to
     /// (ADR 034 §4). The message names the claimed source and, for a token,
@@ -606,6 +761,27 @@ pub enum GuardrailError {
 pub type Result<T> = std::result::Result<T, PrefixdError>;
 
 impl PrefixdError {
+    pub fn conflict(cause: ConflictCause, message: impl Into<String>) -> Self {
+        Self::Conflict {
+            cause,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(cause: UnauthorizedCause, message: impl Into<String>) -> Self {
+        Self::Unauthorized {
+            cause,
+            message: message.into(),
+        }
+    }
+
+    pub fn forbidden(cause: ForbiddenCause, message: impl Into<String>) -> Self {
+        Self::Forbidden {
+            cause,
+            message: message.into(),
+        }
+    }
+
     /// Operator-facing text for API answers. Database driver text stays in the
     /// log; every database failure kind shares one message that does not claim
     /// that nothing was saved.
@@ -630,13 +806,13 @@ impl PrefixdError {
             | Self::InvalidIpAddress(_)
             | Self::InvalidPrefix(_)
             | Self::IpNotOwned(_) => ApiErrorCode::ValidationFailed,
-            Self::Conflict(message) => conflict_code(message),
+            Self::Conflict { cause, .. } => cause.code(),
             Self::RetiredAtAdmission(_) => ApiErrorCode::RetiredAtAdmission,
             Self::PendingWithdrawal { .. } => ApiErrorCode::ConflictPendingWithdrawal,
             Self::InjectionOwnerMismatch { .. } => ApiErrorCode::ConflictUntrackedRoute,
             Self::RateLimited { .. } => ApiErrorCode::RateLimited,
-            Self::Unauthorized(message) => unauthorized_code(message),
-            Self::Forbidden(message) => forbidden_code(message),
+            Self::Unauthorized { cause, .. } => cause.code(),
+            Self::Forbidden { cause, .. } => cause.code(),
             Self::SourceNotBound { .. } => ApiErrorCode::SourceNotBound,
             Self::NotFound(_) | Self::MitigationNotFound(_) => ApiErrorCode::NotFound,
             Self::ShuttingDown => ApiErrorCode::ShuttingDown,
@@ -708,104 +884,9 @@ fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
     }
 }
 
-fn unauthorized_code(message: &str) -> ApiErrorCode {
-    if message.contains("session has ended") {
-        ApiErrorCode::SessionEnded
-    } else if message.contains("send exactly one Authorization header") {
-        ApiErrorCode::AmbiguousAuthorization
-    } else if message.contains("HMAC") {
-        ApiErrorCode::WebhookSignatureInvalid
-    } else if message.contains("API token revoked") {
-        ApiErrorCode::TokenRevoked
-    } else if message.contains("API token expired") {
-        ApiErrorCode::TokenExpired
-    } else if message.contains("API token") {
-        ApiErrorCode::InvalidToken
-    } else {
-        ApiErrorCode::AuthenticationRequired
-    }
-}
-
-fn forbidden_code(message: &str) -> ApiErrorCode {
-    if message.contains("API token is bound to POP") {
-        ApiErrorCode::TokenPopMismatch
-    } else if message.contains("ingest token reaches only") {
-        ApiErrorCode::IngestTokenForbidden
-    } else if message.contains("identity management requires") {
-        ApiErrorCode::SessionRequired
-    } else {
-        ApiErrorCode::Forbidden
-    }
-}
-
-/// Slice 1 keeps the existing free-form `Conflict` variant; map its known
-/// causes to the registry now. Later slices can replace callers with typed
-/// variants without changing the wire codes.
-fn conflict_code(message: &str) -> ApiErrorCode {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("historical ban admission") {
-        ApiErrorCode::ConflictBanAdmissionUnknown
-    } else if lower.contains("dry-run simulation") {
-        ApiErrorCode::ConflictDryRunOwner
-    } else if lower.contains("manual marking intent") {
-        ApiErrorCode::ConflictManualMarking
-    } else if lower.contains("another pop") {
-        ApiErrorCode::ConflictWrongPop
-    } else if lower.contains("pending withdrawal") {
-        ApiErrorCode::ConflictPendingWithdrawal
-    } else if lower.contains("untracked local route") {
-        ApiErrorCode::ConflictUntrackedRoute
-    } else if lower.contains("speaker target") {
-        ApiErrorCode::ConflictSpeakerTarget
-    } else if lower.contains("last local admin") {
-        ApiErrorCode::ConflictLastAdmin
-    } else if lower.contains("username already exists")
-        || lower.contains("already used")
-        || lower.contains("duplicate signal group")
-    {
-        ApiErrorCode::ConflictResourceExists
-    } else if lower.contains("unban")
-        || lower.contains("detector withdrawal target")
-        || lower.contains("withdrawal target changed")
-    {
-        ApiErrorCode::ConflictUnbanState
-    } else if lower.contains("vpn scope") {
-        ApiErrorCode::ConflictSourceScope
-    } else if lower.contains("victim has live")
-        || lower.contains("victim is the source")
-        || lower.contains("source contains the victim")
-    {
-        ApiErrorCode::ConflictPairOverlap
-    } else if lower.contains("scrubber")
-        || lower.contains("diversion")
-        || lower.contains("profile revision")
-        || lower.contains("profile is already armed")
-        || lower.contains("profile owner")
-        || lower.contains("profile must be ready")
-        || lower.contains("re-arm")
-        || lower.contains("readiness expired")
-    {
-        ApiErrorCode::ConflictScrubberState
-    } else if lower.contains("lifetime")
-        || lower.contains("live ordinary flowspec")
-        || lower.contains("expired or began withdrawal")
-    {
-        ApiErrorCode::ConflictLifetimeState
-    } else if lower.contains("withdraw") {
-        ApiErrorCode::ConflictWithdrawalState
-    } else if lower.contains("ownership")
-        || lower.contains("no longer uniquely owns")
-        || lower.contains("belongs to another")
-    {
-        ApiErrorCode::ConflictOwnershipChanged
-    } else {
-        ApiErrorCode::ConflictActiveMitigation
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ApiErrorCode, PrefixdError};
+    use super::{ApiErrorCode, ConflictCause, ForbiddenCause, PrefixdError, UnauthorizedCause};
     use axum::http::StatusCode;
 
     #[test]
@@ -859,6 +940,7 @@ mod tests {
                 ApiErrorCode::AuthenticationRequired => {
                     ("authentication_required", StatusCode::UNAUTHORIZED)
                 }
+                ApiErrorCode::Unauthorized => ("unauthorized", StatusCode::UNAUTHORIZED),
                 ApiErrorCode::InvalidCredentials => {
                     ("invalid_credentials", StatusCode::UNAUTHORIZED)
                 }
@@ -891,6 +973,7 @@ mod tests {
                 ApiErrorCode::InternalError => {
                     ("internal_error", StatusCode::INTERNAL_SERVER_ERROR)
                 }
+                ApiErrorCode::Internal => ("internal", StatusCode::INTERNAL_SERVER_ERROR),
                 ApiErrorCode::MutationOutcomeUnknown => (
                     "mutation_outcome_unknown",
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -898,6 +981,7 @@ mod tests {
                 ApiErrorCode::StorageUnavailable => {
                     ("storage_unavailable", StatusCode::SERVICE_UNAVAILABLE)
                 }
+                ApiErrorCode::Unavailable => ("unavailable", StatusCode::SERVICE_UNAVAILABLE),
                 ApiErrorCode::LookupUnavailable => {
                     ("lookup_unavailable", StatusCode::SERVICE_UNAVAILABLE)
                 }
@@ -1068,13 +1152,72 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            PrefixdError::Conflict("another POP".into()).code(),
+            PrefixdError::conflict(ConflictCause::WrongPop, "another POP").code(),
             ApiErrorCode::ConflictWrongPop
         );
         assert_eq!(
             PrefixdError::Database(sqlx::Error::Protocol("x".into())).code(),
             ApiErrorCode::InternalError
         );
+    }
+
+    #[test]
+    fn typed_conflict_causes_pin_every_api_code() {
+        for &cause in ConflictCause::ALL {
+            let error = PrefixdError::conflict(cause, "message text that may change");
+            let expected = match cause {
+                ConflictCause::ActiveMitigation => ApiErrorCode::ConflictActiveMitigation,
+                ConflictCause::PendingWithdrawal => ApiErrorCode::ConflictPendingWithdrawal,
+                ConflictCause::UntrackedRoute => ApiErrorCode::ConflictUntrackedRoute,
+                ConflictCause::DryRunOwner => ApiErrorCode::ConflictDryRunOwner,
+                ConflictCause::ManualMarking => ApiErrorCode::ConflictManualMarking,
+                ConflictCause::WrongPop => ApiErrorCode::ConflictWrongPop,
+                ConflictCause::BanAdmissionUnknown => ApiErrorCode::ConflictBanAdmissionUnknown,
+                ConflictCause::OwnershipChanged => ApiErrorCode::ConflictOwnershipChanged,
+                ConflictCause::SpeakerTarget => ApiErrorCode::ConflictSpeakerTarget,
+                ConflictCause::UnbanState => ApiErrorCode::ConflictUnbanState,
+                ConflictCause::WithdrawalState => ApiErrorCode::ConflictWithdrawalState,
+                ConflictCause::LifetimeState => ApiErrorCode::ConflictLifetimeState,
+                ConflictCause::SourceScope => ApiErrorCode::ConflictSourceScope,
+                ConflictCause::PairOverlap => ApiErrorCode::ConflictPairOverlap,
+                ConflictCause::ScrubberState => ApiErrorCode::ConflictScrubberState,
+                ConflictCause::ResourceExists => ApiErrorCode::ConflictResourceExists,
+                ConflictCause::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn typed_unauthorized_and_forbidden_causes_pin_every_api_code() {
+        for &cause in UnauthorizedCause::ALL {
+            let error = PrefixdError::unauthorized(cause, "message text that may change");
+            let expected = match cause {
+                UnauthorizedCause::AuthenticationRequired => ApiErrorCode::AuthenticationRequired,
+                UnauthorizedCause::InvalidCredentials => ApiErrorCode::InvalidCredentials,
+                UnauthorizedCause::InvalidToken => ApiErrorCode::InvalidToken,
+                UnauthorizedCause::TokenRevoked => ApiErrorCode::TokenRevoked,
+                UnauthorizedCause::TokenExpired => ApiErrorCode::TokenExpired,
+                UnauthorizedCause::AmbiguousAuthorization => ApiErrorCode::AmbiguousAuthorization,
+                UnauthorizedCause::WebhookSignatureInvalid => ApiErrorCode::WebhookSignatureInvalid,
+                UnauthorizedCause::SessionEnded => ApiErrorCode::SessionEnded,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
+        for &cause in ForbiddenCause::ALL {
+            let error = PrefixdError::forbidden(cause, "message text that may change");
+            let expected = match cause {
+                ForbiddenCause::Forbidden => ApiErrorCode::Forbidden,
+                ForbiddenCause::SessionRequired => ApiErrorCode::SessionRequired,
+                ForbiddenCause::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
+                ForbiddenCause::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
+                ForbiddenCause::LoginDisabled => ApiErrorCode::LoginDisabled,
+            };
+            assert_eq!(cause.code(), expected, "{cause:?}");
+            assert_eq!(error.code(), expected, "{cause:?}");
+        }
     }
 
     #[test]

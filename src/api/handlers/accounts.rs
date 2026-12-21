@@ -13,12 +13,13 @@ use tokio::sync::Mutex;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::AppError;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::auth::Repeatable;
 use crate::db::NotificationPreferences;
 use crate::domain::{AccessWriter, SecretString, is_valid_username};
-use crate::error::PrefixdError;
+use crate::error::{ForbiddenCause, PrefixdError, UnauthorizedCause};
 
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
 
@@ -83,17 +84,17 @@ async fn clear_login_attempts(key: &str) {
 
 const MAX_PASSWORD_LEN: usize = 256;
 
-/// The status for a failed write that creates lasting access: `401` when the
-/// session ended first, or `409` for a username already in use.
-fn access_write_failed(write: &'static str, error: PrefixdError) -> StatusCode {
+/// A failed write that creates lasting access: `401` when the session ended
+/// first, `409` for a username already in use, and a sanitized `500` otherwise.
+fn access_write_failed(write: &'static str, error: PrefixdError) -> AppError {
     match error {
-        PrefixdError::Unauthorized(_) | PrefixdError::Conflict(_) => {
+        PrefixdError::Unauthorized { .. } | PrefixdError::Conflict { .. } => {
             tracing::warn!(target: "prefixd::api::handlers", error = %error, write, "write refused");
-            error.status_code()
+            AppError(error)
         }
         _ => {
             tracing::error!(target: "prefixd::api::handlers", error = %error, write, "write failed");
-            StatusCode::INTERNAL_SERVER_ERROR
+            AppError(PrefixdError::Internal(format!("{write} failed")))
         }
     }
 }
@@ -146,11 +147,14 @@ pub async fn login(
     auth_session: crate::auth::AuthSession,
     session: tower_sessions::Session,
     Json(req): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, StatusCode> {
+) -> Result<Json<LoginResponse>, AppError> {
     use crate::auth::Credentials;
 
     if matches!(state.settings.http.auth.mode, crate::config::AuthMode::None) {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(AppError(PrefixdError::forbidden(
+            ForbiddenCause::LoginDisabled,
+            "login is disabled when authentication mode is none",
+        )));
     }
 
     // Validate input lengths and username format
@@ -158,11 +162,19 @@ pub async fn login(
         || req.password.expose_secret().is_empty()
         || req.password.expose_secret().len() > MAX_PASSWORD_LEN
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "invalid username or password".into(),
+        )));
     }
 
     // Per-username brute-force throttle
-    check_and_record_login_attempt(&req.username).await?;
+    check_and_record_login_attempt(&req.username)
+        .await
+        .map_err(|_| {
+            AppError(PrefixdError::RateLimited {
+                retry_after_seconds: LOGIN_WINDOW_SECS as u32,
+            })
+        })?;
 
     let username = req.username.clone();
 
@@ -181,16 +193,19 @@ pub async fn login(
                     .map(|axum::Extension(ConnectInfo(addr))| tracing::field::display(addr.ip()));
                 tracing::warn!(client, suppressed, "password sign-in failed");
             }
-            return Err(StatusCode::UNAUTHORIZED);
+            return Err(AppError(PrefixdError::unauthorized(
+                UnauthorizedCause::InvalidCredentials,
+                "invalid username or password",
+            )));
         }
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => return Err(AppError(PrefixdError::Internal("login failed".into()))),
     };
 
     crate::auth::establish_session(&auth_session, &session, &user)
         .await
         .map_err(|e| {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
-            StatusCode::INTERNAL_SERVER_ERROR
+            AppError(PrefixdError::Internal("login failed".into()))
         })?;
 
     clear_login_attempts(&username).await;
@@ -236,8 +251,13 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
 )]
 pub async fn get_me(
     auth_session: crate::auth::AuthSession,
-) -> Result<Json<LoginResponse>, StatusCode> {
-    let user = auth_session.user().await.ok_or(StatusCode::UNAUTHORIZED)?;
+) -> Result<Json<LoginResponse>, AppError> {
+    let user = auth_session.user().await.ok_or_else(|| {
+        AppError(PrefixdError::unauthorized(
+            UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
+        ))
+    })?;
     Ok(Json(user.into()))
 }
 
@@ -291,17 +311,14 @@ pub struct ChangePasswordRequest {
 pub async fn list_operators(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-) -> Result<Json<OperatorListResponse>, StatusCode> {
+) -> Result<Json<OperatorListResponse>, AppError> {
     use crate::api::auth::require_role;
     use crate::domain::OperatorRole;
 
-    require_role(&principal, OperatorRole::Admin)?;
+    require_role(&principal, OperatorRole::Admin)
+        .map_err(|status| AppError(super::auth_status_error(status)))?;
 
-    let operators = state
-        .repo
-        .list_operators()
-        .await
-        .map_err(super::internal_error)?;
+    let operators = state.repo.list_operators().await?;
 
     let infos: Vec<OperatorInfo> = operators
         .into_iter()
@@ -339,34 +356,40 @@ pub async fn create_operator(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Json(req): Json<CreateOperatorRequest>,
-) -> Result<(StatusCode, Json<OperatorInfo>), StatusCode> {
+) -> Result<(StatusCode, Json<OperatorInfo>), AppError> {
     use crate::domain::OperatorRole;
     use argon2::{Argon2, PasswordHasher};
 
     // Identity management: an Admin session only, never a token.
-    let (admin, session) =
-        crate::api::auth::require_admin_session(&principal).map_err(|error| error.status_code())?;
+    let (admin, session) = crate::api::auth::require_admin_session(&principal)?;
 
     // Validate role
-    let role: OperatorRole = req.role.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let role: OperatorRole = req
+        .role
+        .parse()
+        .map_err(|_| AppError(PrefixdError::InvalidRequest("invalid role".into())))?;
 
     // Validate username
     if !is_valid_username(&req.username) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "invalid username".into(),
+        )));
     }
 
     // Validate password length
     if req.password.expose_secret().len() < 8
         || req.password.expose_secret().len() > MAX_PASSWORD_LEN
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "invalid password length".into(),
+        )));
     }
 
     // Hash the password before the transaction. The insert finds a username
     // that is already in use, after checking the session again.
     let password_hash = Argon2::default()
         .hash_password(req.password.expose_secret().as_bytes())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AppError(PrefixdError::Internal("password hashing failed".into())))?
         .to_string();
 
     let operator = state
@@ -421,15 +444,16 @@ pub async fn delete_operator(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
     // Identity management: an Admin session only, never a token.
-    let (admin, _) =
-        crate::api::auth::require_admin_session(&principal).map_err(|error| error.status_code())?;
+    let (admin, _) = crate::api::auth::require_admin_session(&principal)?;
 
     // Prevent self-deletion
     if admin.operator_id == id {
         tracing::warn!(target: "prefixd::api::handlers", operator_id = %id, "cannot delete self");
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "cannot delete self".into(),
+        )));
     }
 
     let deleted = state
@@ -438,14 +462,16 @@ pub async fn delete_operator(
         .await
         .map_err(|e| {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
-            e.status_code()
+            AppError(e)
         })?;
 
     if deleted {
         tracing::info!(target: "prefixd::api::handlers", operator_id = %id, deleted_by = %admin.username, "operator deleted");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(AppError(PrefixdError::NotFound(
+            "operator not found".into(),
+        )))
     }
 }
 
@@ -471,27 +497,31 @@ pub async fn change_password(
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
     Json(req): Json<ChangePasswordRequest>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, AppError> {
     use crate::domain::OperatorRole;
     use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 
     // Allow self or admin to change password, from a session only: no token,
     // mTLS client or `none` mode sets or resets a password.
-    let (caller, session) = crate::api::auth::require_session(&principal, OperatorRole::Viewer)
-        .map_err(|error| error.status_code())?;
+    let (caller, session) = crate::api::auth::require_session(&principal, OperatorRole::Viewer)?;
 
     let is_self = caller.operator_id == id;
     let is_admin = caller.role == OperatorRole::Admin;
 
     if !is_self && !is_admin {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(AppError(PrefixdError::forbidden(
+            ForbiddenCause::Forbidden,
+            "operator may change only its own password",
+        )));
     }
 
     // Validate password length
     if req.new_password.expose_secret().len() < 8
         || req.new_password.expose_secret().len() > MAX_PASSWORD_LEN
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "invalid password length".into(),
+        )));
     }
 
     // Verify current password (required for self-change, skipped for admin reset of other users).
@@ -499,11 +529,17 @@ pub async fn change_password(
     if is_self {
         let crate::domain::ActingSession::Local { password_hash, .. } = &session else {
             // A directory account has no password here.
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "directory accounts cannot change passwords here".into(),
+            )));
         };
         let parsed_hash = match PasswordHash::new(password_hash.expose_secret()) {
             Ok(h) => h,
-            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            Err(_) => {
+                return Err(AppError(PrefixdError::Internal(
+                    "password hash unavailable".into(),
+                )));
+            }
         };
         if Argon2::default()
             .verify_password(
@@ -512,14 +548,16 @@ pub async fn change_password(
             )
             .is_err()
         {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "current password is incorrect".into(),
+            )));
         }
     }
 
     // Hash new password
     let password_hash = Argon2::default()
         .hash_password(req.new_password.expose_secret().as_bytes())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| AppError(PrefixdError::Internal("password hashing failed".into())))?
         .to_string();
 
     let username = state
@@ -527,7 +565,7 @@ pub async fn change_password(
         .update_operator_password(id, &password_hash, &session)
         .await
         .map_err(|e| access_write_failed("change_password", e))?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| AppError(PrefixdError::NotFound("operator not found".into())))?;
 
     tracing::info!(target: "prefixd::api::handlers",
         operator_id = %id,
@@ -556,18 +594,16 @@ pub async fn change_password(
 pub async fn get_notification_preferences(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-) -> Result<Json<NotificationPreferences>, StatusCode> {
+) -> Result<Json<NotificationPreferences>, AppError> {
     // Preferences belong to an operator account, so only a signed-in session
     // has them: a token, mTLS client or `none` mode gets 403.
     let (operator, _) =
-        crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)
-            .map_err(|error| error.status_code())?;
+        crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)?;
 
     let mut prefs = state
         .repo
         .get_notification_preferences(operator.operator_id)
-        .await
-        .map_err(super::internal_error)?
+        .await?
         .unwrap_or_default();
     // The removed escalation event is ignored rather than offered or resent;
     // other mutes and quiet hours stay as stored.
@@ -594,25 +630,32 @@ pub async fn update_notification_preferences(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Json(prefs): Json<NotificationPreferences>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, AppError> {
     // Preferences belong to an operator account, so only a signed-in session
     // has them: a token, mTLS client or `none` mode gets 403.
     let (operator, _) =
-        crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)
-            .map_err(|error| error.status_code())?;
+        crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)?;
 
     match (prefs.quiet_hours_start, prefs.quiet_hours_end) {
-        (Some(_), None) | (None, Some(_)) => return Err(StatusCode::BAD_REQUEST),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "quiet_hours_start and quiet_hours_end must be set together".into(),
+            )));
+        }
         _ => {}
     }
     if let Some(start) = prefs.quiet_hours_start {
         if !(0..=23).contains(&start) {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "quiet hours must be between 0 and 23".into(),
+            )));
         }
     }
     if let Some(end) = prefs.quiet_hours_end {
         if !(0..=23).contains(&end) {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "quiet hours must be between 0 and 23".into(),
+            )));
         }
     }
     for evt in &prefs.muted_events {
@@ -626,15 +669,16 @@ pub async fn update_notification_preferences(
                 .into_response());
         }
         if !crate::alerting::AlertEventType::ALL_STRINGS.contains(&evt.as_str()) {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "unknown muted event".into(),
+            )));
         }
     }
 
     state
         .repo
         .upsert_notification_preferences(operator.operator_id, &prefs)
-        .await
-        .map_err(super::internal_error)?;
+        .await?;
 
     Ok(StatusCode::OK.into_response())
 }
