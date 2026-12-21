@@ -859,6 +859,282 @@ async fn cli_status_bounds_a_stalled_mode_read() {
     }
 }
 
+fn admin_status_fixture(health: serde_json::Value) -> Router {
+    let settings = serde_json::json!({ "settings": { "mode": "enforced" } });
+    Router::new()
+        .route(
+            "/v1/health/detail",
+            get(move || {
+                let health = health.clone();
+                async move { Json(health) }
+            }),
+        )
+        .route(
+            "/v1/config/settings",
+            get(move || {
+                let settings = settings.clone();
+                async move { Json(settings) }
+            }),
+        )
+}
+
+#[tokio::test]
+async fn cli_status_and_peers_show_admin_state_without_changing_peer_json() {
+    let health = serde_json::json!({
+        "status": "healthy",
+        "bgp_sessions": {
+            "192.0.2.1": "established",
+            "192.0.2.2": "active",
+            "192.0.2.3": "established",
+            "192.0.2.4": "idle"
+        },
+        "active_mitigations": 0,
+        "database": "connected",
+        "gobgp": { "status": "connected" },
+        "router_sessions": {
+            "status": "observed",
+            "configured": 4,
+            "disabled": 1,
+            "established": 1,
+            "admin_state": {
+                "192.0.2.1": "enabled",
+                "192.0.2.2": "operator_disabled",
+                "192.0.2.3": "max_prefix_latched"
+            },
+            "down": [
+                { "peer": "192.0.2.3", "state": "max_prefix_latched" },
+                { "peer": "192.0.2.4", "state": "idle" }
+            ]
+        }
+    });
+    let (api, server) = serve_fixture(admin_status_fixture(health)).await;
+
+    let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Router sessions: 1/3 established (1 disabled)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("○ Router 192.0.2.3 is not connected (max_prefix_latched)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("● 192.0.2.1 - established (admin_state: enabled)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("○ 192.0.2.2 - active (admin_state: operator_disabled)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("○ 192.0.2.3 - established (admin_state: max_prefix_latched)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("○ 192.0.2.4 - idle (admin_state: unknown)"),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run_cli(&api, &["peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.lines().next().unwrap().contains("ADMIN STATE"),
+        "{stdout}"
+    );
+    for (peer, state, admin_state) in [
+        ("192.0.2.1", "established", "enabled"),
+        ("192.0.2.2", "active", "operator_disabled"),
+        ("192.0.2.3", "established", "max_prefix_latched"),
+        ("192.0.2.4", "idle", "unknown"),
+    ] {
+        let line = stdout
+            .lines()
+            .find(|line| line.starts_with(peer))
+            .unwrap_or_else(|| panic!("missing {peer}: {stdout}"));
+        assert!(line.contains(state), "{line}");
+        assert!(line.contains(admin_state), "{line}");
+    }
+
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({
+            "192.0.2.1": "established",
+            "192.0.2.2": "active",
+            "192.0.2.3": "established",
+            "192.0.2.4": "idle"
+        })
+    );
+
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["router_sessions"]["admin_state"],
+        serde_json::json!({
+            "192.0.2.1": "enabled",
+            "192.0.2.2": "operator_disabled",
+            "192.0.2.3": "max_prefix_latched"
+        })
+    );
+    assert_eq!(json["bgp_sessions"]["192.0.2.4"], "idle");
+    server.abort();
+    let _ = server.await;
+
+    // An older controller omits admin_state: both human views keep their old
+    // shape and status JSON does not add an empty field.
+    let legacy = serde_json::json!({
+        "status": "healthy",
+        "bgp_sessions": { "192.0.2.1": "established" },
+        "active_mitigations": 0,
+        "database": "connected",
+        "gobgp": { "status": "connected" },
+        "router_sessions": {
+            "status": "observed", "configured": 1, "disabled": 0,
+            "established": 1, "down": []
+        }
+    });
+    let (api, server) = serve_fixture(admin_status_fixture(legacy)).await;
+    let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("● 192.0.2.1 - established\n"), "{stdout}");
+    assert!(!stdout.contains("admin_state"), "{stdout}");
+    let (code, stdout, stderr) = run_cli(&api, &["peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stdout.contains("ADMIN STATE"), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("192.0.2.1"))
+        .unwrap();
+    assert!(line.contains("established"), "{stdout}");
+    assert!(!line.contains("admin_state"), "{stdout}");
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(json["router_sessions"].get("admin_state").is_none());
+    server.abort();
+    let _ = server.await;
+
+    // A successful empty read is an empty map, distinct from an omitted one.
+    let empty = serde_json::json!({
+        "status": "healthy",
+        "bgp_sessions": {},
+        "active_mitigations": 0,
+        "database": "connected",
+        "gobgp": { "status": "connected" },
+        "router_sessions": {
+            "status": "no_peers", "configured": 0, "disabled": 0,
+            "established": 0, "admin_state": {}, "down": []
+        }
+    });
+    let (api, server) = serve_fixture(admin_status_fixture(empty)).await;
+    let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("No BGP peers configured"), "{stdout}");
+    assert!(stdout.contains("(none configured)"), "{stdout}");
+    let (code, stdout, stderr) = run_cli(&api, &["peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "No BGP peers configured.\n");
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["router_sessions"]["admin_state"],
+        serde_json::json!({})
+    );
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({})
+    );
+    server.abort();
+    let _ = server.await;
+
+    // Unsupported and failed peer reads keep their old status lines and exit
+    // behavior, and never invent an admin-state map.
+    for (observation, router_status, detail, expected_line, peer_error) in [
+        (
+            "unsupported",
+            "unknown",
+            None,
+            "Router session state unknown",
+            "unsupported",
+        ),
+        (
+            "error",
+            "error",
+            Some("RPC unavailable"),
+            "Router session state unavailable",
+            "RPC unavailable",
+        ),
+    ] {
+        let health = serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 0,
+            "database": "connected",
+            "gobgp": {"status": observation, "error": detail},
+            "router_sessions": { "status": router_status, "down": [] }
+        });
+        let (api, server) = serve_fixture(admin_status_fixture(health)).await;
+        let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+        assert_eq!(code, Some(0), "{observation}: {stderr}");
+        assert!(stdout.contains(expected_line), "{observation}: {stdout}");
+        assert!(!stdout.contains("admin_state"), "{observation}: {stdout}");
+        if let Some(detail) = detail {
+            assert!(stdout.contains(detail), "{observation}: {stdout}");
+        }
+        let (code, stdout, stderr) = run_cli(&api, &["peers"]).await;
+        assert_ne!(code, Some(0), "{observation}");
+        assert!(stdout.is_empty(), "{observation}: {stdout}");
+        assert!(stderr.contains(peer_error), "{observation}: {stderr}");
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn cli_status_and_peers_escape_control_characters_in_peer_fields() {
+    let health = serde_json::json!({
+        "status": "healthy",
+        "bgp_sessions": { "192.0.2.9\u{1b}[31m\nnext": "established" },
+        "active_mitigations": 0,
+        "database": "connected",
+        "gobgp": { "status": "connected" },
+        "router_sessions": {
+            "status": "observed", "configured": 1, "disabled": 1,
+            "established": 0,
+            "admin_state": {
+                "192.0.2.9\u{1b}[31m\nnext": "operator_disabled\u{1b}[31m\nnext"
+            },
+            "down": []
+        }
+    });
+    let (api, server) = serve_fixture(admin_status_fixture(health)).await;
+    let escaped_peer = "192.0.2.9\\u{1b}[31m\\nnext";
+    let escaped_admin = "operator_disabled\\u{1b}[31m\\nnext";
+
+    let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(
+        stdout.contains(&format!(
+            "○ {escaped_peer} - established (admin_state: {escaped_admin})"
+        )),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = run_cli(&api, &["peers"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains(escaped_peer), "{stdout}");
+    assert!(stdout.contains(escaped_admin), "{stdout}");
+    server.abort();
+    let _ = server.await;
+}
+
 async fn run_cli(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),

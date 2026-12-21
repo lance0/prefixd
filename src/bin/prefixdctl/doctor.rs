@@ -118,6 +118,10 @@ async fn fetch(client: &Client) -> Result<DoctorReport, CliError> {
                     .peer
                     .as_deref()
                     .is_some_and(|p| prefixd::doctor::peer_identity(p).is_none())
+                || row
+                    .admin_state
+                    .as_deref()
+                    .is_some_and(|state| row.check != "peer" || !code(state))
         })
     {
         return Err(invalid());
@@ -174,12 +178,16 @@ fn table_text(report: &DoctorReport) -> String {
         if let Some(count) = row.count {
             write!(out, " count={count}").unwrap();
         }
+        if let Some(admin_state) = &row.admin_state {
+            write!(out, " admin_state={}", human_text(admin_state)).unwrap();
+        }
         if row.peer.is_none()
             && row.family.is_none()
             && row.mitigation_id.is_none()
             && row.version.is_none()
             && row.minimum.is_none()
             && row.count.is_none()
+            && row.admin_state.is_none()
         {
             write!(out, " -").unwrap();
         }

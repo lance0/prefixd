@@ -602,6 +602,50 @@ mod tests {
     }
 
     #[test]
+    fn administrative_state_is_optional_on_router_sessions_and_doctor_checks() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        for name in ["RouterSessionsHealth", "DoctorCheck"] {
+            let schema = &schemas[name];
+            let admin = &schema["properties"]["admin_state"];
+            assert!(
+                admin
+                    .to_string()
+                    .contains("#/components/schemas/PeerAdminState"),
+                "{admin}"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"admin_state".into())
+            );
+        }
+        // The schema renames and as_str() are separate sources of the wire names.
+        use crate::bgp::PeerAdminState as S;
+        let mut wire: Vec<_> = [
+            S::Enabled,
+            S::Unspecified,
+            S::AdminDisabled,
+            S::OperatorDisabled,
+            S::ConfigAdminDown,
+            S::MaxPrefixLatched,
+            S::SessionCrashLatched,
+            S::PrefixCountLimit,
+            S::AdminStateUnknown,
+        ]
+        .map(|state| serde_json::Value::from(state.as_str()))
+        .to_vec();
+        let mut schema = schemas["PeerAdminState"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        wire.sort_by_key(ToString::to_string);
+        schema.sort_by_key(ToString::to_string);
+        assert_eq!(schema, wire);
+    }
+
+    #[test]
     fn schema_and_build_are_required_only_in_detail() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let schemas = &doc["components"]["schemas"];

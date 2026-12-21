@@ -274,6 +274,73 @@ fn roster() -> DoctorPeers {
 }
 
 #[test]
+fn peer_admin_state_is_separate_from_verdict_and_scope() {
+    use PeerAdminState::*;
+    let s = fixture();
+    for (admin, value, state, reason) in [
+        (Enabled, "enabled", Pass, "established"),
+        (Unspecified, "unspecified", Pass, "established"),
+        (
+            OperatorDisabled,
+            "operator_disabled",
+            Unobserved,
+            "admin_disabled",
+        ),
+        (
+            ConfigAdminDown,
+            "config_admin_down",
+            Unobserved,
+            "admin_disabled",
+        ),
+        (
+            AdminDisabled,
+            "admin_disabled",
+            Unobserved,
+            "admin_disabled",
+        ),
+        (
+            MaxPrefixLatched,
+            "max_prefix_latched",
+            Fail,
+            "max_prefix_latched",
+        ),
+        (
+            SessionCrashLatched,
+            "session_crash_latched",
+            Fail,
+            "session_crash_latched",
+        ),
+        (PrefixCountLimit, "pfx_ct", Fail, "pfx_ct"),
+        (AdminStateUnknown, "unknown", Fail, "admin_state_unknown"),
+    ] {
+        let mut peers = roster();
+        peers.sessions.truncate(1);
+        peers.sessions[0].admin_state = admin;
+        let mut checks = vec![];
+        peers::append(
+            &mut checks,
+            &Ok(peers),
+            &s.settings.bgp,
+            "rustbgpd",
+            Utc::now(),
+        );
+        let row = find(&checks, "peer");
+        assert_eq!((row.state, row.reason.as_str()), (state, reason));
+        assert_eq!(serde_json::to_value(row).unwrap()["admin_state"], value);
+        assert!(checks.iter().filter(|r| r.check != "peer").all(|r| {
+            serde_json::to_value(r)
+                .unwrap()
+                .get("admin_state")
+                .is_none()
+        }));
+        if state == Unobserved {
+            assert_eq!(find(&checks, "roster").reason, "no_enabled_peers");
+            assert_eq!(checks.iter().filter(|r| r.peer.is_some()).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn only_intended_established_peers_require_negotiation() {
     let s = fixture();
     let mut checks = vec![];
