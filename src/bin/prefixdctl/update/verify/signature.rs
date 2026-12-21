@@ -9,16 +9,28 @@ const TRUST_UNAVAILABLE: Failure = Incomplete(
     "cannot load the Sigstore trusted root; retry or verify offline with --trusted-root",
 );
 
-fn cosign() -> Command {
+// `home` is a private directory: cosign keeps its TUF cache, and `initialize`
+// its mirror choice, under $HOME/.sigstore, which must not be the operator's.
+fn cosign(home: &Path) -> Command {
     // Do not inherit alternate Sigstore authorities, flags or API credentials.
     let mut cmd = Command::new("cosign");
-    cmd.env_clear();
-    for key in ["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+    cmd.env_clear().env("HOME", home);
+    for key in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
         if let Some(value) = std::env::var_os(key) {
             cmd.env(key, value);
         }
     }
     cmd
+}
+
+fn private_home(dir: &Path) -> Result<std::path::PathBuf, Failure> {
+    let home = dir.join("home");
+    fs::create_dir(&home).map_err(|_| Operational("cannot create verification directory"))?;
+    Ok(home)
+}
+
+fn private_dir() -> Result<tempfile::TempDir, Failure> {
+    tempfile::tempdir().map_err(|_| Operational("cannot create verification directory"))
 }
 
 fn require_version(bytes: &[u8]) -> Result<(), Failure> {
@@ -69,24 +81,31 @@ fn operational(error: CommandError) -> Failure {
     }
 }
 
-async fn check_version() -> Result<(), Failure> {
-    let mut version = cosign();
+async fn check_version(home: &Path) -> Result<(), Failure> {
+    let mut version = cosign(home);
     version.args(["version", "--json"]);
     require_version(&capture(version).await.map_err(operational)?)
 }
 
-// Once per online command, before verifying either target or source.
+// Once per online command, before any download, so an unreachable TUF
+// repository is incomplete verification (8), not a refusal. Each verify-blob
+// below refreshes TUF metadata again in its own private home.
 pub(super) async fn initialize() -> Result<(), Failure> {
-    check_version().await?;
-    let mut cmd = cosign();
+    let dir = private_dir()?;
+    let home = private_home(dir.path())?;
+    check_version(&home).await?;
+    let mut cmd = cosign(&home);
     cmd.arg("initialize");
     capture(cmd).await.map_err(|_| TRUST_UNAVAILABLE)?;
     Ok(())
 }
 
 pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
+    // Use the same bytes for parsing and verification, even on a mutable mount.
+    let dir = private_dir()?;
+    let home = private_home(dir.path())?;
     if let Some(root) = &evidence.root {
-        check_version().await?;
+        check_version(&home).await?;
         // Catch a misplaced TUF bootstrap root or malformed file separately.
         // Only cosign decides whether the trust material verifies the signature.
         let value = serde_json::from_slice::<serde_json::Value>(root).ok();
@@ -103,9 +122,6 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
             ));
         }
     }
-    // Use the same bytes for parsing and verification, even on a mutable mount.
-    let dir =
-        tempfile::tempdir().map_err(|_| Operational("cannot create verification directory"))?;
     let manifest = snapshot(dir.path(), MANIFEST, &evidence.manifest)?;
     let bundle = snapshot(dir.path(), BUNDLE, &evidence.bundle)?;
     let root = evidence
@@ -117,7 +133,7 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
         ("workflow_run", "refs/heads/main"),
         ("push", &format!("refs/tags/{tag}")),
     ] {
-        let mut cmd = cosign();
+        let mut cmd = cosign(&home);
         cmd.args(["verify-blob", "--bundle"]).arg(&bundle);
         if let Some(root) = &root {
             cmd.arg("--trusted-root").arg(root);
@@ -169,7 +185,9 @@ mod tests {
         let release = fixtures.join("update");
         let manifest = release.join(MANIFEST);
         let signed = super::super::policy::parse(&fs::read(&manifest).unwrap(), "v0.30.0").unwrap();
-        let mut flags = cosign();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut flags = cosign(home);
         claims(
             &mut flags,
             "workflow_run",
@@ -177,7 +195,7 @@ mod tests {
             &signed.release.commit,
         );
         let verify = |wrong: &str| {
-            let mut cmd = cosign();
+            let mut cmd = cosign(home);
             cmd.args(["verify-blob", "--bundle"])
                 .arg(release.join(BUNDLE))
                 .arg("--trusted-root")

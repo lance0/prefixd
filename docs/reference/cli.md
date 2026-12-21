@@ -277,9 +277,10 @@ and a `plan` array. No commands in the plan run. The verifier never pulls or
 replaces images, changes `.env`, starts containers or connects to PostgreSQL.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
-ignored. Use offline verification on a proxy-only host. Apart from private
-temporary files, online verification writes only cosign's TUF cache under
-`~/.sigstore` when it runs `cosign initialize`.
+ignored. Use offline verification on a proxy-only host. Online verification
+writes only private temporary files. Each cosign run gets a temporary home, so
+cosign fetches fresh Sigstore TUF metadata on every run and never reads or
+changes `~/.sigstore`, including a custom mirror set there.
 
 - The usual API credential goes only to the configured controller's
   `/v1/health/detail` request, without redirects. A 401 or 403 reports
@@ -304,9 +305,17 @@ temporary files, online verification writes only cosign's TUF cache under
 
 On a trusted connected machine, obtain the two release files and separately
 provision the trust material. Use the Sigstore public-good `trusted_root.json`
-from a successful `cosign initialize` using the default authenticated TUF
-repository. With cosign 3.1.6 the file is
-`~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`.
+from a successful `cosign initialize` against the default authenticated TUF
+repository. Run it with a scratch home so your own cosign settings are not
+changed:
+
+```bash
+scratch=$(mktemp -d)
+HOME="$scratch" cosign initialize
+cp "$scratch/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json" trusted_root.json
+rm -rf "$scratch"
+```
+
 Resolve each tag independently, for example:
 
 ```bash
@@ -326,7 +335,19 @@ prefixdctl -f json update verify --to v0.30.0 --from-version 0.29.1 \
 ```
 
 `--bundle-dir` must contain `prefixd-release-manifest.json` and
-`prefixd-release-manifest.sigstore.json`. No release or registry request is
+`prefixd-release-manifest.sigstore.json`. The verifier only checks that
+`--trusted-root` looks like a Sigstore trusted root; cosign decides whether it
+can use it. Offline, a refusal (7) can also mean cosign could not load the
+supplied root. To check the root, run cosign directly in the bundle directory
+and read its error:
+
+```bash
+cosign verify-blob --trusted-root /etc/prefixd/update/trusted_root.json \
+  --bundle prefixd-release-manifest.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/lance0/prefixd/' \
+  prefixd-release-manifest.json
+``` No release or registry request is
 made, and only a loopback controller is queried. For a signed source, put its
 two files under `--bundle-dir` in a subdirectory named for the source tag
 and include that tag in the independent map. Under that subdirectory, supply
@@ -1012,8 +1033,9 @@ failure. Read the report on stdout: 7 with `refused` means stop; 7 with
 `manual only` includes the guide and digest pins, not replacement commands.
 A definite tag mismatch or a signature that fails against the supplied
 trust material is a refusal (7). An unconfirmed tag, missing or wrong cosign
-version, unavailable TUF cache or malformed offline root means incomplete
-verification (8). A verifier crash or verification timeout is an operational
+version, unreachable Sigstore TUF repository or malformed offline root means
+incomplete verification (8). Offline, 7 can also mean cosign could not use a
+supplied trusted root that passed the shape check. A verifier crash or verification timeout is an operational
 error (1). Neither a refusal nor incomplete verification produces a plan.
 Controller observation errors appear in the report rather than using codes 4
 through 6.

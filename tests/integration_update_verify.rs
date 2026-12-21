@@ -225,10 +225,18 @@ async fn authenticated_health_and_rendered_env_stay_private() {
 }
 #[test]
 #[ignore = "requires independently installed cosign 3.1.6"]
-fn blocked_sigstore_cache_is_incomplete_not_invalid() {
-    let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join(".sigstore"), SECRET).unwrap();
-    let report = refused(verify("0.29.1").env("HOME", home.path()), 8);
+fn unreachable_sigstore_trust_is_incomplete_not_invalid() {
+    // With no CA roots, cosign cannot reach the TUF repository.
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    fs::create_dir(&certs).unwrap();
+    fs::write(dir.path().join("none.pem"), "").unwrap();
+    let report = refused(
+        verify("0.29.1")
+            .env("SSL_CERT_FILE", dir.path().join("none.pem"))
+            .env("SSL_CERT_DIR", &certs),
+        8,
+    );
     assert_eq!(report["status"], "incomplete verification");
     assert!(
         report["reason"]
@@ -241,8 +249,24 @@ fn blocked_sigstore_cache_is_incomplete_not_invalid() {
 #[test]
 #[ignore = "requires network and independently installed cosign 3.1.6"]
 fn published_release() {
-    let report: Value =
-        serde_json::from_str(&output(verify("0.29.1").args(["-f", "json"]), 7)).unwrap();
+    // An operator's custom mirror must survive and must not be used.
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".sigstore/root");
+    fs::create_dir_all(&root).unwrap();
+    let remote = r#"{"mirror":"https://tuf.example.invalid"}"#;
+    fs::write(root.join("remote.json"), remote).unwrap();
+    let report: Value = serde_json::from_str(&output(
+        verify("0.29.1")
+            .env("HOME", home.path())
+            .args(["-f", "json"]),
+        7,
+    ))
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("remote.json")).unwrap(),
+        remote
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert_eq!(report["signature"], "verified");
     assert_eq!(report["tag"], "verified");
     assert_eq!(report["hop"], "listed");
