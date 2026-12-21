@@ -122,7 +122,11 @@ fn recorded_release_and_tampered_copies() {
     for command in ["docker ", "--check", "pg_dump"] {
         assert!(!text.contains(command), "{command}");
     }
-    assert!(text.contains("private final backup") && text.contains("upgrading.md#upgrade-prefixd"));
+    assert!(text.contains("Back up the database your controller actually uses"));
+    assert!(
+        text.contains("upgrading.md#upgrade-prefixd")
+            && text.contains("upgrading.md#docker-compose-upgrade")
+    );
     assert_eq!(refused(&mut offline(release), 8)["signature"], "verified");
     let bad_root = dir.path().join("bad-root.json");
     fs::write(&bad_root, "{}").unwrap();
@@ -338,5 +342,9 @@ fn published_release() {
         plan.iter()
             .any(|s| s.as_str().unwrap().contains("prefixdctl migrations"))
     );
-    assert!(!plan.iter().any(|s| s.as_str().unwrap().contains(" up ")));
+    assert!(
+        !plan
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("compose up"))
+    );
 }

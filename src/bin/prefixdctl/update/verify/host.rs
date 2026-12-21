@@ -166,26 +166,48 @@ pub(super) async fn observe(
     );
 }
 
-// Name each step and link to the guide section that gives its command. A
-// printed preflight or backup command cannot know the deployment's command,
-// mounts or database, and a wrong one can migrate without a backup.
+// Name each step and link to the guide section for that step. A printed
+// preflight or backup command cannot know the deployment's command, mounts or
+// database, and a wrong one can migrate without a backup.
 pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
     let guide = &upgrade.guide;
+    // The manifest pins the guide to this repository, tag and file.
+    let base = guide
+        .split_once('#')
+        .map_or(guide.as_str(), |(base, _)| base);
+    let compose = format!("{base}#docker-compose-upgrade");
     let mut steps = vec![
         format!("Manual guide: {guide}"),
         "Freeze writes, drain diversions and check pending withdrawals. Leases can lapse during restart; unleased rules can outlive TTL.".into(),
     ];
-    // Steps 2 and 3 of this section give the preflight and backup commands.
-    let mut section = guide.clone();
-    if upgrade.from == "0.29.1" && manifest.release.tag == "v0.30.0" {
-        let base = guide
-            .split_once('#')
-            .map_or(guide.as_str(), |(base, _)| base);
-        section = format!("{base}#upgrade-prefixd");
+    let special = upgrade.from == "0.29.1" && manifest.release.tag == "v0.30.0";
+    let section = if special {
+        format!("{base}#upgrade-prefixd")
+    } else {
+        guide.clone()
+    };
+    // The signed v0.30.0 section numbers config, stop, backup and start 1-4.
+    let at = |n: u8| {
+        if special {
+            format!("step {n} of {section}")
+        } else {
+            format!("the guide section for that step, {section}")
+        }
+    };
+    let mut config =
+        "Pull the pinned images and run the new binary's configuration check".to_string();
+    if special {
         steps.extend([
             "Upgrade rustbgpd to 0.88.0 first if selected. Migration 028 runs before the speaker version check. Leave GoBGP and its shared network namespace running.".into(),
-            format!("Preserve local edits, check out v0.30.0 and save .env privately as step 1 of {section} describes. Remove timers.quiet_period_after_withdraw_seconds."),
+            format!("Keep your existing configuration and image references before pulling code, then check out v0.30.0 as {compose} describes."),
         ]);
+        let validation = base.replace(
+            "docs/how-to/upgrading.md",
+            "docs/reference/configuration.md#validation",
+        );
+        config = format!(
+            "Pull the pinned images. Remove timers.quiet_period_after_withdraw_seconds and run the new binary's configuration check (see {validation})"
+        );
     }
     for (key, image) in [
         ("PREFIXD_IMAGE", &manifest.images.controller),
@@ -197,9 +219,10 @@ pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
         ));
     }
     steps.extend([
-        format!("Pull the pinned images and run the configuration preflight with the new controller image while the old controller still runs, using the command in {section}. Do not recreate or start containers during preflight. If preflight fails, stop here."),
-        format!("Stop every controller sharing the database, standbys first. Take and verify a private final backup of the database the controller actually uses, using the command in {section}. Do not start the new controller unless that backup is verified."),
-        format!("Start the new controller only as {section} describes. Check readiness, version, schema (prefixdctl migrations), running image IDs, health detail, reconciliation and pending withdrawals before restarting standbys."),
+        format!("{config} ({}). Do not recreate or start containers. If it fails, stop.", at(1)),
+        format!("Stop every controller sharing the database, standbys first ({}).", at(2)),
+        format!("Back up the database your controller actually uses ({}). {compose} shows the default Compose database dump; confirm its database and user match yours, keep the file private, and verify it before going on.", at(3)),
+        format!("Start the new controller only as {} describes. Check readiness, version, schema (prefixdctl migrations), running image IDs, health detail, reconciliation and pending withdrawals before restarting standbys.", at(4)),
         "prefixdctl status".into(),
     ]);
     if upgrade.migration.kind == "one_way" {
@@ -248,19 +271,30 @@ mod tests {
         .unwrap();
         let steps = plan(&manifest, &manifest.upgrades[0]);
         for step in &steps {
-            for text in ["docker", "--check", "pg_dump", " up "] {
+            // Anchors such as #docker-compose-upgrade are links, not commands.
+            for text in ["docker ", "--check", "pg_dump", "compose up"] {
                 assert!(!step.contains(text), "{step}");
             }
         }
-        let section = "https://github.com/lance0/prefixd/blob/v0.30.0/docs/how-to/upgrading.md#upgrade-prefixd";
-        for step in ["configuration preflight", "final backup"] {
-            assert!(
-                steps
-                    .iter()
-                    .any(|s| s.contains(step) && s.contains(section)),
-                "{step}"
-            );
+        // Each anchor exists once in the signed v0.30.0 documents.
+        let doc = "https://github.com/lance0/prefixd/blob/v0.30.0/docs";
+        let section = format!("{doc}/how-to/upgrading.md#upgrade-prefixd");
+        let compose = format!("{doc}/how-to/upgrading.md#docker-compose-upgrade");
+        let validation = format!("{doc}/reference/configuration.md#validation");
+        for (step, links) in [
+            ("check out v0.30.0", vec![&compose]),
+            ("configuration check", vec![&section, &validation]),
+            ("Stop every controller", vec![&section]),
+            ("Back up the database", vec![&section, &compose]),
+            ("Start the new controller", vec![&section]),
+        ] {
+            let text = steps.iter().find(|s| s.contains(step)).expect(step);
+            for link in links {
+                assert!(text.contains(link.as_str()), "{text}");
+            }
         }
+        let backup = steps.iter().find(|s| s.contains("Back up")).unwrap();
+        assert!(backup.contains(&format!("step 3 of {section}")), "{backup}");
     }
 
     #[test]

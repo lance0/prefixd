@@ -287,9 +287,10 @@ latest or verify the downloaded binaries, SBOM or registry tags.
 The report separates `signature`, `tag`, `hop`, `schema`, `speaker`, `platform`
 and `host`. Use `-f json` for one object with those fields, `status`, `reason`
 and a `plan` array. No commands in the plan run. The plan pins the signed
-image digests and names each step with a link to the upgrade guide section
-that gives its command. It prints no preflight, backup or container command,
-because those depend on the deployment. The verifier never pulls or
+image digests and names each step with a link to the guide section for that
+step. It prints no preflight, backup or container command, because those
+depend on the deployment. Confirm that any database dump you take covers the
+database your controller actually uses. The verifier never pulls or
 replaces images, changes `.env`, starts containers or connects to PostgreSQL.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are

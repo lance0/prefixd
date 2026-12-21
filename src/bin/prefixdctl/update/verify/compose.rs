@@ -58,14 +58,15 @@ pub(super) async fn platform() -> Result<&'static str, &'static str> {
 }
 
 struct Project<'a> {
-    name: &'a str,
     profile: &'a str,
     inventory: bool,
 }
 
 // Accept the bootstrap's single-line .env form only. Leave interpolation and
 // credentials to Compose; do not extract a password or parse a database URL.
-fn project<'a>(cwd: &'a Path, text: &'a str) -> Result<Project<'a>, &'static str> {
+// Compose itself resolves the project name (.env, the file's `name` or the
+// normalized directory name); read it back from the rendered config.
+fn project(text: &str) -> Result<Project<'_>, &'static str> {
     let mut profile = None;
     let mut files = None;
     let mut name = None;
@@ -110,19 +111,19 @@ fn project<'a>(cwd: &'a Path, text: &'a str) -> Result<Project<'a>, &'static str
         "docker-compose.yml:docker-compose.inventory.yml" => true,
         _ => return Err(LAYOUT),
     };
-    let name = name.or_else(|| cwd.file_name()?.to_str()).ok_or(LAYOUT)?;
-    if !name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-    {
-        return Err(LAYOUT);
-    }
-    Ok(Project {
-        name,
-        profile,
-        inventory,
-    })
+    Ok(Project { profile, inventory })
+}
+
+fn project_name(config: &Value) -> Result<&str, &'static str> {
+    config["name"]
+        .as_str()
+        .filter(|name| {
+            name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
+        })
+        .ok_or(LAYOUT)
 }
 
 async fn render(cwd: &Path, project: &Project<'_>) -> Result<Value, &'static str> {
@@ -133,8 +134,6 @@ async fn render(cwd: &Path, project: &Project<'_>) -> Result<Value, &'static str
         ".",
         "--env-file",
         ".env",
-        "--project-name",
-        project.name,
         "--profile",
         project.profile,
         "-f",
@@ -192,10 +191,8 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         "prometheus",
         "grafana",
     ];
-    if config["name"] != p.name
-        || services.len() != expected.len()
-        || expected.iter().any(|s| !services.contains_key(*s))
-    {
+    project_name(config)?;
+    if services.len() != expected.len() || expected.iter().any(|s| !services.contains_key(*s)) {
         return Err(LAYOUT);
     }
     let controller = &services[&ctrl];
@@ -277,7 +274,7 @@ async fn running(config: &Value, p: &Project<'_>) -> Result<(String, String), &'
         "ps",
         "--no-trunc",
         "--filter",
-        &format!("label=com.docker.compose.project={}", p.name),
+        &format!("label=com.docker.compose.project={}", project_name(config)?),
         "--format",
         "{{.ID}}",
     ]);
@@ -353,7 +350,7 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
         }
     }
     let bytes = local(&cwd.join(".env")).ok_or("unknown: no readable deployment .env")?;
-    let p = project(&cwd, std::str::from_utf8(&bytes).map_err(|_| LAYOUT)?)?;
+    let p = project(std::str::from_utf8(&bytes).map_err(|_| LAYOUT)?)?;
     let config = render(&cwd, &p).await?;
     validate(&config, &p, from)?;
     let (controller, dashboard) = running(&config, &p).await?;
@@ -370,13 +367,12 @@ mod tests {
     use super::*;
     #[test]
     fn ambiguous_profiles_and_override_files_are_not_deployment_evidence() {
-        let cwd = Path::new("prefixd");
         for text in [
             "COMPOSE_PROFILES='rustbgpd' # selected speaker",
             "COMPOSE_PROFILES=\"rustbgpd\"#comment",
             "COMPOSE_PROFILES='rustbgpd'",
         ] {
-            assert_eq!(project(cwd, text).unwrap().profile, "rustbgpd");
+            assert_eq!(project(text).unwrap().profile, "rustbgpd");
         }
         for text in [
             "COMPOSE_PROFILES='rustbgpd' extra # not a comment",
@@ -385,7 +381,7 @@ mod tests {
             "COMPOSE_PROFILES=gobgp\nCOMPOSE_PROFILES=rustbgpd",
             "COMPOSE_PROFILES=gobgp\nCOMPOSE_FILE=other.yml",
         ] {
-            assert!(project(cwd, text).is_err());
+            assert!(project(text).is_err());
         }
         assert!(source_ref(
             "ghcr.io/lance0/prefixd:main",
@@ -407,7 +403,6 @@ mod tests {
     #[test]
     fn running_container_user_must_match_the_config() {
         let p = Project {
-            name: "prefixd",
             profile: "rustbgpd",
             inventory: false,
         };
@@ -460,8 +455,9 @@ mod tests {
                 "POSTGRES_PASSWORD={secret}\nCOMPOSE_PROJECT_NAME=prefixd\nCOMPOSE_PROFILES={profile}\n"
             );
             std::fs::write(cwd.join(".env"), &env).unwrap();
-            let p = project(cwd, &env).unwrap();
+            let p = project(&env).unwrap();
             let mut config = render(cwd, &p).await.unwrap();
+            assert_eq!(project_name(&config), Ok("prefixd"));
             assert!(config["services"]["postgres"]["environment"]["POSTGRES_PASSWORD"] == secret);
             validate(&config, &p, "0.30.0").unwrap();
             let ctrl = format!("prefixd-{profile}");
@@ -480,6 +476,22 @@ mod tests {
             let error = validate(&config, &p, "0.30.0").unwrap_err();
             assert_eq!(error, LAYOUT);
             assert!(!error.contains(secret));
+        }
+        // Without COMPOSE_PROJECT_NAME, Compose normalizes the directory name.
+        let checkout = dir.path().join("PrefixD-0.29.1");
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::copy(cwd.join(BASE), checkout.join(BASE)).unwrap();
+        let env = format!("POSTGRES_PASSWORD={secret}\nCOMPOSE_PROFILES=rustbgpd\n");
+        std::fs::write(checkout.join(".env"), &env).unwrap();
+        let p = project(&env).unwrap();
+        let config = render(&checkout, &p).await.unwrap();
+        assert_eq!(project_name(&config), Ok("prefixd-0291"));
+        validate(&config, &p, "0.30.0").unwrap();
+        for name in ["PrefixD", "prefixd-0.29.1", "", "-prefixd"] {
+            assert_eq!(
+                project_name(&serde_json::json!({ "name": name })),
+                Err(LAYOUT)
+            );
         }
     }
 }
