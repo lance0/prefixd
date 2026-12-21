@@ -841,8 +841,12 @@ export interface SpeakerRoutesResponse {
   routes: LocalFlowSpecRule[]
 }
 
+/**
+ * Never shares an in-flight read: the evidence ladder stamps each read with its
+ * start time, and a shared older request would carry a later stamp.
+ */
 export async function getSpeakerRoutes(): Promise<SpeakerRoutesResponse> {
-  return fetchApi<SpeakerRoutesResponse>("/v1/speaker/routes")
+  return fetchApi<SpeakerRoutesResponse>("/v1/speaker/routes", { cache: "no-store" })
 }
 
 export interface MitigationsResponse {

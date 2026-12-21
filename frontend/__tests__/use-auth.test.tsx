@@ -66,6 +66,27 @@ describe("useAuth", () => {
     expect(result.current.isAuthenticated).toBe(false)
   })
 
+  it.each([
+    { label: "401", respond: () => failure(401, "unauthorized"), signedOut: true },
+    { label: "500", respond: () => failure(500), signedOut: false },
+    { label: "503", respond: () => failure(503, "session lookup timed out"), signedOut: false },
+    { label: "network error", respond: () => Promise.reject(new TypeError("Failed to fetch")), signedOut: false },
+  ])("logout answered by $label clears the operator only when the session is gone", async ({ respond, signedOut }) => {
+    signedIn(true)
+    controller.route("POST", "/v1/auth/logout", respond)
+    const { result } = renderHook(() => useAuth(), appWrapper())
+
+    await waitFor(() => expect(result.current.isAuthenticated).toBe(true))
+
+    await act(async () => {
+      const done = result.current.logout()
+      await (signedOut ? expect(done).resolves.toBeUndefined() : expect(done).rejects.toThrow(Error))
+    })
+
+    expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1)
+    expect(result.current.isAuthenticated).toBe(!signedOut)
+  })
+
   it("clears operator on auth-expired event", async () => {
     signedIn(true)
     const { result, router } = renderHookWithRouter()
