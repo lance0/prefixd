@@ -341,6 +341,15 @@ const STRING_FIELDS: &[&str] = &["vector"];
 const ALLOWED_TRANSFORM_FIELDS: &[&str] = &["bps", "pps", "confidence", "vector"];
 
 impl CompiledAdapter {
+    pub(crate) fn confidence_value<'a>(&self, node: &'a Value) -> Option<&'a Value> {
+        self.confidence
+            .as_ref()?
+            .query(node)
+            .at_most_one()
+            .ok()
+            .flatten()
+    }
+
     pub fn compile(adapter: &WebhookAdapter) -> Result<Self, MapError> {
         let compile_opt =
             |field: &'static str, path: &Option<String>| -> Result<Option<JsonPath>, MapError> {
@@ -531,11 +540,7 @@ fn map_one(
     let bps = extract_numeric("bps", &compiled.bps, node, compiled.transforms.get("bps"))?;
     let pps = extract_numeric("pps", &compiled.pps, node, compiled.transforms.get("pps"))?;
 
-    let confidence_raw = compiled
-        .confidence
-        .as_ref()
-        .and_then(|p| p.query(node).at_most_one().ok().flatten())
-        .and_then(|v| v.as_f64());
+    let confidence_raw = compiled.confidence_value(node).and_then(Value::as_f64);
     let confidence_after_transform =
         apply_numeric_transform(confidence_raw, node, compiled.transforms.get("confidence"));
     let confidence = confidence_after_transform.map(|c| {
