@@ -16,6 +16,23 @@ use crate::observability::AuditEntry;
 
 use super::{GlobalStats, PopInfo, SafelistEntry, TimeseriesBucket, WithdrawalBacklog};
 
+/// Counts only, indexed by SCOPES. No credential metadata leaves the aggregate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenExpiryCounts {
+    pub soon: [i64; 3],
+    pub expired_recent_use: [i64; 3],
+    pub expired_other: [i64; 3],
+}
+
+impl TokenExpiryCounts {
+    pub const SCOPES: [crate::domain::TokenScope; 3] = [
+        crate::domain::TokenScope::Ingest,
+        crate::domain::TokenScope::Operator,
+        crate::domain::TokenScope::Admin,
+    ];
+    pub(crate) const WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(14);
+}
+
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -839,6 +856,12 @@ pub trait RepositoryTrait: Send + Sync {
     /// Every token, revoked ones included, optionally only those `created_by`
     /// created, oldest first.
     async fn list_api_tokens(&self, created_by: Option<&str>) -> Result<Vec<ApiToken>>;
+    /// Unrevoked local and unbound tokens expiring within 14 days either side of `now`.
+    async fn api_token_expiry_counts(
+        &self,
+        pop: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TokenExpiryCounts>;
     /// Revoke the named token, writing `audit` in the same transaction only
     /// when this call revoked it. An already revoked token is returned as
     /// stored. `None` when no token has that name.

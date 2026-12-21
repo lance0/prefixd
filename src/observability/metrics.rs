@@ -685,6 +685,30 @@ fn lease_state_family(
         .expect("lease state gauge exports one family")
 }
 
+/// Construct once per successful read, never mutate a published vector.
+pub(crate) fn token_expiry_metrics(counts: crate::db::TokenExpiryCounts) -> GaugeVec {
+    let expiry = GaugeVec::new(
+        prometheus::Opts::new(
+            "prefixd_api_token_expiry_count",
+            "Unrevoked API tokens expiring within 14 days or expired in the last 14 days",
+        ),
+        &["scope", "window"],
+    )
+    .expect("valid API token expiry gauge");
+    for (window, values) in [
+        ("soon", counts.soon),
+        ("expired_recent_use", counts.expired_recent_use),
+        ("expired_other", counts.expired_other),
+    ] {
+        for (scope, count) in crate::db::TokenExpiryCounts::SCOPES.into_iter().zip(values) {
+            expiry
+                .with_label_values(&[scope.as_str(), window])
+                .set(count as f64);
+        }
+    }
+    expiry
+}
+
 /// Append only observed samples to this scrape. Registering zero-initialized
 /// global gauges would invent successes before the first read and on takeover.
 pub(crate) fn gather_controller_metrics(
@@ -806,6 +830,30 @@ pub(crate) fn gather_controller_metrics(
     if let Some(run) = snapshot.reconciliation {
         stream!("prefixd_reconciliation", run);
     }
+    let monitor_tokens = epoch.is_some()
+        && !draining
+        && state.settings.http.auth.mode == crate::config::AuthMode::Credentials;
+    gauge(
+        "prefixd_api_token_expiry_monitoring_enabled",
+        "1 on an active credentials controller outside shutdown",
+        f64::from(monitor_tokens),
+    );
+    if monitor_tokens {
+        if let Some(ok) = snapshot.token_expiry_ok {
+            gauge(
+                "prefixd_api_token_expiry_sample_success",
+                "1 if the latest API token expiry read succeeded",
+                f64::from(ok),
+            );
+        }
+        if let Some(sample) = &snapshot.token_expiry {
+            gauge(
+                "prefixd_api_token_expiry_last_success_timestamp_seconds",
+                "Unix time sampled by the last successful API token expiry read",
+                sample.timestamp as f64,
+            );
+        }
+    }
     if let Some(ok) = snapshot.quota_read_ok {
         gauge(
             "prefixd_quota_read_ok",
@@ -871,6 +919,9 @@ pub(crate) fn gather_controller_metrics(
         }
         families.extend(usage.collect());
         families.extend(limit.collect());
+    }
+    if monitor_tokens && let Some(sample) = snapshot.token_expiry {
+        families.extend(sample.counts.collect());
     }
     if let Some(peers) = snapshot.peers {
         families.extend(peers.collect());

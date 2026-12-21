@@ -224,6 +224,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
+  warn 14 days before expiry and flag recently used ingest tokens that have
+  expired. A separate warning covers missing or stale samples. The counts
+  expose no credential identifiers.
 - **The dashboard shows why the policy engine chose an action.** Hover over
   or focus **View mitigation details** in the list for the reason. The
   **Decision** card shows the selected playbook, step, rule, fallback and
