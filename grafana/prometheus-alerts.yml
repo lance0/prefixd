@@ -365,19 +365,24 @@ groups:
             not prove progress.
 
   # The gauge is absent on a standby controller and after a failed read, so a
-  # missing series is unknown, never "not paused". A current sample wins; without
-  # one, the last value of the past 10 minutes keeps the hold through failed
-  # reads, a restart or a failover. max drops the instance, so the next active
-  # controller continues the hold, and its fresh 0 ends it at once.
-  # Until that controller has a sample, the old value can linger up to 10
-  # minutes after a failover.
+  # missing series is unknown, never "not paused". The newest sample per POP in
+  # the past 10 minutes keeps the hold through failed reads, a restart or a
+  # failover. Its timestamp comes from a one-second subquery because
+  # timestamp(last_over_time(...)) reports the evaluation time, not the sample
+  # time. A resume's newer 0 ends the hold even when its only sample arrived
+  # and went stale between evaluations; older 1s cannot outvote it.
   - name: prefixd-automation
     rules:
       - alert: PrefixdAutomationPaused
         expr: >-
           (
-            max by (job, fence_domain, pop) (prefixd_automation_paused)
-            or max by (job, fence_domain, pop) (last_over_time(prefixd_automation_paused[10m]))
+            max by (job, fence_domain, pop) (
+              last_over_time(prefixd_automation_paused[10m])
+              and topk by (job, fence_domain, pop) (
+                1,
+                last_over_time(timestamp(prefixd_automation_paused)[10m:1s])
+              )
+            )
           ) == 1
         for: 30m
         labels:

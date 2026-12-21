@@ -1986,3 +1986,16 @@ tests:
       - eval_time: 33m
         alertname: PrefixdAutomationPaused
         exp_alerts: []
+  # A failover and then a resume whose single 0 arrives and goes stale between
+  # evaluations: the old controller's last 1 is older, so the newest
+  # observation ends the hold instead of firing 30 minutes later.
+  - interval: 1s
+    input_series:
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a1",fence_domain="pop-a",pop="a"}'
+        values: '1x1500 stale'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a2",fence_domain="pop-a",pop="a"}'
+        values: '_x1561 0 stale'
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []

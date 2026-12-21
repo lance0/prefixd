@@ -230,6 +230,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`PrefixdAutomationPaused` bases the hold on the newest observation per POP.** An older controller's last `1` no longer outvotes a newer resume `0` after a failover with stale samples.
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
 - **Safelist additions show when covered rules may remain in place.** The
