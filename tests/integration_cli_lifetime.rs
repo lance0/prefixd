@@ -1201,10 +1201,8 @@ async fn cli_exit_codes_follow_response_status_and_transport_failures() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("not both"), "{stderr}");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let (code, _, stderr) = run_cli(&format!("http://{addr}"), &["safelist", "list"]).await;
+    // Port 0 is unassignable, so no parallel test can take this target.
+    let (code, _, stderr) = run_cli("http://127.0.0.1:0", &["safelist", "list"]).await;
     assert_eq!(code, Some(3), "{stderr}");
     assert!(stderr.contains("request failed"), "{stderr}");
 
@@ -1244,10 +1242,7 @@ async fn cli_exit_codes_follow_response_status_and_transport_failures() {
         stderr.contains("controller health unavailable") && stderr.contains("404"),
         "{stderr}"
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let (code, _, stderr) = run_cli(&format!("http://{addr}"), &["update", "check"]).await;
+    let (code, _, stderr) = run_cli("http://127.0.0.1:0", &["update", "check"]).await;
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("connection failed"), "{stderr}");
 
