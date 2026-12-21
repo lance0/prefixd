@@ -2942,11 +2942,13 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 username: String,
                 role: String,
                 created_at: chrono::DateTime<chrono::Utc>,
+                created_by: Option<String>,
                 last_login: Option<chrono::DateTime<chrono::Utc>>,
             }
 
             let operators: Vec<OperatorRow> = sqlx::query_as(
-                "SELECT operator_id AS id, username, role, created_at, last_login_at AS last_login FROM operators ORDER BY created_at"
+                "SELECT operator_id AS id, username, role, created_at, created_by, \
+                 last_login_at AS last_login FROM operators ORDER BY created_at",
             )
             .fetch_all(&pool)
             .await
@@ -2963,10 +2965,10 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                     }
 
                     println!(
-                        "{:<36}  {:<20}  {:<8}  {:<20}  LAST LOGIN",
-                        "ID", "USERNAME", "ROLE", "CREATED"
+                        "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  CREATED BY",
+                        "ID", "USERNAME", "ROLE", "CREATED", "LAST LOGIN"
                     );
-                    println!("{}", "-".repeat(110));
+                    println!("{}", "-".repeat(123));
 
                     for op in &operators {
                         let created = op.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -2975,8 +2977,13 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                             .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
                             .unwrap_or_else(|| "never".to_string());
                         println!(
-                            "{:<36}  {:<20}  {:<8}  {:<20}  {}",
-                            op.id, op.username, op.role, created, last_login
+                            "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  {}",
+                            op.id,
+                            human_text(&op.username),
+                            human_text(&op.role),
+                            created,
+                            last_login,
+                            human_text(op.created_by.as_deref().unwrap_or("Not recorded"))
                         );
                     }
                 }

@@ -222,11 +222,13 @@ step 2, then **repeat them after step 3**.
    prefixdctl tokens list --created-by oidc:ACCOUNT-ID
    ```
 
-   In `GET /v1/operators`, check `created_by` for the same value. For each local
-   account you find, and each account whose password the person knew or could have
-   changed, look for the accounts and tokens **it** created. Repeat until you find
-   nothing new. Accounts made with `prefixdctl` have no `created_by`, and tokens
-   made with it do not name a person, so review those too.
+   Look for the same ID under **Created by** in **Admin → Users** or
+   `prefixdctl operators list`, or in `created_by` from `GET /v1/operators`.
+   For each local account you find, and each account whose password the person
+   knew or could have changed, look for the accounts and tokens **it** created.
+   Repeat until you find nothing new. Include accounts marked **Not recorded**
+   (`null` in JSON) and tokens made with `prefixdctl`. A creator does not tell
+   you who knows the password.
 
    Delete those accounts or reset their passwords, and revoke the tokens. After
    each deletion or password reset, check again for anything that account created.
@@ -277,6 +279,11 @@ The display name is `preferred_username`, or `name` if that is empty. It is neve
 used for authorization. Some issuers let users choose it, so identify people by
 the audit ID, issuer and subject.
 
+The first directory sign-in writes `sso_account.create`. If someone signs in
+again after deletion and regains access, look for `sso_account.restore` under
+the same ID. Both entries use the account's audit ID as actor and target.
+Routine sign-ins to an active account write neither entry.
+
 Deleting a directory account writes an `sso_account.delete` audit entry with the
 Admin's actor, the account's `oidc:<account_id>` target, and empty details. The
 issuer and subject stay in the Admin-only directory account list. See
@@ -306,7 +313,8 @@ with the same limit. It has `client`, the TCP peer of the request that caused th
 line (behind a reverse proxy, the proxy), and `suppressed`. It never includes the
 attempted username or password, including at debug, because people sometimes type
 a password in the username field. An unknown username and a wrong password
-produce the same line. Failed sign-ins are not written to the audit log.
+produce the same line. The audit log records account changes, not sign-in
+outcomes. A session can fail to save after the account change commits.
 
 | `sso_error` in the URL | What to check |
 | --- | --- |

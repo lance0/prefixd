@@ -1799,19 +1799,23 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 let lease = &json["speaker"]["lease"];
                 assert_eq!(
                     lease["state"],
-                    if case.starts_with("overdue") {
-                        "live"
-                    } else if matches!(case, "idle_expired" | "restart_not_live") {
-                        "expired"
-                    } else {
-                        case
-                    }
-                );
-                assert_eq!(
-                    lease["renewal_overdue"],
-                    case.starts_with("overdue"),
+                    match case {
+                        "overdue" => "live",
+                        "overdue_lapsed" | "idle_expired" | "restart_not_live" => "expired",
+                        _ => case,
+                    },
                     "{case}"
                 );
+                assert_eq!(lease["renewal_overdue"], case == "overdue", "{case}");
+                if active && case == "overdue_lapsed" {
+                    assert!(
+                        json["reasons"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reason| reason["code"] == "lease_expired")
+                    );
+                }
                 let remaining = match case {
                     "live" | "renewal_failing" => serde_json::json!(60),
                     "expired" | "overdue_lapsed" | "idle_expired" | "restart_not_live" => {
