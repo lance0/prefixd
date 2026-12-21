@@ -743,7 +743,9 @@ async fn stalled_quota_read_does_not_delay_withdrawal_sample() {
     assert!(observer.poll().is_ready());
 }
 
-#[tokio::test]
+/// Build info survives standby; quota series belong to one active tenure and
+/// are absent on standby and after a takeover until that tenure reads again.
+#[tokio::test(start_paused = true)]
 async fn build_info_is_gathered_on_active_and_standby() {
     let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
     crate::observability::metrics::init_metrics("test");
@@ -755,7 +757,24 @@ async fn build_info_is_gathered_on_active_and_standby() {
         r#"prefixd_build_info{{version="{}"}} 1"#,
         env!("CARGO_PKG_VERSION")
     );
-    assert!(scrape(&state).lines().any(|line| line == expected));
+    state.fence.set(true);
+    let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+    assert!(observer.poll().is_pending());
+    let active = scrape(&state);
+    has(&active, &expected);
+    has(&active, "prefixd_quota_read_ok 1");
+    assert!(active.contains("prefixd_quota_usage{"));
+
     state.fence.set(false);
-    assert!(scrape(&state).lines().any(|line| line == expected));
+    let standby = scrape(&state);
+    has(&standby, &expected);
+    assert!(!standby.contains("prefixd_quota_"), "{standby}");
+
+    // Takeover starts a new tenure: the previous tenure's quota samples are gone.
+    state.fence.set(true);
+    let takeover = scrape(&state);
+    has(&takeover, &expected);
+    assert!(!takeover.contains("prefixd_quota_"), "{takeover}");
+    state.trigger_shutdown();
+    assert!(observer.poll().is_ready());
 }
