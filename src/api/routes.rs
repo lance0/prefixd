@@ -164,6 +164,7 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/tokens",
             get(handlers::list_tokens).post(handlers::create_token),
         )
+        .route("/v1/tokens/{name}/rotate", post(handlers::rotate_token))
         .route("/v1/tokens/{name}/revoke", post(handlers::revoke_token))
         .route(
             "/v1/operators/{id}/password",

@@ -1442,3 +1442,25 @@ unapplied items retry on resend. Generic webhook senders configure
 `fields.source_id` for that guarantee; a ban without an ID is evaluated as a
 new event on every resend. Client and policy refusals keep their existing aggregate response;
 `/v1/events/batch` retains `207` with per-item results for any rejected item.
+
+## Amendment: overlapping token rotation
+
+2026-12-21. Sections 6 and 9 now include `POST /v1/tokens/{name}/rotate`.
+Like creation, rotation requires a signed-in Admin. A credential cannot
+issue its own successor, even if it has Admin scope.
+
+Rotation issues a second credential. It never swaps the old hash or extends
+the old expiry. The request chooses a new name and explicitly chooses an
+expiry or no expiry. The controller copies the scope, source and POP from
+the locked original. Both ingest credentials still represent one source.
+
+The transaction locks the acting account and grant before the original
+token. If revocation wins, rotation fails. An expired but unrevoked original
+can still supply the binding for recovery. The replacement and one
+`api_token.create` audit row commit together after the final writer check.
+The audit targets the new name and adds `rotated_from` to the usual details.
+
+Permanent name uniqueness prevents duplicate issuance on a same-name retry.
+It cannot recover a lost secret. Different names issue different credentials.
+Cutover and revocation remain separate operator decisions; see the
+[rotation procedure](../reference/api.md#rotate-api-token).

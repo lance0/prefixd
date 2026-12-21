@@ -832,6 +832,15 @@ pub trait RepositoryTrait: Send + Sync {
         audit: &AuditEntry,
         writer: &AccessWriter,
     ) -> Result<()>;
+    /// Lock the Admin writer and predecessor, then issue and audit a separate
+    /// credential with the predecessor's bindings. Never change the original.
+    async fn rotate_api_token(
+        &self,
+        original: &str,
+        request: crate::auth::token::RotateToken,
+        token_hash: &[u8; 32],
+        session: ActingSession,
+    ) -> Result<ApiToken>;
     /// The MessagePack record of an unexpired browser session.
     async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>>;
     /// The token whose SHA-256 is `token_hash`, revoked and expired ones included.

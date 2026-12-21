@@ -300,7 +300,7 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
-    assert_eq!((count(false), count(true)), (26, 5), "{operations:#?}");
+    assert_eq!((count(false), count(true)), (27, 5), "{operations:#?}");
 
     let credentials = fixture(AuthMode::Credentials);
     let admin = credentials
@@ -724,6 +724,21 @@ async fn token_management_needs_an_admin_session() {
         OperatorRole::Operator,
     )
     .await;
+    let viewer = login(&fixture.app, &fixture.repo, "viewer", OperatorRole::Viewer).await;
+    let (status, _, foreign) = send(
+        &fixture.app,
+        "POST",
+        "/v1/tokens",
+        &[("cookie", &admin)],
+        Some(&json!({"name":"remote", "scope":"admin", "pop":"elsewhere"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let foreign_admin = bearer(
+        serde_json::from_str::<Value>(&foreign).unwrap()["token"]
+            .as_str()
+            .unwrap(),
+    );
     let admin_token = bearer(&fixture.repo.mint_token_for_test(
         "admin-token",
         TokenScope::Admin,
@@ -736,15 +751,19 @@ async fn token_management_needs_an_admin_session() {
     ));
     let create =
         json!({"name": "fnm-pop1", "scope": "ingest", "source": "fastnetmon", "pop": "test-pop"});
+    let rotation = json!({"name": "fnm-pop1-r1", "expires_at": null});
     for (name, value) in [
         ("authorization", admin_token.as_str()),
         ("authorization", operator_token.as_str()),
+        ("authorization", foreign_admin.as_str()),
         ("cookie", operator.as_str()),
+        ("cookie", viewer.as_str()),
     ] {
         for (method, path, body) in [
             ("POST", "/v1/tokens", Some(&create)),
             ("GET", "/v1/tokens", None),
             ("POST", "/v1/tokens/admin-token/revoke", None),
+            ("POST", "/v1/tokens/admin-token/rotate", Some(&rotation)),
         ] {
             let (status, _, _) = send(&fixture.app, method, path, &[(name, value)], body).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{name} {method} {path}");
@@ -752,6 +771,20 @@ async fn token_management_needs_an_admin_session() {
     }
     let (status, _, _) = send(&fixture.app, "GET", "/v1/tokens", &[], None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = rotate(&fixture.app, "admin-token", &[], &rotation).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A bearer token always displaces the Admin cookie, even when valid.
+    let (status, _, _) = rotate(
+        &fixture.app,
+        "admin-token",
+        &[
+            ("authorization", admin_token.as_str()),
+            ("cookie", admin.as_str()),
+        ],
+        &rotation,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // The admin token still works elsewhere: it is not revoked by the refusal.
     let (status, _, _) = send(
         &fixture.app,
@@ -1576,6 +1609,89 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
     let unknown = prefixd::auth::token::generate().unwrap().0;
     let malformed = format!("{}!", secrets[0]);
     let mut bodies = Vec::new();
+    let headers = [("cookie", admin.as_str())];
+    let remote = prefixd::api::create_test_router(state(
+        AuthMode::Credentials,
+        "elsewhere",
+        fixture.repo.clone(),
+    ));
+    for (original, expected) in [
+        ("good", StatusCode::OK),
+        ("expired", StatusCode::OK),
+        ("other-pop", StatusCode::FORBIDDEN),
+    ] {
+        let name = format!("{original}-r1");
+        let request = json!({"name": name, "expires_at": null});
+        let (status, response_headers, body) =
+            rotate(&fixture.app, original, &headers, &request).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(response_headers["cache-control"], "no-store");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["name"], name);
+        assert_eq!(created["created_by"], "admin");
+        assert_eq!(created["scope"], "operator");
+        assert!(created["expires_at"].is_null());
+        assert!(created["source"].is_null());
+        assert!(created["last_used_at"].is_null());
+        let replacement = created["token"].as_str().unwrap();
+        assert!(secrets.iter().all(|s| !body.contains(s)));
+        secrets.push(replacement.to_owned());
+        let auth = bearer(replacement);
+        let local = send(
+            &fixture.app,
+            "GET",
+            "/v1/mitigations",
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(local.0, expected);
+        bodies.push(local.2);
+        assert_eq!(
+            send(
+                &remote,
+                "GET",
+                "/v1/mitigations",
+                &[("authorization", &auth)],
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Treat the first receipt as lost: replay never discloses it again.
+        let (status, _, body) = rotate(&fixture.app, original, &headers, &request).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        bodies.push(body);
+    }
+    for (name, status) in [
+        ("revoked", StatusCode::BAD_REQUEST),
+        ("missing", StatusCode::NOT_FOUND),
+    ] {
+        let (actual, _, body) = rotate(
+            &fixture.app,
+            name,
+            &headers,
+            &json!({"name":"unused", "expires_at":null}),
+        )
+        .await;
+        assert_eq!(actual, status);
+        bodies.push(body);
+    }
+    let (status, _, body) = rotate(
+        &fixture.app,
+        "good",
+        &headers,
+        &json!({"name":"unused","expires_at":null, (secrets[0].clone()):secrets[4]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    bodies.push(body);
+    assert_eq!(fixture.repo.list_api_tokens(None).await.unwrap().len(), 7);
+    let (status, _, metrics) = send(&fixture.app, "GET", "/metrics", &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    bodies.push(metrics);
     for (presented, expected) in [
         (secrets[0].as_str(), StatusCode::OK),
         (secrets[1].as_str(), StatusCode::FORBIDDEN),
@@ -1638,6 +1754,11 @@ fn identity_routes(target: &str) -> Vec<(&'static str, String, Option<Value>)> {
             Some(json!({"name": "minted", "scope": "admin"})),
         ),
         ("GET", "/v1/tokens".into(), None),
+        (
+            "POST",
+            "/v1/tokens/existing/rotate".into(),
+            Some(json!({"name": "rotated", "expires_at": null})),
+        ),
         ("POST", "/v1/tokens/existing/revoke".into(), None),
         (
             "POST",
@@ -1862,6 +1983,14 @@ async fn a_stolen_admin_token_cannot_outlive_its_revocation() {
         "create operator, reset password, mint token"
     );
 
+    let (status, _, _) = rotate(
+        &fixture.app,
+        "automation",
+        &auth,
+        &json!({"name": "replacement", "expires_at": null}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, _) = send(
         &fixture.app,
         "POST",
@@ -2169,4 +2298,116 @@ fn credential_created_token_redacts_debug_without_changing_issuance() {
     };
     assert!(!format!("{created:?}").contains(SECRET));
     assert_eq!(serde_json::to_value(created).unwrap()["token"], SECRET);
+}
+
+async fn rotate(
+    app: &Router,
+    original: &str,
+    headers: &[(&str, &str)],
+    request: &Value,
+) -> (StatusCode, HeaderMap, String) {
+    let path = format!("/v1/tokens/{original}/rotate");
+    send(app, "POST", &path, headers, Some(request)).await
+}
+
+#[tokio::test]
+async fn rotate_token_requires_an_explicit_expiry_and_forbids_binding_overrides() {
+    let f = fixture(AuthMode::Credentials);
+    let admin = login(&f.app, &f.repo, "admin", OperatorRole::Admin).await;
+    f.repo
+        .mint_token_for_test("old", TokenScope::Operator, None);
+    let headers = [("cookie", admin.as_str())];
+    for body in [
+        json!({"name":"new"}),
+        json!({"expires_at":null}),
+        json!(["new", null]),
+        json!({"name":"new","expires_at":"not-a-time"}),
+        json!({"name":"new","expires_at":null,"scope":"admin"}),
+        json!({"name":"new","expires_at":null,"source":null}),
+        json!({"name":"new","expires_at":null,"pop":"test-pop"}),
+    ] {
+        let (status, _, _) = rotate(&f.app, "old", &headers, &body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    for body in [
+        json!({"name":"Bad-Name","expires_at":null}),
+        json!({"name":"new","expires_at":"2000-01-01T00:00:00Z"}),
+        json!({"name":"new","expires_at":"9999-12-31T00:00:00Z"}),
+    ] {
+        assert_eq!(
+            rotate(&f.app, "old", &headers, &body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(f.repo.list_api_tokens(None).await.unwrap().len(), 1);
+    let entries = f
+        .repo
+        .list_audit(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.action == "api_token.create")
+    );
+}
+
+#[tokio::test]
+async fn rotate_token_preserves_detector_identity_and_independent_deadlines() {
+    use chrono::{Duration, Utc};
+    use prefixd::auth::token::verify;
+    use prefixd::error::{PrefixdError, UnauthorizedCause};
+
+    let f = fixture(AuthMode::Credentials);
+    let admin = login(&f.app, &f.repo, "admin", OperatorRole::Admin).await;
+    let headers = [("cookie", admin.as_str())];
+    let first = Utc::now() + Duration::hours(1);
+    let second = first + Duration::hours(1);
+    let original = json!({"name":"old","scope":"ingest","source":"fastnetmon",
+                          "pop":"test-pop","expires_at":first});
+    let (status, _, body) = send(&f.app, "POST", "/v1/tokens", &headers, Some(&original)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let old: Value = serde_json::from_str(&body).unwrap();
+    let request = json!({"name":"new","expires_at":second});
+    let (status, _, body) = rotate(&f.app, "old", &headers, &request).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let new: Value = serde_json::from_str(&body).unwrap();
+    assert_ne!(old["token_id"], new["token_id"]);
+    assert_eq!(new["expires_at"], request["expires_at"]);
+    let repo = f.repo.as_ref();
+    for record in [&old, &new] {
+        let secret = record["token"].as_str().unwrap().as_bytes();
+        let token = verify(repo, secret, "test-pop", Utc::now()).await.unwrap();
+        assert_eq!(token.scope, TokenScope::Ingest);
+        assert_eq!(token.source.as_deref(), Some("fastnetmon"));
+        assert_eq!(token.pop.as_deref(), Some("test-pop"));
+        assert!(matches!(
+            verify(repo, secret, "test-pop", token.expires_at.unwrap()).await,
+            Err(PrefixdError::Unauthorized {
+                cause: UnauthorizedCause::TokenExpired,
+                ..
+            })
+        ));
+    }
+    let replacement = new["token"].as_str().unwrap().as_bytes();
+    assert!(verify(repo, replacement, "test-pop", first).await.is_ok());
+    let (status, _, _) = send(&f.app, "POST", "/v1/tokens/old/revoke", &headers, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        verify(repo, replacement, "test-pop", Utc::now())
+            .await
+            .is_ok()
+    );
+    let (status, _, _) = send(&f.app, "POST", "/v1/tokens/new/revoke", &headers, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(
+        verify(repo, replacement, "test-pop", Utc::now()).await,
+        Err(PrefixdError::Unauthorized {
+            cause: UnauthorizedCause::TokenRevoked,
+            ..
+        })
+    ));
 }

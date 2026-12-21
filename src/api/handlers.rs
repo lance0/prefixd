@@ -98,8 +98,8 @@ pub(crate) use sso_accounts::{
 
 mod tokens;
 pub use tokens::{
-    __path_create_token, __path_list_tokens, __path_revoke_token, CreatedToken, TokenListResponse,
-    create_token, list_tokens, revoke_token,
+    __path_create_token, __path_list_tokens, __path_revoke_token, __path_rotate_token,
+    CreatedToken, TokenListResponse, create_token, list_tokens, revoke_token, rotate_token,
 };
 
 mod speaker;

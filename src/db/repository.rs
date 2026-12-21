@@ -1579,6 +1579,51 @@ impl Repository {
         }
     }
 
+    /// ON CONFLICT keeps the transaction usable for the final writer check.
+    async fn insert_api_token_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        token: &ApiToken,
+        token_hash: &[u8; 32],
+        audit: &AuditEntry,
+        writer: &AccessWriter,
+    ) -> Result<()> {
+        let inserted = sqlx::query(
+            r#"
+            INSERT INTO api_tokens (token_id, name, token_hash, scope, source, pop,
+                created_at, created_by, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (name) DO NOTHING
+            "#,
+        )
+        .bind(token.token_id)
+        .bind(&token.name)
+        .bind(&token_hash[..])
+        .bind(token.scope.as_str())
+        .bind(token.source.as_deref())
+        .bind(token.pop.as_deref())
+        .bind(token.created_at)
+        .bind(&token.created_by)
+        .bind(token.expires_at)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if inserted {
+            Self::insert_audit_on(tx, audit).await?;
+        }
+        Self::check_access_writer(tx, writer).await?;
+        if !inserted {
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                format!(
+                    "token name {:?} is already used; names are never reused",
+                    token.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     async fn insert_audit_on(connection: &mut PgConnection, entry: &AuditEntry) -> Result<()> {
         let details_json = serde_json::to_string(&entry.details)?;
         sqlx::query(
@@ -4603,43 +4648,42 @@ impl RepositoryTrait for Repository {
     ) -> Result<()> {
         let mut tx = self.begin_startup_or_access_write().await?;
         Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
-        // Keeps the transaction usable, so an ended session is reported first.
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO api_tokens (token_id, name, token_hash, scope, source, pop,
-                created_at, created_by, expires_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (name) DO NOTHING
-            "#,
-        )
-        .bind(token.token_id)
-        .bind(&token.name)
-        .bind(&token_hash[..])
-        .bind(token.scope.as_str())
-        .bind(token.source.as_deref())
-        .bind(token.pop.as_deref())
-        .bind(token.created_at)
-        .bind(&token.created_by)
-        .bind(token.expires_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        if inserted {
-            Self::insert_audit_on(&mut tx, audit).await?;
-        }
-        Self::check_access_writer(&mut tx, writer).await?;
-        if !inserted {
-            return Err(PrefixdError::conflict(
-                ConflictCause::ResourceExists,
-                format!(
-                    "token name {:?} is already used; names are never reused",
-                    token.name
-                ),
-            ));
-        }
+        Self::insert_api_token_on(&mut tx, token, token_hash, audit, writer).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn rotate_api_token(
+        &self,
+        original: &str,
+        request: crate::auth::token::RotateToken,
+        token_hash: &[u8; 32],
+        session: ActingSession,
+    ) -> Result<ApiToken> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tx = self.write_transaction(3000, 4000).await?;
+            let writer = AccessWriter::Session(session);
+            let (_, actor) =
+                Self::lock_access_writer(&mut tx, &writer, &OperatorRole::Admin, None).await?;
+            // READ COMMITTED follows a revoke that won the row lock.
+            let row = sqlx::query_as::<_, ApiTokenRow>(concat!(
+                "SELECT ",
+                api_token_columns!(),
+                " FROM api_tokens WHERE name = $1 FOR UPDATE"
+            ))
+            .bind(original)
+            .fetch_optional(&mut *tx)
+            .await?;
+            Self::check_access_writer(&mut tx, &writer).await?;
+            let original = row.ok_or_else(|| PrefixdError::NotFound("token not found".into()))?;
+            let (token, audit) =
+                crate::auth::token::replacement(&original.try_into()?, request, actor)?;
+            Self::insert_api_token_on(&mut tx, &token, token_hash, &audit, &writer).await?;
+            tx.commit().await?;
+            Ok(token)
+        })
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>> {

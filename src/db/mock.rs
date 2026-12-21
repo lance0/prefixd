@@ -756,6 +756,27 @@ fn check_access_writer(
     }
 }
 
+fn insert_api_token(
+    tokens: &mut Vec<(ApiToken, [u8; 32])>,
+    token: &ApiToken,
+    token_hash: &[u8; 32],
+) -> Result<()> {
+    if tokens.iter().any(|(stored, _)| stored.name == token.name) {
+        return Err(PrefixdError::conflict(
+            ConflictCause::ResourceExists,
+            format!(
+                "token name {:?} is already used; names are never reused",
+                token.name
+            ),
+        ));
+    }
+    if tokens.iter().any(|(_, hash)| hash == token_hash) {
+        return Err(PrefixdError::Internal("duplicate token hash".into()));
+    }
+    tokens.push((token.clone(), *token_hash));
+    Ok(())
+}
+
 #[async_trait]
 impl RepositoryTrait for MockRepository {
     async fn list_diversions(&self, pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
@@ -3485,21 +3506,31 @@ impl RepositoryTrait for MockRepository {
             &OperatorRole::Admin,
         )?;
         let mut tokens = self.api_tokens.lock().unwrap();
-        if tokens.iter().any(|(stored, _)| stored.name == token.name) {
-            return Err(PrefixdError::conflict(
-                ConflictCause::ResourceExists,
-                format!(
-                    "token name {:?} is already used; names are never reused",
-                    token.name
-                ),
-            ));
-        }
-        if tokens.iter().any(|(_, hash)| hash == token_hash) {
-            return Err(PrefixdError::Internal("duplicate token hash".into()));
-        }
-        tokens.push((token.clone(), *token_hash));
+        insert_api_token(&mut tokens, token, token_hash)?;
         self.audit.lock().unwrap().push(audit.clone());
         Ok(())
+    }
+
+    async fn rotate_api_token(
+        &self,
+        original: &str,
+        request: crate::auth::token::RotateToken,
+        token_hash: &[u8; 32],
+        session: ActingSession,
+    ) -> Result<ApiToken> {
+        let operators = self.operators.lock().unwrap();
+        let writer = AccessWriter::Session(session);
+        check_access_writer(&operators, &writer, &OperatorRole::Admin)?;
+        let mut tokens = self.api_tokens.lock().unwrap();
+        let (original, _) = tokens
+            .iter()
+            .find(|(token, _)| token.name == original)
+            .ok_or_else(|| PrefixdError::NotFound("token not found".into()))?;
+        let (token, audit) =
+            crate::auth::token::replacement(original, request, writer_actor(&operators, &writer))?;
+        insert_api_token(&mut tokens, &token, token_hash)?;
+        self.audit.lock().unwrap().push(audit);
+        Ok(token)
     }
 
     /// The mock keeps no sessions. A cookie meets an unreachable session
