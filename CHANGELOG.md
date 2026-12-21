@@ -74,6 +74,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **See gaps in destination port coverage.** `GET /v1/events` returns
   `port_coverage`. The dashboard flags events with gaps and lists ports
   omitted by policy, refused or unconfirmed in the event details.
+- **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
+  Authenticated health detail and `prefixdctl status` report the applied and
+  expected migration versions, including on standby. A mismatch or unknown
+  applied version degrades active health without changing readiness.
+- **Warn when a manual rule protects an unowned address.** Manual FlowSpec
+  previews, global and VPN-scoped, add an optional `warning` when a single
+  destination address belongs to no customer; creation still succeeds and its
+  `create` audit entry records `destination_owned: false`. Owned destination
+  rules, including detector rules, record `destination_owned: true`;
+  source-only VPN rules omit it. Unmanaged CIDRs remain refused.
+  `prefixdctl mitigations create` prints the warning before creating, and the
+  manual form requires confirmation before creating a warned rule or a global
+  rule whose ownership check is unavailable; a fresh admission check clears an
+  earlier pending confirmation.
+- **Distinguish split rules in the dashboard.** The overview and mitigation
+  list show the first three destination ports and the number of remaining
+  ports. Open a mitigation for the full list. The mitigation CSV export adds
+  `dst_ports` and `src_ports` columns at the end.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run
@@ -104,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Unowned-address warnings no longer promise creation.** The manual preview
+  warning now says only that the address belongs to no customer in the
+  inventory, and a refused preview offers no `Create anyway` confirmation.
+  Editing the form clears a pending confirmation, and a global preview that
+  stops after ownership is known says admission checks could not finish.
 - **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
   The new `reason` gives the group's value and minimum for each unmet threshold
   and says when the detector sent no confidence. HTTP codes have not changed.

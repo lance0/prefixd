@@ -53,6 +53,8 @@ async function openForm(onOpenChange = vi.fn()) {
 describe("admission response boundary", () => {
   it("accepts a complete canonical result and refuses contradictory HTTP outcomes", () => {
     expect(parseFlowSpecAdmissionPreview(result, 200)).toMatchObject({ outcome: "admissible", candidate: result.candidate })
+    expect(parseFlowSpecAdmissionPreview({ ...result, warning: "Address belongs to no customer" }, 200)).toMatchObject({ warning: "Address belongs to no customer" })
+    expect(parseFlowSpecAdmissionPreview({ ...result, warning: 7 }, 200)).toBeNull()
     expect(parseFlowSpecAdmissionPreview(result, 503)).toBeNull()
     expect(parseFlowSpecAdmissionPreview({ ...result, outcome: "unavailable", failed_check: "safelist", reason: "Cannot read safelist" }, 200)).toBeNull()
   })
@@ -132,6 +134,233 @@ describe("optional controller admission check", () => {
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations/preview")[0].body ?? "")).toEqual(request)
     fill(/^Destination ports/, "53")
     expect(screen.queryByText("Controller checks passed")).not.toBeInTheDocument()
+  })
+
+  it("requires confirmation when a direct submit preview warns and warns after create", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unowned", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(warning)
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unowned"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
+    expect(await screen.findByText("Destination belongs to no customer; rule saved")).toBeInTheDocument()
+    expect(screen.queryByText("Rule created")).not.toBeInTheDocument()
+  })
+
+  it("requires confirmation and keeps a known warning when a later global preview fails", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    let previews = 0
+    controller.route("POST", "/v1/mitigations/preview", () => {
+      previews += 1
+
+      if (previews === 1) return json({
+        ...result, warning,
+        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+      })
+
+      return new Response("inventory unavailable", { status: 500 })
+    })
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unchecked" }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent(warning)
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByText("Ownership could not be checked")).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(warning)
+    expect(screen.getByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unchecked"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+  })
+
+  it("clears a pending confirmation when a recheck starts and refuses", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    let previews = 0
+    let releaseRecheck: ((response: Response) => void) | undefined
+    controller.route("POST", "/v1/mitigations/preview", () => {
+      previews += 1
+
+      if (previews === 1) return json({
+        ...result, warning,
+        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+      })
+
+      return new Promise<Response>(resolve => { releaseRecheck = resolve })
+    })
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "stale" }, 201))
+    await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    await waitFor(() => expect(releaseRecheck).toBeDefined())
+    expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
+    await act(async () => {
+      releaseRecheck?.(json({ ...result, outcome: "refused", candidate: null, failed_check: "ownership", reason: "Address belongs to no customer" }, 422))
+    })
+    expect(await screen.findByText("Admission refused")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("shows Create anyway when a submit supersedes an in-flight admission check", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    let previews = 0
+    let releaseCheck: ((response: Response) => void) | undefined
+    controller.route("POST", "/v1/mitigations/preview", () => {
+      previews += 1
+
+      if (previews === 1) return new Promise<Response>(resolve => { releaseCheck = resolve })
+
+      return json({
+        ...result, warning,
+        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+      })
+    })
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "superseded", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    await waitFor(() => expect(releaseCheck).toBeDefined())
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/superseded"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+    await act(async () => {
+      releaseCheck?.(json(result))
+    })
+  })
+
+  it("requires confirmation when a global preview is unavailable", async () => {
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, outcome: "unavailable", candidate: null, failed_check: "ownership", reason: "Ownership inventory unavailable",
+    }, 503))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unavailable-preview" }, 201))
+    const view = await openForm()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByText("Ownership could not be checked")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unavailable-preview"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+  })
+
+  it("mentions both an unconfirmed announcement and an unowned destination in the toast", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    controller.route("POST", "/v1/mitigations", () => json({
+      mitigation_id: "both", customer_id: null, announcement_outcome: "unconfirmed",
+    }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/both"))
+    expect(await screen.findByText("Rule intent saved; announcement unconfirmed and destination belongs to no customer")).toBeInTheDocument()
+    expect(screen.queryByText("Rule created")).not.toBeInTheDocument()
+  })
+
+  it("offers no Create anyway when a refused preview also carries an ownership warning", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, outcome: "refused", failed_check: "safelist", reason: "Destination matches a safelist entry", warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }, 422))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "refused-warning" }, 201))
+    await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const region = screen.getByRole("region", { name: "Controller admission" })
+    expect(await within(region).findByRole("alert")).toHaveTextContent(warning)
+    expect(region).toHaveTextContent("Destination matches a safelist entry")
+    expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("removes Create anyway when an operator edits a form field after a warning", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "edited" }, 201))
+    await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    fill(/^Reason/, "updated after warning")
+    expect(screen.queryByRole("button", { name: "Create anyway" })).not.toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("says admission checks could not finish when the unavailable preview already has a customer", async () => {
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.",
+    }, 503))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "timed-out" }, 201))
+    const view = await openForm()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByText("Admission checks could not finish")).toBeInTheDocument()
+    expect(screen.queryByText("Ownership could not be checked")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/timed-out"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+  })
+
+  it("says admission checks could not finish when the unavailable preview found no customer", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.", warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }, 503))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unowned-timed-out", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByText("Admission checks could not finish")).toBeInTheDocument()
+    expect(screen.queryByText("Ownership could not be checked")).not.toBeInTheDocument()
+    expect(within(screen.getByRole("region", { name: "Controller admission" })).getByRole("alert")).toHaveTextContent(warning)
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unowned-timed-out"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+  })
+
+  it("shows an unowned-address warning in the form before creation", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    const region = screen.getByRole("region", { name: "Controller admission" })
+    expect(await within(region).findByRole("alert")).toHaveTextContent(warning)
+    expect(within(region).getByText("Controller checks passed")).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    expect(screen.getByRole("button", { name: "Create rule" })).toBeEnabled()
   })
 
   it("ignores an in-flight result after any form edit", async () => {

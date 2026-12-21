@@ -88,6 +88,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
 
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     expect(controller.calls("POST", "/v1/events")).toHaveLength(0)
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
@@ -99,6 +100,34 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     // No detector claim: the controller attributes the rule to the signed-in operator.
     expect(body).not.toHaveProperty("source")
     expect(body).not.toHaveProperty("operator_id")
+  })
+
+  it("requires confirmation for a mitigate-now submit with an ownership warning", async () => {
+    const warning = "Address 203.0.113.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      outcome: "admissible", checked_at: now, mode: "enforced", speaker_state: "unobserved",
+      candidate: {
+        victim_ip: "203.0.113.10", customer_id: null, service_id: null, pop: "test-pop",
+        scope: { dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53] },
+        action: { action_type: "police", rate_bps: 5_000_000 }, ttl_seconds: 120, expires_at_cap: null,
+      },
+      failed_check: null, reason: null, warning,
+    }))
+    const { router } = await openAs("operator")
+    fireEvent.click(screen.getByRole("button", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
+    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    await waitFor(() => expect(vector).toBeEnabled())
+    fireEvent.keyDown(vector, { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
   })
 
   it("follows the destination and ports entered below the picker, keeping the operator's own edits", async () => {
@@ -137,6 +166,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
 
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "2001:db8::10", protocol: "udp", action: "police", rate_bps: 5_000_000, ttl_seconds: 90 })
   })
@@ -346,6 +376,7 @@ describe("mitigate now dialog stacking and focus", () => {
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "incident 42" } })
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
 
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())

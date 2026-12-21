@@ -60,6 +60,24 @@ afterEach(() => {
 })
 
 describe("amplification match display", () => {
+  it("distinguishes split destinations on desktop and mobile without hiding the full match", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+
+    const mitigations = [
+      rule("first", { dst_ports: [53, 80, 123, 443, 5353] }),
+      rule("second", { dst_ports: [8080] }),
+      sourcePortRule,
+    ]
+
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: 3, next_cursor: null, has_more: false }))
+    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+    const long = await screen.findByText("UDP dst 53, 80, 123 +2", { selector: "td" })
+    expect(long).toHaveAttribute("title", "Destination ports: 53, 80, 123, 443, 5353")
+    expect(screen.getByText(/UDP dst 53, 80, 123 \+2 · created/)).toHaveAttribute("title", long.title)
+    expect(screen.getByText("UDP dst 8080", { selector: "td" })).toBeVisible()
+    expect(screen.getByText(/^UDP from .* src /, { selector: "td" })).not.toHaveTextContent("dst")
+  })
+
   it("shows source ports, fragments and packet length in the mitigation list", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     await act(async () => {
@@ -232,9 +250,22 @@ describe("manual rule dialog", () => {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }
 
+  function serveOwnedPreview(victim = "203.0.113.10", dstPrefix = `${victim}/32`) {
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      outcome: "admissible", checked_at: createdAt, mode: "enforced", speaker_state: "unobserved",
+      candidate: {
+        victim_ip: victim, customer_id: "customer-1", service_id: null, pop: "test-pop",
+        scope: { dst_prefix: dstPrefix, protocol: 17, dst_ports: [] },
+        action: { action_type: "discard" }, ttl_seconds: 300, expires_at_cap: null,
+      },
+      failed_check: null, reason: null,
+    }))
+  }
+
   it("shows an unsupported source prefix reason and sends no create", async () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8, allow_src_prefix_match: true } }, loaded_at: createdAt }))
     controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: false } } } }))
+    serveOwnedPreview()
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
     fill(/^Destination IP or CIDR/, "203.0.113.10")
@@ -250,6 +281,7 @@ describe("manual rule dialog", () => {
   it("reports a network failure on the create itself as unknown", async () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
     controller.route("POST", "/v1/mitigations", () => Promise.reject(new TypeError("network offline")))
+    serveOwnedPreview()
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
     fill(/^Destination IP or CIDR/, "203.0.113.10")
@@ -264,6 +296,7 @@ describe("manual rule dialog", () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
     const pending = deferred<Response>()
     controller.route("POST", "/v1/mitigations", () => pending.promise)
+    serveOwnedPreview()
     const close = vi.fn()
     renderApp(<FlowSpecRuleDialog open onOpenChange={close} />, { withoutAuth: true })
     await settle()
@@ -294,6 +327,7 @@ describe("manual rule dialog", () => {
   it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
     controller.route("POST", "/v1/mitigations", () => new Response("gateway error", { status }))
+    serveOwnedPreview()
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
     fill(/^Destination IP or CIDR/, "203.0.113.10")
@@ -307,6 +341,7 @@ describe("manual rule dialog", () => {
   it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
     controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
+    serveOwnedPreview()
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
     fill(/^Destination IP or CIDR/, "203.0.113.10")
@@ -320,6 +355,7 @@ describe("manual rule dialog", () => {
   it("completes from the keyboard and posts the source ports", async () => {
     controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: true } } } }))
     controller.route("POST", "/v1/mitigations", () => json(sourcePortRule, 201))
+    serveOwnedPreview()
     signIn(controller, "credentials", operatorResponse("operator"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
@@ -381,6 +417,9 @@ describe("manual rule dialog", () => {
     expect(preview).not.toHaveTextContent("then rate-limit")
     fill(/^Destination ports/, "443")
     fireEvent.submit(screen.getByLabelText(/^Reason/).closest("form")!)
+    expect(await screen.findByText("Ownership could not be checked")).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/mitigations/subnet"))
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "203.0.112.0/22", protocol: "udp", dst_ports: [443], action: "police", rate_bps: 8_000_000, ttl_seconds: 300 })
   })
@@ -428,6 +467,7 @@ describe("manual rule dialog", () => {
 
   it("shows the controller's guardrail refusal verbatim and stays open", async () => {
     controller.route("POST", "/v1/mitigations", () => json({ error: "guardrail violation: packet length matching not allowed (guardrails.allow_packet_length_match=false)" }, 422))
+    serveOwnedPreview()
     const close = vi.fn()
     renderApp(<FlowSpecRuleDialog open onOpenChange={close} />, { withoutAuth: true })
     fill(/^Destination IP or CIDR/, "203.0.113.10")

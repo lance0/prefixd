@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { FlowSpecRuleDialog, validateRule, toRequest, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { createSourceOnlyVpn, createVpnFlowSpec, DEFAULT_REQUEST_TIMEOUT_MS, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
-import { formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
+import { compactDestinationPorts, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -95,13 +95,42 @@ describe("VPN admission boundary", () => {
 
   async function openVpnRule() {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { bgp: { default_scope: "TRANSIT", vpn_scopes: { TRANSIT: policy } } }, loaded_at: "2026-11-08T12:00:00Z" }))
-    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    const view = renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
     fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
     fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
     fireEvent.change(screen.getByLabelText("Destination IP or CIDR"), { target: { value: "203.0.113.10" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot attack" } })
+
+    return view
   }
+
+  it("requires confirmation for a direct VPN submit with an ownership warning", async () => {
+    const warning = "Address 203.0.113.10 belongs to no customer in the inventory."
+    const admitted = preview()
+
+    if (!(admitted instanceof Object) || Array.isArray(admitted)) throw new Error("fixture")
+
+    const candidate = admitted.candidate
+
+    if (!(candidate instanceof Object) || Array.isArray(candidate)) throw new Error("fixture")
+
+    controller.route("POST", "/v1/vpn/mitigations/preview", () => json({
+      ...admitted, warning, candidate: { ...candidate, customer_id: null },
+    }))
+    controller.route("POST", "/v1/vpn/mitigations", () => json({ mitigation_id: "vpn-warning", customer_id: null }, 201))
+    const { router } = await openVpnRule()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(warning)
+    expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
+    expect(controller.calls("POST", "/v1/vpn/mitigations/preview")).toHaveLength(1)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/mitigations/vpn-warning"))
+    expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(1)
+    expect(controller.calls("POST", "/v1/vpn/mitigations/preview")).toHaveLength(1)
+    expect(await screen.findByText("Destination belongs to no customer; rule saved")).toBeInTheDocument()
+  })
 
   it("shows a refused VPN admission reason and sends no create", async () => {
     controller.route("POST", "/v1/vpn/mitigations/preview", () => json({
@@ -272,5 +301,12 @@ describe("VPN marking", () => {
     controller.route("POST", "/v1/vpn/mitigations", () => json({ mitigation_id: "mark" }))
     await createVpnFlowSpec("TRANSIT", { ...rule, action: "mark", dscp: 0 })
     expect(JSON.parse(controller.calls("POST", "/v1/vpn/mitigations")[0].body ?? "").rule).toMatchObject({ action: "mark", dscp: 0 })
+  })
+})
+
+describe("compact destination ports", () => {
+  it("shows three ports in full and counts the rest past three", () => {
+    expect(compactDestinationPorts([53, 123, 389])).toBe("53, 123, 389")
+    expect(compactDestinationPorts([53, 123, 389, 1900])).toBe("53, 123, 389 +1")
   })
 })

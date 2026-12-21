@@ -514,6 +514,8 @@ struct HealthResponse {
     bgp_sessions: std::collections::HashMap<String, String>,
     active_mitigations: Option<u32>,
     database: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<SchemaHealth>,
     gobgp: ComponentHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speaker: Option<SpeakerHealth>,
@@ -529,6 +531,12 @@ struct HealthResponse {
     /// Router session summary; absent from older controllers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     router_sessions: Option<RouterSessionsHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SchemaHealth {
+    applied: Option<i32>,
+    expected: i32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1631,6 +1639,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "○"
             };
             println!("  {} Database: {}", db_indicator, health.database);
+            if let Some(schema) = &health.schema {
+                let applied = schema
+                    .applied
+                    .map_or_else(|| "unknown".into(), |v| v.to_string());
+                println!("  Schema: applied {applied}, expected {}", schema.expected);
+            }
             let peer_indicator = if health.gobgp.status == "connected" {
                 "●"
             } else {
@@ -1674,6 +1688,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
     }
 
     Ok(())
+}
+
+fn manual_preview_warning(preview: &serde_json::Value) -> Option<&str> {
+    preview.get("warning").and_then(serde_json::Value::as_str)
 }
 
 fn require_manual_preview(
@@ -1776,6 +1794,9 @@ async fn cmd_manual_mitigation(
     let preview: serde_json::Value = response_json(preview_resp).await?;
     let value = if create {
         require_manual_preview(&rule, &preview)?;
+        if let Some(warning) = manual_preview_warning(&preview) {
+            eprintln!("warning: {warning}");
+        }
         client.post(path, &body).await?
     } else if preview["outcome"] == "admissible" {
         preview
@@ -3142,6 +3163,20 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn manual_preview_warning_is_optional_text() {
+        let warning = "Address 198.51.100.10 belongs to no customer in the inventory.";
+        assert_eq!(
+            manual_preview_warning(&serde_json::json!({"warning": warning})),
+            Some(warning)
+        );
+        assert_eq!(manual_preview_warning(&serde_json::json!({})), None);
+        assert_eq!(
+            manual_preview_warning(&serde_json::json!({"warning": 7})),
+            None
+        );
     }
 
     #[test]

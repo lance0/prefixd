@@ -130,6 +130,7 @@ use crate::db::{GlobalStats, NotificationPreferences, PopInfo, PopStats, Safelis
             super::handlers::SsoAccountListResponse,
             crate::domain::SsoAccount,
             HealthResponse,
+            super::handlers::SchemaHealth,
             WithdrawalBacklogHealth,
             super::handlers::ReadinessResponse,
             super::handlers::ReadinessStatus,
@@ -549,6 +550,41 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&"observed_at".into())
+        );
+    }
+
+    #[test]
+    fn schema_observation_is_required_only_in_detail() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        for name in ["PublicHealthResponse", "ReadinessResponse"] {
+            assert!(schemas[name]["properties"].get("schema").is_none());
+        }
+        let detail = &schemas["HealthResponse"];
+        assert!(
+            detail["required"]
+                .as_array()
+                .unwrap()
+                .contains(&"schema".into())
+        );
+        assert_eq!(
+            detail["properties"]["schema"]["$ref"],
+            "#/components/schemas/SchemaHealth"
+        );
+        let schema = &schemas["SchemaHealth"];
+        for field in ["applied", "expected"] {
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&field.into())
+            );
+        }
+        assert!(
+            schema["properties"]["applied"]["type"]
+                .as_array()
+                .unwrap()
+                .contains(&"null".into())
         );
     }
 

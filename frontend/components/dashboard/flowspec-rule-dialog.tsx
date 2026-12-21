@@ -26,6 +26,8 @@ import { StatusPill } from "./status-pill"
 
 const PROTOCOLS = ["udp", "tcp", "icmp", "icmpv6", "any"] as const
 const DEFAULT_TTL_SECONDS = "300"
+const OWNERSHIP_UNCHECKED = "Ownership could not be checked"
+const ADMISSION_UNCHECKED = "Admission checks could not finish"
 
 export interface RuleForm {
   routingScope?: string
@@ -410,6 +412,10 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const [error, setError] = useState<string | null>(null)
   const [admission, setAdmission] = useState<FlowSpecAdmissionPreview | null>(null)
   const [admissionError, setAdmissionError] = useState<string | null>(null)
+  const [knownWarning, setKnownWarning] = useState<string | null>(null)
+  const [ownershipUnchecked, setOwnershipUnchecked] = useState(false)
+  // undefined = no confirmation; null = confirmation without a preview (global unchecked error).
+  const [pendingPreview, setPendingPreview] = useState<FlowSpecAdmissionPreview | null | undefined>(undefined)
   const [isChecking, setIsChecking] = useState(false)
   const admissionGeneration = useRef(0)
 
@@ -461,6 +467,9 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     admissionGeneration.current += 1
     setAdmission(null)
     setAdmissionError(null)
+    setKnownWarning(null)
+    setOwnershipUnchecked(false)
+    setPendingPreview(undefined)
     setIsChecking(false)
   }
 
@@ -507,40 +516,59 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     setIsChecking(true)
     setAdmission(null)
     setAdmissionError(null)
+    setOwnershipUnchecked(false)
+    setPendingPreview(undefined)
 
     try {
       const result = form.sourceOnly ? await previewSourceOnlyVpn(sourceRequest())
         : scopeName !== "global" ? await previewVpnFlowSpec(scopeName, toRequest(form))
           : await previewFlowSpecAdmission(toRequest(form))
 
-      if (generation === admissionGeneration.current) setAdmission(result)
+      if (generation === admissionGeneration.current) {
+        setAdmission(result)
+
+        if (result.warning) setKnownWarning(result.warning)
+        else if (result.outcome !== "unavailable") setKnownWarning(null)
+
+        if (!form.sourceOnly && scopeName === "global" && result.outcome === "unavailable") setOwnershipUnchecked(true)
+      }
     } catch (error) {
       if (generation === admissionGeneration.current) {
         setAdmissionError(error instanceof Error ? error.message : "Admission check unavailable. Retry the check.")
+
+        if (!form.sourceOnly && scopeName === "global") setOwnershipUnchecked(true)
       }
     } finally {
       if (generation === admissionGeneration.current) setIsChecking(false)
     }
   }
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault()
-    setSubmitted(true)
+  const requestPreview = () => form.sourceOnly ? previewSourceOnlyVpn(sourceRequest())
+    : scopeName !== "global" ? previewVpnFlowSpec(scopeName, toRequest(form))
+      : previewFlowSpecAdmission(toRequest(form))
 
-    if (!isValid || isSubmitting) return
-    invalidateAdmission()
+  const createRule = async (preview: FlowSpecAdmissionPreview | null) => {
     setIsSubmitting(true)
     setError(null)
+    setPendingPreview(undefined)
 
     try {
-      const mitigation = form.sourceOnly ? await createSourceOnlyVpn(sourceRequest())
-        : scopeName !== "global" ? await createVpnFlowSpec(scopeName, toRequest(form))
+      const mitigation = form.sourceOnly ? await createSourceOnlyVpn(sourceRequest(), preview ?? undefined)
+        : scopeName !== "global" ? await createVpnFlowSpec(scopeName, toRequest(form), preview ?? undefined)
           : await createMitigation(toRequest(form))
 
+      const unowned = !form.sourceOnly && mitigation.customer_id === null
+
       if (mitigation.announcement_outcome === "unconfirmed") {
-        toast.warning("Rule intent saved; announcement unconfirmed", {
-          description: "Intent is saved for reconciliation. Check speaker state and mitigation details.",
+        toast.warning(unowned
+          ? "Rule intent saved; announcement unconfirmed and destination belongs to no customer"
+          : "Rule intent saved; announcement unconfirmed", {
+          description: unowned
+            ? `${form.victimIp} is saved for reconciliation. Check speaker state and mitigation details.`
+            : "Intent is saved for reconciliation. Check speaker state and mitigation details.",
         })
+      } else if (unowned) {
+        toast.warning("Destination belongs to no customer; rule saved", { description: form.victimIp })
       } else {
         toast.success("Rule created", { description: form.sourceOnly ? `Source ${form.srcPrefix} to any destination in ${scopeName}` : form.victimIp })
       }
@@ -556,6 +584,116 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     } finally {
       setIsSubmitting(false)
     }
+  }
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    setSubmitted(true)
+
+    if (!isValid || isSubmitting) return
+    setError(null)
+    setIsSubmitting(true)
+    setIsChecking(false)
+    setAdmission(null)
+    setAdmissionError(null)
+    setOwnershipUnchecked(false)
+    setPendingPreview(undefined)
+    const generation = ++admissionGeneration.current
+    const vpn = form.sourceOnly || scopeName !== "global"
+    let preview: FlowSpecAdmissionPreview | null = null
+
+    try {
+      preview = await requestPreview()
+
+      if (generation !== admissionGeneration.current) {
+        setIsSubmitting(false)
+
+        return
+      }
+
+      setAdmission(preview)
+    } catch (e) {
+      if (generation !== admissionGeneration.current) {
+        setIsSubmitting(false)
+
+        return
+      }
+
+      const message = e instanceof Error ? e.message : "Admission check unavailable. Retry the check."
+      setAdmissionError(message)
+
+      if (vpn) {
+        setError(message)
+        setIsSubmitting(false)
+
+        return
+      }
+
+      setOwnershipUnchecked(true)
+      setPendingPreview(null)
+      setIsSubmitting(false)
+
+      return
+    }
+
+    if (!preview) {
+      if (vpn) {
+        setIsSubmitting(false)
+
+        return
+      }
+
+      setOwnershipUnchecked(true)
+      setPendingPreview(null)
+      setIsSubmitting(false)
+
+      return
+    }
+
+    if (preview.warning) setKnownWarning(preview.warning)
+
+    if (preview.outcome === "refused") {
+      setError(preview.reason ?? "Admission was refused.")
+      setIsSubmitting(false)
+
+      return
+    }
+
+    if (preview.outcome === "unavailable") {
+      if (vpn) {
+        setError(preview.reason ?? "Admission check unavailable. Retry the check.")
+        setIsSubmitting(false)
+
+        return
+      }
+
+      setOwnershipUnchecked(true)
+      setPendingPreview(preview)
+      setIsSubmitting(false)
+
+      return
+    }
+
+    if (preview.warning) {
+      setPendingPreview(preview)
+      setIsSubmitting(false)
+
+      return
+    }
+
+    setKnownWarning(null)
+    await createRule(preview)
+  }
+
+  const pendingConfirmation = pendingPreview !== undefined && !isChecking && (
+    pendingPreview === null
+      ? admission === null && ownershipUnchecked
+      : pendingPreview === admission
+  )
+
+  const handleCreateAnyway = async () => {
+    if (pendingPreview === undefined || isSubmitting) return
+    await createRule(pendingPreview)
   }
 
   const fieldError = (field: keyof RuleForm, id: string) => {
@@ -878,6 +1016,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                   <StatusPill tone={admission.outcome === "admissible" ? "success" : admission.outcome === "refused" ? "danger" : "warning"}>
                     {admission.outcome === "admissible" ? "Controller checks passed" : admission.outcome === "refused" ? "Admission refused" : "Checks unavailable"}
                   </StatusPill>
+                  {admission.warning && <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{admission.warning}</div>}
                   {admission.reason && <p className="break-words">{admission.reason}</p>}
                   {admission.candidate && (
                     <>
@@ -894,6 +1033,14 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                 </>
               ) : admissionError ? <p className="break-words text-warning">{admissionError}</p>
                 : <p className="text-muted-foreground">Optionally check current ownership, safelists, limits and adapter support before creating.</p>}
+              {ownershipUnchecked && (
+                <p className="break-words text-warning">
+                  {admission?.candidate ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}
+                </p>
+              )}
+              {knownWarning && admission?.warning !== knownWarning && (
+                <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{knownWarning}</div>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">
               No intent is saved and no capacity is reserved. Creation rechecks. Speaker availability and route ownership at the speaker, acceptance, export and router enforcement are unobserved.
@@ -913,16 +1060,29 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
             }} disabled={isSubmitting}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={isSubmitting || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
-              {isSubmitting ? (
-                <>
-                  <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
-                  Submitting…
-                </>
-              ) : (
-                "Create rule"
-              )}
-            </Button>
+            {pendingConfirmation ? (
+              <Button type="button" size="sm" onClick={handleCreateAnyway} disabled={isSubmitting}>
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
+                    Submitting…
+                  </>
+                ) : (
+                  "Create anyway"
+                )}
+              </Button>
+            ) : (
+              <Button type="submit" size="sm" disabled={isSubmitting || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
+                    Submitting…
+                  </>
+                ) : (
+                  "Create rule"
+                )}
+              </Button>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>
