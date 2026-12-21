@@ -2092,11 +2092,12 @@ async fn write_refusal_audits(
     if entries.is_empty() || turn.ensure().is_err() {
         return;
     }
-    let deadline = tokio::time::Instant::now() + REFUSAL_AUDIT_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let deadline = started + REFUSAL_AUDIT_TIMEOUT;
     let mut written = 0;
     let write = async {
         let repo = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
-            Some(deadline),
+            Some(started..deadline),
             std::time::Duration::ZERO,
         ))?;
         let mut failed = None;

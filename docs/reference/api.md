@@ -5408,6 +5408,14 @@ also refused with `409` while any live or pending rule has a source containing
 its victim, and such a mitigation or diversion is refused while the pair is
 outstanding. Audit details add `return_match` and `export_community`.
 
+Arm, create and withdraw each allow five seconds for database reads and
+write preparation after acquiring the lifecycle lock. The last second is
+reserved for the arm audit, speaker results or a latch. Speaker calls and
+commits can take the request beyond five seconds. A database timeout returns
+`500` with `scrubber operation could not be confirmed`. An earlier write
+may already have committed. Check the profile, diversions and audit before
+retrying. An unconfirmed arm audit leaves the profile unarmed.
+
 Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
 at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
 or overlong reason returns `400` with a JSON error and an omitted reason (`{}`)

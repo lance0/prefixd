@@ -244,6 +244,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination and source-only previews retain `failed_check` and `reason`, and
   `prefixdctl mitigations create` prints them and sends no creation request
   after a refused or unavailable preview.
+- **Scrubber operations limit database waits.** Arming a profile, creating a
+  diversion and withdrawing one each allow five seconds for database reads
+  and write preparation under the lifecycle lock. Speaker calls and commits
+  can take longer. If the controller cannot confirm a save during an operator
+  withdrawal, it latches every profile. The next pass withdraws all outstanding
+  diversions, including those on other profiles. After a `500`, check the
+  [profiles and diversions](docs/reference/api.md#manual-scrubber-diversion)
+  before retrying.
 - **Detector bans wait at most five seconds for database reads and write
   preparation.** The event lookup, ownership, safelist and quota reads, the event
   insert, correlation and all rules of a ban share this budget under the
