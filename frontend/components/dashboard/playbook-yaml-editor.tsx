@@ -114,7 +114,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, onSave, saving
     try {
       await onSave(parsed)
     } catch (e) {
-      setSaveErrors(serverErrors(e instanceof Error ? e.message : String(e)))
+      setSaveErrors(e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"])
     }
   }, [parsed, onSave])
 

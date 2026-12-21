@@ -1,11 +1,11 @@
 import { Suspense } from "react"
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import { DEFAULT_REQUEST_TIMEOUT_MS, type Mitigation } from "@/lib/api"
+import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -179,12 +179,100 @@ describe("blackhole creation", () => {
     expect(close).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["quota_exceeded", 422, "quota exceeded: active (8/8)", "quota exceeded: active (8/8)"],
+    ["packet_length_match_not_allowed", 422, "packet length matching not allowed (guardrails.allow_packet_length_match=false)", "packet length matching not allowed (guardrails.allow_packet_length_match=false)"],
+    ["rate_limited", 429, "rate_limited", "Too many requests. Retry after 7 seconds."],
+    ["standby", 503, "controller is in standby", STANDBY_MESSAGE],
+    ["fence_lost", 503, "controller lost the fence", FENCE_LOST_MESSAGE],
+  ] as const)("shows the coded %s refusal without raw JSON", async (code, status, wording, expected) => {
+    const body = code === "rate_limited"
+      ? { code, error: wording, retry_after_seconds: 7 }
+      : { code, error: wording }
+
+    controller.route("POST", "/v1/mitigations", () => json(body, status))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent(expected)
+    expect(alert).not.toHaveTextContent("API error")
+  })
+
+  it("reads the error field without raw JSON and lets the code choose the message", async () => {
+    controller.route("POST", "/v1/mitigations", () => json({
+      error: "quota exceeded: active (8/8)",
+      details: { reason: "submitted value 203.0.113.10" },
+      echo: "submitted value 203.0.113.10",
+    }, 422))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("quota exceeded: active (8/8)")
+    expect(alert).not.toHaveTextContent("submitted value")
+    expect(alert).not.toHaveTextContent('"error"')
+
+    cleanup()
+
+    controller.route("POST", "/v1/mitigations", () => json({ code: "rate_limited", error: "quota exceeded: active (8/8)" }, 422))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests")
+  })
+
+  it("reports mutation_outcome_unknown as unknown and other 500s as refusals", async () => {
+    controller.route("POST", "/v1/mitigations", () => json({ code: "mutation_outcome_unknown", error: "commit reply lost" }, 500))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+
+    cleanup()
+
+    for (const body of [{ error: "commit reply lost" }, { code: "internal_error", error: "commit reply lost" }]) {
+      controller.route("POST", "/v1/mitigations", () => json(body, 500))
+      renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+      fill(/^Victim IP/, "203.0.113.10")
+      fill(/^Reason/, "attack")
+      fill(/to confirm/, "203.0.113.10")
+      fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+      const alert = await screen.findByRole("alert")
+      expect(alert).not.toHaveTextContent("The outcome is unknown")
+      expect(alert).toHaveTextContent("commit reply lost")
+      cleanup()
+    }
+  })
+
   it("closes on Escape without sending", async () => {
     const close = vi.fn()
     renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
     await waitFor(() => expect(close).toHaveBeenCalledWith(false))
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("treats the proxy's upstream_unreachable 502 as an unknown outcome", async () => {
+    controller.route("POST", "/v1/mitigations", () => json({
+      code: "upstream_unreachable", error: "Failed to connect to backend",
+    }, 502))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "volumetric attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent("Failed to connect")
   })
 
   it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {

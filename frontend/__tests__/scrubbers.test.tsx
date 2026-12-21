@@ -349,7 +349,10 @@ describe("diversion withdrawal", () => {
 
   it.each([409, 500])("shows a failed withdrawal (%i) and keeps the diversion row", async status => {
     await render()
-    controller.route("POST", "/v1/diversions/operation-1/withdraw", () => json({ error: "withdrawal not accepted" }, status))
+    controller.route("POST", "/v1/diversions/operation-1/withdraw", () => json({
+      code: status === 409 ? "conflict_scrubber_state" : "mutation_outcome_unknown",
+      error: "withdrawal not accepted",
+    }, status))
     const dialog = await openWithdraw()
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
@@ -617,7 +620,7 @@ describe("VPN diversion boundary", { timeout: 10_000 }, () => {
   })
 
   it("refuses an older controller without global fallback", async () => {
-    controller.route("POST", "/v1/vpn/diversions/preview", () => json({ error: "not found" }, 404))
+    controller.route("POST", "/v1/vpn/diversions/preview", () => json({ code: "route_not_found", error: "not found" }, 404))
     await expect(createDiversion(vpnRequest("ipv4"), "TRANSIT")).rejects.toThrow("404")
     expect(controller.calls("POST", "/v1/vpn/diversions")).toHaveLength(0)
     expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(0)

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Reinstall the FastNetMon script after upgrading the controller.**
+  The new script needs error codes to retry HTTP failures and recognize
+  recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
 - **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
   list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
   newer CLI fails against an older controller.
@@ -255,6 +258,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The dashboard, CLI and FastNetMon script use API error codes.** The
+  dashboard shows readable errors instead of raw responses. The CLI keeps its
+  exit codes but no longer treats an unrecognized code as proof that a
+  withdrawal was not saved. FastNetMon retries `rate_limited` with a bounded
+  wait and stops on HTTP errors without a recognized retry code.
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
   category instead.

@@ -36,6 +36,148 @@ export class UnansweredRequestError extends Error {
   }
 }
 
+const API_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/
+
+interface ParsedApiErrorBody {
+  code: string | null
+  error: string | null
+  detailErrors: string[]
+  withdrawal: "not_saved" | "unknown" | null
+  eventOutcome: JsonValue | null
+  retryAfterSeconds: number | null
+}
+
+/**
+ * Parse the documented flat error body. The human `error` text is shown on its
+ * own; the cause `code` and the other structured fields are trusted only when
+ * the body carries a valid code.
+ */
+function parseApiErrorBody(rawBody: string): ParsedApiErrorBody | null {
+  let value: JsonValue
+
+  try {
+    // SAFETY: JSON.parse returns a JSON value; check each field before use.
+    value = JSON.parse(rawBody) as JsonValue
+  } catch {
+    return null
+  }
+
+  if (!isRecord(value)) return null
+
+  const error = isText(value.error) && value.error.length > 0 ? value.error : null
+  const code = isText(value.code) && API_ERROR_CODE_PATTERN.test(value.code) ? value.code : null
+
+  if (code === null) {
+    return {
+      code: null,
+      error,
+      detailErrors: [],
+      withdrawal: null,
+      eventOutcome: null,
+      retryAfterSeconds: null,
+    }
+  }
+
+  const details = (code === "validation_failed" || code === "config_invalid") && isRecord(value.details) ? value.details : null
+
+  const detailErrors = details && Array.isArray(details.errors)
+    ? details.errors.filter((entry): entry is string => isText(entry))
+    : []
+
+  const withdrawal = value.withdrawal === "not_saved" || value.withdrawal === "unknown" ? value.withdrawal : null
+  const eventOutcome = isRecord(value.event_outcome) ? value.event_outcome : null
+
+  const retryAfterSeconds = isWholeNumber(value.retry_after_seconds) && value.retry_after_seconds >= 0
+    ? value.retry_after_seconds
+    : null
+
+  return {
+    code,
+    error,
+    detailErrors,
+    withdrawal,
+    eventOutcome,
+    retryAfterSeconds,
+  }
+}
+
+/**
+ * A failed controller request. The message carries only the status and the
+ * documented allowlisted `error` text, never the raw response body. The cause
+ * `code` and structured fields are trusted only when the body has a valid code.
+ */
+export class ApiError extends Error {
+  readonly status: number
+  /** Stable snake_case cause code, or null when the response is not a documented JSON error. */
+  readonly code: string | null
+  /** The controller's allowlisted `error` text, or null when the body has none. */
+  readonly error: string | null
+  /** Validation messages from `details.errors`. */
+  readonly detailErrors: readonly string[]
+  readonly withdrawal: "not_saved" | "unknown" | null
+  readonly eventOutcome: JsonValue | null
+  readonly retry_after_seconds: number | null
+
+  constructor(status: number, rawBody: string) {
+    const body = parseApiErrorBody(rawBody)
+    super(body?.error ? `API error ${status}: ${body.error}` : `API error ${status}`)
+    this.name = "ApiError"
+    this.status = status
+    this.code = body?.code ?? null
+    this.error = body?.error ?? null
+    this.detailErrors = body?.detailErrors ?? []
+    this.withdrawal = body?.withdrawal ?? null
+    this.eventOutcome = body?.eventOutcome ?? null
+    this.retry_after_seconds = body?.retryAfterSeconds ?? null
+  }
+}
+
+export const STANDBY_MESSAGE =
+  "Controller standby. This controller cannot change mitigations; retry against the active controller."
+
+export const FENCE_LOST_MESSAGE =
+  "Controller lost the fence for this request; retry against the active controller."
+
+/** The controller's `code`, never inferred from status or wording. */
+export function apiErrorCode(error: Error | null | undefined): string | null {
+  return error instanceof ApiError ? error.code : null
+}
+
+/**
+ * The controller's safe message for display. Standby, lost fence and rate
+ * limits have stable copy keyed by code; other responses show their allowlisted
+ * `error` text, or the HTTP status when no message is available.
+ */
+export function apiErrorMessage(error: Error, guidance?: string): string {
+  const message = errorText(error)
+
+  if (!guidance) return message
+
+  return `${message}${/[.!?]$/.test(message) ? "" : "."} ${guidance}`
+}
+
+function errorText(error: Error): string {
+  if (error instanceof ApiError) {
+    if (error.code === "standby") return STANDBY_MESSAGE
+
+    if (error.code === "fence_lost") return FENCE_LOST_MESSAGE
+
+    if (error.code === "rate_limited") {
+      const seconds = error.retry_after_seconds
+
+      return seconds === null
+        ? "Too many requests. Wait a moment, then try again."
+        : `Too many requests. Retry after ${seconds} ${seconds === 1 ? "second" : "seconds"}.`
+    }
+
+    if (error.error) return error.error
+
+    return error.message
+  }
+
+  return error.message
+}
+
 const REQUEST_TIMEOUT_READ = "The controller did not answer before the request deadline."
 
 const REQUEST_TIMEOUT_MUTATION =
@@ -698,20 +840,71 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
   return doFetch<T>(url, { ...options, headers, signal })
 }
 
-/** HTTP errors use the existing API error prefix; transport errors have no status. */
 export function apiErrorStatus(error: Error): number | null {
-  const match = /^API error (\d{3}):/.exec(error.message)
-
-  return match ? Number(match[1]) : null
+  return error instanceof ApiError ? error.status : null
 }
 
-/** Only an unanswered request or a proxy failure can leave a mutation's outcome unknown. */
+/** Only an unanswered request, a mutation-unknown code or a gateway failure leaves the outcome unknown. */
 export function requestOutcomeUnknown(error: Error): boolean {
-  const status = apiErrorStatus(error)
+  if (error instanceof UnansweredRequestError) return true
 
-  if (status !== null) return status === 502 || status === 504
+  if (error instanceof ApiError) {
+    if (error.code === "mutation_outcome_unknown" || error.code === "withdrawal_unknown" || error.code === "upstream_unreachable") return true
 
-  return error instanceof UnansweredRequestError
+    return error.status === 502 || error.status === 504
+  }
+
+  return false
+}
+
+const refusalStatus = {
+  invalid_reason: 400, mitigation_not_active: 400, malformed_json: 400,
+  authentication_required: 401, invalid_credentials: 401, invalid_token: 401, token_revoked: 401,
+  token_expired: 401, ambiguous_authorization: 401, webhook_signature_invalid: 401, session_ended: 401,
+  forbidden: 403, session_required: 403, ingest_token_forbidden: 403,
+  token_pop_mismatch: 403, source_not_bound: 403, login_disabled: 403,
+  route_not_found: 404, not_found: 404, method_not_allowed: 405, request_body_timeout: 408,
+  conflict: 409, conflict_active_mitigation: 409, conflict_pending_withdrawal: 409,
+  conflict_wrong_pop: 409, conflict_ownership_changed: 409, conflict_speaker_target: 409,
+  conflict_withdrawal_state: 409, conflict_lifetime_state: 409, conflict_source_scope: 409,
+  conflict_pair_overlap: 409, conflict_untracked_route: 409, conflict_dry_run_owner: 409,
+  conflict_manual_marking: 409, retired_at_admission: 409,
+  payload_too_large: 413, unsupported_media_type: 415,
+  invalid_body: 422, config_invalid: 422, invalid_action: 422, ttl_required: 422,
+  ttl_out_of_bounds: 422, lifetime_cap_exceeded: 422, prefix_length_violation: 422,
+  safelisted: 422, not_owned: 422, too_many_ports: 422, too_many_source_ports: 422,
+  invalid_match: 422, fragment_match_not_allowed: 422, packet_length_match_not_allowed: 422,
+  tcp_flags_match_not_allowed: 422, quota_exceeded: 422, new_mitigation_rate_exceeded: 422,
+  src_prefix_not_allowed: 422, detector_prefix_not_allowed: 422, detector_prefix_source_not_allowed: 422,
+  prefix_match_requires_ports: 422, prefix_blackhole_not_allowed: 422, no_allowed_ports: 422,
+  destination_ports_required: 422, blackhole_disabled: 422, invalid_blackhole: 422,
+  blackhole_source_not_allowed: 422, unsupported_flowspec_scope: 422, no_playbook_found: 422,
+  rate_limited: 429, standby: 503, fence_lost: 503, shutting_down: 503,
+} satisfies Record<string, number>
+
+function knownRefusal(code: string): code is keyof typeof refusalStatus {
+  return Object.hasOwn(refusalStatus, code)
+}
+
+function authFailure(status: number, code: JsonValue | undefined) {
+  return status === 401 && isText(code) && knownRefusal(code) && refusalStatus[code] === 401
+}
+
+function checkSession(status: number, code: JsonValue | undefined) {
+  if (authFailure(status, code) && typeof window !== "undefined") dispatchAuthExpired()
+}
+
+export function isAuthenticationFailure(error: Error): boolean {
+  return error instanceof ApiError && authFailure(error.status, error.code)
+}
+
+function refusalMatches(code: string, status: number) {
+  return code === "validation_failed" ? status >= 400 && status < 500 : knownRefusal(code) && refusalStatus[code] === status
+}
+
+/** A failed extension may already have changed the mitigation. Only a refusal proves otherwise. */
+export function apiErrorRefused(error: Error): boolean {
+  return error instanceof ApiError && error.code !== null && refusalMatches(error.code, error.status)
 }
 
 function requireMutationField<T extends object, K extends keyof T>(
@@ -735,9 +928,9 @@ export function withdrawalUnknownOutcomeMessage(count: number): string {
   return `No response arrived from the controller. The outcome is unknown for ${count} target${count === 1 ? "" : "s"} in this attempt.`
 }
 
-/** True only for a 404 from the API, so a failed request is never shown as "not found". */
+/** True only for the controller's coded not-found cause; status and wording decide nothing. */
 export function isNotFound(error: Error): boolean {
-  return error.message.startsWith("API error 404:")
+  return error instanceof ApiError && error.code === "not_found"
 }
 
 async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
@@ -757,11 +950,7 @@ async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") {
-      dispatchAuthExpired()
-    }
-
-    let error = "response body unreadable"
+    let error = ""
 
     try {
       error = await res.text()
@@ -769,7 +958,10 @@ async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
       // Keep the status-derived error even when the error body cannot be read.
     }
 
-    throw new Error(`API error ${res.status}: ${error}`)
+    const failure = new ApiError(res.status, error)
+
+    checkSession(res.status, failure.code)
+    throw failure
   }
 
   let text: string
@@ -958,8 +1150,22 @@ function parsePendingFields(
   }
 }
 
+function withdrawalRefused(code: string, status?: number): boolean {
+  if (code === "internal_error") return status === undefined || status === 500
+
+  if (code === "storage_unavailable" || code === "unavailable" || code === "lookup_unavailable") {
+    return status === undefined || status === 503
+  }
+
+  if (knownRefusal(code) && refusalStatus[code] === 422 && code !== "invalid_body") return false
+
+  if (status !== undefined) return refusalMatches(code, status)
+
+  return knownRefusal(code) || code === "validation_failed"
+}
+
 function parseWithdrawalErrorBody(
-  body: JsonValue | undefined,
+  body: JsonValue | undefined, status: number,
 ): { outcome: "not_saved" | "unknown"; error: string; code: string } | null {
   if (!isRecord(body)) return null
   const withdrawal = body.withdrawal
@@ -967,9 +1173,9 @@ function parseWithdrawalErrorBody(
 
   if (withdrawal !== "not_saved" && withdrawal !== "unknown") return null
 
-  if (withdrawal === "not_saved" && (code === "withdrawal_unknown" || code === "mutation_outcome_unknown")) return null
-
   if (!nonEmptyString(error) || !nonEmptyString(code)) return null
+
+  if (withdrawal === "not_saved" && !withdrawalRefused(code, status)) return null
 
   return { outcome: withdrawal, error, code }
 }
@@ -993,10 +1199,6 @@ async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Pro
     return { kind: "unreachable" }
   }
 
-  if (res.status === 401 && typeof window !== "undefined") {
-    dispatchAuthExpired()
-  }
-
   let text: string
 
   try {
@@ -1009,6 +1211,8 @@ async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Pro
 
   try {
     const body: JsonValue = JSON.parse(text)
+
+    if (isRecord(body)) checkSession(res.status, body.code)
 
     return { kind: "response", status: res.status, body }
   } catch {
@@ -1062,7 +1266,7 @@ export async function withdrawMitigation(id: string, reason: string): Promise<Wi
     return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(1) }
   }
 
-  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body) : null
+  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body, response.status) : null
 
   if (failure) return failure
 
@@ -1133,6 +1337,8 @@ export interface FlowSpecAdmissionPreview {
   } | null
   failed_check: "input" | "target" | "ownership" | "safelist" | "guardrails" | "creation_rate" | "capability" | "lifetime" | "timeout" | null
   reason: string | null
+  /** Stable refusal or unavailable cause; absent when admissible. */
+  code?: string
   warning?: string | null
 }
 
@@ -1265,6 +1471,13 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
   if (!((outcome === "admissible" && status === 200) ||
     (outcome === "refused" && [400, 409, 422].includes(status)) || (outcome === "unavailable" && status === 503))) return null
 
+  if (outcome === "admissible" && value.code !== undefined) return null
+
+  if (outcome === "unavailable" && value.code !== "lookup_unavailable") return null
+
+  if (outcome === "refused" && (!isText(value.code) || !refusalMatches(value.code, status)
+    || value.code === "invalid_body" || value.code === "config_invalid")) return null
+
   const failedCheck = value.failed_check
 
   if (!(failedCheck === null || failedCheck === "input" || failedCheck === "target" || failedCheck === "ownership" ||
@@ -1280,6 +1493,8 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
   const parsed: FlowSpecAdmissionPreview = {
     outcome, checked_at: value.checked_at, mode: value.mode, speaker_state: "unobserved", candidate, failed_check: failedCheck, reason: value.reason,
   }
+
+  if (isText(value.code)) parsed.code = value.code
 
   if (isText(value.warning)) parsed.warning = value.warning
 
@@ -1302,7 +1517,6 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
     throw error
   }
 
-  if (response.status === 401 && typeof window !== "undefined") dispatchAuthExpired()
   const body = await response.text()
   let result: FlowSpecAdmissionPreview | null = null
 
@@ -1314,11 +1528,22 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
   }
 
   if (result) return result
-  throw new Error(path.startsWith("/v1/vpn/") && response.status === 404
-    ? "This controller does not provide VPN admission. Upgrade the controller; no global request was sent."
-    : response.status === 404
-    ? "This controller does not provide admission checks. Upgrade the controller or create the rule with its usual guardrails."
-    : `Admission check unavailable (HTTP ${response.status}). Retry the check; no preview result is available.`)
+
+  if (!response.ok) {
+    const failure = new ApiError(response.status, body)
+
+    checkSession(response.status, failure.code)
+
+    if (failure.code === "route_not_found") {
+      throw new Error(path.startsWith("/v1/vpn/")
+        ? "This controller does not provide VPN admission. Upgrade the controller; no global request was sent."
+        : "This controller does not provide admission checks. Upgrade the controller or create the rule with its usual guardrails.")
+    }
+
+    if (failure.code !== null) throw new Error(apiErrorMessage(failure))
+  }
+
+  throw new Error(`Admission check unavailable (HTTP ${response.status}). Retry the check; no preview result is available.`)
 }
 
 export function previewFlowSpecAdmission(request: CreateFlowSpecRequest): Promise<FlowSpecAdmissionPreview> {
@@ -1382,7 +1607,7 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
     try {
       health = await getHealthDetail()
     } catch (error) {
-      const reason = error instanceof Error && error.message ? error.message : "capability check failed"
+      const reason = error instanceof Error ? apiErrorMessage(error) : "capability check failed"
       throw new Error(`Could not check source prefix support: ${reason}`)
     }
 
@@ -1455,7 +1680,7 @@ function parseBulkResult(id: string, entry: { [key: string]: JsonValue }): BulkW
       const error = entry.error
       const code = entry.code
 
-      if (!nonEmptyString(error) || !nonEmptyString(code) || code === "withdrawal_unknown" || code === "mutation_outcome_unknown") return null
+      if (!nonEmptyString(error) || !nonEmptyString(code) || !withdrawalRefused(code)) return null
 
       return { mitigation_id: id, status: "not_saved", error, code }
     }
@@ -1545,7 +1770,7 @@ export async function bulkWithdrawMitigations(ids: string[], reason: string): Pr
     return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
   }
 
-  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body) : null
+  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body, response.status) : null
 
   if (failure) return failure
 
@@ -1766,7 +1991,7 @@ export interface ReloadStatus {
 /** The status line after a reload: keys still waiting on a restart, or the controller's reason. */
 export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
   if (outcome instanceof Error) {
-    const reason = serverErrors(outcome.message).join("; ").replace(/^reload failed[:;]\s*/i, "")
+    const reason = serverErrors(outcome).join("; ").replace(/^reload failed[:;]\s*/i, "")
 
     return { tone: "error", text: `Reload failed: ${reason}` }
   }
@@ -1784,31 +2009,11 @@ export const reloadStatusClass: Record<ReloadStatus["tone"], string> = {
   error: "text-sm text-destructive",
 }
 
-/**
- * The controller's reasons from a failed request, verbatim: the `details.errors` list a
- * configuration PUT returns,
- * an `error` message, or the raw failure text.
- */
-export function serverErrors(message: string): string[] {
-  const body = message.replace(/^API error \d+: /, "")
-  let parsed: JsonValue
+/** Only a configuration validation response can supply a list of field errors. */
+export function serverErrors(input: Error): string[] {
+  if (input instanceof ApiError && input.detailErrors.length > 0) return [...input.detailErrors]
 
-  try {
-    // SAFETY: JSON.parse yields only JSON values; each field is checked before use.
-    parsed = JSON.parse(body) as JsonValue
-  } catch {
-    return [message]
-  }
-
-  if (parsed instanceof Object && !Array.isArray(parsed)) {
-    const detailErrors = isRecord(parsed.details) ? parsed.details.errors : undefined
-
-    if (Array.isArray(detailErrors) && detailErrors.length > 0) return detailErrors.map(String)
-
-    if (parsed.error != null) return [String(parsed.error)]
-  }
-
-  return [message]
+  return [apiErrorMessage(input)]
 }
 
 // Parallel fetch for dashboard data (async-parallel pattern)
@@ -2197,8 +2402,10 @@ export async function getIncidentReport(params: { mitigation_id?: string; ip?: s
   })
 
   if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") dispatchAuthExpired()
-    throw new Error(`API error ${res.status}: ${await res.text()}`)
+    const failure = new ApiError(res.status, await res.text().catch(() => ""))
+
+    checkSession(res.status, failure.code)
+    throw failure
   }
 
   return res.text()

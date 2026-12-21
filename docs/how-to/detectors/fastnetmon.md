@@ -68,8 +68,9 @@ TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
 prefixd finds this source's ban with the same `attack_uuid` and withdraws the
 rules that ban created or last extended, through the shared withdrawal
 lifecycle: each withdrawal keeps its original rule, actor, reason and
-operation ID across retries. A failed or ambiguous delete answers `503` and
-stays pending; resend the unban. A later ban for the same network under a new
+operation ID across retries. A failed or ambiguous delete answers `503`
+(`withdrawal_incomplete` or `withdrawal_unknown`) and stays pending; resend the
+unban. A later ban for the same network under a new
 `attack_uuid` extends the rule, and then only that later attack's unban
 withdraws it. An unban whose `attack_uuid` matches no ban from this source,
 including a host ban, answers `202` with `no_active_mitigation`, like any unban
@@ -309,9 +310,13 @@ PREFIXD_TOKEN_FILE="/etc/prefixd/fastnetmon.token"
 # Log file location (optional)
 PREFIXD_LOG="/var/log/prefixd-fastnetmon.log"
 
-# Delivery attempts for a ban or unban on a connection error, 408 or 503 (optional)
+# Delivery attempts for a ban or unban on a connection error or retryable
+# typed error code (optional)
 EVENT_POST_ATTEMPTS="3"
 EVENT_POST_DELAY_SECONDS="1"
+
+# Upper bound in seconds for a rate_limited retry_after_seconds (optional)
+EVENT_RETRY_AFTER_MAX_SECONDS="60"
 
 # Per-attempt bounds in seconds, at least 1 (optional)
 EVENT_CONNECT_TIMEOUT_SECONDS="5"
@@ -336,32 +341,49 @@ config on stdin (`curl -K -`), so the token never appears in `ps` or
 `/proc/*/cmdline`, and it refuses a malformed token without logging it.
 
 FastNetMon runs the script once per ban and once per unban and never repeats
-it. The script therefore retries the same event, with the same `event_id`,
-when prefixd cannot be reached, or answers `408` or `503`. A `408` means the
-request body took longer than 30 seconds to arrive, so prefixd accepted nothing.
-A `503` includes a ban that failed on the database, a standby or draining
-controller, and a mitigation that changed during admission. By default, the
+it. The script branches on the response's stable `code`, never on the human
+`error` text. It retries the same event, with the same `event_id`, when prefixd
+cannot be reached (a curl transport error), or answers a code it knows is safe
+to resend: `request_body_timeout` (`408`), `rate_limited` (`429`), and the
+`503` codes `storage_unavailable`, `unavailable`, `lookup_unavailable`,
+`standby`, `fence_lost`, `shutting_down`, `ban_admission_changed`,
+`automation_changed`, `automation_state_unavailable`, `withdrawal_incomplete`
+and `withdrawal_unknown`. A missing, unrecognized or status-inconsistent code is
+final, as is every other error code, including `internal_error` (`500`) and the
+conflict codes. Reinstall the script with the controller that emits these
+codes: an older controller's status-only error body is not retried.
+`request_body_timeout` means the request body took longer than 30 seconds to
+arrive, so prefixd accepted nothing. A `503` includes a ban that failed on the
+database, a standby or draining controller, and a mitigation that changed
+during admission.
+A `rate_limited` response waits `retry_after_seconds` when that field is a
+whole nonnegative number, clamped to `EVENT_RETRY_AFTER_MAX_SECONDS` (default
+60) so a server value cannot hold the notify call open without bound. A
+missing or invalid `retry_after_seconds` falls back to
+`EVENT_POST_DELAY_SECONDS`, as do the other retried codes. By default, the
 script gives up on an attempt after 15 seconds, so it normally never sees a
-`408`. It stops after
-`EVENT_POST_ATTEMPTS` attempts in total, each bounded by the two timeouts.
-After a successful curl transfer, any other `4xx` ends retries. A retried ban meeting
-its own event ID as `409` counts as recorded intent only when
-curl completes and the valid JSON identifies that event, `event_outcome` says
-`mitigated`, `extended` or `dry_run`, and every listed mitigation ID is a complete
-UUID. The list must not be empty. It logs `INTENT_RECORDED`, which does not prove
-current enforcement; refused or interrupted outcomes remain errors. A `409`
-whose outcome is `paused` is final too: it logs `PAUSED` and exits successfully,
-because a pause recorded the ban and a resend stays a duplicate. It refuses
-to run at all without a token, unless
-`PREFIXD_AUTH_MODE=none`. A `403` means the token
-is not bound to `fastnetmon`, or is bound to another POP. A `409` on a ban
-means the event ID already arrived, or the rule conflicts with speaker or
-injection ownership; read the error text. A `503` can be returned after the
-event row was stored. New incomplete attempts resume with the same event ID on
-their original POP; another POP returns `409` without a recorded outcome.
-Use separate event IDs for separate intended POP admissions. Committed intent
-returns `409` with its recorded outcome. Historical ambiguous
-attempts are refused with an unknown-outcome conflict; inspect them before
+`request_body_timeout`. It stops after `EVENT_POST_ATTEMPTS` attempts in total,
+each bounded by the two timeouts.
+
+A retried ban counts as recorded intent only when curl completes with `409`,
+the JSON code is `duplicate_event`, `event_outcome.outcome` is `mitigated`, `extended` or
+`dry_run`, and every listed mitigation ID is a complete UUID. The list must not
+be empty. It logs `INTENT_RECORDED`, which does not prove current enforcement;
+refused, interrupted, differently coded or incomplete responses remain errors.
+A `duplicate_event` whose outcome is `paused` with an empty mitigation ID list
+is final: it logs `PAUSED` and exits successfully, because a pause recorded the
+ban and a resend stays a duplicate. A `duplicate_event` on the first attempt or
+on an unban is a final error, as is any other recorded outcome. The script refuses to
+run at all without a token, unless `PREFIXD_AUTH_MODE=none`. A `403`
+(`forbidden`, `source_not_bound` or `token_pop_mismatch`) means the token is not
+bound to `fastnetmon`, or is bound to another POP. Other `409` codes are
+conflicts with speaker or injection ownership, not duplicates, and end retries.
+A retryable `503` can be returned after the event row was stored. New
+incomplete attempts resume with the same event ID on their original POP;
+another POP returns `conflict_wrong_pop` without a recorded outcome. Use
+separate event IDs for separate intended POP admissions. Committed intent
+returns `duplicate_event` with its recorded outcome. Historical ambiguous
+attempts are refused with `conflict_ban_admission_unknown`; inspect them before
 authorizing a new event ID. Check `GET /v1/mitigations`, not just the event. Point `PREFIXD_API` at the active
 controller, or at a load balancer that routes by `GET /v1/ready`; see
 [controller fence and rolling deploys](../upgrading.md#controller-fence-and-rolling-deploys).
@@ -389,8 +411,9 @@ sudo systemctl restart fastnetmon
 3. Script generates a unique UUID `event_id` for each ban occurrence. The
    victim always comes from `$1`: a manual IPv6 ban's stdin says
    `IP: 0.0.0.0`.
-4. Sends `POST /v1/events` with `action: "ban"` and numeric `confidence: 0.9`, retrying a connection error,
-   `408` or `503` up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
+4. Sends `POST /v1/events` with `action: "ban"` and numeric `confidence: 0.9`, retrying a connection
+   error or a retryable error code (`request_body_timeout`, `rate_limited` or the retryable `503`
+   codes) up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
 5. prefixd stores the event, applies ownership, correlation and playbook gates,
    then admits a mitigation and attempts the announcement; any gate can stop the
    ban without a mitigation
@@ -422,14 +445,14 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
-| 400 | `error` | invalid event, or a VPN default scope refused a blackhole | error text; `default_scope`/`vpn_scopes` |
-| 403 | `error` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |
-| 408 | `error` | the request body took longer than 30 seconds to arrive; nothing was accepted | the script retries the same event ID; check the network path |
-| 422 | `error` | guardrail or VPN scope refused; the event may still be recorded | error text: safelist, quota, `l3vpn` capability |
-| 429 | `error` | event rate limit | `http.rate_limit`; wait |
-| 409 | `error`, optional `event_outcome` | completed duplicate, historical unknown outcome, speaker binding or owner conflict | recorded outcome and mitigation IDs; unknown historical admission needs operator inspection |
-| 500 | `error` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
-| 503 | `error` | the database failed or was too slow, controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
+| 400 | `validation_failed`, `malformed_json` | invalid event | error text; final |
+| 403 | `forbidden`, `source_not_bound`, `token_pop_mismatch` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |
+| 408 | `request_body_timeout` | the request body took longer than 30 seconds to arrive; nothing was accepted | the script retries the same event ID; check the network path |
+| 422 | `invalid_body` or a guardrail code such as `safelisted`, `quota_exceeded` | guardrail or VPN scope refused; the event may still be recorded | the code and error text: safelist, quota, `l3vpn` capability |
+| 429 | `rate_limited`, `retry_after_seconds` | event rate limit | `http.rate_limit`; the script retries after the bounded wait |
+| 409 | `duplicate_event` with `event_outcome`; or a `conflict_*` code | completed duplicate; historical unknown outcome, speaker binding, owner or POP conflict | only a retried ban's `duplicate_event` is interpreted; other conflicts are final |
+| 500 | `internal_error`, `mutation_outcome_unknown` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
+| 503 | `storage_unavailable`, `unavailable`, `lookup_unavailable`, `standby`, `fence_lost`, `shutting_down`, `ban_admission_changed`, `automation_changed`, `automation_state_unavailable`, `withdrawal_incomplete`, `withdrawal_unknown` | the database failed or was too slow, controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
 
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
 returned its ID; it does not prove the speaker exported the rule or a router
@@ -456,7 +479,7 @@ controller (or use the dashboard editors). See the
 1. FastNetMon attack subsides
 2. Calls script with args: `$1=IP $2=direction $3=pps $4=unban`; no attack details are sent
 3. Script sends `POST /v1/events` with `action: "unban"`, `source: "fastnetmon"`
-   and the victim from `$1`, retrying a connection error, `408` or `503` like a ban
+   and the victim from `$1`, retrying a connection error or a retryable error code like a ban
 4. prefixd withdraws every live mitigation for that victim on its POP that
    `fastnetmon` created, comparing the address in canonical form, and answers
    `withdrawn` with their IDs. With none left it answers
@@ -730,9 +753,13 @@ tail -f /var/log/prefixd-fastnetmon.log
    TLS library lacks TLS 1.3, or offers neither ML-KEM nor P-384 key exchange,
    which prefixd's native listener requires. Use a curl built against OpenSSL
    1.1.1 or later with its default groups
-1. **503 Service Unavailable**: Read the response. A standby or draining
-   controller, unavailable storage, or a changed mitigation or pending withdrawal
-   can return `503`. The script retries the same event ID. Use `GET /v1/ready`
+1. **503 Service Unavailable**: Read the response `code`. A standby or draining
+   controller (`standby`, `fence_lost`, `shutting_down`), unavailable storage
+   (`storage_unavailable`, `lookup_unavailable`, `unavailable`), a changed
+   mitigation (`ban_admission_changed`, `automation_changed`,
+   `automation_state_unavailable`) or a pending withdrawal
+   (`withdrawal_incomplete`, `withdrawal_unknown`) can return `503`. The script
+   retries the same event ID only for these codes. Use `GET /v1/ready`
    to route delivery to a ready controller on the original POP; recovery of
    storage or pending withdrawal may still be needed there.
 2. **401 Unauthorized**: the token is not a valid API token, or it was

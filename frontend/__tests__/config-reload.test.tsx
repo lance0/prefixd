@@ -32,6 +32,7 @@ async function expectReloadStatus(button: string) {
   expect(warning).toHaveClass("text-warning")
 
   const failure = await reload(button, json({
+    code: "config_invalid",
     error: "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log",
   }, 422), invalid)
 

@@ -20,7 +20,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
-import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorStatus, type OperatorInfo, type ReloadStatus } from "@/lib/api"
+import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
 import { useTabParam } from "@/hooks/use-tab-param"
@@ -171,7 +171,7 @@ export default function AdminPage() {
       })
       await mutateSafelist()
     } catch (err) {
-      setSafelistError2(err instanceof Error ? err.message : "Failed to add prefix")
+      setSafelistError2(err instanceof Error ? apiErrorMessage(err) : "Failed to add prefix")
     } finally {
       setIsAddingSafelist(false)
     }
@@ -182,7 +182,7 @@ export default function AdminPage() {
       await removeSafelist(prefix)
       await mutateSafelist()
     } catch (err) {
-      setSafelistError2(err instanceof Error ? err.message : "Failed to remove prefix")
+      setSafelistError2(err instanceof Error ? apiErrorMessage(err) : "Failed to remove prefix")
     }
   }
 
@@ -219,7 +219,7 @@ export default function AdminPage() {
       setNewPassword("")
       setNewRole("operator")
     } catch (err) {
-      setUserError(err instanceof Error ? err.message : "Failed to create user")
+      setUserError(err instanceof Error ? apiErrorMessage(err) : "Failed to create user")
     } finally {
       setIsCreatingUser(false)
     }
@@ -231,7 +231,7 @@ export default function AdminPage() {
     try {
       await deleteOperator(op.operator_id)
     } catch (err) {
-      setDeleteUserError(err instanceof Error && apiErrorStatus(err) === 409
+      setDeleteUserError(err instanceof Error && apiErrorCode(err) === "conflict_last_admin"
         ? `${op.username} is the last local Admin and cannot be deleted. SSO accounts do not count.`
         : `${op.username} could not be deleted. Try again.`)
     }
@@ -257,7 +257,7 @@ export default function AdminPage() {
       setNewUserPassword("")
       setCurrentPassword("")
     } catch (err) {
-      setUserError(err instanceof Error ? err.message : "Failed to change password")
+      setUserError(err instanceof Error ? apiErrorMessage(err) : "Failed to change password")
     } finally {
       setIsChangingPassword(false)
     }

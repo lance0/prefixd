@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { buildEvidenceLadder, EvidenceLadder, mitigationRouterNote, routeTargetKey, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
-import type { BlackholeExportEvidence, LocalFlowSpecRule, Mitigation, SpeakerRoutesResponse } from "@/lib/api"
+import { ApiError, type BlackholeExportEvidence, type LocalFlowSpecRule, type Mitigation, type SpeakerRoutesResponse } from "@/lib/api"
 
 const base: Mitigation = {
   mitigation_id: "rule-1",
@@ -168,20 +168,36 @@ describe("speaker inventory query state", () => {
   const data: SpeakerRoutesResponse = { backend: "rustbgpd", read_at, observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
 
   it("reports a failed refresh as an error even while SWR keeps stale data", () => {
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") }, coversAll)).toEqual({ state: "error" })
-    const rung = renderLadder(base, speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") }, coversAll))("observed")
+    const error = new ApiError(502, JSON.stringify({ code: "speaker_observation_failed", error: "speaker read failed" }))
+
+    expect(speakerInventoryFromQuery({ data, error }, coversAll)).toEqual({ state: "error" })
+    const rung = renderLadder(base, speakerInventoryFromQuery({ data, error }, coversAll))("observed")
     expect(rung).toHaveAttribute("data-state", "unknown")
     expect(within(rung).queryByText("Confirmed")).not.toBeInTheDocument()
   })
 
-  it("reports 501 as unsupported", () => {
-    expect(speakerInventoryFromQuery({ error: new Error("API error 501: not supported") }, coversAll)).toEqual({ state: "unsupported" })
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 501: not supported") }, coversAll)).toEqual({ state: "unsupported" })
+  it("reports the coded 501 as unsupported", () => {
+    const error = new ApiError(501, JSON.stringify({ code: "speaker_observation_unsupported", error: "not supported" }))
+
+    expect(speakerInventoryFromQuery({ error }, coversAll)).toEqual({ state: "unsupported" })
+    expect(speakerInventoryFromQuery({ data, error }, coversAll)).toEqual({ state: "unsupported" })
+  })
+
+  it("does not treat 501 without the observation code as unsupported", () => {
+    for (const body of [
+      "not supported",
+      JSON.stringify({ error: "not supported" }),
+      JSON.stringify({ code: "speaker_observation_failed", error: "not supported" }),
+    ]) {
+      expect(speakerInventoryFromQuery({ error: new ApiError(501, body) }, coversAll)).toEqual({ state: "error" })
+    }
   })
 
   it("reports a refused read (403) as a failed read, so the rung is Unknown", () => {
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 403: forbidden") }, coversAll)).toEqual({ state: "error" })
-    expect(renderLadder(base, speakerInventoryFromQuery({ error: new Error("API error 403: forbidden") }, coversAll))("observed")).toHaveAttribute("data-state", "unknown")
+    const error = new ApiError(403, JSON.stringify({ code: "forbidden", error: "forbidden" }))
+
+    expect(speakerInventoryFromQuery({ data, error }, coversAll)).toEqual({ state: "error" })
+    expect(renderLadder(base, speakerInventoryFromQuery({ error }, coversAll))("observed")).toHaveAttribute("data-state", "unknown")
   })
 
   it("uses fresh data only when there is no error", () => {

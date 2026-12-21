@@ -80,6 +80,11 @@ describe("withdrawMitigation outcomes", () => {
     singleRoute({ error: "lost", withdrawal: "not_saved", code: "mutation_outcome_unknown" }, 500)
     await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
 
+    for (const code of ["not_active", "withdrawal_incomplete", "invalid_reason", "no_such_code"]) {
+      singleRoute({ error: "not saved", withdrawal: "not_saved", code }, 503)
+      await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
+    }
+
     singleRoute({ error: "lost", withdrawal: "not_saved" }, 500)
     await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
 

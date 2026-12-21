@@ -19,7 +19,7 @@ import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-d
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useDiversions } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { armScrubber, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
+import { apiErrorMessage, armScrubber, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { formatTimeRemaining } from "@/lib/format"
 
@@ -130,7 +130,7 @@ export function ScrubbersContent() {
     setBusy(true); setError(""); setMessage("")
 
     try { await work(); await Promise.all([profiles.mutate(), diversions.mutate()]) }
-    catch (error) { setError(error instanceof Error ? error.message : "The operation could not be confirmed.") }
+    catch (error) { setError(error instanceof Error ? apiErrorMessage(error) : "The operation could not be confirmed.") }
     finally { setBusy(false) }
   }
 
@@ -144,7 +144,7 @@ export function ScrubbersContent() {
 
       return true
     } catch (error) {
-      setWithdrawError(error instanceof Error ? error.message : "The withdrawal could not be confirmed.")
+      setWithdrawError(error instanceof Error ? apiErrorMessage(error) : "The withdrawal could not be confirmed.")
 
       return false
     } finally {

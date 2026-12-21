@@ -15,7 +15,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { createBlackhole, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE } from "@/lib/api"
+import { apiErrorMessage, createBlackhole, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE } from "@/lib/api"
 
 // The controller caps blackholes at blackhole.max_ttl_seconds (3600 by default).
 const DEFAULT_TTL_SECONDS = "600"
@@ -75,7 +75,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
       router.push(`/mitigations/${mitigation.mitigation_id}`)
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to create blackhole")
-      setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : error.message)
+      setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
     } finally {
       setIsSubmitting(false)
     }

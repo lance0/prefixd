@@ -23,7 +23,7 @@ import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/stat
 import { StatusPill, Tag } from "@/components/dashboard/status-pill"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useApiTokens, useCorrelationConfig } from "@/hooks/use-api"
-import { createApiToken, revokeApiToken, serverErrors, type ApiToken, type NewApiToken, type TokenScope } from "@/lib/api"
+import { apiErrorMessage, createApiToken, revokeApiToken, type ApiToken, type NewApiToken, type TokenScope } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { MISSING, formatRelative } from "@/lib/format"
 
@@ -224,7 +224,7 @@ export function ApiTokensPanel() {
       setRevokeTarget(null)
       await mutate()
     } catch (e) {
-      setRevokeError(e instanceof Error ? serverErrors(e.message).join(" ") : "Failed to revoke the token")
+      setRevokeError(e instanceof Error ? apiErrorMessage(e) : "Failed to revoke the token")
     } finally {
       setIsRevoking(false)
     }
@@ -469,7 +469,7 @@ function CreateTokenDialog({ open, onOpenChange, sources, bearerAdapters, onCrea
       // Refetch the list; the create response, which holds the secret, never enters the cache.
       onCreated()
     } catch (e) {
-      setError(e instanceof Error ? serverErrors(e.message).join(" ") : "Failed to create the token")
+      setError(e instanceof Error ? apiErrorMessage(e) : "Failed to create the token")
     } finally {
       setIsCreating(false)
     }
