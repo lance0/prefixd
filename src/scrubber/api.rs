@@ -163,13 +163,28 @@ fn withdrawal<T: Serialize>(
     match result {
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
         Err(failure) => {
-            let error = failure.error;
+            let not_saved = failure.withdrawal == WithdrawalOutcome::NotSaved;
+            let original = failure.error;
+            // storage_error logs a database cause, so log it only once.
+            let logged = not_saved
+                && matches!(
+                    &original,
+                    PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_)
+                );
+            // A pre-commit storage failure is a known refusal: map it to the
+            // same 503 storage_unavailable answer as an operator mitigation
+            // withdrawal, keeping stored-data decode and other causes typed.
+            let error = if not_saved {
+                crate::api::handlers::storage_error(original, "scrubber withdrawal")
+            } else {
+                original
+            };
             let status = error.status_code();
-            if status.is_server_error() {
+            if status.is_server_error() && !logged {
                 crate::api::handlers::log_server_error(&error, "scrubber operation");
             }
             let code = error.code();
-            if failure.withdrawal == WithdrawalOutcome::NotSaved {
+            if not_saved {
                 // Nothing was written, so the code keeps its typed cause and
                 // the text does not call the outcome unconfirmed.
                 let text = match code {
@@ -419,8 +434,8 @@ pub async fn get(
     (status=415,body=DiversionWithdrawalError,description="No `Content-Type: application/json` header, such as a bare POST with no body; withdrawal not saved"),
     (status=422,body=DiversionWithdrawalError,description="Request body does not match the schema, such as a missing `reason`; withdrawal not saved"),
     (status=429,body=DiversionWithdrawalError,description="Rate limited; withdrawal not saved"),
-    (status=500,body=DiversionWithdrawalError,description="Storage failure or unconfirmed durable outcome; withdrawal says whether intent was saved"),
-    (status=503,body=DiversionWithdrawalError,description="Controller standby or fence lost; withdrawal says whether intent was saved"),
+    (status=500,body=DiversionWithdrawalError,description="Stored-data decode failure or unconfirmed durable outcome; withdrawal says whether intent was saved"),
+    (status=503,body=DiversionWithdrawalError,description="Controller standby, storage unavailable, lost fence, or unconfirmed withdrawal COMMIT; withdrawal says whether intent was saved or unknown"),
 ))]
 pub async fn withdraw(
     State(state): State<Arc<AppState>>,
@@ -524,6 +539,33 @@ mod tests {
             1,
             "{text}"
         );
+    }
+
+    /// A database cause is logged once at the withdrawal boundary, whether the
+    /// first save was refused, lost its COMMIT reply or committed.
+    #[test]
+    fn diversion_withdrawal_database_failures_are_logged_once() {
+        for outcome in [
+            WithdrawalOutcome::NotSaved,
+            WithdrawalOutcome::Unknown,
+            WithdrawalOutcome::Pending,
+        ] {
+            let logs = CapturedLogs::default();
+            let _subscriber = capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let failure = super::super::controller::DiversionWithdrawalFailure {
+                withdrawal: outcome,
+                error: PrefixdError::Database(sqlx::Error::PoolTimedOut),
+            };
+            drop(withdrawal::<()>(Err(failure)));
+            let text = logs.text();
+            let logged = text.matches("database request failed").count();
+            assert_eq!(logged, 1, "{outcome:?}: {text}");
+        }
     }
 
     #[tokio::test]

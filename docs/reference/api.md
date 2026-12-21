@@ -5786,12 +5786,14 @@ vocabulary:
 
 | Value | Meaning |
 |---|---|
-| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, authorization (`403`), rate limiting (`429`), unknown ID, wrong POP, standby, storage failures before the first save, and the fence or scrubber-state failures that happen before the first save. It applies to this attempt only: it does not prove that no earlier withdrawal exists. |
-| `unknown` | The initial withdrawal save's outcome is unconfirmed. Check the diversion and audit before retrying. |
+| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, authorization (`403`), rate limiting (`429`), unknown ID, wrong POP, standby, storage failures before the first save (`503` `storage_unavailable`; stored-data decode failures keep `500` `internal_error`), and the fence or scrubber-state failures that happen before the first save. It applies to this attempt only: it does not prove that no earlier withdrawal exists. |
+| `unknown` | The initial withdrawal save's COMMIT reply was lost (`503` `withdrawal_unknown`), or its COMMIT reply was lost while the controller also lost its fence (`503` `fence_lost`). Storage failures before COMMIT are never `unknown`. Check the diversion and audit before retrying. |
 | `pending` | Withdrawal intent was saved and completion is unconfirmed. The controller reconciles the saved withdrawal and retains the diversion until exact absence is confirmed. Refresh before retrying; never create the same diversion again. |
 
-`fence_lost` and `conflict_scrubber_state` can occur before the save
-(`not_saved`) or after it (`pending`); read `withdrawal`, not the code alone.
+`fence_lost` can occur before COMMIT (`not_saved`), when the COMMIT reply was
+lost (`unknown`), or after a committed save (`pending`).
+`conflict_scrubber_state` can occur before the save (`not_saved`) or after it
+(`pending`). Read `withdrawal`, not the code alone.
 The response also carries `code` and `error`; a `429` includes
 `retry_after_seconds`.
 
@@ -5819,10 +5821,13 @@ outstanding. Audit details add `return_match` and `export_community`.
 Arm, create and withdraw each allow five seconds for database reads and
 write preparation after acquiring the lifecycle lock. The last second is
 reserved for the arm audit, speaker results or a latch. Speaker calls and
-commits can take the request beyond five seconds. A database timeout returns
-`500` with `scrubber operation could not be confirmed`. An earlier write
-may already have committed. Check the profile, diversions and audit before
-retrying. An unconfirmed arm audit leaves the profile unarmed.
+commits can take the request beyond five seconds. A database timeout on arm or
+create returns `500` with `scrubber operation could not be confirmed`. An
+earlier write may already have committed. Check the profile, diversions and
+audit before retrying. An unconfirmed arm audit leaves the profile unarmed. On
+withdraw, a timeout before the withdrawal is saved returns `503`
+`storage_unavailable` with `"withdrawal": "not_saved"`, and a timeout after it
+is saved returns `500` with `"withdrawal": "pending"`.
 
 Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
 at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
@@ -5841,8 +5846,8 @@ them. A later request still needs a valid reason, which is not recorded.
 | `404` | Unknown profile, or unknown diversion in this POP |
 | `409` | `conflict_scrubber_state` or another specific conflict such as `conflict_wrong_pop`: scrubbers disabled, profile not ready and armed, stale readiness, revision changed, victim held by other intent, or a diversion from another POP |
 | `422` | Guardrail or quota rejection, or a malformed body, including an arbitrary `target` or `owner` |
-| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, or `storage_unavailable` when the database could not complete it |
-| `500` | `mutation_outcome_unknown` on arm, create or withdraw; `internal_error` on reads |
+| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, `storage_unavailable` when the database could not complete it, or `withdrawal_unknown` when a withdrawal's COMMIT reply was lost |
+| `500` | `mutation_outcome_unknown` for unconfirmed arm, create or withdraw outcomes; `internal_error` on stored-data failures, known refusals and reads |
 
 See the [workflow and payloads](../how-to/scrubber-diversion.md).
 
