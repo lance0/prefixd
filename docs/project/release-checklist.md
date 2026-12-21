@@ -423,40 +423,27 @@ Check these on the release candidate before opening the release PR:
         at controller stop, with observation gaps stated.
 
       The guide must have a section for this version pair.
-- [ ] Before qualifying the [0.30.0 to 0.29.1 rollback](../how-to/upgrading.md#rollback-0300-to-0291),
-      use a Linux host that can run the controller binaries from both images.
-      Pull the published 0.29.1 controller and reuse the local smoke build
-      labeled `prefixd.smoke.ref` with its full commit. If building separately,
-      build once from a clean candidate checkout:
+- [ ] For a one-way migration, run the [restore drill](../how-to/upgrading.md#one-way-restore-drill)
+      from the previous release to the candidate. Use a clean Linux checkout,
+      the previous Git tag, local Docker, Python 3.11+ and the Rust build tools.
+      For the first migration after 0.30.0:
 
       ```bash
-      git fetch origin tag v0.29.1
-      docker pull ghcr.io/lance0/prefixd@sha256:cc3d91fcdeda6567c873e6a36c5a52803b4ab19bdbd7186ffc2d429a074c3dca
-      test -z "$(git status --porcelain)" || exit 1
-      export PREFIXD_IMAGE="prefixd:rollback-$(git rev-parse HEAD)"
-      docker build --label "prefixd.smoke.ref=$(git rev-parse HEAD)" -t "$PREFIXD_IMAGE" .
-      uv run scripts/test-rollback-live.py rustbgpd
-      uv run scripts/test-rollback-live.py gobgp
+      git fetch origin tag v0.30.0
+      python3 scripts/test-restore-live.py v0.30.0
       ```
 
-      For an existing build, set `PREFIXD_IMAGE` to its local reference and
-      skip the build. Compare `build.json` in both runs: the controller image
-      IDs and the hashes of `prefixd` and `prefixdctl` must match across runs.
-      Attach both evidence directories to the private release record. Record
-      versions, image digests and results in the release PR. Require:
-      - uninterrupted peer and RPC records through retry, reconciliation and
-        leased re-adds, with no announcement of ended rules;
-      - matching surviving rules in each speaker view and at the peer,
-        unchanged foreign intent, original withdrawal completion and drained
-        diversion legs;
-      - successful database verification and isolated access checks;
-      - the same withdrawn rule announced again by each disposable control
-        that omits `--commit`.
-
-      A gap or failed read invalidates the run. These checks cover the control
-      plane, not router enforcement. The stale callback check does not test a
-      fresh directory sign-in, which requires a real identity provider.
-      If either profile fails, do not qualify the rollback.
+      Require a stopped pre-upgrade backup, successful candidate migration
+      and restart, a used detector event ID, a token revocation and an active
+      pause on the upgraded database. The older controller must refuse that
+      schema and start cleanly on a separate restore. Require a mitigation
+      active at backup and withdrawn after upgrade to return Active under the
+      same ID. Verify that the revoked token works again, the pause is gone
+      and replaying both the used and paused event IDs creates rules. **A
+      skipped pause does not qualify a release that introduces pause.**
+      Keep the logs privately, including failures. Record the date, command,
+      commits, schemas, backup digest and results in the release record.
+      This database drill does not replace the speaker upgrade proof above.
 - [ ] Known limitations are reviewed and stated in the release notes.
 - [ ] [`release/upgrades.json`](../../release/upgrades.json) has an entry for
       `X.Y.Z` and names every source version the upgrade proof covers, with
