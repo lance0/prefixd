@@ -535,6 +535,94 @@ async fn write_bound_canceled_refresh_releases_its_slot_before_unlock() {
     assert_eq!(expiry(&observer, &id).await, before);
 }
 
+/// A TCP proxy to PostgreSQL. Once `frozen` is set it stops forwarding
+/// server replies but keeps both sockets open, like a black-holed path: no
+/// RST, so only a client-side bound ends a wait for a reply.
+async fn freezable_proxy(observer: &PgPool) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let options = observer.connect_options();
+    let target = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let frozen = Arc::new(AtomicBool::new(false));
+    let flag = frozen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(target.clone())
+                .await
+                .unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            });
+            let frozen = flag.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                while let Ok(n @ 1..) = server_read.read(&mut buf).await {
+                    if frozen.load(SeqCst) {
+                        // Hold both halves open and never deliver.
+                        std::future::pending::<()>().await;
+                    }
+                    if client_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, frozen)
+}
+
+/// The release after an advisory write pings, which first waits for any
+/// reply still in flight. A black-holed socket must not hold the request
+/// past the write's deadline, and closing it frees the slot.
+#[tokio::test]
+async fn write_bound_black_holed_release_ends_at_the_deadline() {
+    let (_container, observer) = postgres().await;
+    let (port, frozen) = freezable_proxy(&observer).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            observer
+                .connect_options()
+                .as_ref()
+                .clone()
+                .host("127.0.0.1")
+                .port(port),
+        )
+        .await
+        .unwrap();
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let id = local_session(&observer).await.to_string();
+    frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Every reply is now lost. Paused time jumps to each pending timer.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let refreshed = timeout(Duration::from_secs(30), refresh(&repo, &id))
+        .await
+        .expect("the release held the refresh past its deadline");
+    assert!(refreshed.is_err());
+    // Timers fire on the next whole millisecond.
+    assert!(
+        start.elapsed() <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(2),
+        "{:?} {refreshed:?}",
+        start.elapsed()
+    );
+    let stamped = timeout(
+        Duration::from_secs(30),
+        repo.touch_api_token(Uuid::new_v4(), chrono::Utc::now(), chrono::Utc::now()),
+    )
+    .await
+    .expect("the release held the stamp past its deadline");
+    assert!(stamped.is_err());
+    // Both connections were closed, not left draining in the pool.
+    assert_eq!(pool.size(), 0);
+}
+
 /// Constraint details carry the failing row, so its ID. Failed sign-in saves,
 /// refreshes and stamps log only their SQLSTATE.
 #[tokio::test]

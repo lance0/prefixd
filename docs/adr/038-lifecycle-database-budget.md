@@ -149,7 +149,8 @@ when the caller disconnects. Credential writes begin with an explicit
 statement takes its own. Idle session refreshes and the two stamps are
 advisory: each takes a connection only if one stays free, never queues for a
 busy pool, and is skipped otherwise, so it cannot hold the slot that admission
-or withdrawal needs.
+or withdrawal needs. Returning that connection stays within the write's
+deadline; a release that cannot drain in time closes the connection instead.
 
 ### Withdrawal and partial progress
 

@@ -1216,9 +1216,13 @@ impl Repository {
             return Ok(None);
         };
         let result = Self::credential_write_on(&mut connection, deadline, write).await;
-        // Return the connection before the caller drops any claim, so the
-        // next stamp never overlaps this one's release.
-        connection.return_to_pool().await;
+        // The release pings, so it first drains any reply still in flight. A
+        // frozen server or black-holed socket would hold the caller until TCP
+        // gives up. `statement_budget` leaves the last 500 ms for this; past
+        // the deadline, dropping the release closes the socket and frees the
+        // slot at once. Either way the connection is gone before the caller
+        // drops any claim, so the next stamp never overlaps this one.
+        let _ = tokio::time::timeout_at(deadline, connection.return_to_pool()).await;
         result.map(Some)
     }
 
