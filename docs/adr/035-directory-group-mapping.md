@@ -282,13 +282,15 @@ restore the layer's seven-day limit. The grant still ends on time.
 The callback claims the pending row, calls the issuer, verifies the token and
 maps the role before it writes to the dashboard session. One transaction then:
 
-1. inserts the identity, or on an `(issuer, subject)` conflict updates its
-   display name and last sign-in and clears `deleted_at`, but only
-   `WHERE oidc_identities.sign_in_cutoff < $start_order`; PostgreSQL checks this
-   after it locks the row, and the lock is held until the transaction ends;
+1. inserts the identity with `ON CONFLICT (issuer, subject) DO NOTHING`. On a
+   conflict, a separate statement locks the identity with `FOR UPDATE`, but
+   only `WHERE sign_in_cutoff < $start_order`, reads `deleted_at` under that
+   lock, then updates the display name and last sign-in and clears
+   `deleted_at`. PostgreSQL checks the cutoff again after any wait for the
+   lock, and the lock is held until the transaction ends;
 2. inserts the grant.
 
-If step 1 returns no row, the transaction rolls back and nothing changes. The
+If step 1 updates no row, the transaction rolls back and nothing changes. The
 sign-in fails as `login_expired`, at stage `grant` with reason
 `account_deleted`.
 

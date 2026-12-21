@@ -791,8 +791,8 @@ The table lists ID, username, role, creation time, last login and **Created by**
 for each local account. The creator is the local Admin's username or the
 directory Admin's permanent `oidc:<account_id>`. **Not recorded** means no
 creator was stored, including for accounts created with the CLI. JSON returns
-an array with `id`, `username`, `role`, `created_at`, `last_login` and
-`created_by`. A missing creator is `null`, not the name of a person or tool.
+an array with `id`, `username`, `role`, `created_at`, `created_by` and
+`last_login`. A missing creator is `null`, not the name of a person or tool.
 
 ---
 

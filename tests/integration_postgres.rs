@@ -248,14 +248,30 @@ async fn test_cli_operator_list_matches_shipped_schema() {
             }
         ])
     );
-    let table = list(&ctx, "table").await;
-    let mut lines = table.lines();
-    assert!(lines.next().unwrap().ends_with("CREATED BY"));
-    let admin = lines.nth(1).unwrap();
-    assert!(admin.contains("list-admin") && admin.ends_with("Not recorded"));
-    let viewer = lines.next().unwrap();
-    assert!(viewer.contains("list-viewer") && viewer.contains("2026-01-03 07:08:09"));
-    assert!(viewer.ends_with("oidc:00000000-0000-4000-8000-000000000003"));
+    assert_eq!(
+        list(&ctx, "table").await,
+        format!(
+            "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  CREATED BY\n{}\n\
+             {:<36}  {:<20}  {:<8}  {:<20}  {:<19}  Not recorded\n\
+             {:<36}  {:<20}  {:<8}  {:<20}  {:<19}  oidc:00000000-0000-4000-8000-000000000003\n",
+            "ID",
+            "USERNAME",
+            "ROLE",
+            "CREATED",
+            "LAST LOGIN",
+            "-".repeat(123),
+            "00000000-0000-4000-8000-000000000001",
+            "list-admin",
+            "admin",
+            "2026-01-01 01:02:03",
+            "never",
+            "00000000-0000-4000-8000-000000000002",
+            "list-viewer",
+            "viewer",
+            "2026-01-02 04:05:06",
+            "2026-01-03 07:08:09"
+        )
+    );
 
     sqlx::query("UPDATE operators SET created_by = $1 WHERE username = 'list-viewer'")
         .bind("local-admin\nnext")

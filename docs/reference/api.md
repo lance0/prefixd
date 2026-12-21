@@ -3540,6 +3540,9 @@ Deleting a directory account writes an `sso_account.delete` audit row in the
 same transaction, targeting type `sso_account` and the account's permanent audit
 ID `oidc:<account_id>`, with empty details and the signed-in Admin's username as
 actor. The issuer and subject stay in the Admin-only directory account list.
+A first sign-in writes `sso_account.create`, and a sign-in that reactivates a
+deleted account writes `sso_account.restore`; see
+[account actions](#account-actions).
 
 ---
 
