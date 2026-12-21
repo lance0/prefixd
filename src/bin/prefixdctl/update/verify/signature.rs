@@ -53,23 +53,39 @@ fn require_version(bytes: &[u8]) -> Result<(), Failure> {
     }
 }
 
-fn claims(cmd: &mut Command, event: &str, reference: &str, commit: &str) {
-    cmd.args([
-        "--certificate-oidc-issuer",
-        ISSUER,
-        "--certificate-github-workflow-repository",
-        REPO,
-        "--certificate-github-workflow-name",
-        "Release",
-        "--certificate-github-workflow-sha",
-        commit,
-        "--certificate-github-workflow-trigger",
-        event,
-        "--certificate-github-workflow-ref",
-        reference,
-        "--certificate-identity",
-        &format!("https://github.com/{REPO}/.github/workflows/release.yml@{reference}"),
-    ]);
+fn required_claims(event: &str, reference: &str, commit: &str) -> [(&'static str, String); 7] {
+    [
+        ("--certificate-oidc-issuer", ISSUER.to_string()),
+        ("--certificate-github-workflow-repository", REPO.to_string()),
+        ("--certificate-github-workflow-name", "Release".to_string()),
+        ("--certificate-github-workflow-sha", commit.to_string()),
+        ("--certificate-github-workflow-trigger", event.to_string()),
+        ("--certificate-github-workflow-ref", reference.to_string()),
+        (
+            "--certificate-identity",
+            format!("https://github.com/{REPO}/.github/workflows/release.yml@{reference}"),
+        ),
+    ]
+}
+
+/// The `cosign verify-blob` command `verify` runs for one accepted trigger.
+fn verify_blob(
+    home: &Path,
+    [bundle, root, manifest]: [&Path; 3],
+    event: &str,
+    reference: &str,
+    commit: &str,
+) -> Command {
+    let mut cmd = cosign(home);
+    cmd.args(["verify-blob", "--bundle"])
+        .arg(bundle)
+        .arg("--trusted-root")
+        .arg(root);
+    for (flag, value) in required_claims(event, reference, commit) {
+        cmd.args([flag, &value]);
+    }
+    cmd.arg(manifest);
+    cmd
 }
 
 fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
@@ -158,13 +174,7 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
         ("workflow_run", "refs/heads/main"),
         ("push", &format!("refs/tags/{tag}")),
     ] {
-        let mut cmd = cosign(&home);
-        cmd.args(["verify-blob", "--bundle"])
-            .arg(&bundle)
-            .arg("--trusted-root")
-            .arg(&root);
-        claims(&mut cmd, event, reference, commit);
-        cmd.arg(&manifest);
+        let cmd = verify_blob(&home, [&bundle, &root, &manifest], event, reference, commit);
         match capture(cmd).await {
             Ok(_) => return Ok(()),
             Err(CommandError::Exited(1)) => continue,
@@ -241,6 +251,48 @@ mod tests {
     }
 
     #[test]
+    fn cosign_gets_exactly_the_seven_release_claims() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let cmd = verify_blob(
+            Path::new("/home"),
+            [Path::new("b"), Path::new("r"), Path::new("m")],
+            "workflow_run",
+            "refs/heads/main",
+            commit,
+        );
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "verify-blob",
+                "--bundle",
+                "b",
+                "--trusted-root",
+                "r",
+                "--certificate-oidc-issuer",
+                "https://token.actions.githubusercontent.com",
+                "--certificate-github-workflow-repository",
+                "lance0/prefixd",
+                "--certificate-github-workflow-name",
+                "Release",
+                "--certificate-github-workflow-sha",
+                commit,
+                "--certificate-github-workflow-trigger",
+                "workflow_run",
+                "--certificate-github-workflow-ref",
+                "refs/heads/main",
+                "--certificate-identity",
+                "https://github.com/lance0/prefixd/.github/workflows/release.yml@refs/heads/main",
+                "m",
+            ]
+        );
+    }
+
+    #[test]
     fn exact_cosign_version() {
         assert_eq!(require_version(br#"{"gitVersion":"v3.1.6"}"#), Ok(()));
         for value in ["v3.1.60", "v3.1.6-rc1", "v3.1.5", ""] {
@@ -260,33 +312,28 @@ mod tests {
         let signed = super::super::policy::parse(&fs::read(&manifest).unwrap(), "v0.30.0").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let mut flags = cosign(home);
-        claims(
-            &mut flags,
+        let root = fixtures.join("update-trust/trusted-root.json");
+        let bundle = release.join(BUNDLE);
+        let real = verify_blob(
+            home,
+            [&bundle, &root, &manifest],
             "workflow_run",
             "refs/heads/main",
             &signed.release.commit,
         );
         let verify = |wrong: &str| {
             let mut cmd = cosign(home);
-            cmd.args(["verify-blob", "--bundle"])
-                .arg(release.join(BUNDLE))
-                .arg("--trusted-root")
-                .arg(fixtures.join("update-trust/trusted-root.json"));
             let mut replaced = wrong.is_empty();
-            let mut args = flags.as_std().get_args();
-            while let Some(flag) = args.next() {
-                let value = args.next().unwrap();
-                cmd.arg(flag);
-                if flag == wrong {
+            let mut args = real.as_std().get_args();
+            while let Some(arg) = args.next() {
+                cmd.arg(arg);
+                if arg == wrong {
+                    args.next().unwrap();
                     cmd.arg("mismatched");
                     replaced = true;
-                } else {
-                    cmd.arg(value);
                 }
             }
             assert!(replaced, "required claim omitted: {wrong}");
-            cmd.arg(&manifest);
             capture(cmd)
         };
         verify("").await.unwrap();

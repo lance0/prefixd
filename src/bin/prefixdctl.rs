@@ -496,6 +496,31 @@ fn parse_reason(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+const INTENT_NOTE: &str = "active intent; not confirmed by the router";
+const DRY_RUN_NOTE: &str = "dry run; nothing sent";
+
+/// Human note for a live row: stored intent, never delivery. The row is
+/// stored before the announcement and stays active when it fails.
+fn live_intent_note(status: &str, origin_mode: Option<&str>) -> Option<&'static str> {
+    if !matches!(status, "active" | "escalated") {
+        return None;
+    }
+    match origin_mode {
+        Some("enforced") => Some(INTENT_NOTE),
+        Some("dry-run") => Some(DRY_RUN_NOTE),
+        _ => None,
+    }
+}
+
+/// List marker that points a live row at its footer note.
+fn live_intent_marker(note: Option<&str>) -> &'static str {
+    match note {
+        Some(INTENT_NOTE) => "*",
+        Some(DRY_RUN_NOTE) => "+",
+        _ => "",
+    }
+}
+
 /// Escape control characters for terminal output while keeping normal Unicode.
 fn human_text(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -683,6 +708,9 @@ struct MitigationResponse {
     /// Stored reason; omitted from JSON to preserve the existing subset.
     #[serde(default, skip_serializing)]
     reason: String,
+    /// Admission mode; read for human wording, omitted from JSON to keep the subset.
+    #[serde(default, skip_serializing)]
+    origin_mode: Option<String>,
     rate_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dscp: Option<u8>,
@@ -1658,6 +1686,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
             match health.active_mitigations {
+                // The count can include simulations, so it claims intent only.
+                Some(count) if health.mode.as_deref() != Some("dry-run") => {
+                    println!("Active Mitigations: {count} ({INTENT_NOTE})")
+                }
                 Some(count) => println!("Active Mitigations: {count}"),
                 None => println!("Active Mitigations: unavailable"),
             }
@@ -1937,7 +1969,14 @@ async fn cmd_mitigations(
                         println!(
                             "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  {}",
                             m.mitigation_id,
-                            m.status,
+                            format!(
+                                "{}{}",
+                                m.status,
+                                live_intent_marker(live_intent_note(
+                                    &m.status,
+                                    m.origin_mode.as_deref()
+                                ))
+                            ),
                             m.destination_label(),
                             m.vector,
                             if m.action_type == "mark" {
@@ -1959,6 +1998,19 @@ async fn cmd_mitigations(
                         }
                     }
 
+                    let notes: std::collections::BTreeSet<_> = resp
+                        .mitigations
+                        .iter()
+                        .filter_map(|m| live_intent_note(&m.status, m.origin_mode.as_deref()))
+                        .collect();
+                    if !notes.is_empty() {
+                        println!();
+                    }
+                    for note in [INTENT_NOTE, DRY_RUN_NOTE] {
+                        if notes.contains(note) {
+                            println!("{} {note}", live_intent_marker(Some(note)));
+                        }
+                    }
                     println!();
                     println!("Count: {}", resp.count);
                 }
@@ -1975,7 +2027,10 @@ async fn cmd_mitigations(
                 }
                 OutputFormat::Table => {
                     println!("Mitigation ID:  {}", m.mitigation_id);
-                    println!("Status:         {}", m.status);
+                    match live_intent_note(&m.status, m.origin_mode.as_deref()) {
+                        Some(note) => println!("Status:         {} ({note})", m.status),
+                        None => println!("Status:         {}", m.status),
+                    }
                     println!("Victim IP:      {}", m.destination_label());
                     println!("Vector:         {}", m.vector);
                     println!("Action:         {}", m.action_type);
@@ -2879,6 +2934,26 @@ mod tests {
             32
         );
         assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
+
+    #[test]
+    fn live_intent_note_claims_intent_never_delivery() {
+        assert_eq!(
+            live_intent_note("active", Some("enforced")),
+            Some(INTENT_NOTE)
+        );
+        assert_eq!(
+            live_intent_note("escalated", Some("enforced")),
+            Some(INTENT_NOTE)
+        );
+        assert_eq!(
+            live_intent_note("active", Some("dry-run")),
+            Some(DRY_RUN_NOTE)
+        );
+        assert_eq!(live_intent_note("active", None), None);
+        assert_eq!(live_intent_note("withdrawn", Some("enforced")), None);
+        assert_eq!(live_intent_note("expired", Some("dry-run")), None);
+        assert!(!INTENT_NOTE.contains("sent to"));
     }
 
     #[test]

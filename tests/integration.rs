@@ -13753,7 +13753,11 @@ mod anonymous_auth {
     const PASSWORD: &str = "anonymous-transition-password";
     const SESSION_TOKEN: &str = "prefixd_sessioncontroltokenAAAAAAAAAAAAAAAAAAAAAAAA";
 
-    fn router(mode: AuthMode, repo: Arc<MockRepository>, store: MemoryStore) -> Router {
+    fn router<S: SessionStore + Clone>(
+        mode: AuthMode,
+        repo: Arc<MockRepository>,
+        store: S,
+    ) -> Router {
         let mut settings = test_settings();
         settings.http.auth.mode = mode;
         // Sessions and an operator token share credentials mode.
@@ -14763,6 +14767,105 @@ mod anonymous_auth {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    /// Builds the store error a failing delete returns.
+    type StoreFailure = fn(String) -> tower_sessions::session_store::Error;
+
+    /// A memory store whose deletes fail with the chosen error once `failing` is set.
+    #[derive(Debug, Clone, Default)]
+    struct FailingDelete {
+        inner: MemoryStore,
+        failing: Arc<Mutex<Option<StoreFailure>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for FailingDelete {
+        async fn save(
+            &self,
+            record: &tower_sessions::session::Record,
+        ) -> tower_sessions::session_store::Result<()> {
+            self.inner.save(record).await
+        }
+        async fn load(
+            &self,
+            id: &Id,
+        ) -> tower_sessions::session_store::Result<Option<tower_sessions::session::Record>>
+        {
+            self.inner.load(id).await
+        }
+        async fn delete(&self, id: &Id) -> tower_sessions::session_store::Result<()> {
+            let failing = *self.failing.lock().unwrap();
+            match failing {
+                Some(error) => Err(error("secret-store-detail".into())),
+                None => self.inner.delete(id).await,
+            }
+        }
+    }
+
+    /// A logout whose session delete fails must not answer 200: the session
+    /// still works. An unavailable store is 503, anything else 500, and the
+    /// store's error text stays out of the response.
+    #[tokio::test]
+    async fn logout_reports_a_failed_session_delete() {
+        use tower_sessions::session_store::Error;
+        let cases: [(StoreFailure, StatusCode); 2] = [
+            (Error::Backend, StatusCode::SERVICE_UNAVAILABLE),
+            (Error::Encode, StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (error, status) in cases {
+            let repo = Arc::new(MockRepository::new());
+            let operator = operator(&repo, "logout-failure").await;
+            let store = FailingDelete::default();
+            let app = router(AuthMode::Credentials, repo, store.clone());
+            let cookie = login(&app, &operator.username).await;
+            let id: Id = cookie.split_once('=').unwrap().1.parse().unwrap();
+
+            *store.failing.lock().unwrap() = Some(error);
+            let response = request(&app, "POST", "/v1/auth/logout", Some(&cookie), None).await;
+            assert_eq!(response.status(), status);
+            assert!(response.headers().get("set-cookie").is_none());
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("secret"));
+            assert!(store.load(&id).await.unwrap().is_some());
+            assert_eq!(
+                request(&app, "GET", "/v1/auth/me", Some(&cookie), None)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+
+            // The retry succeeds once the store recovers.
+            *store.failing.lock().unwrap() = None;
+            assert_eq!(
+                request(&app, "POST", "/v1/auth/logout", Some(&cookie), None)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+            assert!(store.load(&id).await.unwrap().is_none());
+        }
+    }
+
+    /// With no session there is nothing to delete, so logout answers 200 even
+    /// while the store would fail. The route has no mode branch; mTLS needs a
+    /// TLS listener this router helper does not build.
+    #[tokio::test]
+    async fn logout_without_a_session_succeeds_in_every_mode() {
+        for mode in [AuthMode::None, AuthMode::Credentials] {
+            let store = FailingDelete::default();
+            *store.failing.lock().unwrap() = Some(tower_sessions::session_store::Error::Backend);
+            let app = router(mode, Arc::new(MockRepository::new()), store);
+            assert_eq!(
+                request(&app, "POST", "/v1/auth/logout", None, None)
+                    .await
+                    .status(),
+                StatusCode::OK,
+                "{mode:?}"
+            );
+        }
     }
 
     #[tokio::test]
