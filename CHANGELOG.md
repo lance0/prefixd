@@ -343,6 +343,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of requests with one API token now writes one `last_used_at` stamp at a
   time, and a stamp is skipped rather than waiting for a connection, so
   `last_used_at` can lag under load.
+- **Other rules from an event say when they could not be loaded.** If the
+  first lookup for a mitigation's sibling rules fails, the "Other rules from
+  this event" card now shows a short error and no list instead of disappearing
+  as though the event had no other rules. An empty successful lookup and the
+  loading state keep the card hidden.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a
