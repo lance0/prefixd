@@ -1839,7 +1839,7 @@ show these warnings; no configuration or database migration is required.
 
 Each controller derives a stable owner, `prefixd.<pop>.<hash>`, from its POP and
 registered speaker target, and holds a PostgreSQL session advisory lock keyed on
-it ([ADR 027](../adr/027-blackhole-mitigations.md)). The lock lives on one
+it ([ADR 042](../adr/042-controller-fence.md)). The lock lives on one
 dedicated connection outside the pool, named `prefixd-controller-fence` in
 `pg_stat_activity`. The controller tries it after target registration and before
 connecting to the speaker.
@@ -1850,7 +1850,9 @@ connecting to the speaker.
   `GET /v1/health` stays `ok`, `GET /v1/ready` returns `503`,
   `GET /v1/health/detail` reports `"status": "standby"` and
   `prefixd_controller_fence_active` is `0`. It retries the lock every 5
-  seconds.
+  seconds. A held injection lease still renews unfenced within its stored TTL
+  bound, and reports `standby` if it stops at that bound; see
+  [ADR 042](../adr/042-controller-fence.md).
 - **Routing.** Load balancers and detector routing must use `GET /v1/ready`,
   which returns `200` only on the controller holding the fence and not
   draining. `GET /v1/health` stays liveness and is `200` on a standby or
