@@ -382,6 +382,7 @@ pub async fn get_ip_history(
                 "bps": e.bps,
                 "pps": e.pps,
                 "confidence": e.confidence,
+                "port_coverage": e.outcome.port_coverage,
             })
         })
         .collect();

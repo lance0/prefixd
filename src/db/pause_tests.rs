@@ -531,6 +531,12 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
     let (status, _) = post(&ban.app, "/v1/events", body.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(outcome(&ban, "older").await, (Some("failed".into()), 0));
+    let coverage = "SELECT port_coverage FROM events WHERE external_event_id = 'older'";
+    let failed: Value = sqlx::query_scalar(coverage)
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed["unknown"], json!([53]));
     let first: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
@@ -545,6 +551,11 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     assert_eq!(answer["status"], "paused");
     is_paused("older", outcome(&ban, "older").await);
+    let paused: Option<Value> = sqlx::query_scalar(coverage)
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(paused, None, "paused retry retained stale admission gaps");
     let kept: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
@@ -1166,6 +1177,87 @@ async fn paused_fallback_keeps_a_pop_that_joined_after_the_read() {
     assert_eq!(answer["status"], "attached", "{answer}");
     assert_eq!(group_pops(&ban).await, json!(["budget-pop", "pop-c"]));
     assert!(!corroborated(&ban).await.0);
+}
+
+async fn group_dimensions(ban: &Ban) -> Value {
+    sqlx::query_scalar("SELECT primary_dimensions FROM signal_groups")
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap()
+}
+
+async fn dimension_that_joins_after_the_read_keeps_its_place(
+    ban: &Ban,
+    field: &str,
+    added: &str,
+    sql: &'static str,
+) {
+    let (_, answer) = post(&ban.app, "/v1/events", udp_event("first", "203.0.113.81")).await;
+    assert_eq!(answer["mitigation_ids"], json!([]), "{answer}");
+    let (joined, pid) = hold(&ban.pool, sql).await;
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
+    // The signal read the group without the added value and now waits to write it.
+    until_blocked(ban, &mut call, pid, "%primary_dimensions%").await;
+    joined.commit().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "attached", "{answer}");
+    let dimensions = group_dimensions(ban).await;
+    let values: Vec<&str> = dimensions[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("{field} missing from {dimensions}"))
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(values.contains(&added), "{dimensions}");
+    let mut sorted = values.clone();
+    sorted.sort();
+    assert_eq!(values, sorted, "{dimensions}");
+}
+
+#[tokio::test]
+async fn signal_group_keeps_customer_ids_that_join_after_the_read() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    dimension_that_joins_after_the_read_keeps_its_place(
+        &ban,
+        "customer_ids",
+        "race-customer",
+        "UPDATE signal_groups SET primary_dimensions =
+           jsonb_set(primary_dimensions, '{customer_ids}',
+             COALESCE(primary_dimensions->'customer_ids', '[]'::jsonb) || '[\"race-customer\"]'::jsonb)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn signal_group_keeps_service_ids_that_join_after_the_read() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    dimension_that_joins_after_the_read_keeps_its_place(
+        &ban,
+        "service_ids",
+        "race-service",
+        "UPDATE signal_groups SET primary_dimensions =
+           jsonb_set(primary_dimensions, '{service_ids}',
+             COALESCE(primary_dimensions->'service_ids', '[]'::jsonb) || '[\"race-service\"]'::jsonb)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn signal_group_keeps_interfaces_that_join_after_the_read() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    dimension_that_joins_after_the_read_keeps_its_place(
+        &ban,
+        "interfaces",
+        "race-interface",
+        "UPDATE signal_groups SET primary_dimensions =
+           jsonb_set(primary_dimensions, '{interfaces}',
+             COALESCE(primary_dimensions->'interfaces', '[]'::jsonb) || '[\"race-interface\"]'::jsonb)",
+    )
+    .await;
 }
 
 /// Bar 10. A pause commits while a ban waits to mark its group corroborated.

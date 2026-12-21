@@ -2,6 +2,20 @@
 
 ## After 0.30.0
 
+### Record event port coverage
+
+Back up PostgreSQL and stop all controllers sharing the database before
+upgrading them together. Migration 030 takes a brief `ACCESS EXCLUSIVE` lock
+on `events` to add a nullable JSONB column. It does not rewrite the table or
+backfill old events. Reads and writes can wait while the lock is held.
+
+The migration is one-way. Older controllers refuse the newer schema. To go
+back, follow the [database downgrade procedure](#database-schema-version-and-downgrade).
+Older events have no [recorded port coverage](../reference/api.md#destination-ports-and-splitting).
+A missing marker does not mean every port was covered. For ports listed
+under `unknown`, check active mitigations: the rule may exist despite a
+server error during admission.
+
 ### Check configuration symlinks
 
 Startup, reload and `prefixd --check` now refuse dangling configuration
@@ -617,6 +631,36 @@ assume a direct jump or a rolling upgrade is safe. For example, going from
 The check neither verifies release signatures nor installs anything. Before
 restarting, back up the database, drain diversions and check whether leased
 rules could lapse while the controller is down.
+
+## Verify before upgrading
+
+`update verify` first ships in the release after 0.30.0. Use the host
+`prefixdctl` from that release's `prefixd-linux-*.tar.gz` for your
+architecture, checked as described in [Verify a signed release](#verify-a-signed-release).
+Install cosign 3.1.6 separately.
+
+From your Compose checkout, run the check before editing `.env`, pulling
+images or stopping services. For example, to check the first signed release:
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update verify \
+  --to v0.30.0 --from-version 0.29.1
+```
+
+Expect `manual only` (exit 7) for this path. The target signature and tag can
+verify even though 0.29.1 has no signed source manifest. Check any unknown
+or drifted host facts separately. The plan prints the signed image digests
+and links each step, including preflight and the final backup, to the guide
+section for that step; it changes nothing. **Stop** on `refused` (also 7),
+`incomplete verification` (8) or an error. See the
+[CLI reference](../reference/cli.md#verify-an-upgrade) for offline trust files
+and JSON output.
+
+For [0.29.1 → 0.30.0](#v0291--0300), upgrade rustbgpd to 0.88.0 first
+if you use it. Migration 028 runs before the speaker check. Stop every
+controller sharing the database and verify the final backup before starting
+0.30.0. Do not roll back by starting 0.29.1 against schema 28. The CLI
+does not replace the release asset and registry checks below.
 
 ## Verify a signed release
 

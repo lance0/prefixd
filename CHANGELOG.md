@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
+  Back up PostgreSQL and stop all controllers sharing it first. The migration
+  is one-way. Older events show no port coverage.
+- **Expect new safelist status codes.** A safelist delete sent to a standby
+  now answers `503` and leaves the entry; before, the standby deleted it. A
+  safelist add or delete now answers `500` if its audit write fails, and the
+  change rolls back. See
+  [Remove from Safelist](docs/reference/api.md#remove-from-safelist).
 - **[Keep detectors away before you go back to 0.30.0](docs/how-to/upgrading.md#schema-029-is-one-way).**
   Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
   does not handle it. Restoring an older backup loses an active pause, the event
@@ -84,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See gaps in destination port coverage.** `GET /v1/events`, IP history
+  and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
+  The dashboard flags partial admissions and admission errors. Event details
+  list `omitted`, `refused` and `unknown` ports in detector order.
+- **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
+  `prefixdctl update verify` checks a release online or offline with cosign
+  3.1.6 and reports the signed path, image digests and local Compose evidence.
+  It prints manual steps without replacing containers.
 - **Pause automatic mitigations at one POP.** When a detector sends bad data, an
   Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
   through `POST /v1/automation/pause` without a restart. Detector bans on every
@@ -234,6 +250,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts active mitigations within the drain period. If a count fails or
   times out, the shutdown log warns and omits `active_mitigations` instead
   of reporting zero.
+- **Safelist deletes require the active controller and are audited.**
+  `DELETE /v1/safelist/{prefix}` now takes the lifecycle lock and checks a
+  fresh fence turn before commit; a standby or lost fence answers `503` and
+  leaves the entry. Adds and deletes write `safelist_add` or `safelist_remove`
+  audit rows (operator, prefix, and add reason; delete reason is null) in the
+  same transaction as the change, so an audit failure rolls it back. Saved
+  withdrawals from an add still finish if the entry is deleted.
+- **Signal groups keep customer, service and interface dimensions that join after the read.** A stale save now unions them with the stored values instead of dropping them, as POPs already did.
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
 - **Safelist additions show when covered rules may remain in place.** The
