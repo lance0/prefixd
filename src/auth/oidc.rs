@@ -660,24 +660,14 @@ fn token_auth_method(methods: Option<&[CoreClientAuthMethod]>) -> Option<openidc
     }
 }
 
-/// A display name without control characters, line separators, bidirectional
-/// controls or the zero-width characters listed here. `None` when that leaves
-/// it empty. Other invisible or look-alike characters can remain, so the
-/// account ID is always shown beside it.
+/// A display name without the characters
+/// [`is_unsafe_display_char`](crate::observability::is_unsafe_display_char)
+/// rejects. `None` when that leaves it empty. Look-alike characters can remain,
+/// so the account ID is always shown beside it.
 fn clean_name(name: &str) -> Option<String> {
     let kept: String = name
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c,
-                    // Line and paragraph separators.
-                    '\u{2028}' | '\u{2029}'
-                    // Bidirectional marks, embeddings, overrides and isolates.
-                    | '\u{061C}' | '\u{200E}' | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-                    // Zero-width space, word joiner and byte order mark.
-                    | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
-        })
+        .filter(|&c| !crate::observability::is_unsafe_display_char(c))
         .collect();
     let name: String = kept.trim().chars().take(128).collect();
     (!name.is_empty()).then_some(name)

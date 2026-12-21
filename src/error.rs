@@ -668,7 +668,8 @@ pub enum PrefixdError {
     Database(#[from] sqlx::Error),
 
     /// PostgreSQL canceled a read at the statement limit this client imposed.
-    #[error("database error: {0}")]
+    /// The driver text stays out of the message; it remains the error source.
+    #[error("database read canceled at the client statement limit")]
     ReadStatementLimit(#[source] sqlx::Error),
 
     #[error("migration error: {0}")]
@@ -819,7 +820,7 @@ impl PrefixdError {
     /// could carry a credential, such as a row in a constraint detail.
     pub fn sqlstate(&self) -> Option<String> {
         match self {
-            Self::Database(error) => error
+            Self::Database(error) | Self::ReadStatementLimit(error) => error
                 .as_database_error()
                 .and_then(|error| error.code())
                 .map(Into::into),
