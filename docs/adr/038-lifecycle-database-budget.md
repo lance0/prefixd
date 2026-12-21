@@ -205,7 +205,7 @@ the original revision, authorization barrier and final check for absence.
 The scheduled pass still has four seconds from before the readiness probes,
 including lock waits, speaker calls and commits. Cap database phases at
 that same deadline. An incomplete pass latches the profiles even if a
-cancelled commit later lands.
+canceled commit later lands.
 
 ## Consequences
 

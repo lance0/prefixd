@@ -1685,7 +1685,7 @@ impl ScrubberController {
         Self::ensure_epoch(&mut runtime, &turn)?;
         state.verified_speaker_binding()?;
         let deadline = started + Duration::from_secs(PASS_BUDGET_SECONDS);
-        let budget = DbBudget::new(Some(deadline), Duration::ZERO);
+        let budget = DbBudget::new(Some(started..deadline), Duration::ZERO);
         let db = ScrubberDb {
             state,
             repo: state.repo.clone().for_lifecycle(budget)?,

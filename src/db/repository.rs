@@ -238,7 +238,10 @@ enum CommitContext<'a> {
         audit_id: Option<Uuid>,
     },
     Event(Uuid),
-    Diversion(Uuid),
+    Diversion {
+        diversion_id: Uuid,
+        action: &'a str,
+    },
     Audit(Uuid),
     SignalGroup(Uuid),
     Pop(&'a str),
@@ -865,11 +868,11 @@ impl Repository {
                             tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                         }
                     }
-                    CommitContext::Diversion(diversion_id) => {
-                        tracing::error!(operation, phase = "commit", %diversion_id, sqlstate = sqlstate.as_deref(), "database commit outcome unknown");
+                    CommitContext::Diversion { diversion_id, action } => {
+                        tracing::error!(operation, phase = "commit", %diversion_id, action, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                     CommitContext::Audit(audit_id) => {
-                        tracing::error!(operation, phase = "commit", %audit_id, sqlstate = sqlstate.as_deref(), "database commit outcome unknown");
+                        tracing::error!(operation, phase = "commit", %audit_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                     CommitContext::Event(event_id) => {
                         tracing::error!(operation, phase = "commit", %event_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
@@ -1286,8 +1289,16 @@ impl RepositoryTrait for Repository {
             Self::insert_audit_on(&mut tx,&intent.audit("scrubber_admit")).await?;
             Ok::<_,PrefixdError>((tx,intent))
         }).await?;
-        self.commit_prepared(OP, CommitContext::Diversion(intent.id), tx, fence)
-            .await?;
+        self.commit_prepared(
+            OP,
+            CommitContext::Diversion {
+                diversion_id: intent.id,
+                action: "scrubber_admit",
+            },
+            tx,
+            fence,
+        )
+        .await?;
         Ok(intent)
     }
     async fn save_diversion(
@@ -1296,9 +1307,9 @@ impl RepositoryTrait for Repository {
         action: &str,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        // This deadline ends before COMMIT, but the four-second budget of a
-        // scrubber pass covers both. A COMMIT it cancels may still land; that
-        // pass latches every profile and the next one reads the rows again.
+        // Interactive turns stop charging database time before COMMIT. The
+        // scheduled pass also has a four-second outer deadline, so it can
+        // lose a COMMIT reply. The next pass rereads the rows before draining.
         // Window and withdrawal intent authorize a later RPC. Only recording
         // its result or latching a failure may use the finishing reserve.
         let finishing = matches!(
@@ -1325,7 +1336,10 @@ impl RepositoryTrait for Repository {
         .await?;
         self.commit_prepared(
             "save_diversion",
-            CommitContext::Diversion(intent.id),
+            CommitContext::Diversion {
+                diversion_id: intent.id,
+                action,
+            },
             tx,
             fence,
         )

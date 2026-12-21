@@ -252,7 +252,8 @@ async fn post_admission_inventory_and_safelist_failure_never_authorize_an_add() 
         let blocker = block(&pool, table).await;
         waiting(&pool, call.as_mut(), pattern).await;
         commit::skip(4).await;
-        // A single second remains to persist the latch. It is never authority to add.
+        // Poll with the blocker held to deliver the read timeout. Either
+        // cleanup or the latch write can still be pending at this point.
         assert!(poll!(&mut call).is_pending());
         blocker.rollback().await.unwrap();
         assert!(matches!(
@@ -269,6 +270,82 @@ async fn post_admission_inventory_and_safelist_failure_never_authorize_an_add() 
                     && row.status == DiversionStatus::Withdrawing)
         );
     }
+}
+
+#[tokio::test]
+async fn a_window_save_cannot_spend_the_latch_reserve() {
+    let (_container, pool) = postgres().await;
+    let (state, fake) = setup(&pool).await;
+    let request = confirmed(&state, "a", 20).await;
+    // Stop the window UPDATE, not its COMMIT or the subsequent latch.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_window() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(4106, 2); RETURN NULL; END $$;
+         CREATE TRIGGER hold_window AFTER UPDATE ON scrubber_diversions
+         FOR EACH ROW WHEN (NEW.status = 'pending') EXECUTE FUNCTION hold_window();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let blocker = commit::hold(&pool).await;
+    let mut call = std::pin::pin!(state.scrubber.create(&state, &request, "admin"));
+    waiting(&pool, call.as_mut(), "UPDATE scrubber_diversions%").await;
+    commit::skip(4).await;
+    assert!(poll!(&mut call).is_pending());
+    blocker.rollback().await.unwrap();
+    assert!(matches!(
+        call.await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    assert!(fake.added.lock().unwrap().is_empty());
+    let rows = state.repo.list_diversions(POP).await.unwrap();
+    assert_eq!(rows[0].status, DiversionStatus::Withdrawing);
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action IN ('scrubber_window', 'scrubber_latched')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(actions, ["scrubber_latched"]);
+}
+
+#[tokio::test]
+async fn a_slow_withdrawal_commit_leaves_the_terminal_save_its_reserve() {
+    let (_container, pool) = postgres().await;
+    let (state, _) = setup(&pool).await;
+    let request = confirmed(&state, "a", 20).await;
+    let row = state
+        .scrubber
+        .create(&state, &request, "admin")
+        .await
+        .unwrap();
+    let withdraw = || {
+        state
+            .scrubber
+            .withdraw(&state, row.id, "admin", "done".into())
+    };
+    assert_eq!(
+        withdraw().await.unwrap().status,
+        DiversionStatus::Withdrawing
+    );
+    commit::skip(u64::from(WINDOW_SECONDS) + 1).await;
+
+    // The retry commits the original intent again before the final delete.
+    commit::hold_commits(&pool, "UPDATE", "withdrawing").await;
+    let barrier = commit::hold(&pool).await;
+    let mut call = std::pin::pin!(withdraw());
+    waiting(&pool, call.as_mut(), "COMMIT%").await;
+    commit::skip(6).await;
+    barrier.rollback().await.unwrap();
+    // With the caller still unpolled, the next audit can only be Withdrawn.
+    let audit = block(&pool, AUDIT).await;
+    waiting(&pool, call.as_mut(), AUDIT_INSERT).await;
+    commit::skip(4).await;
+    assert!(poll!(&mut call).is_pending());
+    audit.rollback().await.unwrap();
+    assert_eq!(call.await.unwrap().status, DiversionStatus::Withdrawn);
+    let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Withdrawn);
 }
 
 #[tokio::test]
@@ -380,11 +457,32 @@ async fn lost_observation_commit_does_not_overwrite_the_unknown_snapshot() {
     let barrier = commit::hold(&pool).await;
     let mut call = std::pin::pin!(state.scrubber.create(&state, &request, "admin"));
     let backend = waiting(&pool, call.as_mut(), "COMMIT%").await;
+    let logs = crate::test_support::CapturedLogs::default();
+    let _capture = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     commit::terminate(&pool, backend).await;
     barrier.rollback().await.unwrap();
     assert!(matches!(call.await, Err(PrefixdError::Database(_))));
     let rows = state.repo.list_diversions(POP).await.unwrap();
     assert_eq!(rows[0].status, DiversionStatus::Pending);
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("database commit outcome unknown"))
+        .unwrap();
+    assert!(
+        line.contains(&format!("diversion_id={}", rows[0].id)),
+        "{line}"
+    );
+    assert!(
+        line.contains("action=\"scrubber_observed_local\""),
+        "{line}"
+    );
+    assert!(line.contains("error=database error:"), "{line}");
     assert!(!state.scrubber.profiles().await["a"].armed);
     assert!(fake.deleted.lock().unwrap().is_empty());
     pass(&state).await.unwrap();
