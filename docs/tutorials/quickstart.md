@@ -511,6 +511,9 @@ The overlay needs Docker Compose 2.24.4 or later and covers the rustbgpd
 profile. For GoBGP, see
 [GoBGP next to the router](../how-to/deployment.md#gobgp-next-to-the-router).
 
+To watch a FlowSpec rule arrive at a receiving FRR router without containerlab
+or a separate router, use the [FRR lab overlay](../how-to/frr-lab.md).
+
 ## Next steps
 
 Adapt the sample policy to your network, then connect a signal source:

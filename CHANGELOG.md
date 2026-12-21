@@ -256,6 +256,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed refresh marks the list stale. The setup commands in the dashboard and
   docs no longer overwrite an existing token file. See
   [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
+- **Watch a FlowSpec rule reach FRR on the local Compose stack.**
+  `docker-compose.lab.yml` adds one FRR peer to either quickstart profile
+  without editing the shipped configs or publishing BGP on the host. See
+  [the FRR lab overlay](docs/how-to/frr-lab.md). This is control-plane
+  evidence only; FRR receiving a rule does not prove traffic is filtered.
 - **The Overview health strip expands per-peer BGP session state for every
   operator role.** The new authenticated `GET /v1/health/peers` projection
   reports peer address, FSM state, administrative state and optional session age,
@@ -268,6 +273,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Decision** card shows the selected playbook, step, rule, fallback and
   correlation evidence at admission. It distinguishes an unreadable record
   from an older mitigation with only current signal group data.
+- **[Rotate an API token](docs/reference/api.md#rotate-api-token)** with an
+  Admin session. The replacement keeps the same scope, source and POP. Save
+  its secret when issued and revoke the original after switching clients.
+  The original expiry still applies. The dashboard dialog comes separately.
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
   and `prefixdctl mitigations get` show the original playbook, rule, port
   group, fallback and correlation evidence, even after withdrawal. List rows

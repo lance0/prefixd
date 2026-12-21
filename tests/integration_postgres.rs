@@ -9237,9 +9237,10 @@ async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity()
 mod api_tokens {
     use super::*;
     use chrono::{DateTime, Duration, Utc};
-    use prefixd::auth::token::{NewToken, create, hash, revoke};
+    use prefixd::auth::token::{NewToken, RotateToken, create, hash, revoke, rotate, verify};
     use prefixd::db::{ListParams, RepositoryTrait};
-    use prefixd::domain::TokenScope;
+    use prefixd::domain::{AccessWriter, ActingSession, NewOidcGrant, OperatorRole, TokenScope};
+    use prefixd::error::PrefixdError;
     use std::sync::Arc;
 
     fn request(name: &str, scope: TokenScope, source: Option<&str>, pop: Option<&str>) -> NewToken {
@@ -10357,6 +10358,315 @@ mod api_tokens {
         ] {
             assert!(!row.5.contains(secret), "audit leaked {secret}");
         }
+    }
+
+    async fn predecessor(ctx: &TestContext) -> String {
+        let request = request(
+            "original",
+            TokenScope::Ingest,
+            Some("detector"),
+            Some("pop-a"),
+        );
+        create(
+            ctx.repo.as_ref(),
+            request,
+            "admin",
+            &AccessWriter::LocalCli,
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .1
+    }
+
+    fn replacement() -> RotateToken {
+        RotateToken {
+            name: "replacement".into(),
+            expires_at: None,
+        }
+    }
+
+    async fn admin_session(ctx: &TestContext, username: &str) -> ActingSession {
+        let operator = ctx
+            .repo
+            .create_operator(
+                username,
+                &format!("hash-{username}"),
+                OperatorRole::Admin,
+                None,
+                &AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
+        ActingSession::Local {
+            operator_id: operator.operator_id,
+            password_hash: operator.password_hash,
+        }
+    }
+
+    const ROTATE_CONFIG: [u8; 32] = [7; 32];
+
+    async fn directory_session(ctx: &TestContext) -> ActingSession {
+        let grant = ctx
+            .repo
+            .create_oidc_grant(&NewOidcGrant {
+                issuer: "https://sso.example.org",
+                subject: "rotator",
+                display_name: Some("Rotator"),
+                role: OperatorRole::Admin,
+                config_hash: ROTATE_CONFIG,
+                lifetime: std::time::Duration::from_secs(600),
+                start_order: 1,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        ActingSession::Directory {
+            identity_id: grant.identity_id,
+            grant_id: grant.grant_id,
+            config_hash: ROTATE_CONFIG,
+        }
+    }
+
+    async fn blocked(pool: &sqlx::PgPool, count: i64) {
+        let wait = async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting == count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+            .await
+            .unwrap_or_else(|_| panic!("never saw {count} blocked sessions"));
+    }
+
+    async fn done<T>(task: tokio::task::JoinHandle<T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(20), task)
+            .await
+            .expect("rotation task completes within 20 seconds")
+            .expect("rotation task does not panic")
+    }
+
+    async fn lock_token_row(
+        pool: &sqlx::PgPool,
+        name: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM api_tokens WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        gate
+    }
+
+    #[tokio::test]
+    async fn rotate_token_duplicate_race_commits_one_lineage() {
+        let ctx = TestContext::new().await;
+        let old = predecessor(&ctx).await;
+        let first = admin_session(&ctx, "one").await;
+        let second = admin_session(&ctx, "two").await;
+        let gate = lock_token_row(&ctx.pool, "original").await;
+        let start = |session| {
+            let repo = ctx.repo.clone();
+            tokio::spawn(
+                async move { rotate(repo.as_ref(), "original", replacement(), session).await },
+            )
+        };
+        let a = start(first);
+        let b = start(second);
+        blocked(&ctx.pool, 2).await;
+        gate.commit().await.unwrap();
+        let (winner, conflict) = match (done(a).await, done(b).await) {
+            (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+            _ => panic!("exactly one replacement must commit"),
+        };
+        assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
+        let (new, secret) = winner;
+        let repo = ctx.repo.as_ref();
+        let live = verify(repo, secret.as_bytes(), "pop-a", Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(live.token_id, new.token_id);
+        assert_eq!(live.scope, TokenScope::Ingest);
+        assert_eq!(live.source.as_deref(), Some("detector"));
+        assert_eq!(live.pop.as_deref(), Some("pop-a"));
+        assert_eq!(
+            verify(repo, secret.as_bytes(), "pop-b", Utc::now())
+                .await
+                .unwrap_err()
+                .status_code(),
+            StatusCode::FORBIDDEN
+        );
+        let previous = verify(repo, old.as_bytes(), "pop-a", Utc::now())
+            .await
+            .unwrap();
+        assert_ne!(previous.token_id, live.token_id);
+        assert_eq!(repo.list_api_tokens(None).await.unwrap().len(), 2);
+
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT actor_id, details_json FROM audit_log WHERE action = 'api_token.create'
+             AND target_type = 'api_token' AND target_id = 'replacement'",
+        )
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, live.created_by);
+        let details: serde_json::Value = serde_json::from_str(&rows[0].1).unwrap();
+        assert_eq!(
+            details,
+            serde_json::json!({
+                "rotated_from": "original", "scope": "ingest", "source": "detector",
+                "pop": "pop-a", "expires_at": null
+            })
+        );
+        let audit: String =
+            sqlx::query_scalar("SELECT string_agg(row_to_json(a)::text, ' ') FROM audit_log a")
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        for value in [old, secret] {
+            assert!(!audit.contains(&value[8..]) && !audit.contains(&hex::encode(hash(&value))));
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_token_and_revoke_are_ordered_by_the_original_row() {
+        for rotate_first in [true, false] {
+            let ctx = TestContext::new().await;
+            let old = predecessor(&ctx).await;
+            let writer = admin_session(&ctx, "rotator").await;
+            let gate = lock_token_row(&ctx.pool, "original").await;
+            let repo = ctx.repo.clone();
+            let issue =
+                async move { rotate(repo.as_ref(), "original", replacement(), writer).await };
+            let repo = ctx.repo.clone();
+            let retire =
+                async move { revoke(repo.as_ref(), "original", "admin", Utc::now()).await };
+            // Queue both requests behind the same locked row, in a known order.
+            let (rotating, revoking) = if rotate_first {
+                let first = tokio::spawn(issue);
+                blocked(&ctx.pool, 1).await;
+                (first, tokio::spawn(retire))
+            } else {
+                let first = tokio::spawn(retire);
+                blocked(&ctx.pool, 1).await;
+                (tokio::spawn(issue), first)
+            };
+            blocked(&ctx.pool, 2).await;
+            gate.commit().await.unwrap();
+            done(revoking).await.unwrap();
+            let result = done(rotating).await;
+            let repo = ctx.repo.as_ref();
+            assert_eq!(
+                verify(repo, old.as_bytes(), "pop-a", Utc::now())
+                    .await
+                    .unwrap_err()
+                    .status_code(),
+                StatusCode::UNAUTHORIZED
+            );
+            if rotate_first {
+                let (_, secret) = result.unwrap();
+                assert!(
+                    verify(repo, secret.as_bytes(), "pop-a", Utc::now())
+                        .await
+                        .is_ok()
+                );
+            } else {
+                assert!(matches!(result, Err(PrefixdError::InvalidRequest(_))));
+            }
+            let expected = 1 + usize::from(rotate_first);
+            assert_eq!(repo.list_api_tokens(None).await.unwrap().len(), expected);
+            assert_eq!(token_audits(repo).await.len(), expected + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_token_audit_failure_and_final_writer_expiry_roll_back_issuance() {
+        let ctx = TestContext::new().await;
+        let old = predecessor(&ctx).await;
+        let writer = directory_session(&ctx).await;
+        let repo = ctx.repo.as_ref();
+        // Expire the grant in the same transaction, after locking the writer
+        // and inserting the token. A rollback restores the grant for the retry.
+        for (fault, status) in [
+            (
+                "RAISE EXCEPTION 'injected audit failure';",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "UPDATE oidc_grants SET created_at = clock_timestamp() - interval '2 hours',
+              expires_at = clock_timestamp() - interval '1 hour';",
+                StatusCode::UNAUTHORIZED,
+            ),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE OR REPLACE FUNCTION fail_rotation() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN {fault} RETURN NEW; END $$;
+                 CREATE TRIGGER fail_rotation BEFORE INSERT ON audit_log
+                 FOR EACH ROW EXECUTE FUNCTION fail_rotation();"
+            )))
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+            let result = rotate(repo, "original", replacement(), writer.clone()).await;
+            let Err(error) = result else {
+                panic!("issuance must fail");
+            };
+            assert_eq!(error.status_code(), status);
+            assert_eq!(repo.list_api_tokens(None).await.unwrap().len(), 1);
+            assert_eq!(token_audits(repo).await.len(), 1);
+            assert!(
+                verify(repo, old.as_bytes(), "pop-a", Utc::now())
+                    .await
+                    .is_ok()
+            );
+            sqlx::query("DROP TRIGGER fail_rotation ON audit_log")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+        }
+        rotate(repo, "original", replacement(), writer)
+            .await
+            .unwrap();
+        assert_eq!(token_audits(repo).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rotate_token_rechecks_replacement_expiry_after_waiting_for_the_original() {
+        let ctx = TestContext::new().await;
+        predecessor(&ctx).await;
+        let writer = admin_session(&ctx, "rotator").await;
+        let gate = lock_token_row(&ctx.pool, "original").await;
+        let repo = ctx.repo.clone();
+        let expiry = Utc::now() + Duration::seconds(1);
+        let request = RotateToken {
+            expires_at: Some(expiry),
+            ..replacement()
+        };
+        let rotating =
+            tokio::spawn(async move { rotate(repo.as_ref(), "original", request, writer).await });
+        blocked(&ctx.pool, 1).await;
+        // Wait for the actual deadline, not a guessed scheduling delay.
+        let remaining = (expiry - Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep_until(tokio::time::Instant::now() + remaining).await;
+        gate.commit().await.unwrap();
+        assert!(matches!(
+            done(rotating).await,
+            Err(PrefixdError::InvalidRequest(_))
+        ));
+        assert_eq!(token_audits(ctx.repo.as_ref()).await.len(), 1);
+        assert_eq!(ctx.repo.list_api_tokens(None).await.unwrap().len(), 1);
     }
 }
 

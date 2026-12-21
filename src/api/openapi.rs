@@ -105,6 +105,7 @@ use crate::error::ApiErrorCode;
         super::handlers::delete_sso_account,
         super::handlers::create_token,
         super::handlers::list_tokens,
+        super::handlers::rotate_token,
         super::handlers::revoke_token,
         super::handlers::get_automation,
         super::handlers::pause_automation,
@@ -222,6 +223,7 @@ use crate::error::ApiErrorCode;
             OperatorInfo,
             OperatorListResponse,
             crate::auth::token::NewToken,
+            crate::auth::token::RotateToken,
             crate::domain::ApiToken,
             crate::domain::TokenScope,
             super::handlers::CreatedToken,
@@ -519,6 +521,23 @@ mod tests {
         assert!(
             missing.is_empty() && unrouted.is_empty(),
             "routes missing from OpenAPI: {missing:?}\nOpenAPI operations with no route: {unrouted:?}"
+        );
+    }
+
+    #[test]
+    fn rotate_token_requires_explicit_nullable_expiry() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schema = &doc["components"]["schemas"]["RotateToken"];
+        assert_eq!(schema["additionalProperties"], false);
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&serde_json::json!("name")));
+        assert!(required.contains(&serde_json::json!("expires_at")));
+        let expiry = &schema["properties"]["expires_at"];
+        assert!(
+            expiry["type"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("null"))
         );
     }
 
