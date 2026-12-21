@@ -15,13 +15,14 @@ mod routes;
 /// Run a mutation to completion even if the client disconnects, so an
 /// ambiguous database or speaker outcome is always recorded. Dropping the
 /// caller drops the task's handle, never its work.
-pub(crate) async fn detached<T, F>(
+pub(crate) async fn detached<T, E, F>(
     state: &std::sync::Arc<crate::AppState>,
     work: impl FnOnce(std::sync::Arc<crate::AppState>) -> F,
-) -> crate::error::Result<T>
+) -> std::result::Result<T, E>
 where
     T: Send + 'static,
-    F: Future<Output = crate::error::Result<T>> + Send + 'static,
+    E: From<crate::error::PrefixdError> + Send + 'static,
+    F: Future<Output = std::result::Result<T, E>> + Send + 'static,
 {
     use tracing::Instrument;
 
@@ -31,9 +32,7 @@ where
     tokio::spawn(work(state.clone()).instrument(span))
         .await
         .unwrap_or_else(|_| {
-            Err(crate::error::PrefixdError::Internal(
-                "detached mutation task failed".into(),
-            ))
+            Err(crate::error::PrefixdError::Internal("detached mutation task failed".into()).into())
         })
 }
 
