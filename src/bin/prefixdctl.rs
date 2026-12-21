@@ -4476,15 +4476,17 @@ mod tests {
 
     #[tokio::test]
     async fn transport_failures_use_exit_code_three_and_other_failures_one() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let client = Client::new(format!("http://{addr}"), None).unwrap();
-        let error = client
-            .get::<serde_json::Value>("/v1/health")
-            .await
-            .unwrap_err();
+        // Port 0 is unassignable, so no parallel test can take this target.
+        let client = Client::new("http://127.0.0.1:0".into(), None).unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.get::<serde_json::Value>("/v1/health"),
+        )
+        .await
+        .expect("connection refusal is immediate")
+        .unwrap_err();
         assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("request failed"), "{error}");
 
         let app = axum::Router::new()
             .route(
