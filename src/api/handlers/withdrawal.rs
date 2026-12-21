@@ -3,7 +3,7 @@ use super::{WithdrawalPendingResponse, complete_withdrawal, storage_error, withd
 use crate::{
     AppState,
     domain::{Mitigation, WithdrawalRequest, persist_withdrawal_at},
-    error::{ApiErrorCode, PrefixdError},
+    error::{ApiErrorCode, PrefixdError, WithdrawalOutcome},
     fence::Turn,
 };
 use axum::{
@@ -22,7 +22,7 @@ pub struct PendingWithdrawalAnswer {
     mitigation_id: Uuid,
     /// Last known mitigation state, not a fresh observation of the speaker.
     status: &'static str,
-    withdrawal: &'static str,
+    withdrawal: WithdrawalOutcome,
     #[serde(flatten)]
     pending: WithdrawalPendingResponse,
 }
@@ -34,7 +34,7 @@ impl PendingWithdrawalAnswer {
             Json(Self {
                 mitigation_id: row.mitigation_id,
                 status: row.status.as_str(),
-                withdrawal: "pending",
+                withdrawal: WithdrawalOutcome::Pending,
                 pending,
             }),
         )
@@ -43,23 +43,83 @@ impl PendingWithdrawalAnswer {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-enum Failure {
-    NotSaved,
-    Unknown,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
 pub struct WithdrawalError {
     #[serde(skip)]
     status: StatusCode,
-    /// `not_saved` applies to this attempt only. `unknown` requires a fresh read.
-    #[schema(inline)]
-    withdrawal: Failure,
+    /// `not_saved` or `unknown`. `not_saved` applies to this attempt only.
+    /// `unknown` requires a fresh read.
+    withdrawal: WithdrawalOutcome,
     code: ApiErrorCode,
     error: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_seconds: Option<u32>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DiversionWithdrawalError {
+    #[serde(skip)]
+    status: StatusCode,
+    withdrawal: WithdrawalOutcome,
+    code: ApiErrorCode,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u32>,
+}
+
+impl DiversionWithdrawalError {
+    pub(crate) fn new(
+        status: StatusCode,
+        withdrawal: WithdrawalOutcome,
+        code: ApiErrorCode,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            withdrawal,
+            code,
+            error: error.into(),
+            retry_after_seconds: None,
+        }
+    }
+}
+
+impl DiversionWithdrawalError {
+    /// Clients trust `not_saved` only for a code
+    /// [`ApiErrorCode::confirms_diversion_withdrawal_refusal`] accepts. Any
+    /// other code goes out as `unknown`, so a new refusal path never claims a
+    /// refusal that clients cannot confirm.
+    pub(crate) fn refused(
+        status: StatusCode,
+        code: ApiErrorCode,
+        error: impl Into<String>,
+    ) -> Self {
+        debug_assert!(
+            code.allows_status(status),
+            "diversion withdrawal code {code:?} does not allow status {status}"
+        );
+        debug_assert!(
+            code.confirms_diversion_withdrawal_refusal(status),
+            "diversion withdrawal refusal {code:?} at {status} is not a confirmed refusal"
+        );
+        if !code.confirms_diversion_withdrawal_refusal(status) {
+            return Self::new(
+                status,
+                WithdrawalOutcome::Unknown,
+                code,
+                DIVERSION_WITHDRAWAL_UNKNOWN,
+            );
+        }
+        Self::new(status, WithdrawalOutcome::NotSaved, code, error)
+    }
+}
+
+const DIVERSION_WITHDRAWAL_UNKNOWN: &str =
+    "Diversion withdrawal outcome unknown. Check the diversion and audit before retrying.";
+
+impl IntoResponse for DiversionWithdrawalError {
+    fn into_response(self) -> Response {
+        (self.status, axum::Extension(Classified), Json(self)).into_response()
+    }
 }
 
 impl WithdrawalError {
@@ -100,7 +160,7 @@ impl WithdrawalError {
         }
         Self {
             status,
-            withdrawal: Failure::NotSaved,
+            withdrawal: WithdrawalOutcome::NotSaved,
             code,
             error,
             retry_after_seconds: None,
@@ -122,7 +182,7 @@ impl WithdrawalError {
         );
         Self {
             status,
-            withdrawal: Failure::Unknown,
+            withdrawal: WithdrawalOutcome::Unknown,
             code,
             error,
             retry_after_seconds: None,
@@ -220,26 +280,7 @@ fn withdrawal_refusal(
             "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
         );
     }
-    // Every other 503 here becomes `not_saved`, so it must come from a gate
-    // that runs before any withdrawal write: the fence, standby, draining,
-    // binding, auth lookups or storage before the handler. A code that means
-    // the withdrawal was possibly saved must never be mapped to `not_saved`;
-    // classify it in `failure` or above instead.
-    debug_assert!(
-        status != StatusCode::SERVICE_UNAVAILABLE
-            || matches!(
-                embedded,
-                None | Some(
-                    ApiErrorCode::Unavailable
-                        | ApiErrorCode::Standby
-                        | ApiErrorCode::FenceLost
-                        | ApiErrorCode::ShuttingDown
-                        | ApiErrorCode::LookupUnavailable
-                        | ApiErrorCode::StorageUnavailable
-                )
-            ),
-        "unclassified withdrawal 503 code {embedded:?} could mean possibly saved"
-    );
+    debug_assert_pre_write_503(status, embedded);
     let message = match status {
         StatusCode::UNAUTHORIZED => "Authentication required. No withdrawal saved.",
         StatusCode::FORBIDDEN => "Withdrawal not permitted. No withdrawal saved.",
@@ -258,22 +299,102 @@ fn withdrawal_refusal(
     error
 }
 
+/// Every 503 that reaches a withdrawal boundary unclassified becomes
+/// `not_saved`, so it must come from a gate that runs before any withdrawal
+/// write: the fence, standby, draining, binding, auth lookups or storage before
+/// the handler. A code that means the withdrawal was possibly saved must never
+/// be mapped to `not_saved`; classify it in the handler instead.
+fn debug_assert_pre_write_503(status: StatusCode, embedded: Option<ApiErrorCode>) {
+    debug_assert!(
+        status != StatusCode::SERVICE_UNAVAILABLE
+            || matches!(
+                embedded,
+                None | Some(
+                    ApiErrorCode::Unavailable
+                        | ApiErrorCode::Standby
+                        | ApiErrorCode::FenceLost
+                        | ApiErrorCode::ShuttingDown
+                        | ApiErrorCode::LookupUnavailable
+                        | ApiErrorCode::StorageUnavailable
+                )
+            ),
+        "unclassified withdrawal 503 code {embedded:?} could mean possibly saved"
+    );
+}
+
+/// Rewrite a diversion withdrawal failure that never reached its classified
+/// controller answer. Every such failure is before any durable write, except
+/// an unclassified 5xx, which must stay unknown.
+fn diversion_withdrawal_refusal(
+    status: StatusCode,
+    embedded: Option<ApiErrorCode>,
+    retry_after_seconds: Option<u32>,
+) -> DiversionWithdrawalError {
+    if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
+        let code = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            ApiErrorCode::MutationOutcomeUnknown
+        } else {
+            embedded.unwrap_or_else(|| crate::api::error::status_fallback(status).0)
+        };
+        return DiversionWithdrawalError::new(
+            status,
+            WithdrawalOutcome::Unknown,
+            code,
+            DIVERSION_WITHDRAWAL_UNKNOWN,
+        );
+    }
+    if embedded == Some(ApiErrorCode::WithdrawalUnknown) {
+        return DiversionWithdrawalError::new(
+            status,
+            WithdrawalOutcome::Unknown,
+            ApiErrorCode::WithdrawalUnknown,
+            DIVERSION_WITHDRAWAL_UNKNOWN,
+        );
+    }
+    debug_assert_pre_write_503(status, embedded);
+    let message = match status {
+        StatusCode::UNAUTHORIZED => "Authentication required. No diversion withdrawal saved.",
+        StatusCode::FORBIDDEN => {
+            "Diversion withdrawal not permitted. No diversion withdrawal saved."
+        }
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "Controller unavailable (standby or service failure). This request saved no diversion withdrawal."
+        }
+        StatusCode::CONFLICT => {
+            "Diversion state or ownership unavailable. This request saved no diversion withdrawal."
+        }
+        StatusCode::TOO_MANY_REQUESTS => "Rate limited. No diversion withdrawal saved.",
+        _ => "Invalid diversion withdrawal request. No diversion withdrawal saved.",
+    };
+    let code = embedded.unwrap_or_else(|| crate::api::error::status_fallback(status).0);
+    let mut error = DiversionWithdrawalError::refused(status, code, message);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        error.retry_after_seconds = retry_after_seconds;
+    }
+    error
+}
+
 // Extractors, session middleware and the standby gate can refuse a request
 // before the handler runs. This middleware sits inside the shared `/v1` error
 // boundary, which leaves the JSON written here untouched. Never forward
 // arbitrary rejection text or strip headers such as Retry-After, Set-Cookie
 // and the CORS policy.
 pub(in crate::api) async fn withdrawal_errors(request: Request, next: Next) -> Response {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
     let operator = matches!(
-        request
-            .extensions()
-            .get::<MatchedPath>()
-            .map(MatchedPath::as_str),
+        path,
         Some("/v1/mitigations/{id}/withdraw" | "/v1/mitigations/withdraw")
     );
+    let diversion = matches!(path, Some("/v1/diversions/{id}/withdraw"));
     let response = next.run(request).await;
     let status = response.status();
-    if !operator || status.is_success() || response.extensions().get::<Classified>().is_some() {
+    if (!operator && !diversion)
+        || status.is_success()
+        || response.extensions().get::<Classified>().is_some()
+    {
         return response;
     }
     let (mut parts, _) = response.into_parts();
@@ -282,13 +403,19 @@ pub(in crate::api) async fn withdrawal_errors(request: Request, next: Next) -> R
         .extensions
         .get::<crate::api::ratelimit::RetryAfterSeconds>()
         .map(|delay| delay.0);
-    let error = withdrawal_refusal(status, embedded, retry_after_seconds);
+    let body = if operator {
+        let error = withdrawal_refusal(status, embedded, retry_after_seconds);
+        Json(error).into_response().into_body()
+    } else {
+        let error = diversion_withdrawal_refusal(status, embedded, retry_after_seconds);
+        Json(error).into_response().into_body()
+    };
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    Response::from_parts(parts, Json(error).into_response().into_body())
+    Response::from_parts(parts, body)
 }
 
 type Answer = Result<(Mitigation, Option<WithdrawalPendingResponse>), WithdrawalError>;
@@ -435,8 +562,9 @@ impl BulkWithdrawResponse {
                     pending,
                 }
             }
+            // A mitigation error is never `pending`; count one as unknown.
             Err(WithdrawalError {
-                withdrawal: Failure::Unknown,
+                withdrawal: WithdrawalOutcome::Unknown | WithdrawalOutcome::Pending,
                 code,
                 error,
                 ..
@@ -449,7 +577,7 @@ impl BulkWithdrawResponse {
                 }
             }
             Err(WithdrawalError {
-                withdrawal: Failure::NotSaved,
+                withdrawal: WithdrawalOutcome::NotSaved,
                 code,
                 error,
                 ..
@@ -681,6 +809,49 @@ mod tests {
             Some(ApiErrorCode::WithdrawalIncomplete),
             None,
         );
+    }
+
+    /// The diversion middleware keeps the same 503 guard.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "could mean possibly saved")]
+    fn diversion_withdrawal_refusal_rejects_unclassified_possibly_saved_503() {
+        diversion_withdrawal_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ApiErrorCode::WithdrawalIncomplete),
+            None,
+        );
+    }
+
+    /// A diversion refusal outside the confirmed set is a bug in debug builds
+    /// and an `unknown` outcome in release builds. A scrubber-state conflict
+    /// is a confirmed diversion refusal.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is not a confirmed refusal")]
+    fn diversion_withdrawal_refused_rejects_an_unlisted_code() {
+        let conflict = DiversionWithdrawalError::refused(
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictScrubberState,
+            "x",
+        );
+        assert_eq!(conflict.withdrawal, WithdrawalOutcome::NotSaved);
+        DiversionWithdrawalError::refused(
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictPendingWithdrawal,
+            "x",
+        );
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn diversion_withdrawal_refused_reports_an_unlisted_code_as_unknown() {
+        let error = DiversionWithdrawalError::refused(
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictPendingWithdrawal,
+            "x",
+        );
+        assert_eq!(error.withdrawal, WithdrawalOutcome::Unknown);
     }
 
     async fn json_body(response: Response) -> Value {

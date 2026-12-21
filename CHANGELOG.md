@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
+- **Read the diversion withdrawal marker.** `POST /v1/diversions/{id}/withdraw`
+  errors now include `withdrawal`: `not_saved`, `unknown` or `pending`.
+  `not_saved` means the controller refused before any durable write; `unknown`
+  means the write's outcome is unconfirmed; `pending` means withdrawal intent
+  was saved and completion is unconfirmed. Upgrade the dashboard and
+  `prefixdctl` with the controller; an older controller omits the field, and
+  the new clients treat a missing marker as unknown. See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **Update withdrawal clients, including the dashboard and `prefixdctl`.**
   Replace `not_active` with `mitigation_not_active` and `wrong_pop` with
   `conflict_wrong_pop`. Handle specific `conflict_*` codes, `fence_lost`
@@ -294,8 +302,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller sends `withdrawal: "unknown"` for a refusal code outside that
   set. A refused admission preview keeps its check and reason for any coded
   client refusal. A failed diversion withdrawal with no clear answer shows an
-  unknown outcome, and a `fence_lost` or `conflict_scrubber_state` answer warns
-  that the withdrawal may already be saved and in progress. `prefixdctl doctor`
+  unknown outcome. Every diversion-withdraw error carries a server-set
+  `withdrawal` marker (`not_saved`, `unknown` or `pending`); the dashboard and
+  CLI read it instead of guessing from `fence_lost` or
+  `conflict_scrubber_state`. `prefixdctl doctor`
   gives the credential hint only for a bare 401 or 403 or a matching
   authentication code, and still never prints the response body. FastNetMon
   retries `rate_limited` with a wait capped at 15 seconds by default and stops

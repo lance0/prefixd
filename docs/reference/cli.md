@@ -1272,8 +1272,13 @@ preview --file REQUEST.json` returns the complete match/target confirmation;
 `diversions create --file REQUEST.json --confirmation VALUE` records that manual
 intent. `diversions list`, `diversions get ID` and `diversions withdraw ID
 --reason TEXT` inspect and drain it; the reason is recorded in the audit log.
-These commands print JSON. For a profile with a
-[return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg),
+These commands print JSON. A failed `diversions withdraw` reads the response's
+`withdrawal` marker: `not_saved` reports that nothing was saved, `pending`
+reports that the withdrawal is saved and completion is unconfirmed, and
+`unknown` requires checking the diversion and audit before retrying. A missing
+marker, as from an older controller, a `not_saved` marker without a recognized
+`code`, and an unreadable success answer are reported as unknown. For a profile
+with a [return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg),
 `scrubbers list` includes each profile's `return_leg`, and a pair's preview and
 diversion output include `return_rule` and `return_export_observation`. The
 preview confirmation then covers both legs; pass it to `create` unchanged.

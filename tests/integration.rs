@@ -16110,12 +16110,73 @@ mod anonymous_auth {
                     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(body["code"], code, "{body}");
                     assert!(body["error"].is_string());
+                    if path == withdraw.as_str() {
+                        assert_eq!(body["withdrawal"], "not_saved", "{body}");
+                    }
                 }
             }
             // Scrubbers are disabled in this fixture, so even Admin persists nothing;
             // the 403s above, not this check, prove the role boundary.
             assert!(repo.list_diversions("test1").await.unwrap().is_empty());
         }
+    }
+
+    async fn assert_diversion_not_saved(
+        response: axum::response::Response,
+        status: StatusCode,
+        code: &str,
+    ) {
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], code, "{body}");
+        assert_eq!(body["withdrawal"], "not_saved", "{body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_auth_errors_are_not_saved() {
+        let repo = Arc::new(MockRepository::new());
+        let admin = operator(&repo, &unique("diversion-admin")).await;
+        let viewer = viewer(&repo, &unique("diversion-viewer")).await;
+        let app = router(AuthMode::Credentials, repo, MemoryStore::default());
+        let id = uuid::Uuid::new_v4();
+        let path = format!("/v1/diversions/{id}/withdraw");
+        let reason = serde_json::json!({"reason":"attack ended"});
+
+        let anonymous = request(&app, "POST", &path, None, Some(reason.clone())).await;
+        assert_diversion_not_saved(
+            anonymous,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+
+        let viewer_cookie = login(&app, &viewer.username).await;
+        let forbidden = request(
+            &app,
+            "POST",
+            &path,
+            Some(&viewer_cookie),
+            Some(reason.clone()),
+        )
+        .await;
+        assert_diversion_not_saved(forbidden, StatusCode::FORBIDDEN, "forbidden").await;
+
+        let admin_cookie = login(&app, &admin.username).await;
+        let blank = request(
+            &app,
+            "POST",
+            &path,
+            Some(&admin_cookie),
+            Some(serde_json::json!({"reason":" "})),
+        )
+        .await;
+        assert_diversion_not_saved(blank, StatusCode::BAD_REQUEST, "invalid_reason").await;
+        let missing = request(&app, "POST", &path, Some(&admin_cookie), Some(reason)).await;
+        assert_diversion_not_saved(missing, StatusCode::NOT_FOUND, "not_found").await;
     }
 
     #[tokio::test]

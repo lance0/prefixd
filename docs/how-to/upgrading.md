@@ -214,6 +214,15 @@ that request. Stored-data decode failures still return `500`; storage outages
 return `503` with `not_saved`. See
 [Withdraw Mitigation](../reference/api.md#withdraw-mitigation).
 
+Diversion withdrawals report the same outcome in every error response through
+`withdrawal`: `not_saved` before any durable write, `unknown` when the initial
+save's outcome is unconfirmed, and `pending` when withdrawal intent is saved
+but completion is unconfirmed. `fence_lost` and `conflict_scrubber_state` can
+arrive in either the `not_saved` or `pending` case, so read the marker. Upgrade
+the dashboard and `prefixdctl` with the controller; clients that do not know
+the field must treat a missing marker as unknown. See
+[manual scrubber diversion](../reference/api.md#manual-scrubber-diversion).
+
 The dashboard ships with the controller release. Upgrade any separately
 installed `prefixdctl` with the controller: an older CLI treats any `2xx` as
 complete, so it reports a saved `202` withdrawal as done. The new CLI exits 0
