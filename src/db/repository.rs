@@ -1101,7 +1101,7 @@ impl Repository {
         }
     }
 
-    pub(crate) fn at_deadline(&self, deadline: Instant) -> Self {
+    fn at_deadline(&self, deadline: Instant) -> Self {
         Self {
             pool: self.pool.clone(),
             read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
@@ -1352,8 +1352,8 @@ impl Repository {
                 // into 503.
                 connection.return_to_pool().await;
                 // ponytail: sqlx has no release notification, so poll. Each
-                // attempt is a pool checkout without SQL; use a notification
-                // if sqlx exposes one.
+                // attempt runs no query but still costs a release ping to
+                // PostgreSQL; use a notification if sqlx exposes one.
                 tokio::time::sleep(FULL_POOL_RETRY).await;
             };
             let result = async {

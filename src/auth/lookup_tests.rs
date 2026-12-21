@@ -1092,29 +1092,51 @@ async fn a_credential_read_returns_a_last_slot_taken_after_its_check() {
     assert!(matches!(result, Ok(None)), "{result:?}");
 }
 
-/// A pool that stays full answers `503` at the read's deadline, not before.
-/// Each time the read gets the last slot it hands it back without running SQL.
+/// A pool that stays full answers at the read's deadline, not before. Each
+/// time the read gets the last slot it hands it back without running SQL, and
+/// it pauses between attempts instead of spinning.
 #[tokio::test]
 async fn a_credential_read_answers_unavailable_when_the_pool_stays_full() {
     let (_container, observer) = postgres().await;
-    let pool = small_pool(&observer, 2).await;
+    let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = released.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .after_release(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(observer.connect_options().as_ref().clone())
+        .await
+        .unwrap();
     warm(&pool, 2).await;
     let _held = pool.acquire().await.unwrap();
     // Long enough for a statement, so a read that ran one would answer.
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-    let repo = Repository::new(pool.clone()).at_deadline(deadline);
-    let result = repo.get_operator_by_id(Uuid::new_v4()).await;
-    // This pins when the read answers, not how its deadline is labeled.
+    let repo = Arc::new(Repository::new(pool.clone()))
+        .for_bounded_reads(deadline)
+        .unwrap();
+    let before = released.load(std::sync::atomic::Ordering::Relaxed);
+    let result = timeout(
+        Duration::from_secs(5),
+        repo.get_operator_by_id(Uuid::new_v4()),
+    )
+    .await
+    .expect("the read answers within its deadline");
     assert!(
-        matches!(
-            result,
-            Err(PrefixdError::CredentialStoreUnavailable | PrefixdError::DatabaseBudgetExceeded)
-        ),
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
         "the read ran on the last slot: {result:?}"
     );
     assert!(
         tokio::time::Instant::now() >= deadline,
         "the read answered before its deadline"
+    );
+    // Each attempt hands the slot back, and each release pings PostgreSQL. A
+    // paused retry makes a few hundred in 1.5 s; a spin makes thousands.
+    let attempts = released.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(
+        (1..=1000).contains(&attempts),
+        "{attempts} releases before the deadline"
     );
     // The read did not keep the slot it was handing back.
     warm(&pool, 1).await;

@@ -25,7 +25,8 @@ ends the query, within the three seconds. Other work, including session
 writes and cleanup, shares the pool. This limit does not reserve a connection
 for a particular writer.
 
-A failed lookup or a full pool returns `503` with code
+A failed lookup, or a pool that stays full for the lookup's three seconds
+(less if the caller's deadline is earlier), returns `503` with code
 `lookup_unavailable`. A corrupt operator or
 directory account row, such as an unknown role or a value that will not
 decode, returns `500`. Keep the cookie:
