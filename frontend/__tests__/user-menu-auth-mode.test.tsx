@@ -96,6 +96,49 @@ describe("operator menu authentication mode", () => {
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
   })
 
+  it.each([
+    { label: "204", respond: () => new Response(null, { status: 204 }), signedOut: true },
+    { label: "401", respond: () => failure(401, "unauthorized"), signedOut: true },
+    { label: "500", respond: () => failure(500), signedOut: false },
+    { label: "503", respond: () => failure(503, "session lookup timed out"), signedOut: false },
+    { label: "network error", respond: () => Promise.reject(new TypeError("Failed to fetch")), signedOut: false },
+  ])("sign out answered by $label redirects only when the session is gone", async ({ respond, signedOut }) => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/logout", respond)
+    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    await openMenu()
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
+    await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
+
+    if (signedOut) {
+      await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
+      expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
+    } else {
+      expect(await screen.findByText("Sign-out did not finish")).toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "Operator menu for alice" })).toBeInTheDocument()
+      expect(router.push).not.toHaveBeenCalled()
+    }
+  })
+
+  it("retries a failed sign out from the keyboard", async () => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/logout", () => failure(503, "session lookup timed out"))
+    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    await openMenu()
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
+    const retry = await screen.findByRole("button", { name: "Retry" })
+    expect(retry.tagName).toBe("BUTTON")
+    expect(retry).not.toHaveAttribute("tabindex", "-1")
+    retry.focus()
+    expect(retry).toHaveFocus()
+
+    controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
+    fireEvent.click(retry)
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
+    expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
+    await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
+  })
+
   it("restores focus to the named menu after closing preferences", async () => {
     session({})
     renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)

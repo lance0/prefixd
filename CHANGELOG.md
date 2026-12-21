@@ -246,6 +246,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed sign-out keeps you signed in on screen.** The dashboard used to
+  clear the operator and go to the sign-in page even when the server failed to
+  end the session, so the session cookie could still work. Now only a
+  successful sign-out, or a `401` for a session that is already gone, signs you
+  out. Any other error, or a network failure, shows "Sign-out did not finish"
+  with a Retry button.
 - **Safelist deletes require the active controller and are audited.**
   `DELETE /v1/safelist/{prefix}` now takes the lifecycle lock and checks a
   fresh fence turn before commit; a standby or lost fence answers `503` and

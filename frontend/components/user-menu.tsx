@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react"
 import { useRouter } from "next/navigation"
+import { toast } from "sonner"
 import { useAuth } from "@/hooks/use-auth"
 import { useHealth } from "@/hooks/use-api"
 import { Button } from "@/components/ui/button"
@@ -25,6 +26,8 @@ import { User, LogOut, Shield, Loader2, Settings } from "lucide-react"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { DisplayPreferencesPanel } from "@/components/dashboard/display-preferences"
 
+const LOGOUT_FAILED_TOAST = "logout-failed"
+
 export function UserMenu() {
   const { operator, logout, isLoading: authLoading } = useAuth()
   const { data: health, isLoading: healthLoading, error: healthError } = useHealth()
@@ -40,7 +43,16 @@ export function UserMenu() {
 
     try {
       await logout()
+      toast.dismiss(LOGOUT_FAILED_TOAST)
       router.push("/login")
+    } catch {
+      // The server session may still be valid, so stay signed in on screen.
+      toast.error("Sign-out did not finish", {
+        id: LOGOUT_FAILED_TOAST,
+        description: "You are still signed in. Retry before you leave this console.",
+        duration: Infinity,
+        action: { label: "Retry", onClick: () => void handleLogout() },
+      })
     } finally {
       setIsLoggingOut(false)
     }
