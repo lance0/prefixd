@@ -30,12 +30,11 @@ function LoginForm() {
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
-  const { login, isAuthenticated, isLoading: authLoading, isRetrying: authRetrying } = useAuth()
+  const { login, isAuthenticated, isLoading: authLoading } = useAuth()
   const { data: health, isLoading: healthLoading } = useHealth()
-  const settled = !authLoading && !healthLoading && !!health
+  const apiOnly = health?.auth_mode === "mtls"
+  const settled = !apiOnly && !authLoading && !healthLoading && !!health
   const authDisabled = health?.auth_mode === "none"
-  const certificateMode = health?.auth_mode === "mtls"
-  const certificateRequired = certificateMode && !isAuthenticated
   const router = useRouter()
   const ssoCode = useSearchParams().get("sso_error")
   const ssoError = ssoCode === null ? null : SSO_ERRORS.get(ssoCode) ?? UNKNOWN_SSO_ERROR
@@ -78,12 +77,12 @@ function LoginForm() {
           </div>
           <CardTitle>
             <h1 className="text-xl font-semibold">
-              {certificateRequired ? "Client certificate required" : "Sign in"}
+              {apiOnly ? "Dashboard unavailable in mTLS mode" : "Sign in"}
             </h1>
           </CardTitle>
           <CardDescription>
-            {certificateRequired
-              ? "This controller authenticates browsers with client certificates."
+            {apiOnly
+              ? "mTLS is for API clients. The dashboard server cannot forward your browser’s client certificate."
               : "Use your operator account to manage mitigations."}
           </CardDescription>
         </CardHeader>
@@ -94,7 +93,11 @@ function LoginForm() {
               {ssoError}
             </div>
           )}
-          {showSignedInError ? (
+          {apiOnly ? (
+            <p role="status" className="text-sm">
+              To use the dashboard, ask your administrator to set <code>http.auth.mode</code> to <code>credentials</code>.
+            </p>
+          ) : showSignedInError ? (
             <>
               <p className="text-sm text-muted-foreground">You are still signed in.</p>
               <Button asChild className="w-full">
@@ -109,20 +112,6 @@ function LoginForm() {
                   ? "Unable to determine authentication mode. Reload to try again."
                   : "Opening dashboard…"}
             </p>
-          ) : certificateMode ? (
-            authRetrying ? (
-              <p role="status" className="text-sm text-muted-foreground">
-                Unable to verify your client certificate. Retrying…
-              </p>
-            ) : (
-              <div role="alert" className="flex items-start gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
-                <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <span>
-                  Present a client certificate trusted by this controller&apos;s CA, then reload this page.
-                  Password sign-in is not available in mTLS mode.
-                </span>
-              </div>
-            )
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {health?.oidc_enabled && (

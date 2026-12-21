@@ -19,18 +19,8 @@ async function settledPermissions() {
 }
 
 describe("usePermissions", () => {
-  it("lets an mTLS Admin certificate principal list operators but never manage identities", async () => {
-    session("mtls", "admin")
-
-    const perms = await settledPermissions()
-
-    expect(perms.isAdmin).toBe(true)
-    expect(perms.canListOperators).toBe(true)
-    expect(perms.canManageIdentity).toBe(false)
-  })
-
-  it("denies mTLS permissions when the server reports no caller identity", async () => {
-    session("mtls", null)
+  it.each([null, "admin"] as const)("grants no dashboard permissions in mTLS mode (retained role=%s)", async (role) => {
+    session("mtls", role)
 
     const perms = await settledPermissions()
 
@@ -39,6 +29,20 @@ describe("usePermissions", () => {
     expect(perms.canWithdraw).toBe(false)
     expect(perms.canListOperators).toBe(false)
     expect(perms.canManageIdentity).toBe(false)
+  })
+
+  it("waits for health before using a retained Admin role", async () => {
+    const health = deferred<Response>()
+    session("mtls", "admin")
+    controller.route("GET", "/v1/health", () => health.promise)
+    const { result } = renderHook(() => usePermissions(), appWrapper())
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1))
+    await act(async () => {})
+    expect(result.current.settled).toBe(false)
+    expect(result.current.canListOperators).toBe(false)
+    await act(async () => { health.resolve(json({ status: "ok", version: "test", auth_mode: "mtls" })) })
+    await waitFor(() => expect(result.current.settled).toBe(true))
+    expect(result.current.canListOperators).toBe(false)
   })
 
   it("keeps identity management to an Admin session in credentials mode", async () => {

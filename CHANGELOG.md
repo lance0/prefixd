@@ -548,16 +548,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **mTLS browser clients reach the dashboard without a session.** In `mtls`
-  mode, `GET /v1/auth/me` now reports the certificate principal
-  (`mtls-client`, Admin) instead of `401`, and the WebSocket feed accepts the
-  verified certificate without a session. The login page shows a
-  certificate-required message instead of a password form, and session-only
-  actions (password changes, API tokens, notification preferences and sign-out)
-  stay hidden and refused. Every verified certificate is Admin today until
-  certificate-to-role mapping lands. See
-  [authentication modes](docs/reference/configuration.md#authentication) and
-  [Current User](docs/reference/api.md#current-user).
+- **The login page explains why the dashboard is unavailable in `mtls`
+  mode.** When it can read the mode, it no longer offers a password or SSO
+  form. Use `credentials` for the dashboard and reserve `mtls` for direct API
+  clients. See [authentication modes](docs/reference/configuration.md#authentication).
 - **Restarting prefixd no longer resets the lease countdown.** Health starts
   `remaining_seconds` at the time rustbgpd reports for the adopted generation,
   even if the previous controller used a longer or shorter lease. A missing

@@ -107,12 +107,6 @@ fn synthetic(username: &str) -> Operator {
     }
 }
 
-/// The principal a verified mTLS client has. Certificate-to-role mapping will
-/// replace this one source, so every consumer grants the same role.
-pub(crate) fn mtls_operator() -> Operator {
-    synthetic("mtls-client")
-}
-
 fn token_principal(token: ApiToken) -> Result<Principal, PrefixdError> {
     let role = match token.scope {
         TokenScope::Ingest => {
@@ -166,7 +160,10 @@ impl AuthPrincipal {
                 synthetic("anonymous"),
                 Credential::Anonymous,
             )),
-            AuthMode::Mtls => Some(Principal::Operator(mtls_operator(), Credential::Mtls)),
+            AuthMode::Mtls => Some(Principal::Operator(
+                synthetic("mtls-client"),
+                Credential::Mtls,
+            )),
             AuthMode::Credentials => match bearer(headers) {
                 None => match session {
                     Some(session) => session.user().await,

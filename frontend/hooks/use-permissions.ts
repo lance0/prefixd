@@ -7,9 +7,11 @@ export function usePermissions() {
   const { operator, isLoading: authLoading } = useAuth()
   const { data: health, isLoading: healthLoading, error: healthError } = useHealth()
 
-  const role = operator?.role
   // A completed failure stays settled while SWR retries without cached data.
   const settled = !authLoading && (!healthLoading || Boolean(healthError))
+  // A retained session can arrive before health identifies an API-only deployment.
+  const apiOnly = health?.auth_mode === "mtls"
+  const role = settled && !apiOnly ? operator?.role : undefined
 
   // Deny-by-default: no permissions until both health and auth have resolved.
   // Backend reports auth_mode in /v1/health. When "none", all operations
@@ -20,6 +22,7 @@ export function usePermissions() {
   return {
     // True once both health and auth state have resolved
     settled,
+    apiOnly,
 
     // Whether backend auth is disabled (auth: none)
     authDisabled,
@@ -32,8 +35,6 @@ export function usePermissions() {
     // Permission checks (deny-by-default until settled)
     canWithdraw: authDisabled || role === "admin" || role === "operator",
     canManageSafelist: authDisabled || role === "admin",
-    // Listing accounts follows the role the controller reports. Identity
-    // management still needs a credentials-mode Admin session below.
     canListOperators: authDisabled || role === "admin",
     canReloadConfig: authDisabled || role === "admin",
     canEditPlaybooks: authDisabled || role === "admin",

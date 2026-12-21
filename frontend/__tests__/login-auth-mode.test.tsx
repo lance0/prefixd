@@ -232,26 +232,19 @@ describe("login authentication mode", () => {
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument()
   })
 
-  it("shows a certificate-required message without a login form in mtls mode", async () => {
-    session({ mode: "mtls" })
+  it.each([false, true])("explains API-only mTLS without a login form (retained session=%s)", async (authenticated) => {
+    session({ mode: "mtls", authenticated })
     controller.route("GET", "/v1/health", () => json({ status: "ok", version: "test", auth_mode: "mtls", oidc_enabled: true }))
     const { router } = renderApp(<LoginPage />)
-    expect(await screen.findByRole("heading", { name: "Client certificate required" })).toBeInTheDocument()
-    expect(screen.getByRole("alert")).toHaveTextContent(/Present a client certificate trusted by this controller's CA/)
-    expect(screen.getByRole("alert")).toHaveTextContent(/Password sign-in is not available in mTLS mode/)
+    expect(await screen.findByRole("heading", { name: "Dashboard unavailable in mTLS mode" })).toBeInTheDocument()
+    await settle()
+    expect(screen.getByText(/mTLS is for API clients/)).toBeInTheDocument()
+    expect(screen.getByRole("status")).toHaveTextContent(/http.auth.mode to credentials/)
     expect(screen.queryByRole("textbox", { name: "Username" })).not.toBeInTheDocument()
     expect(screen.queryByLabelText("Password")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "Sign in with SSO" })).not.toBeInTheDocument()
     expect(controller.calls("POST", "/v1/auth/login")).toHaveLength(0)
     expect(router.push).not.toHaveBeenCalled()
-  })
-
-  it("redirects an accepted mTLS certificate principal to the dashboard", async () => {
-    session({ mode: "mtls", authenticated: true })
-    const { router } = renderApp(<LoginPage />)
-    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/"))
-    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 })

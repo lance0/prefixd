@@ -33,9 +33,8 @@ decode, returns `500`. Keep the cookie:
 the controller could not verify the credential. This also applies when a
 route loads a session cookie in `none` or `mtls` mode. In `mtls` mode, a
 leftover session whose user cannot be read has no user; the client
-certificate still authenticates the request. `GET /v1/auth/me` reports the
-certificate principal (`mtls-client`, Admin) without a session, and the
-WebSocket upgrade uses the certificate identity. The directory sign-in
+certificate still authenticates the request. `GET /v1/auth/me` and the
+WebSocket upgrade, which need a session user, then answer `401`. The directory sign-in
 browser routes still redirect on failure. A corrupt session record returns
 `500`. Outside password sign-in, a session save failure after a handler ran
 can still return `500`. Do not assume the handler made no changes.
@@ -150,8 +149,13 @@ http:
 | Mode | Description |
 |------|-------------|
 | `credentials` | Username/password login with session cookies, and API tokens |
-| `mtls` | Client certificate auth at TLS layer; every client is Admin and tokens are not consulted. Browser clients reach the dashboard without a session; identity management still needs one |
+| `mtls` | Direct API clients only. Every verified certificate grants Admin access; tokens are not consulted |
 | `none` | No authentication (development only); credentials are ignored |
+
+Use `credentials` for dashboard access. The dashboard server makes a separate
+API request, so prefixd does not receive the browser's client certificate.
+A certificate alone does not sign a user in to `/v1/auth/me` or the WebSocket
+feed.
 
 The `bearer` mode and its shared token were removed in 0.28.0; see
 [Source-bound ingest tokens](../how-to/upgrading.md#source-bound-ingest-tokens).
@@ -3217,6 +3221,7 @@ Deletes the stored session and clears its cookie. This endpoint remains availabl
 in `none` mode so clients can remove a session retained from another mode.
 
 A request with no session has nothing to delete and answers `200` in every mode.
+Sign-out only clears a session. It does not revoke a client certificate.
 
 **Errors**
 
@@ -3253,24 +3258,9 @@ For a directory user, `operator_id` is the account ID, `username` is the audit
 actor `oidc:<account_id>` and `role` is this session's role. `display_name` is
 included if the issuer sent a usable name. It is never used for authorization.
 
-In `mtls` mode, an accepted client certificate returns the certificate
-principal without a session, regardless of any leftover session cookie:
-
-```json
-{
-  "operator_id": "00000000-0000-0000-0000-000000000000",
-  "username": "mtls-client",
-  "role": "admin"
-}
-```
-
-Every verified certificate is Admin today; certificate-to-role mapping is
-separate.
-
 **Response (401 Unauthorized):** Not logged in, or authentication mode is `none`.
 Anonymous access does not create an authenticated operator profile. In `mtls`
-mode, a request without a verified client certificate stops at TLS before
-reaching the handler.
+mode, a leftover session whose user cannot be read also answers `401`.
 
 ---
 
@@ -4945,9 +4935,8 @@ An unexpected failure returns 500 with the same shape.
 WebSocket: ws://localhost/v1/ws/feed
 ```
 
-Requires session authentication (send a session cookie) in `credentials` mode.
-In `mtls` mode the verified client certificate authenticates the upgrade
-without a session; in `none` mode the connection is anonymous.
+Requires a session cookie unless authentication is disabled (`none`). A client
+certificate alone does not authenticate the WebSocket upgrade.
 
 **Message Types:**
 

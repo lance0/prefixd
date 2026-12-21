@@ -187,9 +187,9 @@ prefixdctl operators list
 Usernames match `^[A-Za-z0-9_-]{1,64}$`.
 
 An Admin signed in to the dashboard can also create and delete accounts and set
-passwords under **Administration → Users**. That needs a signed-in session: with
-`mtls` or `none` mode the tab lists accounts only, so manage them with
-`prefixdctl operators`.
+passwords under **Administration → Users**. In `none` mode that tab is read-only.
+In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
+manage accounts in either mode.
 
 ### Create API Tokens
 
@@ -243,16 +243,16 @@ http:
 | Mode | Dashboard | API/CLI |
 |------|-----------|---------|
 | `credentials` | Session login | API tokens or a session cookie |
-| `mtls` | Trusted client certificate, no session | Client certificate |
+| `mtls` | Unavailable | Client certificate |
 | `none` | No login | No auth |
 
-In `mtls` mode a browser presenting a certificate trusted by `http.tls.ca_path`
-opens the dashboard without a session. If no accepted certificate reaches the
-login page, it explains that a client certificate is required and shows no
-password form. Because password changes, API tokens, notification preferences
-and sign-out need a signed-in session, the dashboard hides them and the
-controller refuses them; use `prefixdctl` on the controller host instead. Every
-verified certificate is Admin today, until certificate-to-role mapping lands.
+Use `credentials` for the dashboard. `mtls` is for direct API clients. The
+dashboard server makes its own request to prefixd, so the browser's client
+certificate never reaches the controller. When the login page can read the
+mode, it explains this limitation instead of offering password or SSO sign-in.
+
+> **Warning:** Never give the dashboard server its own client certificate.
+> Every dashboard visitor would have Admin access to the API.
 
 ---
 
@@ -1202,13 +1202,10 @@ http:
 
 All three paths must be nonempty. Missing native TLS or missing/blank certificate,
 key or client-CA paths stop startup before database or speaker connections. The
-TLS listener requires a client certificate trusted by this CA; trusted clients
-reach the API, dashboard and WebSocket feed without a session and retain
-administrator access. Every verified certificate is Admin today, until
-certificate-to-role mapping lands. Identity management and notification
-preferences need a session, so the dashboard hides password changes, API tokens,
-notification preferences and sign-out; manage accounts and tokens with
-`prefixdctl`.
+TLS listener requires a client certificate trusted by this CA. Every verified
+API client has Admin privileges. This does not create a browser session or
+enable the dashboard. Sign-out only clears a session; it cannot revoke a
+certificate. Manage accounts and tokens with `prefixdctl`.
 
 Do not select `mtls` when nginx terminates client TLS and forwards plaintext to
 prefixd: proxy identity headers are not authentication. Use credentials

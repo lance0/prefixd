@@ -4,7 +4,6 @@ import { RequireAuth } from "@/components/require-auth"
 import { AUTH_RETRYING_MESSAGE } from "@/components/auth-retrying-notice"
 import { useAuth } from "@/hooks/use-auth"
 import { usePermissions } from "@/hooks/use-permissions"
-import type { OperatorRole } from "@/lib/auth"
 import { failure, json, operatorResponse, renderApp, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -44,19 +43,13 @@ describe("mTLS dashboard authentication", () => {
     probe.permissions = undefined
   })
 
-  it.each(["admin", "viewer"] as const)("reaches the dashboard through RequireAuth with the server's mTLS %s role", async (role: OperatorRole) => {
+  it("sends a retained session to the API-only explanation in mTLS mode", async () => {
     health("mtls")
-    controller.route("GET", "/v1/auth/me", () => json(operatorResponse(role, "mtls-client")))
+    controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin")))
     const { router } = renderProtected()
-
-    expect(await screen.findByText("Protected")).toBeInTheDocument()
-    expect(router.push).not.toHaveBeenCalled()
-    expect(probe.auth?.isAuthenticated).toBe(true)
-    expect(probe.auth?.operator).toMatchObject({ username: "mtls-client", role })
-    expect(probe.permissions?.role).toBe(role)
-    expect(probe.permissions?.isAdmin).toBe(role === "admin")
-    expect(probe.permissions?.canWithdraw).toBe(role === "admin")
-    expect(probe.permissions?.canManageIdentity).toBe(false)
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
+    expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+    expect(probe.permissions?.canListOperators).toBe(false)
   })
 
   it.each(["mtls", "credentials"])("sends an unauthenticated %s client to /login", async (mode) => {

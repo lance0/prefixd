@@ -285,10 +285,10 @@ describe("operator accounts without a session", () => {
     expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
   })
 
-  it("lists accounts read-only in mtls mode for the Admin certificate principal", async () => {
+  it("does not fetch accounts in mtls mode even with a retained Admin session", async () => {
     await renderAdmin("mtls", "admin", "/admin?tab=users")
-    expect(await screen.findByText("alice")).toBeInTheDocument()
-    expect(screen.getByText(/need a signed-in Admin session/)).toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/operators")).toHaveLength(0)
+    expect(screen.queryByRole("tab", { name: "Users" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Add user" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Change password/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
