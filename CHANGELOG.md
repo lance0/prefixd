@@ -244,6 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision and `prefixdctl mitigations get` show the matched values. Startup,
   reload, `--check` and `PUT` warn about a `discard` or `blackhole` playbook
   that answers any size of attack.
+- **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
+  warn 14 days before expiry and flag recently used ingest tokens that have
+  expired. A separate warning covers missing or stale samples. The counts
+  expose no credential identifiers.
 - **See API tokens that are about to expire.** Administration → API tokens
   labels tokens that expire within 14 days, and expired tokens that were
   recently used, with the exact expiry and last use. Expired ingest tokens in
@@ -592,6 +596,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The dashboard recovers by itself after a long controller outage.** Panels
+  stopped refreshing after about 30 seconds of errors, until you returned to
+  the tab or retried, while the page said it was retrying. Failed reads now
+  retry until they succeed, at most 30 seconds apart. Documented refusals such
+  as `403 forbidden` and `404 not_found` are no longer retried. The live feed
+  also keeps reconnecting instead of stopping after ten attempts, and a panel
+  with no data keeps its error and **Retry** button in place during a retry. See
+  [realtime and polling](docs/how-to/deployment.md#realtime-and-polling).
 - **The `prefixdctl` setup for a new API token keeps the secret out of the
   environment.** The dashboard's snippet and the CLI reference set
   `PREFIXD_TOKEN_FILE` to the token file instead of exporting its contents in

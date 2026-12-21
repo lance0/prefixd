@@ -5286,6 +5286,33 @@ timestamp; it never exports a failed read as zero. The shipped
 [quota alerts](../how-to/grafana.md#operational-alerts) require fresh successful
 reads.
 
+### API token expiry
+
+In `credentials` mode the active controller samples once a minute, including
+on acquisition and in dry run. The read has a three-second deadline. A scrape
+reads one snapshot and never queries the token table.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_api_token_expiry_monitoring_enabled` | none | `1` for an active credentials controller outside shutdown; otherwise `0`. |
+| `prefixd_api_token_expiry_sample_success` | none | `1` if the latest read succeeded, `0` on error or timeout. Absent before the first result. |
+| `prefixd_api_token_expiry_last_success_timestamp_seconds` | none | Unix time at the start of the last successful sample. |
+| `prefixd_api_token_expiry_count` | `scope`, `window` | Unrevoked tokens bound to this POP or usable on any POP in the database. |
+
+The last three metrics are absent when monitoring is disabled. Each new
+tenure starts without counts or a timestamp. A failed read retains both from
+the last success in this tenure. A successful read includes zeros for all
+empty buckets. The nine series pair `ingest`, `operator` and `admin` with:
+
+- `soon`: still valid and expires in at most 14 days.
+- `expired_recent_use`: expired at or before the sample, at most 14 days
+  ago, with `last_used_at` in the past 14 days (inclusive).
+- `expired_other`: expired in the same interval with an older or absent stamp.
+
+Each day is 24 hours. Revoked, nonexpiring and older expired tokens do not
+count. No credential identifiers appear in these metrics. See the
+[API token expiry alerts](../how-to/grafana.md#api-token-expiry-alerts).
+
 ### Speaker series
 
 Speaker metrics keep their existing names and add a `backend` label. Its bounded

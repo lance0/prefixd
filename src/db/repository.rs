@@ -4694,6 +4694,47 @@ impl RepositoryTrait for Repository {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn api_token_expiry_counts(
+        &self,
+        pop: &str,
+        now: DateTime<Utc>,
+    ) -> Result<super::TokenExpiryCounts> {
+        use super::TokenExpiryCounts;
+        self.read_phase("api_token_expiry_counts", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            // Bind UTC instants, not calendar-day intervals in the server's time zone.
+            let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+                r#"SELECT scope,
+                          count(*) FILTER (WHERE expires_at > $2),
+                          count(*) FILTER (WHERE expires_at <= $2 AND last_used_at >= $3),
+                          count(*) FILTER (WHERE expires_at <= $2 AND
+                                           (last_used_at IS NULL OR last_used_at < $3))
+                   FROM api_tokens
+                   WHERE revoked_at IS NULL AND (pop IS NULL OR pop = $1)
+                     AND expires_at BETWEEN $3 AND $4
+                   GROUP BY scope"#,
+            )
+            .bind(pop)
+            .bind(now)
+            .bind(now - TokenExpiryCounts::WINDOW)
+            .bind(now + TokenExpiryCounts::WINDOW)
+            .fetch_all(&mut *connection)
+            .await?;
+            let mut counts = TokenExpiryCounts::default();
+            for (scope, soon, recent, other) in rows {
+                let i = TokenExpiryCounts::SCOPES
+                    .iter()
+                    .position(|s| s.as_str() == scope)
+                    .ok_or_else(|| PrefixdError::Internal("invalid API token scope".into()))?;
+                counts.soon[i] = soon;
+                counts.expired_recent_use[i] = recent;
+                counts.expired_other[i] = other;
+            }
+            Ok(counts)
+        })
+        .await
+    }
+
     async fn revoke_api_token(
         &self,
         name: &str,

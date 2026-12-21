@@ -862,7 +862,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
             size="icon"
             className="size-9 shrink-0"
             onClick={() => mutate()}
-            disabled={isLoading}
+            disabled={isLoading && !error}
             aria-label="Refresh mitigations"
           >
             <RefreshCw className={cn("size-4", isLoading && "animate-spin")} aria-hidden="true" />
@@ -1138,7 +1138,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                   setCursors((previous) => previous.slice(0, -1))
                   setSelectedIds(new Set())
                 }}
-                disabled={currentPage === 1 || isLoading}
+                disabled={currentPage === 1 || (isLoading && !error)}
               >
                 Previous
               </Button>

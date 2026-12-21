@@ -257,7 +257,7 @@ export function AuditLogContentLive() {
           size="icon"
           className="size-9 shrink-0"
           onClick={() => mutate()}
-          disabled={isLoading}
+          disabled={isLoading && !error}
           aria-label="Refresh audit log"
         >
           <RefreshCw className={cn("size-4", isLoading && "animate-spin")} aria-hidden="true" />

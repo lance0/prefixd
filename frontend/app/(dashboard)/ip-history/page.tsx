@@ -141,11 +141,11 @@ export default function IpHistoryPage() {
           </div>
         )}
 
-        {activeIp && isLoading && (
+        {activeIp && isLoading && !error && (
           <div className="rounded-md border bg-card"><LoadingRows label={`Loading history for ${activeIp}`} /></div>
         )}
 
-        {activeIp && error && !isLoading && (
+        {activeIp && error && (
           <div className="rounded-md border bg-card">
             <ErrorState
               title={`Unable to load history for ${activeIp}`}

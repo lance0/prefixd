@@ -481,7 +481,7 @@ export function AlertingConfigPanel() {
     }))
   }, [data])
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return (
       <Card>
         <CardHeader>
