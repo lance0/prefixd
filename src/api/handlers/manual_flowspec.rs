@@ -143,7 +143,7 @@ impl PreparedManualFlowSpec {
     fn warning(&self) -> Option<String> {
         self.unowned_address.then(|| {
             format!(
-                "Address {} belongs to no customer in the inventory; the rule can still be created.",
+                "Address {} belongs to no customer in the inventory.",
                 self.target
             )
         })
@@ -1862,12 +1862,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{unowned}");
         assert_eq!(unowned["outcome"], "admissible");
         assert_eq!(unowned["candidate"]["customer_id"], serde_json::Value::Null);
-        assert!(
-            unowned["warning"]
-                .as_str()
-                .unwrap()
-                .contains("belongs to no customer"),
-            "{unowned}"
+        assert_eq!(
+            unowned["warning"],
+            "Address 198.51.100.10 belongs to no customer in the inventory."
         );
 
         let (status, cidr) = fixture
@@ -1925,12 +1922,9 @@ mod tests {
                         "{target}: {preview}"
                     );
                     if warning {
-                        assert!(
-                            preview["warning"]
-                                .as_str()
-                                .unwrap()
-                                .contains("belongs to no customer"),
-                            "{preview}"
+                        assert_eq!(
+                            preview["warning"],
+                            format!("Address {target} belongs to no customer in the inventory.")
                         );
                     }
                 }

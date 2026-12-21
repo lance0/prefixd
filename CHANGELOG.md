@@ -119,6 +119,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks which detector IDs, token revocations and
   automation pauses are lost when the previous release starts from a backup.
+- **Unowned-address warnings no longer promise creation.** The manual preview
+  warning now says only that the address belongs to no customer in the
+  inventory, and a refused preview offers no `Create anyway` confirmation.
+  Editing the form clears a pending confirmation, and a global preview that
+  stops after ownership is known says admission checks could not finish.
 - **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
   The new `reason` gives the group's value and minimum for each unmet threshold
   and says when the detector sent no confidence. HTTP codes have not changed.
