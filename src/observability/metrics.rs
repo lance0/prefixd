@@ -4,6 +4,31 @@ use prometheus::{
     register_counter_vec, register_gauge, register_gauge_vec, register_histogram_vec,
 };
 
+/// Running controller package version. Unlike operational samples, this is
+/// present in enforced mode, dry run and standby.
+pub static BUILD_INFO: Lazy<GaugeVec> = Lazy::new(|| {
+    register_gauge_vec!(
+        "prefixd_build_info",
+        "Running prefixd package version",
+        &["version"]
+    )
+    .unwrap()
+});
+
+/// Event-rule refusal label values seeded at zero so the first refusal is
+/// visible to increase().
+const EVENT_QUOTA_TYPES: &[&str] = &[
+    "customer",
+    "pop",
+    "global",
+    "source_only",
+    "prefix_customer",
+    "blackhole_pop",
+    "blackhole_global",
+];
+const EVENT_RULE_KINDS: &[&str] = &["fragment", "source_ports", "other"];
+const EVENT_ACTIONS: &[&str] = &["police", "discard", "mark", "blackhole"];
+
 pub static SCRUBBER_READY: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
         "prefixd_scrubber_ready",
@@ -635,6 +660,7 @@ pub(crate) fn gather_controller_metrics(
     epoch: Option<u64>,
 ) -> String {
     use crate::scheduler::operations::{SpeakerSample, freshness};
+    use prometheus::core::Collector;
     use prometheus::proto::{Gauge, Metric, MetricFamily, MetricType};
 
     CONTROLLER_FENCE_ACTIVE.set(f64::from(epoch.is_some()));
@@ -741,7 +767,72 @@ pub(crate) fn gather_controller_metrics(
     if let Some(run) = snapshot.reconciliation {
         stream!("prefixd_reconciliation", run);
     }
-    use prometheus::core::Collector;
+    if let Some(ok) = snapshot.quota_read_ok {
+        gauge(
+            "prefixd_quota_read_ok",
+            "1 if the latest active quota usage read succeeded",
+            f64::from(ok),
+        );
+    }
+    if let Some(sample) = snapshot.quota {
+        gauge(
+            "prefixd_quota_last_success_timestamp_seconds",
+            "Unix time of the last successful active quota usage read",
+            sample.timestamp as f64,
+        );
+        let usage = prometheus::GaugeVec::new(
+            prometheus::Opts::new(
+                "prefixd_quota_usage",
+                "Active quota usage from the last successful read, using admission predicates",
+            ),
+            &["quota_type", "pop"],
+        )
+        .expect("valid quota usage gauge");
+        let limit = prometheus::GaugeVec::new(
+            prometheus::Opts::new(
+                "prefixd_quota_limit",
+                "Configured active quota limit for the last successful read",
+            ),
+            &["quota_type", "pop"],
+        )
+        .expect("valid quota limit gauge");
+        let add = |quota_type: &str, pop: &str, current: u32, max: u32| {
+            usage
+                .with_label_values(&[quota_type, pop])
+                .set(f64::from(current));
+            limit
+                .with_label_values(&[quota_type, pop])
+                .set(f64::from(max));
+        };
+        add(
+            "pop",
+            &state.settings.pop,
+            sample.usage.flowspec_pop,
+            state.settings.quotas.max_active_per_pop,
+        );
+        add(
+            "global",
+            "",
+            sample.usage.flowspec_global,
+            state.settings.quotas.max_active_global,
+        );
+        if state.settings.blackhole.enabled {
+            add(
+                "blackhole_pop",
+                &state.settings.pop,
+                sample.usage.blackhole_pop,
+                state.settings.blackhole.max_active_per_pop,
+            );
+            add(
+                "blackhole_global",
+                "",
+                sample.usage.blackhole_global,
+                state.settings.blackhole.max_active_global,
+            );
+        }
+        families.extend(usage.collect());
+        families.extend(limit.collect());
+    }
     if let Some(peers) = snapshot.peers {
         families.extend(peers.collect());
     }
@@ -784,7 +875,11 @@ pub fn init_metrics(pop: &str) {
     std::sync::LazyLock::force(&crate::alerting::ALERTS_DROPPED);
     for destination in crate::alerting::DESTINATION_TYPES {
         crate::alerting::ALERTS_DROPPED.with_label_values(&[destination]);
+        crate::alerting::ALERTS_SENT.with_label_values(&[*destination, "error"]);
     }
+    BUILD_INFO
+        .with_label_values(&[env!("CARGO_PKG_VERSION")])
+        .set(1.0);
     Lazy::force(&EVENTS_INGESTED);
     Lazy::force(&EVENTS_REJECTED);
     Lazy::force(&MITIGATIONS_ACTIVE);
@@ -799,6 +894,17 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&SPEAKER_CAPABILITY);
     Lazy::force(&GUARDRAIL_REJECTIONS);
     Lazy::force(&EVENT_RULE_QUOTA_REJECTIONS);
+    for quota_type in EVENT_QUOTA_TYPES {
+        for rule_kind in EVENT_RULE_KINDS {
+            for action_type in EVENT_ACTIONS {
+                EVENT_RULE_QUOTA_REJECTIONS.with_label_values(&[
+                    quota_type,
+                    rule_kind,
+                    action_type,
+                ]);
+            }
+        }
+    }
     Lazy::force(&CONTROLLER_FENCE_ACTIVE);
     Lazy::force(&BLACKHOLE_DETECTOR_UNLEASED);
     BLACKHOLE_REPLACED.with_label_values(&[pop]);
@@ -885,6 +991,38 @@ mod tests {
                 scrape.lines().any(|line| line.starts_with(&prefix)),
                 "missing gathered sample for {destination}"
             );
+            let error = format!(
+                r#"prefixd_alerts_sent_total{{destination="{destination}",status="error"}} "#,
+            );
+            assert!(
+                scrape.lines().any(|line| line.starts_with(&error)),
+                "missing seeded error sample for {destination}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn init_exports_build_info_and_seeds_quota_refusals() {
+        let _guard = METRICS_TEST_LOCK.lock().await;
+        super::init_metrics("init-zero-pop");
+        let scrape = super::gather_metrics();
+        let build = format!(
+            r#"prefixd_build_info{{version="{}"}} 1"#,
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(scrape.lines().any(|line| line == build), "missing {build}");
+        for quota_type in EVENT_QUOTA_TYPES {
+            for rule_kind in EVENT_RULE_KINDS {
+                for action_type in EVENT_ACTIONS {
+                    let expected = format!(
+                        r#"prefixd_event_rule_quota_rejections_total{{action_type="{action_type}",quota_type="{quota_type}",rule_kind="{rule_kind}"}} "#
+                    );
+                    assert!(
+                        scrape.lines().any(|line| line.starts_with(&expected)),
+                        "missing seeded quota refusal sample for {expected}"
+                    );
+                }
+            }
         }
     }
 

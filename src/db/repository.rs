@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
-    PendingWithdrawal, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
+    PendingWithdrawal, QuotaUsage, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
 };
 use crate::config::{BlackholeConfig, QuotasConfig};
 use crate::correlation::engine::{
@@ -45,9 +45,119 @@ pub(super) fn check_room(quota_type: &str, current: u32, rules: u32, max: u32) -
 
 /// Router rules held by scrubber diversions: a return-leg pair counts as two
 /// (ADR 030 R3). Creation rate and the row bound still count rows.
+macro_rules! diversion_rule_weight {
+    () => {
+        "CASE WHEN snapshot_json::jsonb->'return_rule' IS NULL THEN 1 ELSE 2 END"
+    };
+}
+
 macro_rules! diversion_rules {
     () => {
-        "COALESCE(SUM(CASE WHEN snapshot_json::jsonb->'return_rule' IS NULL THEN 1 ELSE 2 END),0)"
+        concat!("COALESCE(SUM(", diversion_rule_weight!(), "),0)")
+    };
+}
+
+/// Active FlowSpec rules as one row per router rule, owned by a mitigation or
+/// an outstanding scrubber diversion. Admission and quota reads share this
+/// predicate and the return-leg weighting.
+macro_rules! active_flowspec_usage_sql {
+    () => {
+        concat!(
+            "SELECT pop, customer_id, 1::bigint AS rules FROM mitigations ",
+            "WHERE action_type != 'blackhole' AND status IN ('active', 'escalated') ",
+            "UNION ALL ",
+            "SELECT pop, customer_id, ",
+            diversion_rule_weight!(),
+            " AS rules FROM scrubber_diversions ",
+            "WHERE status IN ('pending','active','withdrawing')"
+        )
+    };
+}
+
+/// Active blackholes as one row per mitigation. Admission and quota reads share
+/// this predicate.
+macro_rules! active_blackhole_usage_sql {
+    () => {
+        "SELECT pop, 1::bigint AS rules FROM mitigations \
+         WHERE action_type = 'blackhole' AND status IN ('active', 'escalated')"
+    };
+}
+
+macro_rules! active_flowspec_customer_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE customer_id = $1"
+        )
+    };
+}
+
+macro_rules! active_flowspec_scope_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE ($1 = 'global') ",
+            "OR ($1 = 'customer' AND customer_id = $2) ",
+            "OR ($1 = 'pop' AND pop = $3)"
+        )
+    };
+}
+
+macro_rules! active_flowspec_pop_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE pop = $1"
+        )
+    };
+}
+
+macro_rules! active_flowspec_global_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage"
+        )
+    };
+}
+
+macro_rules! active_blackhole_pop_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_blackhole_usage_sql!(),
+            ") active_usage WHERE pop = $1"
+        )
+    };
+}
+
+macro_rules! active_blackhole_global_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_blackhole_usage_sql!(),
+            ") active_usage"
+        )
+    };
+}
+
+macro_rules! active_quota_usage_sql {
+    () => {
+        concat!(
+            "WITH active_flowspec AS (",
+            active_flowspec_usage_sql!(),
+            "), active_blackhole AS (",
+            active_blackhole_usage_sql!(),
+            ") SELECT ",
+            "COALESCE((SELECT SUM(rules) FROM active_flowspec WHERE pop = $1),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_flowspec),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_blackhole WHERE pop = $1),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_blackhole),0)::bigint"
+        )
     };
 }
 
@@ -1376,7 +1486,7 @@ impl RepositoryTrait for Repository {
                 .bind(&intent.pop).bind(&profile.id).bind(Utc::now()-NEW_MITIGATION_WINDOW).fetch_one(&mut *tx).await?;
             check_new_mitigation_rate(u32::try_from(new).unwrap_or(u32::MAX), profile.max_new_per_minute)?;
             for (scope, limit) in [("customer",quotas.max_active_per_customer),("pop",quotas.max_active_per_pop),("global",quotas.max_active_global)] {
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type!='blackhole' AND status IN ('active','escalated') AND ($1!='customer' OR customer_id=$2) AND ($1!='pop' OR pop=$3)) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing') AND ($1!='customer' OR customer_id=$2) AND ($1!='pop' OR pop=$3))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_scope_count_sql!())
                     .bind(scope).bind(&intent.customer_id).bind(&intent.pop).fetch_one(&mut *tx).await?;
                 check_room(scope, u32::try_from(count).unwrap_or(u32::MAX), rules, limit)?;
             }
@@ -2778,7 +2888,7 @@ impl RepositoryTrait for Repository {
                     }
                 }
                 if let Some(customer_id) = &m.customer_id {
-                    let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"))
+                    let count: i64 = sqlx::query_scalar(active_flowspec_customer_count_sql!())
                         .bind(customer_id).fetch_one(&mut *tx).await?;
                     check_active_quota("customer", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_per_customer)?;
                     // The detector prefix budget never caps manual CIDRs.
@@ -2792,10 +2902,10 @@ impl RepositoryTrait for Repository {
                         check_active_quota("prefix_customer", u32::try_from(prefix_count).unwrap_or(u32::MAX), quotas.max_active_prefix_per_customer)?;
                     }
                 }
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_pop_count_sql!())
                     .bind(&m.pop).fetch_one(&mut *tx).await?;
                 check_active_quota("pop", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_per_pop)?;
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_global_count_sql!())
                     .fetch_one(&mut *tx).await?;
                 check_active_quota("global", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_global)?;
             }
@@ -2808,10 +2918,10 @@ impl RepositoryTrait for Repository {
                         "victim has live or pending scrubber diversion",
                     ));
                 }
-                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')")
+                let count: i64 = sqlx::query_scalar(active_blackhole_pop_count_sql!())
                     .bind(&m.pop).fetch_one(&mut *tx).await?;
                 check_active_quota("blackhole_pop", u32::try_from(count).unwrap_or(u32::MAX), blackhole.max_active_per_pop)?;
-                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' AND status IN ('active', 'escalated')")
+                let count: i64 = sqlx::query_scalar(active_blackhole_global_count_sql!())
                     .fetch_one(&mut *tx).await?;
                 check_active_quota("blackhole_global", u32::try_from(count).unwrap_or(u32::MAX), blackhole.max_active_global)?;
             }
@@ -3379,12 +3489,10 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32> {
         self.read_phase("count_active_flowspec_by_customer", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"),
-            )
-            .bind(customer_id)
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_customer_count_sql!())
+                .bind(customer_id)
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
         })
         .await
@@ -3393,12 +3501,10 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
         self.read_phase("count_active_flowspec_by_pop", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"),
-            )
-            .bind(pop)
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_pop_count_sql!())
+                .bind(pop)
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
         })
         .await
@@ -3407,12 +3513,32 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_global(&self) -> Result<u32> {
         self.read_phase("count_active_flowspec_global", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"),
-            )
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_global_count_sql!())
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
+        })
+        .await
+    }
+
+    async fn active_quota_usage(&self, pop: &str) -> Result<QuotaUsage> {
+        self.read_phase("active_quota_usage", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let (flowspec_pop, flowspec_global, blackhole_pop, blackhole_global): (
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = sqlx::query_as(active_quota_usage_sql!())
+                .bind(pop)
+                .fetch_one(&mut *connection)
+                .await?;
+            Ok(QuotaUsage {
+                flowspec_pop: u32::try_from(flowspec_pop).unwrap_or(u32::MAX),
+                flowspec_global: u32::try_from(flowspec_global).unwrap_or(u32::MAX),
+                blackhole_pop: u32::try_from(blackhole_pop).unwrap_or(u32::MAX),
+                blackhole_global: u32::try_from(blackhole_global).unwrap_or(u32::MAX),
+            })
         })
         .await
     }

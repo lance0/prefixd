@@ -59,6 +59,12 @@ pub(crate) struct AutomationSample {
     pub paused: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct QuotaSample {
+    pub timestamp: i64,
+    pub usage: crate::db::QuotaUsage,
+}
+
 impl From<&crate::domain::AutomationControl> for AutomationSample {
     fn from(control: &crate::domain::AutomationControl) -> Self {
         Self {
@@ -80,6 +86,10 @@ pub(crate) struct Snapshot {
     /// The newest revision published in this tenure. A failed read does not
     /// lower it, so a late older reply cannot replace a newer state.
     automation_revision: i64,
+    /// Latest quota read result, including a failed read (`false`). The last
+    /// successful sample stays here for its retained values and timestamp.
+    pub quota_read_ok: Option<bool>,
+    pub quota: Option<QuotaSample>,
     pub peers: Option<prometheus::GaugeVec>,
     /// When the incident evaluator last finished a clean step in this epoch:
     /// it evaluated, succeeded, and no degradation was inside its
@@ -227,6 +237,34 @@ async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant
                 timestamp: now,
                 pending: backlog.pending,
                 oldest_seconds: after_first_pass.then_some(backlog.oldest_seconds),
+            });
+        }
+    });
+}
+
+pub(crate) async fn sample_quota(state: &AppState, turn: &Turn) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let read = async {
+        let repo = state.repo.clone().for_bounded_reads(deadline)?;
+        repo.active_quota_usage(&state.settings.pop).await
+    };
+    let sample = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(usage)) => Some(usage),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "active quota usage sample failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("active quota usage sample timed out");
+            None
+        }
+    };
+    publish(state, turn, |snapshot, now| {
+        snapshot.quota_read_ok = Some(sample.is_some());
+        if let Some(usage) = sample {
+            snapshot.quota = Some(QuotaSample {
+                timestamp: now,
+                usage,
             });
         }
     });
@@ -794,6 +832,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
                     tokio::join!(
                         sample(&state, &turn, &mut last_warning),
                         sample_automation(&state, &turn),
+                        sample_quota(&state, &turn),
                     );
                 } => {}
             }

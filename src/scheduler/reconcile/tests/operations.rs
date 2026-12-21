@@ -343,3 +343,419 @@ async fn unsupported_dry_run_is_not_a_successful_empty_observation() {
     has(&text, "prefixd_speaker_observation_supported 0");
     assert!(!text.contains("prefixd_speaker_observation_consecutive_failures"));
 }
+
+fn metric_value(text: &str, name: &str, labels: &[&str]) -> f64 {
+    let prefix = if labels.is_empty() {
+        format!("{name} ")
+    } else {
+        format!("{name}{{")
+    };
+    let line = text
+        .lines()
+        .find(|line| line.starts_with(&prefix) && labels.iter().all(|label| line.contains(label)))
+        .unwrap_or_else(|| panic!("missing {name} {labels:?} in:\n{text}"));
+    line.rsplit_once(' ')
+        .expect("metric sample has a value")
+        .1
+        .parse()
+        .expect("metric value parses")
+}
+
+fn seed_diversion(
+    repo: &MockRepository,
+    pop: &str,
+    customer_id: &str,
+    status: crate::scrubber::DiversionStatus,
+    pair: bool,
+) {
+    let now = chrono::Utc::now();
+    let owner = format!("prefixd.scrub.{pop}");
+    let rule = crate::bgp::GuardedRule {
+        nlri: crate::domain::FlowSpecNlri {
+            dst_prefix: "203.0.113.20/32".into(),
+            protocol: Some(6),
+            dst_ports: vec![443],
+            ..Default::default()
+        },
+        route_targets: vec![],
+        target: Some("198.51.100.99".parse().unwrap()),
+        redirect_route_target: None,
+        owner: owner.clone(),
+        revision: 1,
+        export_community: None,
+    };
+    let return_rule = pair.then(|| crate::bgp::GuardedRule {
+        nlri: crate::domain::FlowSpecNlri {
+            dst_prefix: String::new(),
+            src_prefix: Some("203.0.113.20/32".into()),
+            protocol: Some(6),
+            src_ports: vec![443],
+            ..Default::default()
+        },
+        route_targets: vec![],
+        target: Some("198.51.100.99".parse().unwrap()),
+        redirect_route_target: None,
+        owner,
+        revision: 1,
+        export_community: Some("64496:100".into()),
+    });
+    repo.insert_diversion_for_test(crate::scrubber::Diversion {
+        id: uuid::Uuid::new_v4(),
+        controller_incarnation: uuid::Uuid::new_v4(),
+        controller_epoch: 1,
+        pop: pop.into(),
+        customer_id: customer_id.into(),
+        profile: crate::scrubber::ProfileSnapshot {
+            id: "a".into(),
+            revision: "r1".into(),
+            scope: "global".into(),
+            router_peers: vec![],
+            policy_binding: "p".into(),
+            qualification_receipt: "q".into(),
+            destinations: vec![],
+            redirect_route_target: None,
+            return_leg: None,
+        },
+        rule,
+        created_at: now,
+        expires_at: now + chrono::Duration::minutes(5),
+        actor: "admin".into(),
+        reason: "test".into(),
+        dry_run: false,
+        status,
+        withdrawal_reason: None,
+        withdrawal_actor: None,
+        windows: vec![],
+        generation: None,
+        last_error: None,
+        export_observation: None,
+        return_rule,
+        return_export_observation: None,
+    });
+}
+
+async fn insert_mitigation(
+    repo: &MockRepository,
+    pop: &str,
+    action: crate::domain::ActionType,
+    status: crate::domain::MitigationStatus,
+) {
+    let mut row = expired_mitigation("192.0.2.1");
+    row.mitigation_id = uuid::Uuid::new_v4();
+    row.pop = pop.into();
+    row.action_type = action;
+    row.status = status;
+    crate::db::RepositoryTrait::insert_mitigation(repo, &row)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn quota_gauge_matches_guardrails_and_admission_usage() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    use crate::domain::{ActionType, MitigationStatus};
+    for (pop, action, status) in [
+        ("test", ActionType::Discard, MitigationStatus::Active),
+        ("test", ActionType::Police, MitigationStatus::Active),
+        ("other", ActionType::Discard, MitigationStatus::Active),
+        ("test", ActionType::Discard, MitigationStatus::Withdrawn),
+        ("test", ActionType::Blackhole, MitigationStatus::Active),
+        ("other", ActionType::Blackhole, MitigationStatus::Active),
+        ("other", ActionType::Blackhole, MitigationStatus::Active),
+        ("test", ActionType::Blackhole, MitigationStatus::Withdrawn),
+    ] {
+        insert_mitigation(&repo, pop, action, status).await;
+    }
+    seed_diversion(
+        &repo,
+        "test",
+        "cust_a",
+        crate::scrubber::DiversionStatus::Active,
+        true,
+    );
+    seed_diversion(
+        &repo,
+        "test",
+        "cust_a",
+        crate::scrubber::DiversionStatus::Pending,
+        false,
+    );
+    seed_diversion(
+        &repo,
+        "test",
+        "cust_a",
+        crate::scrubber::DiversionStatus::Withdrawn,
+        true,
+    );
+
+    let mut state = action_state(repo.clone(), Arc::new(WriteOnly::default()));
+    Arc::get_mut(&mut state).unwrap().settings.blackhole.enabled = true;
+    state.fence.set(true);
+    let turn = state.fence.begin_turn().unwrap();
+    crate::scheduler::operations::sample_quota(&state, &turn).await;
+    let text = scrape(&state);
+
+    let flow_pop = metric_value(
+        &text,
+        "prefixd_quota_usage",
+        &[r#"quota_type="pop""#, r#"pop="test""#],
+    );
+    let flow_global = metric_value(
+        &text,
+        "prefixd_quota_usage",
+        &[r#"quota_type="global""#, r#"pop="""#],
+    );
+    let bh_pop = metric_value(
+        &text,
+        "prefixd_quota_usage",
+        &[r#"quota_type="blackhole_pop""#, r#"pop="test""#],
+    );
+    let bh_global = metric_value(
+        &text,
+        "prefixd_quota_usage",
+        &[r#"quota_type="blackhole_global""#, r#"pop="""#],
+    );
+    // Two active FlowSpec mitigations at test + a pair (2 rules) and one
+    // ordinary diversion = 5; another POP adds 1 global; withdrawn rows and
+    // the withdrawn pair are ignored. Blackholes use their own predicate.
+    assert_eq!(
+        (flow_pop, flow_global, bh_pop, bh_global),
+        (5.0, 6.0, 1.0, 3.0)
+    );
+    assert_eq!(
+        repo.count_active_flowspec_by_pop("test").await.unwrap(),
+        flow_pop as u32
+    );
+    assert_eq!(
+        repo.count_active_flowspec_global().await.unwrap(),
+        flow_global as u32
+    );
+
+    let intent = crate::domain::MitigationIntent {
+        event_id: uuid::Uuid::new_v4(),
+        customer_id: None,
+        service_id: None,
+        pop: "test".into(),
+        match_criteria: crate::domain::MatchCriteria {
+            dst_prefix: "203.0.113.10/32".into(),
+            protocol: Some(17),
+            dst_ports: vec![53],
+            ..Default::default()
+        },
+        action_type: ActionType::Discard,
+        action_params: crate::domain::ActionParams::default(),
+        ttl_seconds: 60,
+        reason: "quota agreement".into(),
+        unban_hold_seconds: 0,
+    };
+    let mut quotas = state.settings.quotas.clone();
+    quotas.max_active_per_pop = flow_pop as u32;
+    quotas.max_active_global = 999;
+    let guardrails =
+        crate::guardrails::Guardrails::new(state.settings.guardrails.clone(), quotas.clone());
+    let error = guardrails
+        .validate(&intent, repo.as_ref(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::PrefixdError::GuardrailViolation(
+            crate::error::GuardrailError::QuotaExceeded {
+                quota_type,
+                current,
+                max,
+            }
+        ) if quota_type == "pop" && current == flow_pop as u32 && max == flow_pop as u32
+    ));
+
+    quotas.max_active_per_pop = flow_pop as u32 + 100;
+    quotas.max_active_global = flow_global as u32;
+    let guardrails =
+        crate::guardrails::Guardrails::new(state.settings.guardrails.clone(), quotas.clone());
+    let error = guardrails
+        .validate(&intent, repo.as_ref(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::PrefixdError::GuardrailViolation(
+            crate::error::GuardrailError::QuotaExceeded {
+                quota_type,
+                current,
+                max,
+            }
+        ) if quota_type == "global" && current == flow_global as u32 && max == flow_global as u32
+    ));
+
+    let blackhole_intent = crate::domain::MitigationIntent {
+        action_type: ActionType::Blackhole,
+        match_criteria: crate::domain::MatchCriteria {
+            dst_prefix: "192.0.2.55/32".into(),
+            protocol: Some(0),
+            ..Default::default()
+        },
+        ..intent.clone()
+    };
+    let mut blackhole = crate::domain::Mitigation::from_intent(
+        blackhole_intent,
+        "192.0.2.55".into(),
+        crate::domain::AttackVector::UdpFlood,
+    );
+    blackhole.activate();
+    let actor = crate::observability::CreationActor::Operator("admin".into());
+    let mut blackhole_settings = state.settings.blackhole.clone();
+    quotas.max_active_per_pop = bh_pop as u32;
+    quotas.max_active_global = 999;
+    blackhole_settings.max_active_per_pop = bh_pop as u32;
+    blackhole_settings.max_active_global = 999;
+    let error = repo
+        .admit_mitigation(&blackhole, &quotas, &blackhole_settings, &actor, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::PrefixdError::GuardrailViolation(
+            crate::error::GuardrailError::QuotaExceeded {
+                quota_type,
+                current,
+                max,
+            }
+        ) if quota_type == "blackhole_pop" && current == bh_pop as u32 && max == bh_pop as u32
+    ));
+    quotas.max_active_per_pop = bh_pop as u32 + 100;
+    quotas.max_active_global = bh_global as u32;
+    blackhole_settings.max_active_per_pop = bh_pop as u32 + 100;
+    blackhole_settings.max_active_global = bh_global as u32;
+    let error = repo
+        .admit_mitigation(&blackhole, &quotas, &blackhole_settings, &actor, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::error::PrefixdError::GuardrailViolation(
+            crate::error::GuardrailError::QuotaExceeded {
+                quota_type,
+                current,
+                max,
+            }
+        ) if quota_type == "blackhole_global" && current == bh_global as u32 && max == bh_global as u32
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_failure_keeps_last_good_usage_and_timestamp() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    insert_mitigation(
+        &repo,
+        "test",
+        crate::domain::ActionType::Discard,
+        crate::domain::MitigationStatus::Active,
+    )
+    .await;
+    let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+    let state = action_state(repo.clone(), Arc::new(WriteOnly::default()))
+        .with_clock(clock.clone())
+        .unwrap();
+    state.fence.set(true);
+    let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+    assert!(observer.poll().is_pending());
+    let before = scrape(&state);
+    has(&before, "prefixd_quota_read_ok 1");
+    let old_usage = metric_value(
+        &before,
+        "prefixd_quota_usage",
+        &[r#"quota_type="pop""#, r#"pop="test""#],
+    );
+    let old_timestamp = metric_value(&before, "prefixd_quota_last_success_timestamp_seconds", &[]);
+    assert_eq!(old_timestamp, clock.now().timestamp() as f64);
+
+    insert_mitigation(
+        &repo,
+        "test",
+        crate::domain::ActionType::Discard,
+        crate::domain::MitigationStatus::Active,
+    )
+    .await;
+    repo.fail_quota_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(chrono::Duration::seconds(15));
+    advance(Duration::from_secs(15)).await;
+    assert!(observer.poll().is_pending());
+
+    let failed = scrape(&state);
+    has(&failed, "prefixd_quota_read_ok 0");
+    assert_eq!(
+        metric_value(
+            &failed,
+            "prefixd_quota_usage",
+            &[r#"quota_type="pop""#, r#"pop="test""#],
+        ),
+        old_usage
+    );
+    assert_eq!(
+        metric_value(&failed, "prefixd_quota_last_success_timestamp_seconds", &[],),
+        old_timestamp
+    );
+    assert_eq!(
+        metric_value(
+            &failed,
+            "prefixd_quota_limit",
+            &[r#"quota_type="pop""#, r#"pop="test""#],
+        ),
+        state.settings.quotas.max_active_per_pop as f64
+    );
+    state.trigger_shutdown();
+    assert!(observer.poll().is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_quota_read_does_not_delay_withdrawal_sample() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let pause = Arc::new(crate::db::MockPause::default());
+    *repo.during_quota_usage.lock().unwrap() = Some(pause.clone());
+    let state = action_state(repo.clone(), Arc::new(WriteOnly::default()));
+    state.fence.set(true);
+    let _lifecycle = state.mitigation_lock.lock().await;
+    let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+    assert!(observer.poll().is_pending());
+    pause.entered.notified().await;
+
+    let mut during = scrape(&state);
+    for _ in 0..100 {
+        if during.contains("prefixd_withdrawal_sample_success 1") {
+            break;
+        }
+        tokio::task::yield_now().await;
+        during = scrape(&state);
+    }
+    has(&during, "prefixd_withdrawal_sample_success 1");
+    assert!(!during.contains("prefixd_quota_read_ok"));
+    pause.release.notify_one();
+    assert!(observer.poll().is_pending());
+    let after = scrape(&state);
+    has(&after, "prefixd_quota_read_ok 1");
+    assert!(after.contains("prefixd_quota_usage{"));
+    drop(_lifecycle);
+    state.trigger_shutdown();
+    assert!(observer.poll().is_ready());
+}
+
+#[tokio::test]
+async fn build_info_is_gathered_on_active_and_standby() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    crate::observability::metrics::init_metrics("test");
+    let state = action_state(
+        Arc::new(MockRepository::new()),
+        Arc::new(WriteOnly::default()),
+    );
+    let expected = format!(
+        r#"prefixd_build_info{{version="{}"}} 1"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(scrape(&state).lines().any(|line| line == expected));
+    state.fence.set(false);
+    assert!(scrape(&state).lines().any(|line| line == expected));
+}

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Expect new alert rules to fire.** The shipped
+  [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
+  `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
+  `PrefixdQuotaRefused`. Existing deployments may begin receiving these alerts;
+  configure routing or thresholds before loading the updated file. No metric
+  was renamed or removed, but zero-valued `prefixd_alerts_sent_total{status="error"}`,
+  `prefixd_alerts_dropped_total`, and bounded
+  `prefixd_event_rule_quota_rejections_total` series are now exported from
+  startup, and active controllers add `prefixd_build_info` and quota gauges.
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -119,6 +128,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
+  reports the running package version on active and standby scrapes. Active
+  controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
+  FlowSpec and blackhole POP/global budgets, plus `prefixd_quota_read_ok` and
+  `prefixd_quota_last_success_timestamp_seconds`, from one bounded concurrent
+  read every 15 seconds using admission's predicates. The shipped rules add
+  webhook delivery failures and drops, BGP session down on an active enforced
+  controller with a fresh error-free observation, quota near-limit warnings
+  and event-rule quota refusals. See
+  [metrics](docs/reference/api.md#self-observability-and-quota-series) and
+  [alert rules](docs/how-to/grafana.md#operational-alerts).
 - **Operational incidents in health, the dashboard and the WebSocket feed.**
   The active enforced controller records one durable incident per POP for
   withdrawal, speaker observation and reconciliation degradation, with
@@ -194,6 +214,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Alert and quota refusal counters start at zero per bounded label set.**
+  `prefixd_alerts_sent_total{status="error"}` and
+  `prefixd_alerts_dropped_total` are exported at zero for every destination
+  type, and `prefixd_event_rule_quota_rejections_total` at zero for bounded
+  quota, match-kind and action combinations, so the first failure or refusal is
+  visible to `increase()`.
 - **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
   required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
   conflict, unauthorized and forbidden errors carry typed causes so rewording a

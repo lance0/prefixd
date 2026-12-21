@@ -678,7 +678,23 @@ values. Chunk contents stay numerically sorted, preserving existing identities.
 Other static rules keep their relative playbook order. Partial responses and
 `reject_rule` audit entries identify refused scopes and the exhausted quota;
 `prefixd_event_rule_quota_rejections_total` groups them by quota, match kind
-and action without per-victim metric labels.
+and action without per-victim metric labels. Its bounded quota, match-kind and
+action combinations are exported at `0` from startup so the first refusal
+fires the [quota alert](../how-to/grafana.md#operational-alerts).
+
+The active controller also publishes `prefixd_quota_usage` and
+`prefixd_quota_limit` with `quota_type` (`pop`, `global`, `blackhole_pop`,
+`blackhole_global`) and `pop` (configured POP, empty for global quotas), plus
+`prefixd_quota_read_ok` and `prefixd_quota_last_success_timestamp_seconds`.
+These gauges come from one bounded read-only database transaction every 15
+seconds, concurrently with the withdrawal observer and without taking the
+lifecycle lock. Usage uses the same admission predicates: active and escalated
+FlowSpec mitigations plus outstanding scrubber diversion rules, with a
+return-leg pair counting two, and separate active blackhole rows. The gauges
+are absent on standby and before the first successful read; a failed read sets
+`prefixd_quota_read_ok` to `0` while retaining the last-good usage, limit and
+timestamp. The [quota alerts](../how-to/grafana.md#operational-alerts) require
+a fresh successful read.
 
 Each new rule in a [destination split](api.md#destination-ports-and-splitting)
 counts separately. Extending a rule does not create another one.
