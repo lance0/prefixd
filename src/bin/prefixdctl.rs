@@ -3128,6 +3128,19 @@ mod tests {
                 serde_json::json!({"channel": "main", "commit": "refs/heads/\u{1b}[2J", "dirty": false}),
                 "main unknown clean",
             ),
+            // Only 12 lowercase hex digits are a short commit.
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789AB", "dirty": false}),
+                "main unknown clean",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789abcdef0123456789abcdef01234567", "dirty": false}),
+                "main unknown clean",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789a", "dirty": false}),
+                "main unknown clean",
+            ),
             (serde_json::json!("main"), "unknown"),
             (serde_json::json!(null), "unknown"),
         ] {
