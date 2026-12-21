@@ -343,7 +343,8 @@ async fn a_repeated_cursor_stops_the_listing() {
         assert_eq!(code, Some(1), "{stderr}");
         assert_eq!(
             stderr,
-            "error: output is incomplete after 3 rows: the controller repeated a cursor\n"
+            "error: output is incomplete after 2 rows: the controller repeated a cursor; \
+             to continue, use --cursor x1.c\n"
         );
         assert!(serde_json::from_str::<Value>(&stdout).is_err(), "{stdout}");
         assert_eq!(queries.lock().unwrap().len(), 3);
@@ -367,23 +368,52 @@ async fn a_cursor_that_returns_itself_stops_a_script_loop() {
 }
 
 #[tokio::test]
-async fn unclear_paging_is_never_read_as_the_last_page() {
-    for paging in [
-        json!({}),
-        json!({ "has_more": true }),
-        json!({ "has_more": true, "next_cursor": "" }),
-        json!({ "has_more": false, "next_cursor": "x1.b" }),
-    ] {
-        let mut body = json!({ "events": [row(1)], "count": 1 });
-        body.as_object_mut()
-            .unwrap()
-            .extend(paging.as_object().unwrap().clone());
-        let (app, _) = script("/v1/events", vec![("", StatusCode::OK, body)]);
-        let api = serve(app).await;
-        let (code, _, stderr) = run(&api, &["events", "list", "--all"]).await;
-        assert_eq!(code, Some(1), "{paging}: {stderr}");
-        assert!(stderr.contains("output is incomplete after 1 rows"));
+async fn an_unsound_page_is_refused_before_it_is_printed() {
+    for (command, path, key) in LISTINGS {
+        let other = if key == "groups" { "events" } else { "groups" };
+        let unsound = [
+            json!({ key: [row(2)], "count": 2, "next_cursor": null, "has_more": false }),
+            json!({ key: [row(2)], "count": 0, "next_cursor": null, "has_more": false }),
+            json!({ key: [row(2)], "next_cursor": null, "has_more": false }),
+            json!({ other: [row(2)], "count": 1, "next_cursor": null, "has_more": false }),
+            json!({ "rows": [row(2)], "count": 1, "next_cursor": null, "has_more": false }),
+            json!({ key: [row(2)], "count": 1, "has_more": false }),
+            json!({ key: [row(2)], "count": 1, "next_cursor": null }),
+            json!({ key: [row(2)], "count": 1, "next_cursor": null, "has_more": true }),
+            json!({ key: [row(2)], "count": 1, "next_cursor": "", "has_more": true }),
+            json!({ key: [row(2)], "count": 1, "next_cursor": "x1.c", "has_more": false }),
+            json!({ key: [], "count": 0, "next_cursor": "x1.c", "has_more": true }),
+        ];
+        for body in unsound {
+            let (app, _) = script(
+                path,
+                vec![
+                    ("", StatusCode::OK, page(key, &[row(1)], Some("x1.b"))),
+                    ("x1.b", StatusCode::OK, body.clone()),
+                ],
+            );
+            let api = serve(app).await;
+            let args = ["-f", "json", command, "list", "--all"];
+            let (code, stdout, stderr) = run(&api, &args).await;
+            assert_eq!(code, Some(1), "{command} {body}: {stderr}");
+            assert!(
+                stderr.starts_with("error: output is incomplete after 1 rows: "),
+                "{command} {body}: {stderr}"
+            );
+            assert!(stderr.ends_with("; to continue, use --cursor x1.b\n"));
+            assert!(serde_json::from_str::<Value>(&stdout).is_err(), "{stdout}");
+            assert!(!stdout.contains(&id(2)), "{command} {body}: {stdout}");
+
+            // As the first page it prints nothing at all.
+            let args = [command, "list", "--cursor", "x1.b"];
+            let (code, stdout, stderr) = run(&api, &args).await;
+            assert_eq!((code, stdout.as_str()), (Some(1), ""), "{body}: {stderr}");
+        }
     }
+}
+
+#[tokio::test]
+async fn a_zero_limit_is_refused_when_paging() {
     // A zero limit has no last row to continue from.
     let (code, stdout, stderr) =
         run("http://127.0.0.1:1", &["events", "list", "--limit", "0"]).await;
@@ -644,6 +674,83 @@ async fn a_closed_pipe_ends_the_listing_quietly() {
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(output.status.code(), Some(0), "{command}: {stderr}");
             assert!(stderr.is_empty(), "{command}: {stderr}");
+        }
+    }
+}
+
+/// Every write to `/dev/full` fails, so stderr can report nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unwritable_stderr_never_hides_a_failure() {
+    for (command, path, key) in LISTINGS {
+        let (app, _) = script(
+            path,
+            vec![
+                ("", StatusCode::OK, page(key, &[row(1)], Some("x1.b"))),
+                ("x1.b", StatusCode::UNAUTHORIZED, Value::Null),
+            ],
+        );
+        let api = serve(app).await;
+        // A lost next_cursor would look like the last page. A failed later
+        // page keeps its own exit code instead of panicking.
+        for (flags, exit) in [(&["--cursor", ""][..], 1), (&["--all"], 4)] {
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let args = [&[command, "list"][..], flags].concat();
+            let status = cli(&api, &args).stdout(Stdio::null()).stderr(full).status();
+            let status = tokio::time::timeout(Duration::from_secs(15), status)
+                .await
+                .expect("prefixdctl finishes")
+                .unwrap();
+            assert_eq!(status.code(), Some(exit), "{command} {flags:?}");
+        }
+    }
+}
+
+/// A server that echoes the credential cannot make the CLI print it.
+#[tokio::test]
+async fn errors_never_print_an_echoed_credential() {
+    const SESSION: &str = "0123456789abcdef-session";
+    let cookie = format!("theme=dark; id={SESSION}");
+    let echo =
+        json!({ "code": "unauthorized", "error": format!("bad {TOKEN}, {SESSION}, {cookie}") });
+    for (command, path, key) in LISTINGS {
+        let (app, _) = script(
+            path,
+            vec![
+                ("", StatusCode::OK, page(key, &[row(1)], Some("x1.b"))),
+                ("x1.b", StatusCode::UNAUTHORIZED, echo.clone()),
+            ],
+        );
+        let refusal = echo.clone();
+        let app = app.route(
+            "/v1/safelist",
+            get(move || async move { (StatusCode::UNAUTHORIZED, Json(refusal)) }),
+        );
+        let api = serve(app).await;
+        for args in [&[command, "list", "--all"][..], &["safelist", "list"]] {
+            for (flag, credential, hidden) in [
+                ("--token", TOKEN, TOKEN),
+                ("--session-cookie", cookie.as_str(), SESSION),
+            ] {
+                let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+                    .args(["--api", &api, flag, credential])
+                    .args(args)
+                    .env_clear()
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output();
+                let output = tokio::time::timeout(Duration::from_secs(15), output)
+                    .await
+                    .expect("prefixdctl finishes")
+                    .unwrap();
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(4), "{args:?}: {stderr}");
+                assert!(!stderr.contains(hidden), "{args:?} {flag}: {stderr}");
+                assert!(stderr.contains("bad ") && stderr.contains("[redacted]"));
+            }
         }
     }
 }

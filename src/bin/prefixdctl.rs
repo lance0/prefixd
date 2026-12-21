@@ -1502,6 +1502,46 @@ fn read_token(reader: impl std::io::Read, label: &str) -> Result<String, String>
 /// The client variable the controller's shared token used to live in.
 const REMOVED_TOKEN_ENV: &str = "PREFIXD_API_TOKEN";
 
+/// The configured credentials, set once before any request.
+static SECRETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// What a server could echo: the token, the cookie header, and each cookie
+/// value long enough to be a credential. Longest first, so a value inside
+/// another does not leave part of it behind.
+fn secrets(token: Option<&str>, cookie: Option<&str>) -> Vec<String> {
+    let values = cookie
+        .into_iter()
+        .flat_map(|header| header.split(';'))
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(_, value)| value.trim())
+        .filter(|value| value.len() >= 8);
+    let mut secrets: Vec<String> = token
+        .into_iter()
+        .chain(cookie)
+        .map(str::trim)
+        .chain(values)
+        .map(str::to_owned)
+        .collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn redact(text: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(text.to_owned(), |text, secret| {
+        text.replace(secret, "[redacted]")
+    })
+}
+
+/// Print a line that may carry server text to stderr, without the configured
+/// credentials. Returns the write error, where `eprintln!` would panic.
+fn diagnostic(text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let text = redact(text, SECRETS.get().map_or(&[], Vec::as_slice));
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "{text}")?;
+    stderr.flush()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
@@ -1578,6 +1618,7 @@ async fn main() -> ExitCode {
         },
         None => cli.token,
     };
+    let _ = SECRETS.set(secrets(token.as_deref(), cli.session_cookie.as_deref()));
     let (command, format) = (cli.command, cli.format);
     // Only commands that call the API build the client.
     let verifying = matches!(command, Commands::Update(UpdateCommands::Verify(_)));
@@ -1661,10 +1702,11 @@ async fn main() -> ExitCode {
     }
     .await;
 
+    // The exit code reports the failure even when stderr cannot.
     match result {
         Ok(code) => code,
         Err(e) if e.category == ExitCategory::PartialSuccess => {
-            eprintln!("warning: {}", e);
+            let _ = diagnostic(&format!("warning: {e}"));
             e.exit_code()
         }
         Err(e)
@@ -1673,11 +1715,11 @@ async fn main() -> ExitCode {
                 ExitCategory::DoctorFail | ExitCategory::DoctorUnobserved
             ) =>
         {
-            eprintln!("{}", e);
+            let _ = diagnostic(&e.to_string());
             e.exit_code()
         }
         Err(e) => {
-            eprintln!("error: {}", e);
+            let _ = diagnostic(&format!("error: {e}"));
             e.exit_code()
         }
     }
@@ -2037,7 +2079,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
     health.mode = match settings {
         Ok(settings) => settings["settings"]["mode"].as_str().map(str::to_owned),
         Err(error) => {
-            eprintln!("warning: cannot read the operation mode: {error}");
+            let _ = diagnostic(&format!("warning: cannot read the operation mode: {error}"));
             None
         }
     };
@@ -2307,7 +2349,7 @@ async fn cmd_manual_mitigation(
     let value = if create {
         require_manual_preview(&rule, &preview)?;
         if let Some(warning) = manual_preview_warning(&preview) {
-            eprintln!("warning: {warning}");
+            let _ = diagnostic(&format!("warning: {warning}"));
         }
         client.post(path, &body).await?
     } else if preview["outcome"] == "admissible" {
@@ -2351,9 +2393,14 @@ async fn cmd_mitigations(
                 ),
                 row: mitigation_row,
                 note: |m| live_intent_note(&m.status, m.origin_mode.as_deref()),
+                parse: if page.requested() {
+                    history::parse_mitigations
+                } else {
+                    history::parse_unpaged_mitigations
+                },
                 // Without --cursor or --all, the output stays as it was
-                // before either existed.
-                report_cursor: page.requested(),
+                // before either existed, and a zero limit is an empty list.
+                refuse_zero: page.requested(),
             };
             let filters = [("status", status), ("customer_id", customer)];
             history::list(client, listing, &filters, page, format).await?;

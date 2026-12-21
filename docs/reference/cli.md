@@ -924,29 +924,30 @@ When more rows exist, a listing without `--all` prints a line such as
 `next_cursor: e1.MjAyNi0x...` on stderr, so stdout stays a table or a JSON
 array. No such line on a successful run means that was the last page.
 `mitigations list` prints it only when you pass `--cursor`; pass an empty one to
-start. Keep the same filters for every page:
+start. Keep the same filters for every page. If stderr cannot take that line,
+the command exits 1, because the page would look like the last one.
+
+To save every row, use `--all` and keep the file only if the command succeeds:
 
 ```bash
-cursor=
-while :; do
-  prefixdctl -f json events list --cursor "$cursor" >> events.json 2> page.err || {
-    cat page.err >&2
-    exit 1
-  }
-  cursor=$(sed -n 's/^next_cursor: //p' page.err)
-  [ -n "$cursor" ] || break
-done
+prefixdctl -f json events list --all > events.partial &&
+  mv events.partial events.json
 ```
 
 `--all` prints each page as it arrives, so a long history does not have to fit
-in memory. Rows recorded after the listing starts are not included.
+in memory. This is a live traversal, not a snapshot. Rows that become visible
+above a visited cursor need a fresh listing, and retention may remove rows
+during the walk. A status or outcome filter can also gain or lose rows as they
+change.
 
 If a later page fails, the command says `output is incomplete after N rows` on
 stderr, with the cursor to continue from, and exits with the code of the request
-that failed. A controller that repeats a cursor, or does not say whether more
-rows exist, stops the listing the same way with exit code 1. The table then has
-no `Count:` line, and the JSON array is left unclosed so that a parser rejects
-it. To save a listing, check the exit code before you use the file.
+that failed. A page with no complete answer within 120 seconds counts as a
+failed request, with exit code 3. The command checks each page before it prints
+any of it. A page that contradicts itself or repeats a cursor stops the listing
+the same way with exit code 1. The table then has no `Count:` line, and the JSON
+array is left unclosed so that a parser rejects it. `mitigations list` without
+`--cursor` or `--all` has the same deadline but skips the page checks.
 
 When the reader closes the pipe, as `head` does, the command stops and exits 0.
 
@@ -1447,7 +1448,9 @@ denial. Every 401 says what to do next, whether or not the response carries a
 message. Sent without a token or session cookie, where a blank one counts as
 none, it ends with the hint `set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API
 token, or --session-cookie`. Sent with one, it says `the API token was rejected`
-or `the session cookie was rejected`, without printing the credential.
+or `the session cookie was rejected`, without printing the credential. If the
+controller's message repeats the token or cookie, stderr shows `[redacted]`
+instead.
 
 ---
 
@@ -1481,16 +1484,44 @@ prefixdctl status
 
 ### Automation
 
-```bash
-# JSON output for scripting
-ACTIVE=$(prefixdctl -f json mitigations list --status active --all | jq length)
-echo "Active mitigations: $ACTIVE"
+To act on a list, save it and check it first. A command that reads the list
+from a pipe can act on part of it before the listing fails.
 
-# Bulk operations
-prefixdctl -f json mitigations list --status active --all | \
-  jq -r '.[].mitigation_id' | \
-  xargs -I {} prefixdctl mitigations withdraw {} --reason "bulk cleanup"
+This counts the active mitigations and writes their IDs to a private directory.
+`$dir/ids` exists only when the listing succeeded and every row has a valid ID:
+
+```bash
+dir=$(mktemp -d) &&
+  prefixdctl -f json mitigations list --status active --all > "$dir/active.json" &&
+  jq -rs '.[0] | map(.mitigation_id | if test("^[0-9a-f-]{36}$") then . else error("bad ID") end) | .[]' \
+    "$dir/active.json" > "$dir/ids.partial" &&
+  mv "$dir/ids.partial" "$dir/ids" &&
+  ACTIVE=$(wc -l < "$dir/ids") &&
+  echo "Active mitigations: $ACTIVE, saved in $dir"
 ```
+
+Review `active.json` before you withdraw anything, and remove IDs you want to
+keep from `ids`. Mitigations can start, expire or change between the listing and
+the withdrawals. This withdraws the reviewed IDs one at a time:
+
+```bash
+if [ -f "$dir/ids" ]; then
+  failed=0
+  while IFS= read -r id; do
+    prefixdctl mitigations withdraw "$id" --reason "bulk cleanup" < /dev/null || {
+      echo "Not confirmed withdrawn: $id" >&2
+      failed=$((failed + 1))
+    }
+  done < "$dir/ids"
+  echo "Withdrawals not confirmed: $failed"
+  [ "$failed" -eq 0 ]
+else
+  echo "No checked list; nothing was withdrawn" >&2
+  false
+fi
+```
+
+Run `rm -r "$dir"` when you are done.
 
 ## Scrubber profiles and diversions
 
