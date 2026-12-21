@@ -3537,11 +3537,17 @@ read-only endpoint is available in dry-run and standby, without an active
 controller fence or mitigation database query. It observes the selected
 speaker directly, without a health preflight or a route mutation.
 
+Every successful response includes `read_at`, the controller's RFC 3339
+timestamp just before it started reading the speaker. Compare it with a
+mitigation's `created_at`, not the time the response arrived. A read can
+start while the announcement is still in flight.
+
 **Response (200):**
 
 ```json
 {
   "backend": "rustbgpd",
+  "read_at": "2026-12-21T09:15:00.500Z",
   "observation_scope": "retained_local_flow_spec_intent",
   "routes": [
     {

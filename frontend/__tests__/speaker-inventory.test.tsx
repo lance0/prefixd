@@ -26,7 +26,7 @@ const routes: SpeakerRoutesResponse["routes"] = [
 ]
 
 function inventory(backend = "rustbgpd", observation_scope: SpeakerRoutesResponse["observation_scope"] = "retained_local_flow_spec_intent"): SpeakerRoutesResponse {
-  return { backend, observation_scope, routes }
+  return { backend, read_at: "2026-10-18T11:59:30Z", observation_scope, routes }
 }
 
 describe("local FlowSpec inventory", () => {

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
+  list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
+  newer CLI fails against an older controller.
 - **Expect new alert rules to fire.** The shipped
   [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
   `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
@@ -156,6 +159,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /v1/speaker/routes` and `prefixdctl --format json speaker list-routes`
+  now include `read_at`, the controller time when the speaker read began.
 - **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
   reports the running package version on active and standby scrapes. Active
   controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
@@ -407,6 +412,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Idle session refreshes and last-login stamps, like token-use stamps, are
   skipped when the pool has no spare connection, so they cannot take the last
   slot that admission and withdrawal need.
+- **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
+  If the speaker read began in the first eight seconds after the row was
+  created, a miss stays Not yet until a new read. A later read that still
+  misses the rule shows Failed, and TTL extensions do not restart the wait.
+  Browser clock skew and page refresh ticks no longer change the verdict.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both
