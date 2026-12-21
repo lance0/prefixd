@@ -5191,6 +5191,27 @@ mod tests {
                 1,
                 "diversion withdrawal pending",
             ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_saved",
+                "storage_unavailable",
+                1,
+                "diversion withdrawal not saved",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                "withdrawal_unknown",
+                1,
+                "diversion withdrawal outcome unknown",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                "fence_lost",
+                1,
+                "diversion withdrawal outcome unknown",
+            ),
         ] {
             let body = serde_json::json!({
                 "withdrawal": marker,

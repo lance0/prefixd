@@ -152,7 +152,7 @@ async fn diversion_withdrawal_refusals_before_save_are_not_saved() {
         DiversionStatus::Active
     );
 
-    // A budget refusal before the first save's commit keeps `internal_error`.
+    // A budget refusal before the first save's commit is a storage refusal.
     let (state, repo, _fake) = fixture(OperationMode::Enforced).await;
     let row = active(&state).await;
     *repo.before_diversion_commit.lock().unwrap() = Some((
@@ -163,8 +163,8 @@ async fn diversion_withdrawal_refusals_before_save_are_not_saved() {
     marker(
         status,
         &body,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal_error",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage_unavailable",
         "not_saved",
     );
     assert_eq!(
@@ -243,8 +243,8 @@ async fn diversion_withdrawal_unconfirmed_first_save_is_unknown() {
     marker(
         status,
         &body,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "mutation_outcome_unknown",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "withdrawal_unknown",
         "unknown",
     );
 }
