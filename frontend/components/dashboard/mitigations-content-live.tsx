@@ -88,7 +88,7 @@ function applyBulkResults(
         })
         break
       case "not_saved":
-        next.set(id, result.code === "not_active" ? { kind: "inactive" } : { kind: "failed", error: result.error })
+        next.set(id, result.code === "mitigation_not_active" ? { kind: "inactive" } : { kind: "failed", error: result.error })
         break
       case "unknown":
         next.set(id, { kind: "unknown", checked: false, error: result.error })
@@ -660,7 +660,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
           withdrawal_pending: pending,
         }))
       } else if (outcome?.kind === "unknown" || outcome?.kind === "inactive") {
-        // not_active doesn't distinguish expiry from withdrawal. Wait for read-back.
+        // mitigation_not_active doesn't distinguish expiry from withdrawal. Wait for read-back.
         patches.set(id, (mitigation) => ({ ...mitigation, withdrawal_pending: undefined }))
       } else if (outcome?.kind === "withdrawn") {
         patches.set(id, (mitigation) => ({ ...mitigation, status: "withdrawn", withdrawal_pending: null }))
