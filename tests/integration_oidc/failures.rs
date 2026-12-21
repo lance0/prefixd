@@ -450,11 +450,9 @@ issuer_test!(local_sign_in_works_while_the_issuer_is_down, |env| {
     let mut sso = Browser::default();
     sso.sign_in(&app, &w.issuer).await;
 
-    // Nothing listens here once the listener is dropped.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Port 0 is unassignable, so nothing listens here.
     let mut config = w.config();
-    config.issuer = format!("https://{}", closed.local_addr().unwrap());
-    drop(closed);
+    config.issuer = "https://127.0.0.1:0".into();
     let down = w.controller(config).await;
     let mut browser = Browser::default();
     w.logs.clear();

@@ -2012,7 +2012,7 @@ fn ban_storage_error(error: PrefixdError) -> PrefixdError {
 
 /// Transient storage failures use 503 on ban and operator withdrawal. A row
 /// that could not be decoded will not decode on retry.
-fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
+pub(crate) fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
     log_database_error(&error, context);
     match error {
         PrefixdError::Database(sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
