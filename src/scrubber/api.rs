@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::error::Json;
+use crate::api::error::{Json, Path};
 use crate::{
     AppState,
     api::{auth::AuthPrincipal, detached, handlers::ErrorResponse},
@@ -7,7 +7,7 @@ use crate::{
     error::{ApiErrorCode, PrefixdError, Result},
 };
 use axum::{
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };

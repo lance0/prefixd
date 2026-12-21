@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{MatchedPath, Query, Request, State, rejection::QueryRejection},
+    extract::{MatchedPath, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
@@ -35,6 +35,7 @@ use super::failures::{Repeatable, SignInFailures};
 use super::{AuthSession, SessionUser, establish_session};
 use crate::{
     AppState,
+    api::error::{ParameterRejection, Query},
     config::OidcConfig,
     domain::{
         ClaimedOidcLogin, NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString,
@@ -822,7 +823,7 @@ pub async fn callback(
     State(state): State<Arc<AppState>>,
     axum::Extension(pending): axum::Extension<PendingSession>,
     headers: HeaderMap,
-    query: Result<Query<CallbackParams>, QueryRejection>,
+    query: Result<Query<CallbackParams>, ParameterRejection>,
     auth: AuthSession,
     session: Session,
 ) -> Response {
@@ -856,7 +857,7 @@ struct Claimed<'a> {
 async fn claim<'a>(
     state: &'a AppState,
     headers: &HeaderMap,
-    query: Result<Query<CallbackParams>, QueryRejection>,
+    query: Result<Query<CallbackParams>, ParameterRejection>,
 ) -> Result<Claimed<'a>, Failure> {
     let (config, access) = enabled(state)?;
     let malformed = |reason| Failure::new(Code::InvalidResponse, "claim_login", reason);

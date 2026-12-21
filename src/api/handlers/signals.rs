@@ -1,6 +1,6 @@
-use crate::api::error::Json;
+use crate::api::error::{Json, Path, Query};
 use axum::{
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
@@ -1801,7 +1801,7 @@ pub struct CorroboratorActivityQuery {
 pub async fn get_corroborator_activity(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    axum::extract::Query(query): axum::extract::Query<CorroboratorActivityQuery>,
+    Query(query): Query<CorroboratorActivityQuery>,
 ) -> impl IntoResponse {
     if require_auth(&principal).is_err() {
         return Err(AppError(PrefixdError::unauthorized(
@@ -1875,7 +1875,7 @@ pub struct CachedCorroboratorBySource {
 pub async fn list_cached_corroborators_handler(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    axum::extract::Query(query): axum::extract::Query<CachedCorroboratorsQuery>,
+    Query(query): Query<CachedCorroboratorsQuery>,
 ) -> Result<Json<CachedCorroboratorsResponse>, StatusCode> {
     use crate::domain::OperatorRole;
     require_role(&principal, OperatorRole::Admin)?;

@@ -413,6 +413,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reach the controller, its `502` body now also carries
   `"code": "upstream_unreachable"`, so clients can tell it from a `502` the
   controller sent.
+- **API errors no longer repeat rejected path or query values.** If a
+  parameter cannot be decoded, `details.reason` names the parameter and
+  the problem. The HTTP status and error code stay the same.
 - **Password sign-in returns `503 storage_unavailable` without setting a
   cookie if session rotation or save fails.** PostgreSQL limits how long
   sign-in, session and token-stamp writes can run so blocked writes release
