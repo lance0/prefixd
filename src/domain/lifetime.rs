@@ -986,6 +986,7 @@ mod tests {
     async fn extension_never_calls_add_delete_or_lease_renew() {
         use crate::bgp::{
             FlowSpecAnnouncer, FlowSpecMatchSupport, InjectionLeases, LeaseGeneration,
+            LeaseObservation,
         };
         use crate::domain::FlowSpecRule;
         use std::sync::atomic::AtomicUsize;
@@ -1031,7 +1032,7 @@ mod tests {
             async fn incarnation(&self) -> Result<u64> {
                 Ok(1)
             }
-            async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
+            async fn observe_lease(&self, _: &str) -> Result<Option<LeaseObservation>> {
                 Ok(None)
             }
             async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {

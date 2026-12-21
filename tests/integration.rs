@@ -1631,7 +1631,9 @@ async fn test_health_detail_endpoint() {
 
 #[tokio::test(start_paused = true)]
 async fn health_reports_lease_failures_mode_and_standby_precedence() {
-    use prefixd::bgp::{BlackholeRoute, BlackholeSpeaker, InjectionLeases, LeaseGeneration};
+    use prefixd::bgp::{
+        BlackholeRoute, BlackholeSpeaker, InjectionLeases, LeaseGeneration, LeaseObservation,
+    };
     use prefixd::config::OperationMode;
     use prefixd::domain::LeaseKeeper;
     use prefixd::fence::ControllerFence;
@@ -1649,8 +1651,11 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
         async fn incarnation(&self) -> prefixd::error::Result<u64> {
             self.inner.incarnation().await
         }
-        async fn live_lease(&self, owner: &str) -> prefixd::error::Result<Option<LeaseGeneration>> {
-            self.inner.live_lease(owner).await
+        async fn observe_lease(
+            &self,
+            owner: &str,
+        ) -> prefixd::error::Result<Option<LeaseObservation>> {
+            self.inner.observe_lease(owner).await
         }
         async fn renew_lease(
             &self,

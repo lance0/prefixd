@@ -2452,6 +2452,7 @@ struct UnicastFake {
     owners: Arc<Mutex<std::collections::HashMap<String, String>>>,
     plain_adds: Arc<AtomicUsize>,
     leased: Arc<Mutex<Vec<pb::AddLeasedPathRequest>>>,
+    lease_listing: Arc<Mutex<Option<Vec<pb::InjectionLeaseEntry>>>>,
     deletes_seen: Arc<Mutex<Vec<pb::DeletePathRequest>>>,
     renewals: Arc<Mutex<Vec<pb::RenewLeaseRequest>>>,
     /// Every `ListReceivedRoutes` request received.
@@ -2603,6 +2604,9 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         auth(&request)?;
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
+        }
+        if let Some(leases) = self.lease_listing.lock().unwrap().take() {
+            return Ok(Response::new(pb::ListInjectionLeasesResponse { leases }));
         }
         let owner = request.into_inner().owner;
         let held = self.owners.lock().unwrap().values().any(|o| *o == owner);
@@ -3354,10 +3358,13 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
     assert_ne!(inventory.routes, [route.clone().with_owner("")]);
 
     assert_eq!(
-        speaker.live_lease(LEASE_OWNER).await.unwrap(),
-        Some(generation)
+        speaker.observe_lease(LEASE_OWNER).await.unwrap(),
+        Some(LeaseObservation {
+            generation,
+            remaining_ms: 59_000
+        })
     );
-    assert_eq!(speaker.live_lease("other.owner").await.unwrap(), None);
+    assert_eq!(speaker.observe_lease("other.owner").await.unwrap(), None);
     assert!(
         speaker
             .renew_lease(LEASE_OWNER, generation, 45)
@@ -3385,6 +3392,36 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
 }
 
 #[tokio::test]
+async fn adoption_refuses_malformed_owner_rows_even_at_zero() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    for lease_remaining_ms in [0, 1] {
+        let row = pb::InjectionLeaseEntry {
+            owner: LEASE_OWNER.into(),
+            generation: Some(LIVE),
+            lease_seconds: 60,
+            lease_remaining_ms,
+        };
+        for rows in [
+            vec![row.clone(), row.clone()],
+            vec![pb::InjectionLeaseEntry {
+                owner: "another.owner".into(),
+                ..row.clone()
+            }],
+            vec![pb::InjectionLeaseEntry {
+                generation: None,
+                ..row
+            }],
+        ] {
+            *fake.lease_listing.lock().unwrap() = Some(rows);
+            let keeper = crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60);
+            assert!(keeper.recover(&speaker).await.is_err());
+            assert_eq!(keeper.generation(), None);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn failed_lease_rpcs_never_imply_absence_or_fall_back_to_add_path() {
     let (speaker, fake, server) = unicast_speaker().await;
     let route = blackhole("192.0.2.1/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
@@ -3397,7 +3434,7 @@ async fn failed_lease_rpcs_never_imply_absence_or_fall_back_to_add_path() {
     );
     assert_eq!(fake.plain_adds.load(SeqCst), 0, "no AddPath fallback");
     assert!(fake.paths.lock().unwrap().is_empty());
-    assert!(speaker.live_lease(LEASE_OWNER).await.is_err());
+    assert!(speaker.observe_lease(LEASE_OWNER).await.is_err());
     assert!(speaker.renew_lease(LEASE_OWNER, live(), 60).await.is_err());
     server.abort();
 }
@@ -3624,8 +3661,13 @@ async fn leased_read_back_reports_expired_rows_and_rejects_partial_lease_fields(
     let inventory = speaker.list_blackholes().await.unwrap();
     assert!(inventory.routes.is_empty());
     assert_eq!(inventory.expired, [route]);
-    // An expired lease is not adoptable: it cannot be renewed.
-    assert_eq!(speaker.live_lease(LEASE_OWNER).await.unwrap(), None);
+    assert_eq!(
+        speaker.observe_lease(LEASE_OWNER).await.unwrap(),
+        Some(LeaseObservation {
+            generation: live(),
+            remaining_ms: 0
+        })
+    );
     fake.mode.store(LEASE_INCONSISTENT, SeqCst);
     assert!(speaker.list_blackholes().await.is_err());
     server.abort();

@@ -4202,7 +4202,7 @@ announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
 failed but the lease may still be live), `expired` (the generation was lost
-or one lease has passed since this controller's last live observation),
+or the estimated lease deadline passed),
 `not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
@@ -4212,22 +4212,26 @@ reports `standby` with `renewal_stopped: "ttl_bound"`, not `expired`, even
 after rustbgpd has removed the routes; detect that from `renewal_stopped`
 together with `prefixd_controller_fence_active`. `generation` is held in memory and changes after a speaker restart.
 A lapse based on elapsed time is a local estimate, not a speaker read.
-Another controller's renewal or an earlier run's longer lease can keep the
-generation live. Refreshing the TTL bound allows renewal to resume but leaves
+Another controller can renew the generation without this controller seeing
+it. Refreshing the TTL bound allows renewal to resume but leaves
 a lapsed lease `expired` until a renewal or leased add succeeds.
-`remaining_seconds` is a local monotonic estimate: whole seconds from the last
-live observation until one configured lease has elapsed, zero for `expired`,
-and null for `none`, `not_renewing` or `standby`. It counts down across failed
-renewals; `last_renewal_at` records attempts, including failures, and must not
-be used to reset a countdown. Startup adoption knows that a generation was
-live but not its remaining remote duration, and RPC delay also limits this
-estimate. It proves neither route installation nor router forwarding.
+`remaining_seconds` estimates whole seconds left on a monotonic clock. At
+startup it counts down from the time rustbgpd reports for the adopted
+generation. This can be longer or shorter than the current `lease_seconds`.
+A renewal attempt can shorten the estimate to the configured duration
+because rustbgpd may apply it even if the reply is lost. The attempt alone
+never extends the estimate. A successful renewal resets it to the configured
+duration. A leased add can extend the same generation but cannot shorten it.
+`last_renewal_at` records attempts,
+including failures. The estimate is zero for `expired` and null for `none`,
+`not_renewing` or `standby`. RPC delay limits its accuracy. It proves
+neither route installation nor router forwarding.
 `renewal_overdue` is true for a held `live` or `renewal_failing` lease when two
 renewal intervals have passed since the last live observation, or renewal
 stopped at the TTL bound. It is sampled when health is read, so a stalled
 renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not prove remote expiry. Once one lease has passed since
-the last live observation, the state becomes `expired` and `renewal_overdue`
+This warning does not prove remote expiry. Once the estimated deadline
+passes, the state becomes `expired` and `renewal_overdue`
 reads `false`. A successful renewal or leased add refreshes the observation.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a

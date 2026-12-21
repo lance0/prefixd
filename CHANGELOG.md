@@ -201,8 +201,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **Check monitors keyed only on lease renewal overdue.** One lease after the
-  last live observation, health now reports `speaker.lease.state: expired`
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation.
+  A renewal attempt can shorten that estimate even if the reply is lost.
+- **Check monitors keyed only on lease renewal overdue.** At the estimated
+  deadline, health now reports `speaker.lease.state: expired`
   with `renewal_overdue: false` and the `lease_expired` reason instead of
   `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or
   alert on `prefixd_injection_lease_renewal_overdue`, which still fires. See
@@ -529,6 +532,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Restarting prefixd no longer resets the lease countdown.** Health starts
+  `remaining_seconds` at the time rustbgpd reports for the adopted generation,
+  even if the previous controller used a longer or shorter lease. A missing
+  generation now stops startup even on a row awaiting removal. See
+  [injection lease recovery](docs/reference/speaker-backends.md#injection-lease).
 - **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
   A pool checkout or statement failure before COMMIT, including a database
   timeout, now returns `503 storage_unavailable` with
@@ -538,7 +546,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loses the COMMIT reply of a withdrawal it saved now stops the turn and
   latches every profile, as for any other lost COMMIT. See
   [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
-- **A held lease reads `expired` one lease after its last live observation.**
+- **A held lease reads `expired` at its estimated deadline.**
   Failed renewals already read `expired` after a lease; a stalled renewal task
   and a TTL refresh after a stop at the bound now do too, and the lease stays
   `expired` until a successful renewal or leased add restores `live`.
@@ -595,7 +603,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already-past latest expiry or an empty stored set stops renewal at once until
   a read or leased write confirms active intent. Runtime reads keep the margin,
   and health estimates a lease's lapse from the last confirmed-live
-  observation plus one lease, whether or not renewal stopped (see the
+  observation and its remaining time, whether or not renewal stopped (see the
   `expired` entry above), and a startup stop logs `injection lease renewal
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
