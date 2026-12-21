@@ -67,6 +67,12 @@ pub struct AppState {
     pub config_dir: PathBuf,
     shutting_down: AtomicBool,
     speaker_binding: Option<VerifiedSpeakerBinding>,
+    /// Test handshake: safe-list delete reached the lifecycle lock.
+    #[cfg(test)]
+    pub safelist_delete_attempted: tokio::sync::Notify,
+    /// Test handshake: safe-list delete acquired the lifecycle lock.
+    #[cfg(test)]
+    pub safelist_delete_acquired: tokio::sync::Notify,
 }
 
 impl AppState {
@@ -135,6 +141,10 @@ impl AppState {
             config_dir,
             shutting_down: AtomicBool::new(false),
             speaker_binding: None,
+            #[cfg(test)]
+            safelist_delete_attempted: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            safelist_delete_acquired: tokio::sync::Notify::new(),
         }))
     }
 

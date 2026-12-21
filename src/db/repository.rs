@@ -362,7 +362,7 @@ impl Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
             WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
             ORDER BY ingested_at DESC, event_id DESC
@@ -429,16 +429,87 @@ impl Repository {
                                 status = $4,
                                 -- Sticky (ADR 022): a stale write never clears it.
                                 corroboration_met = corroboration_met OR $5,
-                                -- POPs only join a group. A stale write never
-                                -- drops one, or its pause would stop holding
-                                -- the group (ADR 039 section 3).
-                                primary_dimensions = jsonb_set($6, '{pops}', (
-                                    SELECT COALESCE(jsonb_agg(DISTINCT pop ORDER BY pop), '[]'::jsonb)
-                                    FROM jsonb_array_elements(
-                                        COALESCE(primary_dimensions->'pops', '[]'::jsonb)
-                                            || COALESCE($6->'pops', '[]'::jsonb)
-                                    ) AS pop
-                                )),
+                                -- Dimensions only join a group. A stale write
+                                -- never drops one, or a later signal could miss
+                                -- its group; POPs also gate a pause (ADR 039).
+                                primary_dimensions = (
+                                    SELECT interfaces.base
+                                    FROM (
+                                        SELECT jsonb_set($6, '{pops}', (
+                                            SELECT COALESCE(jsonb_agg(DISTINCT pop ORDER BY pop), '[]'::jsonb)
+                                            FROM jsonb_array_elements(
+                                                COALESCE(primary_dimensions->'pops', '[]'::jsonb)
+                                                    || COALESCE($6->'pops', '[]'::jsonb)
+                                            ) AS pop
+                                        )) AS base
+                                    ) AS pops
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'customer_ids') = 'array'
+                                              OR (jsonb_typeof($6->'customer_ids') = 'array'
+                                                  AND jsonb_array_length($6->'customer_ids') > 0)
+                                            THEN jsonb_set(pops.base, '{customer_ids}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'customer_ids') = 'array'
+                                                        THEN primary_dimensions->'customer_ids' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'customer_ids') = 'array'
+                                                        THEN $6->'customer_ids' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'customer_ids') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'customer_ids' IS NOT NULL
+                                                    THEN jsonb_set(pops.base, '{customer_ids}', primary_dimensions->'customer_ids')
+                                                    ELSE pops.base - 'customer_ids'
+                                                END
+                                            ELSE pops.base
+                                        END AS base
+                                    ) AS customers
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'service_ids') = 'array'
+                                              OR (jsonb_typeof($6->'service_ids') = 'array'
+                                                  AND jsonb_array_length($6->'service_ids') > 0)
+                                            THEN jsonb_set(customers.base, '{service_ids}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'service_ids') = 'array'
+                                                        THEN primary_dimensions->'service_ids' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'service_ids') = 'array'
+                                                        THEN $6->'service_ids' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'service_ids') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'service_ids' IS NOT NULL
+                                                    THEN jsonb_set(customers.base, '{service_ids}', primary_dimensions->'service_ids')
+                                                    ELSE customers.base - 'service_ids'
+                                                END
+                                            ELSE customers.base
+                                        END AS base
+                                    ) AS services
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'interfaces') = 'array'
+                                              OR (jsonb_typeof($6->'interfaces') = 'array'
+                                                  AND jsonb_array_length($6->'interfaces') > 0)
+                                            THEN jsonb_set(services.base, '{interfaces}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'interfaces') = 'array'
+                                                        THEN primary_dimensions->'interfaces' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'interfaces') = 'array'
+                                                        THEN $6->'interfaces' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'interfaces') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'interfaces' IS NOT NULL
+                                                    THEN jsonb_set(services.base, '{interfaces}', primary_dimensions->'interfaces')
+                                                    ELSE services.base - 'interfaces'
+                                                END
+                                            ELSE services.base
+                                        END AS base
+                                    ) AS interfaces
+                                ),
                                 playbook_name = COALESCE($7, playbook_name)
                             WHERE group_id = $1 AND status = 'open'
                             "#,
@@ -1748,7 +1819,7 @@ impl RepositoryTrait for Repository {
                         Self::insert_event_on(&mut tx, event, None).await?;
                     }
                     let finished = sqlx::query(
-                        "UPDATE events SET outcome = 'paused', outcome_reason = $3
+                        "UPDATE events SET outcome = 'paused', outcome_reason = $3, port_coverage = NULL
                          WHERE event_id = $1 AND action = 'ban' AND ban_admission_pop = $2
                            AND (outcome IS NULL OR outcome = 'failed')
                            AND outcome_mitigation_ids = '{}'",
@@ -1894,7 +1965,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR ingested_at >= $3)
@@ -1945,7 +2016,7 @@ impl RepositoryTrait for Repository {
                     let mut tx = db.write_transaction(3000, 4000).await?;
                     // A failed ban may recover; no final outcome or committed ID is erased.
                     sqlx::query(
-                        "UPDATE events SET outcome = $2, outcome_reason = $3,
+                        "UPDATE events SET outcome = $2, outcome_reason = $3, port_coverage = $5,
                              outcome_mitigation_ids = outcome_mitigation_ids || ARRAY(
                                  SELECT id FROM unnest($4::uuid[]) AS id
                                  WHERE NOT (id = ANY(outcome_mitigation_ids)))
@@ -1955,6 +2026,7 @@ impl RepositoryTrait for Repository {
                     .bind(record.outcome.as_str())
                     .bind(&record.outcome_reason)
                     .bind(&record.outcome_mitigation_ids)
+                    .bind(record.port_coverage.as_deref().map(sqlx::types::Json))
                     .execute(&mut *tx)
                     .await?;
                     Ok(tx)
@@ -3078,6 +3150,8 @@ impl RepositoryTrait for Repository {
                 async |db| {
                     let mut tx = db.write_transaction(5000, 5000).await?;
                     Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
+                    let audit = AuditEntry::safelist_added(prefix, added_by, reason);
+                    Self::insert_audit_on(&mut tx, &audit).await?;
                     Ok::<_, PrefixdError>(tx)
                 },
             )
@@ -3091,12 +3165,40 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM safelist WHERE prefix = $1")
-            .bind(prefix)
-            .execute(&self.pool)
+    async fn remove_safelist_fenced(
+        &self,
+        prefix: &str,
+        operator_id: &str,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<bool> {
+        let (tx, removed) = self
+            .prepare_write(
+                "remove_safelist",
+                false,
+                "safelist remove timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let result = sqlx::query("DELETE FROM safelist WHERE prefix = $1")
+                        .bind(prefix)
+                        .execute(&mut *tx)
+                        .await?;
+                    let removed = result.rows_affected() > 0;
+                    if removed {
+                        let audit = AuditEntry::safelist_removed(prefix, operator_id, None);
+                        Self::insert_audit_on(&mut tx, &audit).await?;
+                    }
+                    Ok::<_, PrefixdError>((tx, removed))
+                },
+            )
             .await?;
-        Ok(result.rows_affected() > 0)
+        self.commit_prepared(
+            "remove_safelist",
+            CommitContext::Prefix(prefix),
+            tx,
+            Some(fence),
+        )
+        .await?;
+        Ok(removed)
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
@@ -3266,7 +3368,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events WHERE prefixd_victim_inet(victim_ip) = ANY($1::inet[])
             ORDER BY ingested_at DESC LIMIT $2
             "#,
@@ -4936,7 +5038,7 @@ mod checked_timestamp_rows {
         }
         check_row!(
             AttackEvent,
-            "gen_random_uuid() AS event_id, NULL::text AS external_event_id, 'test'::text AS source, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 17::integer AS protocol, NULL::bigint AS bps, NULL::bigint AS pps, '[]'::text AS top_dst_ports_json, NULL::text AS top_src_ports_json, NULL::real AS confidence, 'ban'::text AS action, NULL::jsonb AS raw_details, NULL::text AS outcome, NULL::text AS outcome_reason, '{}'::uuid[] AS outcome_mitigation_ids, NULL::text AS ban_admission_pop",
+            "gen_random_uuid() AS event_id, NULL::text AS external_event_id, 'test'::text AS source, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 17::integer AS protocol, NULL::bigint AS bps, NULL::bigint AS pps, '[]'::text AS top_dst_ports_json, NULL::text AS top_src_ports_json, NULL::real AS confidence, 'ban'::text AS action, NULL::jsonb AS raw_details, NULL::text AS outcome, NULL::text AS outcome_reason, '{}'::uuid[] AS outcome_mitigation_ids, NULL::jsonb AS port_coverage, NULL::text AS ban_admission_pop",
             [event_timestamp, ingested_at],
             []
         );

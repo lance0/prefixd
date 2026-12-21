@@ -219,7 +219,7 @@ retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
 Ban deduplication is per source and external `event_id`. A final outcome or
 any durably admitted mitigation returns `409` on resend. That response adds
-`event_outcome`, containing `outcome`, `outcome_reason` and
+`event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
 
@@ -306,9 +306,36 @@ A new event ID with the same report omits the same ports. To cover them,
 create a manual rule or send a shorter report that includes them.
 
 For partial admission the same warning lists the ports created, extended,
-refused or unconfirmed. If all chunks fail, the error response has no
+refused or unconfirmed. In this warning, `unconfirmed` corresponds to the
+`unknown` list below. If all chunks fail, the error response has no
 `warning`. The stored `outcome_reason` includes the omissions alongside
 the ranked error or partial coverage when that write succeeds.
+
+Use `port_coverage` on the stored event rather than parsing `outcome_reason`.
+For example, if the first chunk was admitted, the second refused and two
+eligible ports exceeded the policy cap, the event can show:
+
+```json
+{"port_coverage": {"omitted": [10, 9], "refused": [6, 7, 8], "unknown": []}}
+```
+
+- `omitted` lists distinct eligible ports beyond the cap in detector order.
+- `refused` lists ports in rejected chunks, including those marked `paused`
+  when a pause interrupts a partial admission.
+- `unknown` lists ports whose admission result is unknown after a server
+  error. The rule may exist. Check the active mitigations before acting.
+  An admitted rule with `announcement_outcome: "unconfirmed"` has no
+  admission gap: the speaker did not confirm the announcement.
+
+All three lists preserve detector order and keep only the first occurrence
+of each port. Three empty lists mean no recorded gaps in the evaluated destination
+rules, not proof of router enforcement. The field is `null` when coverage
+was not recorded. This includes older events, events that never reached
+admission and events whose rules match no destination ports. A detector
+can report ports even when a `rules` step or blackhole ignores them.
+A retry that fails before admission replaces earlier coverage with `null`
+when it updates the outcome and reason. Older controllers omit the field.
+Neither `null` nor an absent field means full coverage.
 
 Manual creation is unchanged: manual `dst_ports` above `max_ports` returns 422
 and manual rules are never split. A static playbook source-port list with more
@@ -907,6 +934,7 @@ also retains visited pages for the app lifetime. Large-history memory and
       "action": "ban",
       "outcome": "mitigated",
       "outcome_reason": null,
+      "port_coverage": {"omitted": [], "refused": [], "unknown": []},
       "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
     }
   ],
@@ -939,6 +967,11 @@ For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
 `warning`. For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
+
+`port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
+as `omitted`, `refused` and `unknown` port lists, or `null` when not recorded.
+The same field appears in [IP history](#ip-history) and the duplicate ban's
+`409` response under `event_outcome`.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -2893,6 +2926,26 @@ present when:
 - a saved withdrawal does not finish: completed IDs are still listed, and the
   rest remain pending for reconciliation.
 
+The safelist insert and its `safelist_add` audit entry commit in one
+transaction; a failed audit write rolls the entry back. The audit row carries
+the authenticated operator, the prefix as `target_id`, and the request's
+`reason`. A standby or a controller that loses its fence before commit answers
+`503` and stores neither.
+
+Add and delete run one after another under the controller's lifecycle lock,
+each under its own fence turn. Another POP controller sharing the database has
+its own lock, so changes to different prefixes can interleave. When the
+prefix already has an entry, an add and a delete for it serialize on
+PostgreSQL's row lock, and the last commit wins. When the prefix has no entry,
+there is no row to lock. A delete does not see an add that has not committed
+yet. It answers `404` and writes no audit row, and the add then commits and
+leaves the entry in place. Check `GET /v1/safelist` after a `404` if another
+controller may be adding the same prefix.
+Withdrawal requests saved by an add belong to the controller that recorded them
+and still finish if another controller deletes the entry. There is no
+database-wide lock across POPs; holding one across speaker calls or a batch of
+withdrawals would couple independent controllers.
+
 Multiple reasons are joined with `; `. A `500` before the safelist commit is
 known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
 outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
@@ -2918,7 +2971,22 @@ are accepted, so proxies that decode `%2F` work too.
 
 **Response (204 No Content)**
 
-**Response (404 Not Found)** — prefix is not in the safelist.
+The delete and its `safelist_remove` audit entry commit in one transaction.
+The row carries the authenticated operator, the prefix as `target_id`, and
+`reason: null` because the delete endpoint takes no reason. A failed audit write
+rolls the delete back. The delete takes the controller lifecycle lock and
+checks a fresh fence turn immediately before commit.
+
+**Response (404 Not Found)** — prefix is not in the safelist; no audit row is
+written.
+
+**Response (503 Service Unavailable)** — the controller is standby or lost its
+fence; the entry stays.
+
+A `500` before the delete commit is known does not prove the entry is still
+there; a lost `COMMIT` reply leaves the outcome unknown. Check
+`GET /v1/safelist` before retrying. A retry after a delete that landed answers
+`404`.
 
 ---
 
@@ -3643,7 +3711,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 28, "expected": 28},
+  "schema": {"applied": 30, "expected": 30},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -4031,7 +4099,12 @@ affect this history request. Embedded mitigation objects do not include
   "customer": { "customer_id": "acme", "name": "ACME Corp", "policy_profile": "normal" },
   "service": { "service_id": "web", "name": "Web Frontend" },
   "events": [
-    { "event_id": "...", "source": "fastnetmon", "event_timestamp": "...", "vector": "udp_flood", "bps": 5000000000, "pps": 1200000, "confidence": 0.95 }
+    {
+      "event_id": "...", "source": "fastnetmon", "event_timestamp": "...",
+      "ingested_at": "...", "vector": "udp_flood", "bps": 5000000000,
+      "pps": 1200000, "confidence": 0.95,
+      "port_coverage": { "omitted": [], "refused": [443], "unknown": [] }
+    }
   ],
   "mitigations": [
     { "mitigation_id": "...", "status": "active", "action_type": "police", "vector": "udp_flood", "created_at": "...", "expires_at": "..." }

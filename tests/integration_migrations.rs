@@ -372,6 +372,12 @@ async fn assert_replayed(fixture: &Fixture) {
         .await
         .expect("read the seeded event");
     assert_eq!(victims, ["203.0.113.9"], "the replay dropped stored events");
+    let coverage: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT port_coverage FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(coverage, None, "replay must not infer historical coverage");
     let audits: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
         .fetch_all(&pool)
         .await
@@ -1332,7 +1338,11 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
             after.0,
             &["unban_hold_until", "deferred_unban_"][..],
         ),
-        (before.1, after.1, &["unban_deferred_ids"][..]),
+        (
+            before.1,
+            after.1,
+            &["unban_deferred_ids", "port_coverage"][..],
+        ),
     ] {
         for (old, new) in old
             .as_array()
@@ -1415,13 +1425,25 @@ async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause()
     .execute(&mut *busy)
     .await
     .expect("hold the busy rows");
-    let pool = tokio::time::timeout(
-        Duration::from_secs(30),
-        prefixd::db::init_postgres_pool(&fixture.url),
-    )
-    .await
-    .expect("the migration waits for no running admission")
-    .expect("migrate a database at 028");
+    // Only 029 promises not to wait on admissions. 030 needs ACCESS EXCLUSIVE
+    // on events, so run later migrations after checking 029's exact snapshot.
+    let (version, name, sql) = MIGRATIONS[28];
+    assert_eq!((version, name), (29, "automation_controls"));
+    let mut migration = setup.begin().await.unwrap();
+    prefixd::db::migrate::set_local_lock_timeout(&mut migration)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sql)
+        .execute(&mut *migration)
+        .await
+        .expect("029 waits for no running admission");
+    sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
+        .bind(version)
+        .bind(name)
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    migration.commit().await.unwrap();
     busy.rollback().await.unwrap();
 
     let after: (serde_json::Value, serde_json::Value) =
@@ -1437,13 +1459,15 @@ async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause()
         [("pop-a".into(), false, 0), ("pop-b".into(), false, 0)]
     );
 
+    let pool = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("upgrade from 029 after admissions finish");
     let repo = prefixd::db::Repository::new(pool);
     let (paused, changed) = repo
         .set_automation("pop-a", true, "noc", Some("bad detector"), None)
         .await
         .unwrap();
     assert!(changed && paused.paused);
-    let sql = include_str!("../migrations/029_automation_controls.sql");
     sqlx::raw_sql(sql)
         .execute(&setup)
         .await
