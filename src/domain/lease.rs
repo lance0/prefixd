@@ -1045,6 +1045,166 @@ mod tests {
         assert!(!keeper.take_readd());
     }
 
+    #[derive(Debug)]
+    struct RestartLoopSpeaker {
+        owner: String,
+        generation: LeaseGeneration,
+        deadline: std::sync::Mutex<Option<Instant>>,
+        renewals: std::sync::atomic::AtomicUsize,
+        renewed: tokio::sync::Notify,
+    }
+
+    impl RestartLoopSpeaker {
+        fn live(&self) -> bool {
+            self.deadline
+                .lock()
+                .unwrap()
+                .is_some_and(|deadline| Instant::now() < deadline)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::bgp::FlowSpecWriter for RestartLoopSpeaker {
+        async fn announce(&self, _: &crate::domain::FlowSpecRule, _: AddAuth<'_>) -> Result<()> {
+            unreachable!("this reproduction only renews an existing lease")
+        }
+
+        async fn withdraw(
+            &self,
+            _: &crate::domain::FlowSpecRule,
+            _: &crate::fence::Turn,
+        ) -> Result<()> {
+            unreachable!("this reproduction only renews an existing lease")
+        }
+    }
+
+    impl FlowSpecAnnouncer for RestartLoopSpeaker {
+        fn backend(&self) -> &'static str {
+            "restart-loop-reproduction"
+        }
+
+        fn injection_leases(&self) -> Option<&dyn InjectionLeases> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl InjectionLeases for RestartLoopSpeaker {
+        async fn incarnation(&self) -> Result<u64> {
+            Ok(self.generation.incarnation)
+        }
+
+        async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
+            let mut deadline = self.deadline.lock().unwrap();
+            if owner == self.owner && deadline.is_some_and(|at| Instant::now() < at) {
+                Ok(Some(self.generation))
+            } else {
+                *deadline = None;
+                Ok(None)
+            }
+        }
+
+        async fn renew_lease(
+            &self,
+            owner: &str,
+            generation: LeaseGeneration,
+            lease_seconds: u32,
+        ) -> Result<bool> {
+            let now = Instant::now();
+            let mut deadline = self.deadline.lock().unwrap();
+            if owner != self.owner
+                || generation != self.generation
+                || !deadline.is_some_and(|at| now < at)
+            {
+                *deadline = None;
+                return Ok(false);
+            }
+            *deadline = Some(now + Duration::from_secs(u64::from(lease_seconds)));
+            self.renewals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.renewed.notify_one();
+            Ok(true)
+        }
+    }
+
+    /// Ignored reproduction for LAN-4238: every start that reaches the renewal
+    /// spawn renews at once, and the pre-read bound restarts with the process,
+    /// so a crash loop after startup checks keeps the speaker's lease live past
+    /// the leased rule's TTL without running reconciliation.
+    #[tokio::test(start_paused = true)]
+    #[ignore = "LAN-4238 reproduction"]
+    async fn restart_loop_renews_adopted_lease_past_leased_ttl() {
+        const LEASE_SECONDS: u32 = 60;
+        const RESTART_GAP: Duration = Duration::from_secs(5);
+        const STARTS: usize = 80;
+        let test_start = Instant::now();
+        let max_ttl_deadline = test_start + Duration::from_secs(300);
+        let first = LeaseGeneration {
+            incarnation: 7,
+            sequence: 1,
+        };
+        let speaker = std::sync::Arc::new(RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: first,
+            deadline: std::sync::Mutex::new(Some(test_start + Duration::from_secs(30))),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        });
+        let mut previous_deadline = speaker.deadline.lock().unwrap().unwrap();
+
+        for start in 0..STARTS {
+            let keeper = std::sync::Arc::new(
+                LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
+            );
+            keeper.recover(speaker.as_ref()).await.unwrap();
+            assert_eq!(
+                keeper.generation(),
+                Some(first),
+                "start {start} recovers the adopted lease"
+            );
+            let renewed = speaker.renewed.notified();
+            let task = tokio::spawn(run_lease_renewals(keeper.clone(), speaker.clone()));
+            tokio::time::timeout(Duration::from_secs(1), renewed)
+                .await
+                .unwrap_or_else(|_| panic!("start {start} sent no immediate renewal"));
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let deadline = speaker.deadline.lock().unwrap().unwrap();
+            assert!(
+                deadline > previous_deadline,
+                "start {start} moved the speaker deadline from {:?} to {:?}",
+                previous_deadline.duration_since(test_start),
+                deadline.duration_since(test_start)
+            );
+            previous_deadline = deadline;
+            if start + 1 < STARTS {
+                tokio::time::advance(RESTART_GAP).await;
+            }
+        }
+
+        assert!(
+            Instant::now() > max_ttl_deadline,
+            "the restart loop must outlast the leased rule TTL"
+        );
+        assert!(
+            previous_deadline > max_ttl_deadline,
+            "the speaker lease deadline {:?} must exceed the leased rule TTL deadline {:?}",
+            previous_deadline.duration_since(test_start),
+            max_ttl_deadline.duration_since(test_start)
+        );
+        assert!(speaker.live(), "the speaker still holds a live lease");
+        assert_eq!(
+            speaker.renewals.load(std::sync::atomic::Ordering::SeqCst),
+            STARTS,
+            "each start renewed once"
+        );
+        println!(
+            "RESTART_LOOP_REPRODUCED starts={STARTS} rule_ttl={:?} speaker_deadline={:?}",
+            max_ttl_deadline.duration_since(test_start),
+            previous_deadline.duration_since(test_start)
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn restart_probe_runs_while_renewal_is_blocked_and_late_success_stays_expired() {
         let speaker = std::sync::Arc::new(FaultyBlackholes::default());
