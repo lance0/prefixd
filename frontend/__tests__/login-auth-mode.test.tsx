@@ -5,6 +5,9 @@ import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeCo
 
 const controller = useFakeController()
 
+/** Text of every alert that has any; the sign-in alert stays mounted empty until sign-in fails. */
+const alertTexts = () => screen.queryAllByRole("alert").map((alert) => alert.textContent).filter(Boolean)
+
 /** Routes /v1/health and /v1/auth/me: a mode, a pending or failed health check, and a retained operator. */
 function session({ mode, health = "ok", auth = "ok", authenticated = false }: {
   mode?: string
@@ -75,7 +78,7 @@ describe("login authentication mode", () => {
   ])("explains the %s SSO error beside a working form", async (code, text) => {
     session({ mode: "credentials" })
     renderApp(<LoginPage />, { url: `/login?sso_error=${code}` })
-    expect(await screen.findByRole("alert")).toHaveTextContent(text)
+    await waitFor(() => expect(alertTexts()).toEqual([expect.stringMatching(text)]))
     expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled()
   })
 
@@ -84,7 +87,7 @@ describe("login authentication mode", () => {
     async (code) => {
       session({ mode: "credentials" })
       renderApp(<LoginPage />, { url: `/login?sso_error=${code}&error_description=seed-provider-text` })
-      expect((await screen.findByRole("alert")).textContent).toBe("SSO sign-in failed. Try again.")
+      await waitFor(() => expect(alertTexts()).toEqual(["SSO sign-in failed. Try again."]))
       expect(document.body.textContent).not.toContain("seed-provider-text")
     },
   )
@@ -157,7 +160,7 @@ describe("login authentication mode", () => {
     {
       label: "an unavailable session store",
       respond: () => json({ error: "seed-server-detail", code: "storage_unavailable" }, 503),
-      expected: "Signed-in session could not be saved. Check the controller status and try again.",
+      expected: "Couldn't confirm your session. Reload to see whether you're signed in, then try again.",
     },
     {
       label: "an unknown error code",
@@ -195,8 +198,9 @@ describe("login authentication mode", () => {
     renderApp(<LoginPage />)
     fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    expect(screen.getByRole("alert")).toBeEmptyDOMElement()
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent(expected)
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected))
     expect(document.body.textContent).not.toContain("seed-server-detail")
     expect(document.body.textContent).not.toContain("seed-network-detail")
   })
@@ -207,8 +211,9 @@ describe("login authentication mode", () => {
     renderApp(<LoginPage />)
     fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    expect(screen.getByRole("alert")).toBeEmptyDOMElement()
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach the controller. Check your connection and try again.")
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Can't reach the controller. Check your connection and try again."))
     expect(document.body.textContent).not.toContain("seed-network-detail")
   })
 

@@ -94,7 +94,7 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
     }
 
     if (code === "storage_unavailable") {
-      throw new Error("Signed-in session could not be saved. Check the controller status and try again.")
+      throw new Error("Couldn't confirm your session. Reload to see whether you're signed in, then try again.")
     }
 
     // Set only by the dashboard proxy when the controller did not answer.
