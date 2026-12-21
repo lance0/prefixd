@@ -1071,22 +1071,30 @@ RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
 rules take 20 RPCs. When the budget ends first, the walks that finished are
 published and the next pass starts at the first unread mitigation.
 
-A page bounds rows, not time, so prefixd also sizes walks from observed cost.
-For each kind it keeps the last cost per row in process memory; a restart
-clears it. A complete walk sets the cost to its elapsed time over the rows it
-listed, counting one row for a key with no peer rows. A cut-off walk raises
-the cost to at least its elapsed time over its estimated rows, its keys times
-`R`, and never lowers it. Once a cost is known, a walk takes no more rows than
-fit a quarter of the budget, 2.5 seconds, still within one page and at least
-one key. Until then the page and probe rules above apply. So a walk the
-budget cuts off makes the next walk smaller, and the next complete walk
-restores the size its measured cost allows. Recovery needs no pass free of
-cutoffs. While each row costs the same, the size settles after the first
-complete walk and stays there. Walks are never published in part, and
-the cursor and rotation are unchanged. If even a one-key walk cannot finish
-within the budget, nothing is refreshed: each pass cuts off its first walk,
-and every unread key keeps its budget-exhausted cause and counts in
-`flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
+A page bounds rows, not time, so prefixd also sizes walks from an observed
+affine cost per kind: `overhead + rows × per-row`. For each kind it keeps the
+last two complete walks of different sizes in process memory; a restart
+clears them. One distinct size keeps the elapsed-time-per-row estimate, and
+two different sizes separate fixed request overhead from per-row time. A
+complete walk uses the rows it listed, counting one row for a key with no peer
+rows. A cut-off walk raises the per-row term when the model predicts less than
+its elapsed time, using its estimated rows, its keys times `R`, and never
+lowers the model. Once a cost is known, a walk takes no more rows than fit a
+quarter of the budget, 2.5 seconds; when the fitted overhead is at least that
+target, it sizes against three quarters of the remaining pass budget instead,
+still within one page and at least one key. Until then the page and probe
+rules above apply.
+So a walk the budget cuts off makes the next walk smaller, and the next
+complete walk restores the size its measured cost allows. A fixed 3-second
+request latency with 20 peers takes three 50-key walks in the 10-second pass
+budget and refreshes 150 rules instead of shrinking to one key. Recovery needs
+no pass free of cutoffs. While the request overhead and per-row cost stay
+fixed, the size settles after the cost is fitted and stays there. Walks are
+never published in part, and the cursor and rotation are unchanged. If even a
+one-key walk cannot finish within the budget, nothing is refreshed: each pass
+cuts off its first walk, and every unread key keeps its budget-exhausted
+cause and counts in `flowspec_errors` or `blackhole_errors` with
+`budget_exhausted` set.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's

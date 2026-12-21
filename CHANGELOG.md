@@ -487,6 +487,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Slow export speakers keep large walks despite fixed request latency.**
+  Export walk sizing now fits fixed per-request overhead and per-row time from
+  two completed walks of different sizes, and sizes against the remaining
+  pass budget when overhead exceeds the 2.5-second target. A 3-second fixed
+  latency with 20 peers takes three 50-key walks and refreshes 150 rules per
+  pass instead of shrinking to one key. See
+  [export evidence](docs/reference/speaker-backends.md#export-evidence).
 - **One export warning per pass with export warnings or read errors.** The
   summary replaces a warning for each rule, and two batch reads replace one
   read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known

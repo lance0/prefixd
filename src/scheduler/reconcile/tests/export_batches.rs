@@ -16,6 +16,8 @@ struct CountingSpeaker {
     proceed: Notify,
     /// Configured peers listed for every found key; 0 means one.
     peers: usize,
+    /// Fixed time per walk, independent of keys and rows.
+    fixed: Mutex<Duration>,
     /// Time per EXPORT_PAGE_ROWS rows; a walk takes time in proportion to its rows.
     page: Mutex<Duration>,
 }
@@ -49,11 +51,12 @@ impl CountingSpeaker {
         ))
     }
 
-    /// Walk time in proportion to the rows listed, every key found.
+    /// Walk time is fixed request latency plus time in proportion to rows.
     async fn walk(&self, keys: usize) {
         let rows = (keys * self.peers.max(1)) as u32;
+        let fixed = *self.fixed.lock().unwrap();
         let page = *self.page.lock().unwrap();
-        tokio::time::sleep(page * rows / EXPORT_PAGE_ROWS as u32).await;
+        tokio::time::sleep(fixed + page * rows / EXPORT_PAGE_ROWS as u32).await;
     }
 }
 
@@ -559,6 +562,38 @@ async fn walks_recover_from_a_stall_without_a_pass_free_of_cutoffs() {
         }
     }
     assert_eq!(walks, 8 + 19 * 7);
+}
+
+/// Fixed 3 s per request, 20 peers and 1,000 rules. The first two completed
+/// walks (50 and 41 keys) both take 3 s, so the fit separates 3 s of request
+/// overhead from a near-zero per-row cost. Later walks size against the
+/// remaining 10 s pass budget: three page walks of 50 keys take 9 s and
+/// refresh 150 rules; the fourth one-key walk starts with 1 s left and is cut
+/// off.
+#[tokio::test(start_paused = true)]
+async fn fixed_request_latency_sizes_walks_to_the_remaining_budget() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = Arc::new(CountingSpeaker {
+        peers: 20,
+        fixed: Mutex::new(Duration::from_secs(3)),
+        ..Default::default()
+    });
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let mut passes = Vec::new();
+    for _ in 0..8 {
+        passes.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
+    }
+    assert_eq!(passes[0], (vec![50, 41, 50, 1], 141, 141));
+    for (index, actual) in passes.iter().enumerate().skip(1) {
+        assert_eq!(
+            *actual,
+            (vec![50, 50, 50, 1], 150, 141 + 150 * index),
+            "pass {}",
+            index + 1
+        );
+    }
 }
 
 /// With the session read failed, each pass probes one key for the roster.
