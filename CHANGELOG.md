@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Expect logout errors when the session is not deleted.**
+  `POST /v1/auth/logout` now answers `503` when the session store is
+  unavailable and `500` when the delete fails for another reason; before, it
+  answered `200` and the session stayed valid. Clients should treat these as
+  "still signed in" and retry. See [Logout](docs/reference/api.md#logout).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -252,9 +257,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a
-  successful sign-out, or a `401` for a session that is already gone, signs you
-  out. Any other error, or a network failure, shows "Sign-out did not finish"
-  with a Retry button.
+  successful sign-out signs you out; a `401` is treated as already signed out.
+  Any other error, or a network failure, shows "Sign-out did not finish" with
+  Retry and Dismiss buttons.
 - **A slow database no longer delays listener shutdown.** The controller now
   counts active mitigations within the drain period. If a count fails or
   times out, the shutdown log warns and omits `active_mitigations` instead

@@ -3072,6 +3072,17 @@ session that was already authorized can still finish.
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
 
+A request with no session has nothing to delete and answers `200` in every mode.
+
+**Errors**
+
+| Status | Meaning |
+| --- | --- |
+| `503` | The session store is unavailable. The session may still be valid; retry. |
+| `500` | The session could not be deleted for another reason. The session may still be valid. |
+
+On an error the cookie is not cleared, and the response has no body.
+
 ### Current User
 
 ```http
