@@ -4152,6 +4152,103 @@ mod tests {
         );
     }
 
+    fn mark_mitigation(prefix: &str, dscp: u8, owner: &str) -> Mitigation {
+        let mut mitigation = scoped_mitigation(
+            prefix,
+            crate::domain::VpnFlowSpecFamily::Ipv4,
+            "A",
+            "64500:40",
+        );
+        mitigation.action_type = ActionType::Mark;
+        mitigation.action_params.dscp = Some(dscp);
+        mitigation.action_params.rate_bps = None;
+        mitigation.action_params.injection_owner = owner.into();
+        mitigation
+    }
+
+    #[tokio::test]
+    async fn stored_out_of_range_dscp_fails_before_repair_or_replay_without_writing() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for dscp in [64, 255] {
+            for case in ["missing", "drift", "replay"] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = action_speaker(0);
+                let owner = if case == "replay" {
+                    "prefixd.owner"
+                } else {
+                    ""
+                };
+                let mitigation = mark_mitigation("192.0.2.1/32", dscp, owner);
+                let rule = crate::domain::mitigation_rule(&mitigation).unwrap();
+                assert_eq!(rule.actions[0].dscp, Some(dscp));
+                assert!(wire_action(&rule).is_err());
+                let key_hash = rule.nlri_hash();
+                repo.insert_mitigation(&mitigation).await.unwrap();
+                if case != "missing" {
+                    let mut observed = rule.clone();
+                    observed.actions = vec![FlowSpecAction::mark(63)];
+                    if case == "replay" {
+                        speaker
+                            .inner
+                            .announce_leased(&observed, 60, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    } else {
+                        speaker
+                            .inner
+                            .announce(&observed, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    }
+                }
+                let reconciler = ReconciliationLoop::new(
+                    repo.clone(),
+                    speaker.clone(),
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                );
+                let error = if case == "replay" {
+                    let mut readd_failed = false;
+                    let error = reconciler
+                        .sync_announcements_with(true, &mut readd_failed)
+                        .await
+                        .unwrap_err();
+                    assert!(readd_failed, "{case} dscp {dscp}");
+                    error
+                } else {
+                    reconciler.sync_announcements().await.unwrap_err()
+                };
+                assert!(
+                    error.to_string().contains(&format!("DSCP {dscp}")),
+                    "{case} dscp {dscp}: {error}"
+                );
+                assert_eq!(speaker.announcements.load(SeqCst), 0, "{case} dscp {dscp}");
+                let stored = repo
+                    .get_mitigation(mitigation.mitigation_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.action_params.dscp, Some(dscp));
+                assert_eq!(stored.action_params.rate_bps, None);
+                assert_eq!(stored.action_params.injection_owner, owner);
+                assert_eq!(stored.status, crate::domain::MitigationStatus::Active);
+                assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+                let observed = speaker.inner.list_active().await.unwrap();
+                if case == "missing" {
+                    assert!(observed.is_empty());
+                } else {
+                    assert_eq!(observed.len(), 1, "{case} dscp {dscp}");
+                    assert_eq!(observed[0].nlri_hash(), key_hash);
+                    assert_eq!(observed[0].actions[0].dscp, Some(63));
+                    if case == "replay" {
+                        assert_eq!(observed[0].owner, owner);
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn entire_observed_action_inventory_is_validated_before_any_repair() {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
