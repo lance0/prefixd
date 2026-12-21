@@ -6,7 +6,7 @@ import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
-import { heldPeerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
+import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-session-list"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -105,35 +105,6 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
-function PeerStateRow({ peer, name, fsm, fallbackState, admin }: {
-  peer: string
-  name: string
-  fsm?: string
-  fallbackState?: string
-  admin: PeerAdminStateDescription | null
-}) {
-  const shownState = fsm ?? fallbackState
-
-  return (
-    <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 text-sm">
-      <dt className="min-w-0">
-        <span className="block font-mono break-all">{name}</span>
-        {name !== peer ? <span className="block font-mono text-xs text-muted-foreground">{peer}</span> : null}
-      </dt>
-      <dd className="flex flex-wrap items-center justify-end gap-1.5">
-        {admin ? (
-          <>
-            {fsm ? <Tag>FSM {fsm}</Tag> : null}
-            <StatusPill tone={admin.tone}>{admin.label}</StatusPill>
-          </>
-        ) : shownState ? (
-          <StatusPill tone={healthTone(shownState)}>{shownState}</StatusPill>
-        ) : null}
-      </dd>
-      {admin ? <dd className="w-full text-xs text-muted-foreground">{admin.reason}</dd> : null}
-    </div>
-  )
-}
 
 const USER_HEADINGS = ["Username", "Role", "Created", "Created by", "Last login"] as const
 const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
@@ -153,11 +124,7 @@ export default function AdminPage() {
   const { data: safelist, error: safelistError, isLoading: safelistLoading, mutate: mutateSafelist } = useSafelist()
   const { data: pops, error: popsError, isLoading: popsLoading, mutate: mutatePops } = usePops()
   const { data: operators, error: operatorsError, isLoading: operatorsLoading, mutate: mutateOperators } = useOperators(permissions.canListOperators)
-  const sessionPeers = Object.entries(health?.bgp_sessions ?? {})
-  const routerDown = health?.router_sessions?.down ?? []
-  const adminStates = health?.router_sessions?.admin_state
-  const downByPeer = new Map(routerDown.map(peer => [peer.peer, peer]))
-  const extraDownPeers = routerDown.filter(peer => !Object.hasOwn(health?.bgp_sessions ?? {}, peer.peer))
+  const peerRows = health ? peerSessionRows(health) : []
 
   const [newPrefix, setNewPrefix] = useState("")
   const [newReason, setNewReason] = useState("")
@@ -390,25 +357,11 @@ export default function AdminPage() {
                       <p className="text-sm text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
                     ) : health.gobgp.status !== "connected" ? (
                       <p className="text-sm text-destructive" role="alert">BGP peer observation failed{health.gobgp.error ? `: ${health.gobgp.error}` : ""}</p>
-                    ) : sessionPeers.length > 0 || extraDownPeers.length > 0 ? (
+                    ) : peerRows.length > 0 ? (
                       <dl className="space-y-2">
-                        {sessionPeers.map(([peer, fsm]) => {
-                          const down = downByPeer.get(peer)
-                          const admin = heldPeerAdminState(adminStates, peer, down?.state)
-                          const description = down?.description?.trim()
-
-                          return (
-                            <PeerStateRow key={peer} peer={peer} name={description || peer} fsm={fsm} admin={admin} />
-                          )
-                        })}
-                        {extraDownPeers.map(peer => {
-                          const admin = heldPeerAdminState(adminStates, peer.peer, peer.state)
-                          const description = peer.description?.trim()
-
-                          return (
-                            <PeerStateRow key={peer.peer} peer={peer.peer} name={description || peer.peer} fallbackState={peer.state} admin={admin} />
-                          )
-                        })}
+                        {peerRows.map(({ key, ...row }) => (
+                          <PeerStateRow key={key} {...row} />
+                        ))}
                       </dl>
                     ) : (
                       <p className="text-sm text-muted-foreground">No BGP peers configured</p>

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, act } from "@testing-library/react"
 import { ActiveMitigationsMini, formatSourceCount, formatTimeRemaining } from "@/components/dashboard/active-mitigations-mini"
-import { formatControllerUptime } from "@/components/dashboard/bgp-session-status"
+import { formatControllerUptime } from "@/lib/format"
 import type { Mitigation } from "@/lib/api"
 
 const now = Date.parse("2026-10-18T12:00:00Z")
