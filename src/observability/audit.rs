@@ -357,14 +357,14 @@ impl AuditEntry {
         )
     }
 
-    pub fn safelist_removed(prefix: &str, operator_id: Option<&str>) -> Self {
+    pub fn safelist_removed(prefix: &str, operator_id: &str, reason: Option<&str>) -> Self {
         Self::new(
             ActorType::Operator,
-            operator_id.map(String::from),
+            Some(operator_id.to_string()),
             "safelist_remove",
             Some("safelist"),
             Some(prefix.to_string()),
-            serde_json::json!({}),
+            serde_json::json!({ "reason": reason }),
         )
     }
 }

@@ -199,6 +199,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Safelist deletes require the active controller and are audited.**
+  `DELETE /v1/safelist/{prefix}` now takes the lifecycle lock and checks a
+  fresh fence turn before commit; a standby or lost fence answers `503` and
+  leaves the entry. Adds and deletes write `safelist_add` or `safelist_remove`
+  audit rows (operator, prefix, and add reason; delete reason is null) in the
+  same transaction as the change, so an audit failure rolls it back. Saved
+  withdrawals from an add still finish if the entry is deleted.
 - **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
   A pending answer includes the operation ID and still exits with status 1.
 - **Detector bans now report the standard database error** when the controller

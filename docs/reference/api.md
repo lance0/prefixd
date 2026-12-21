@@ -2883,6 +2883,21 @@ present when:
 - a saved withdrawal does not finish: completed IDs are still listed, and the
   rest remain pending for reconciliation.
 
+The safelist insert and its `safelist_add` audit entry commit in one
+transaction; a failed audit write rolls the entry back. The audit row carries
+the authenticated operator, the prefix as `target_id`, and the request's
+`reason`. A standby or a controller that loses its fence before commit answers
+`503` and stores neither.
+
+Add and delete run one after another under the controller's lifecycle lock,
+each under its own fence turn. Another POP controller sharing the database has
+its own lock: changes to different prefixes can interleave, while changes to
+the same prefix serialize on PostgreSQL's row lock and the last commit wins.
+Withdrawal requests saved by an add belong to the controller that recorded them
+and still finish if another controller deletes the entry. There is no
+database-wide lock across POPs; holding one across speaker calls or a batch of
+withdrawals would couple independent controllers.
+
 Multiple reasons are joined with `; `. A `500` before the safelist commit is
 known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
 outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
@@ -2908,7 +2923,17 @@ are accepted, so proxies that decode `%2F` work too.
 
 **Response (204 No Content)**
 
-**Response (404 Not Found)** — prefix is not in the safelist.
+The delete and its `safelist_remove` audit entry commit in one transaction.
+The row carries the authenticated operator, the prefix as `target_id`, and
+`reason: null` because the delete endpoint takes no reason. A failed audit write
+rolls the delete back. The delete takes the controller lifecycle lock and
+checks a fresh fence turn immediately before commit.
+
+**Response (404 Not Found)** — prefix is not in the safelist; no audit row is
+written.
+
+**Response (503 Service Unavailable)** — the controller is standby or lost its
+fence; the entry stays.
 
 ---
 

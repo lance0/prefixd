@@ -187,6 +187,25 @@ async fn add_safelist(app: &Router, prefix: &str) -> (StatusCode, Value) {
     .await
 }
 
+async fn delete_safelist(app: &Router, prefix: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/safelist/{}", prefix.replace('/', "%2F")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+    (status, value)
+}
+
 async fn post_blackhole(app: &Router, host: &str) -> (StatusCode, Value) {
     post_json(
         app,
@@ -1517,5 +1536,353 @@ async fn safelist_batch_lost_fence_does_not_log_an_error() {
             .iter()
             .any(|entry| entry.prefix == "203.0.113.0/24")
     );
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_delete_refuses_standby_and_keeps_the_entry() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    Repository::new(pool.clone())
+        .insert_safelist("203.0.113.10/32", "seed", Some("seed"))
+        .await
+        .unwrap();
+    let state = state(&single, speaker)
+        .with_fence(Arc::new(crate::fence::ControllerFence::new(false)))
+        .unwrap();
+    let app = router(&state);
+    let (add_status, add_body) = add_safelist(&app, "203.0.113.99/32").await;
+    assert_eq!(add_status, StatusCode::SERVICE_UNAVAILABLE, "{add_body}");
+    let (status, body) = delete_safelist(&app, "203.0.113.10/32").await;
+    assert_eq!(status, add_status);
+    assert_eq!(body, add_body);
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("standby")),
+        "{body}"
+    );
+    let direct = crate::api::handlers::remove_safelist(
+        axum::extract::State(state.clone()),
+        crate::api::auth::AuthPrincipal(Some(crate::api::auth::Principal::Operator(
+            crate::domain::Operator {
+                operator_id: Uuid::nil(),
+                username: "admin".into(),
+                password_hash: Default::default(),
+                role: crate::domain::OperatorRole::Admin,
+                created_at: chrono::Utc::now(),
+                created_by: None,
+                last_login_at: None,
+            },
+            crate::api::auth::Credential::Anonymous,
+        ))),
+        axum::extract::Path("203.0.113.10/32".into()),
+    )
+    .await;
+    match direct {
+        Ok(_) => panic!("handler deleted a safelist entry on standby"),
+        Err(status) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+    }
+    assert!(
+        Repository::new(pool.clone())
+            .is_safelisted("203.0.113.10")
+            .await
+            .unwrap()
+    );
+    let audit: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'safelist_remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 0);
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_delete_lost_fence_before_commit_keeps_the_entry() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker);
+    let app = router(&state);
+    Repository::new(pool.clone())
+        .insert_safelist("203.0.113.12/32", "seed", Some("seed"))
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let delete_app = app.clone();
+    let call = tokio::spawn(async move { delete_safelist(&delete_app, "203.0.113.12/32").await });
+    wait_on_lock(&pool, pid, SAFELIST_APP, "%DELETE FROM safelist%").await;
+    state.fence.set(false);
+    state.fence.set(true);
+    blocker.rollback().await.unwrap();
+    let (status, body) = call.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        Repository::new(pool.clone())
+            .is_safelisted("203.0.113.12")
+            .await
+            .unwrap()
+    );
+    let audits: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'safelist_remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audits, 0);
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_delete_waits_for_the_lifecycle_lock() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker);
+    let app = router(&state);
+    Repository::new(pool.clone())
+        .insert_safelist("203.0.113.10/32", "seed", Some("seed"))
+        .await
+        .unwrap();
+    let guard = state.mitigation_lock.lock().await;
+    let delete_app = app.clone();
+    let delete = tokio::spawn(async move { delete_safelist(&delete_app, "203.0.113.10/32").await });
+    state.safelist_delete_attempted.notified().await;
+    assert!(
+        futures_util::FutureExt::now_or_never(state.safelist_delete_acquired.notified()).is_none(),
+        "delete reached the repository while the lifecycle lock was held"
+    );
+    assert!(
+        Repository::new(pool.clone())
+            .is_safelisted("203.0.113.10")
+            .await
+            .unwrap()
+    );
+    drop(guard);
+    let (status, body) = delete.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        !Repository::new(pool.clone())
+            .is_safelisted("203.0.113.10")
+            .await
+            .unwrap()
+    );
+    let (action, actor_type, actor_id, target_type, target_id, details): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, target_type, target_id, details_json
+         FROM audit_log WHERE action = 'safelist_remove'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(action, "safelist_remove");
+    assert_eq!(actor_type, "operator");
+    assert_eq!(actor_id.as_deref(), Some("anonymous"));
+    assert_eq!(target_type.as_deref(), Some("safelist"));
+    assert_eq!(target_id.as_deref(), Some("203.0.113.10/32"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&details).unwrap(),
+        json!({"reason": null})
+    );
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_add_and_delete_write_actor_prefix_and_reason_audits() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker);
+    let app = router(&state);
+
+    let (status, body) = add_safelist(&app, "203.0.113.30/32").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = delete_safelist(&app, "203.0.113.30/32").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let add: (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, target_type, target_id, details_json
+             FROM audit_log WHERE action = 'safelist_add'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(add.0, "safelist_add");
+    assert_eq!(add.1, "operator");
+    assert_eq!(add.2.as_deref(), Some("anonymous"));
+    assert_eq!(add.3.as_deref(), Some("safelist"));
+    assert_eq!(add.4.as_deref(), Some("203.0.113.30/32"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&add.5).unwrap(),
+        json!({"reason": "test"})
+    );
+
+    let remove: (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT action, actor_type, actor_id, target_type, target_id, details_json
+             FROM audit_log WHERE action = 'safelist_remove'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(remove.0, "safelist_remove");
+    assert_eq!(remove.1, "operator");
+    assert_eq!(remove.2.as_deref(), Some("anonymous"));
+    assert_eq!(remove.3.as_deref(), Some("safelist"));
+    assert_eq!(remove.4.as_deref(), Some("203.0.113.30/32"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&remove.5).unwrap(),
+        json!({"reason": null})
+    );
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_audit_failure_rolls_back_add_and_delete() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker);
+    let app = router(&state);
+    let observer = Repository::new(pool.clone());
+    observer
+        .insert_safelist("203.0.113.41/32", "seed", Some("seed"))
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_safelist_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF NEW.action IN ('safelist_add', 'safelist_remove') THEN
+               RAISE EXCEPTION 'injected safelist audit failure';
+             END IF;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER reject_safelist_audit BEFORE INSERT ON audit_log
+           FOR EACH ROW EXECUTE FUNCTION reject_safelist_audit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, body) = add_safelist(&app, "203.0.113.40/32").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        !body.to_string().contains("injected safelist audit failure"),
+        "{body}"
+    );
+    assert!(!observer.is_safelisted("203.0.113.40").await.unwrap());
+    let (status, body) = delete_safelist(&app, "203.0.113.41/32").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(
+        !body.to_string().contains("injected safelist audit failure"),
+        "{body}"
+    );
+    assert!(observer.is_safelisted("203.0.113.41").await.unwrap());
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE action IN ('safelist_add', 'safelist_remove')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 0);
+
+    sqlx::raw_sql(
+        "DROP TRIGGER reject_safelist_audit ON audit_log;
+         DROP FUNCTION reject_safelist_audit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_delete_does_not_cancel_a_saved_withdrawal() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker.clone());
+    let app = router(&state);
+    let row = blackhole("203.0.113.10", false);
+    live(&Repository::new(pool.clone()), &speaker, &row).await;
+    speaker.withdraw_fault.store(1, SeqCst);
+
+    let (status, body) = add_safelist(&app, "203.0.113.0/24").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["withdrawal_error"].is_string(), "{body}");
+    assert_eq!(pending_ids(&pool).await, vec![row.mitigation_id]);
+    assert!(
+        Repository::new(pool.clone())
+            .is_safelisted("203.0.113.10")
+            .await
+            .unwrap()
+    );
+
+    let (status, body) = delete_safelist(&app, "203.0.113.0/24").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        !Repository::new(pool.clone())
+            .is_safelisted("203.0.113.10")
+            .await
+            .unwrap()
+    );
+    assert_eq!(pending_ids(&pool).await, vec![row.mitigation_id]);
+    assert_eq!(row_status(&pool, row.mitigation_id).await, "active");
+
+    speaker.withdraw_fault.store(0, SeqCst);
+    crate::scheduler::ReconciliationLoop::new(
+        state.repo.clone(),
+        state.announcer.clone(),
+        30,
+        false,
+        state.fence.clone(),
+    )
+    .with_app_state(state.clone())
+    .reconcile()
+    .await
+    .unwrap();
+    assert_eq!(row_status(&pool, row.mitigation_id).await, "withdrawn");
+    assert!(pending_ids(&pool).await.is_empty());
+    assert_eq!(speaker.deletes.load(SeqCst), 2);
+    let remove_audit: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'safelist_remove'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remove_audit, 1);
     original_pool_settings(&single).await;
 }

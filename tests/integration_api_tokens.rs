@@ -595,8 +595,8 @@ async fn the_longest_token_name_passes_every_operator_mutation() {
         .iter()
         .filter(|entry| !baseline.contains(&entry.audit_id))
         .collect();
-    // Create three, extend, withdraw, and bulk withdraw two.
-    assert_eq!(mutations.len(), 7, "{mutations:?}");
+    // Create three, extend, withdraw, bulk withdraw two, and safelist add and remove.
+    assert_eq!(mutations.len(), 9, "{mutations:?}");
     for entry in mutations {
         assert_eq!(entry.actor_id.as_deref(), Some(actor.as_str()), "{entry:?}");
     }
