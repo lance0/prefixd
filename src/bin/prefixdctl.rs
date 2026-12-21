@@ -74,6 +74,9 @@ enum Commands {
     /// Show daemon status and health
     Status,
 
+    /// Show this prefixdctl binary's version and build identity (local; no API call)
+    Version,
+
     /// Check the selected controller against the latest published release
     #[command(subcommand)]
     Update(UpdateCommands),
@@ -577,6 +580,25 @@ struct HealthResponse {
     /// Absent from controllers that predate the pause (ADR 039).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation: Option<AutomationHealth>,
+    /// Controller (prefixd) version, shown as sent; an unreadable one reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    version: Option<String>,
+    /// Self-reported controller build identity; missing or unreadable parts read as unknown.
+    #[serde(default)]
+    build: prefixd::BuildIdentity,
+}
+
+/// An unreadable additive field reads as absent instead of hiding the health that loaded.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1409,6 +1431,7 @@ async fn main() -> ExitCode {
         Commands::Operators(_)
             | Commands::Tokens(_)
             | Commands::Migrations
+            | Commands::Version
             | Commands::Rollback { .. }
             | Commands::Update(UpdateCommands::Check)
     );
@@ -1449,6 +1472,7 @@ async fn main() -> ExitCode {
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
             Commands::Status => cmd_status(&client(cli.api)?, format).await,
+            Commands::Version => cmd_version(format),
             Commands::Update(UpdateCommands::Check) => update::check(&cli.api, format).await,
             Commands::Mitigations(cmd) => cmd_mitigations(&client(cli.api)?, cmd, format).await,
             Commands::Safelist(cmd) => cmd_safelist(&client(cli.api)?, cmd, format).await,
@@ -1728,6 +1752,45 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct LocalVersion {
+    local: bool,
+    binary: &'static str,
+    version: &'static str,
+    build: prefixd::BuildIdentity,
+}
+
+impl LocalVersion {
+    fn current() -> Self {
+        Self {
+            local: true,
+            binary: "prefixdctl",
+            version: env!("CARGO_PKG_VERSION"),
+            build: prefixd::BuildIdentity::current(),
+        }
+    }
+}
+
+fn local_version_table(version: &LocalVersion) -> String {
+    format!(
+        "{} {} (local binary)\nLocal build: {}\n",
+        version.binary, version.version, version.build
+    )
+}
+
+fn cmd_version(format: OutputFormat) -> Result<(), CliError> {
+    let version = LocalVersion::current();
+    match format {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&version)
+                .map_err(|_| CliError::failure("cannot serialize local version"))?
+        ),
+        OutputFormat::Table => print!("{}", local_version_table(&version)),
+    }
+    Ok(())
+}
+
 async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let mut health: HealthResponse = client.get("/v1/health/detail").await?;
     // The mode is extra context: an unreadable one never hides the health
@@ -1763,6 +1826,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 println!("Reason: {}: {}", reason.code, reason.message);
             }
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
+            println!(
+                "Controller version: {}",
+                health
+                    .version
+                    .as_deref()
+                    .map_or("unavailable".into(), human_text)
+            );
+            println!("Controller build: {}", health.build);
             match health.active_mitigations {
                 // The count can include simulations, so it claims intent only.
                 Some(count) if health.mode.as_deref() != Some("dry-run") => {
@@ -3001,6 +3072,109 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reads_controller_version_and_build_and_defaults_missing_to_unknown() {
+        let legacy: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
+            "database": "connected", "gobgp": { "status": "connected" }
+        }))
+        .unwrap();
+        assert_eq!(legacy.version, None);
+        assert_eq!(legacy.build.to_string(), "unknown");
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("version").is_none());
+        assert_eq!(
+            json["build"],
+            serde_json::json!({"channel": "unknown", "commit": null, "dirty": null})
+        );
+
+        let current: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
+            "database": "connected", "gobgp": { "status": "connected" },
+            "version": "0.30.0",
+            "build": {"channel": "main", "commit": "0123456789ab", "dirty": false}
+        }))
+        .unwrap();
+        assert_eq!(current.version.as_deref(), Some("0.30.0"));
+        assert_eq!(current.build.to_string(), "main 0123456789ab clean");
+    }
+
+    #[test]
+    fn status_keeps_loaded_health_when_version_or_build_is_unreadable() {
+        let read = |version: serde_json::Value, build: serde_json::Value| -> HealthResponse {
+            serde_json::from_value(serde_json::json!({
+                "status": "degraded", "bgp_sessions": {"192.0.2.1": "established"},
+                "active_mitigations": 3, "database": "connected",
+                "gobgp": { "status": "connected" },
+                "version": version, "build": build
+            }))
+            .unwrap()
+        };
+        for (build, shown) in [
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789ab", "dirty": "false"}),
+                "main 0123456789ab dirty unknown",
+            ),
+            (
+                serde_json::json!({"channel": 5, "commit": "0123456789ab", "dirty": false}),
+                "unknown 0123456789ab clean",
+            ),
+            (
+                serde_json::json!({"channel": "release", "dirty": true}),
+                "release unknown dirty",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "refs/heads/\u{1b}[2J", "dirty": false}),
+                "main unknown clean",
+            ),
+            // Only 12 lowercase hex digits are a short commit.
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789AB", "dirty": false}),
+                "main unknown clean",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789abcdef0123456789abcdef01234567", "dirty": false}),
+                "main unknown clean",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789a", "dirty": false}),
+                "main unknown clean",
+            ),
+            (serde_json::json!("main"), "unknown"),
+            (serde_json::json!(null), "unknown"),
+        ] {
+            let health = read(serde_json::json!("0.30.0"), build.clone());
+            assert_eq!(health.status, "degraded", "{build}");
+            assert_eq!(health.active_mitigations, Some(3), "{build}");
+            assert_eq!(health.bgp_sessions.len(), 1, "{build}");
+            assert_eq!(health.build.to_string(), shown, "{build}");
+        }
+
+        // A version is shown as sent, even when it is not plain semver.
+        let rc = read(serde_json::json!("0.30.0-rc.1"), serde_json::json!(null));
+        assert_eq!(rc.version.as_deref(), Some("0.30.0-rc.1"));
+        let odd = read(serde_json::json!(30), serde_json::json!(null));
+        assert_eq!(odd.version, None);
+        assert_eq!(odd.status, "degraded");
+    }
+
+    #[test]
+    fn local_version_output_is_marked_local_in_table_and_json() {
+        let version = LocalVersion::current();
+        assert!(version.local);
+        assert_eq!(version.binary, "prefixdctl");
+        assert_eq!(version.version, env!("CARGO_PKG_VERSION"));
+        let head = format!("prefixdctl {} (local binary)\n", version.version);
+        let table = local_version_table(&version);
+        assert!(table.starts_with(&head), "{table}");
+        assert!(table.contains("Local build: "), "{table}");
+        let json = serde_json::to_value(&version).unwrap();
+        assert_eq!(json["local"], true);
+        assert_eq!(json["binary"], "prefixdctl");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert!(json["build"].is_object());
+    }
 
     #[test]
     fn status_router_sessions_reports_down_peers_beyond_the_cap() {

@@ -6,8 +6,8 @@ mod blackhole;
 pub(crate) use blackhole::admit_manual_blackhole;
 pub use blackhole::{
     BlackholeAdmission, UNTRACKED_AT_ADMISSION, admit_blackhole, check_blackhole_playbooks,
-    check_blackhole_startup, check_detector_source, check_lease_startup, detector_unleased,
-    extend_blackhole,
+    check_blackhole_startup, check_detector_source, check_lease_startup,
+    check_lease_startup_snapshot, detector_unleased, extend_blackhole,
 };
 
 use std::net::IpAddr;

@@ -155,6 +155,25 @@ exits.
 
 ## Commands
 
+### Version
+
+`prefixdctl version` reports the **local CLI** without contacting a controller.
+`prefixdctl -f json version` prints `local: true`, `binary`, `version` and
+`build`. The existing `prefixdctl --version` still prints only the program
+name and package version.
+
+```text
+prefixdctl 0.30.0 (local binary)
+Local build: release 4c9faffd280b clean
+```
+
+Use `prefixdctl status` for the **running controller**. The same package
+version can describe a different build, as in the example below. JSON status
+includes the controller's `version` and `build` from authenticated health
+detail. An older controller without build metadata shows `unknown`, with a
+null commit and dirty flag in JSON. An unreadable build part also reads as
+unknown and never hides the rest of the status. Neither command verifies a release.
+
 ### Status
 
 ```bash
@@ -164,6 +183,8 @@ prefixdctl status
 # Illustrative output with rustbgpd:
 # Status: healthy
 # Mode: enforced
+# Controller version: 0.30.0
+# Controller build: main faa8f701847f clean
 # Active Mitigations: 12 (active intent; not confirmed by the router)
 # Speaker: rustbgpd
 #   Daemon version: <rustbgpd-version>
