@@ -47,16 +47,20 @@ pub enum CreationActor {
         source: String,
         actor_type: ActorType,
         actor_id: String,
+        /// The pause revision the ban read; admission refuses any other (ADR 039).
+        automation_revision: i64,
     },
 }
 
 impl CreationActor {
-    /// A detector actor named by its source, for tests and fixtures.
+    /// A detector actor named by its source, for tests and fixtures. It read the
+    /// pause state of a POP that was never paused.
     pub fn detector(source: &str) -> Self {
         Self::Detector {
             source: source.into(),
             actor_type: ActorType::Detector,
             actor_id: source.into(),
+            automation_revision: 0,
         }
     }
 }
@@ -130,6 +134,39 @@ impl AuditEntry {
         )
     }
 
+    /// Entry for a pause or resume of automatic mitigations, written in the
+    /// transaction that changes the control row (ADR 039).
+    pub fn automation_changed(
+        before: &crate::domain::AutomationControl,
+        after: &crate::domain::AutomationControl,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> Self {
+        let mut details = serde_json::json!({
+            "pop": after.pop,
+            "revision": after.revision,
+            "reason": reason,
+        });
+        let pause = if after.paused { after } else { before };
+        details["paused_at"] = serde_json::json!(pause.paused_at);
+        if !after.paused {
+            details["paused_by"] = serde_json::json!(pause.paused_by);
+            details["pause_reason"] = serde_json::json!(pause.reason);
+        }
+        Self::new(
+            ActorType::Operator,
+            Some(actor.to_string()),
+            if after.paused {
+                "pause_automation"
+            } else {
+                "resume_automation"
+            },
+            Some("pop"),
+            Some(after.pop.clone()),
+            details,
+        )
+    }
+
     /// Entry for an admitted mitigation, written in its admission transaction.
     pub fn mitigation_created(m: &crate::domain::Mitigation, actor: &CreationActor) -> Self {
         let (actor_type, actor_id, detector) = match actor {
@@ -138,6 +175,7 @@ impl AuditEntry {
                 source,
                 actor_type,
                 actor_id,
+                ..
             } => (*actor_type, actor_id, Some((m.triggering_event_id, source))),
         };
         let mut details = serde_json::json!({

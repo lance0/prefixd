@@ -6,9 +6,10 @@ use uuid::Uuid;
 
 use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilter};
 use crate::domain::{
-    AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
-    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
-    SsoAccount, WithdrawalBatchOutcome, WithdrawalRequest,
+    AccessWriter, ActingSession, ApiToken, AttackEvent, AutomationControl, AutomationGate,
+    ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
+    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
+    WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -294,6 +295,47 @@ pub trait RepositoryTrait: Send + Sync {
         source: &str,
         external_id: &str,
     ) -> Result<Option<AttackEvent>>;
+    /// The first read of a detector ban: its POP's pause state and, with an
+    /// external ID, the latest ban event of that ID, in one budget phase. The
+    /// event row is locked first, so a COMMIT still in flight for it is settled
+    /// before the pause state is read. Nothing stays locked afterwards.
+    async fn begin_ban_admission(
+        &self,
+        pop: &str,
+        source: &str,
+        external_id: Option<&str>,
+    ) -> Result<(AutomationControl, Option<AttackEvent>)>;
+    /// Store a ban as `paused`, or finish its `stored` row that way, in one
+    /// fenced transaction that holds the pause to COMMIT (ADR 039 section 2).
+    /// `AutomationChanged` when the POP is no longer paused; `BanAdmissionChanged`
+    /// when the stored row already has a final outcome or a mitigation.
+    async fn store_paused_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
+    /// One POP's pause state. A missing row was never paused; an error is
+    /// unknown and must never be read as "not paused".
+    async fn automation_control(&self, pop: &str) -> Result<AutomationControl>;
+    /// Pause (`reason` required) or resume one POP with its audit entry in the
+    /// same fenced transaction. Returns the row and whether it changed; a repeat
+    /// writes nothing and keeps the first pause's actor, time and reason.
+    async fn set_automation(
+        &self,
+        pop: &str,
+        paused: bool,
+        actor: &str,
+        reason: Option<&str>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<(AutomationControl, bool)>;
+    /// How many events this pause revision refused, and the newest `limit`.
+    async fn paused_events(
+        &self,
+        pop: &str,
+        revision: i64,
+        limit: u32,
+    ) -> Result<(u64, Vec<PausedEvent>)>;
     /// Seed the historical pre-atomic replay shape for regression tests only.
     #[cfg(any(test, feature = "test-utils"))]
     async fn insert_legacy_unban_for_test(
@@ -394,6 +436,8 @@ pub trait RepositoryTrait: Send + Sync {
     /// `max_new_per_minute` rate, and persist new intent with its `create` audit entry.
     /// `fence` is checked last, after every lock wait and write and right before
     /// COMMIT: a controller that lost it since the caller's reads stores nothing.
+    /// A detector actor also holds its POP's pause revision to COMMIT (ADR 039):
+    /// `AutomationPaused` or `AutomationChanged` stores nothing.
     async fn admit_mitigation(
         &self,
         m: &Mitigation,
@@ -406,7 +450,8 @@ pub trait RepositoryTrait: Send + Sync {
     /// Extend unchanged detector intent and associate it with `last_event_id`
     /// atomically. Recheck the expected row and pending withdrawal after taking
     /// the mutation lock, including an earlier request's in-flight commit.
-    /// `fence` is checked last, as in `admit_mitigation`.
+    /// `fence` is checked last and the pause revision held, as in
+    /// `admit_mitigation`.
     async fn extend_mitigation_for_event(
         &self,
         expected: &Mitigation,
@@ -761,6 +806,18 @@ pub trait RepositoryTrait: Send + Sync {
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
+    /// `update_signal_group` for a group that reaches corroboration. Holds every
+    /// gate to COMMIT, so no group becomes corroborated while a POP is paused
+    /// (ADR 039 section 3). `gates` are in POP order. With `whole_group`, they
+    /// must name every POP stored on the open group: one that joined since the
+    /// caller's read refuses with `AutomationChanged` and writes nothing.
+    async fn corroborate_signal_group(
+        &self,
+        group: &SignalGroup,
+        gates: &[AutomationGate<'_>],
+        whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Get a signal group by ID.

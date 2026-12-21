@@ -174,6 +174,7 @@ prefixdctl status
 #   Schema: applied 28, expected 28
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
+#   Automatic mitigations: active
 #
 # BGP Sessions:
 #   Router sessions: 2/2 established (0 disabled)
@@ -189,6 +190,11 @@ stderr, and still reports the health it read; the exit code follows the
 health request alone. When the controller's withdrawal backlog read fails,
 status prints `Pending withdrawals: unknown`, never zero; an observed empty
 queue prints `0 (oldest: none)`.
+
+`Automatic mitigations` is `active`, `paused since <time>` with the actor and
+reason if your role can read them, or `unknown` when the state could not be
+read. It is absent with a controller that predates the pause. Pause and resume
+through the [API](api.md#automation-pause).
 
 `Schema` compares the highest migration recorded in PostgreSQL with the
 version the running controller expects, not the CLI's version. If the

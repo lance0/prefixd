@@ -367,11 +367,13 @@ impl SourceGrant {
         &self.actor_id
     }
 
-    pub fn creation_actor(&self) -> CreationActor {
+    /// `automation_revision` is the pause revision this ban read (ADR 039).
+    pub fn creation_actor(&self, automation_revision: i64) -> CreationActor {
         CreationActor::Detector {
             source: self.source.clone(),
             actor_type: self.actor_type,
             actor_id: self.actor_id.clone(),
+            automation_revision,
         }
     }
 
