@@ -673,7 +673,8 @@ pub enum PrefixdError {
     #[error("storage unavailable")]
     StorageUnavailable,
 
-    /// Only the initial withdrawal transaction can leave recording uncertain.
+    /// Only an initial withdrawal transaction can leave recording uncertain:
+    /// a mitigation withdrawal or the first save of a diversion withdrawal.
     #[error("withdrawal commit outcome unknown")]
     WithdrawalCommitUnknown(#[source] sqlx::Error),
 
