@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Startup refuses when it cannot read leased state.** A controller with
+  leased FlowSpec or leased blackhole rows now reads the POP's active rows
+  before starting renewal. If that read fails, startup stops with a clear error
+  instead of renewing without a stored TTL bound. Check PostgreSQL connectivity
+  and schema compatibility if startup fails this way.
 - **Expect new alert rules to fire.** The shipped
   [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
   `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
@@ -398,6 +403,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A controller restart loop no longer keeps leased rules past their TTL.**
+  Before its first renewal, a start reads the POP's stored active leased rows
+  and seeds the renewal bound from the latest leased expiry, so failed restarts
+  cannot reset the bound to a fresh margin. An observed expiry already past
+  stops renewal at once. If the startup read fails, startup refuses instead of
+  renewing without a stored bound.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both

@@ -134,6 +134,27 @@ Details:
   expiry withdraws an expired row before any re-add, and dry-run still never
   renews.
 
+### Amendment: the renewal bound comes from stored state
+
+Amended 2026-12-21: the renewal bound comes from stored leased state and never
+resets on restart. This supersedes the Startup bullet above, which bounded
+renewal to one margin after process start and let a start that failed later in
+startup rescue the lease again.
+
+Before the renewal task starts, startup reads the POP's active rows and seeds
+`renew_until` from the latest leased `expires_at` using the same owner predicate
+as reconciliation. With no leased rows, the empty-read rule applies: renewal is
+bounded to the startup read plus the margin. A latest expiry that is already
+past stops renewal at once instead of granting a fresh margin, so rustbgpd
+withdraws overdue rules within one lease. A standby seeds the same way.
+
+The startup read is required evidence. If it fails, startup fails before any
+renewal task exists, with a clear error that does not include storage connection
+details; production never falls back to a process-start bound. After the seed,
+reads, writes, the outage bound and the stored-margin rule above are unchanged.
+A restart loop therefore cannot extend leased rules and routes past the latest
+stored leased `expires_at` plus the margin and one lease.
+
 ## Consequences
 
 **Positive:**

@@ -272,13 +272,14 @@ async fn main() -> anyhow::Result<()> {
         &owner,
     )
     .await?;
-    if let Some(keeper) = &lease
-        && config.settings.mode == prefixd::config::OperationMode::Enforced
-    {
-        tokio::spawn(prefixd::domain::run_lease_renewals(
+    if let Some(keeper) = &lease {
+        prefixd::domain::start_lease_renewals(
             keeper.clone(),
             announcer.clone(),
-        ));
+            repo.as_ref(),
+            &config.settings.pop,
+        )
+        .await?;
     }
     let blackhole_lease = announcer.capabilities().blackhole_lease;
     prefixd::observability::metrics::update_speaker_metrics(announcer.as_ref());
