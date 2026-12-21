@@ -2119,6 +2119,8 @@ export interface AlertingDestination {
   secret?: string
   headers?: Record<string, string>
   events?: string[]
+  /** Receives operations.degraded and operations.recovered. Absent means false. */
+  operations?: boolean
 }
 
 export interface AlertingConfigResponse {

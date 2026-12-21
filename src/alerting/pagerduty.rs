@@ -36,12 +36,13 @@ pub fn build_requests(alert: &Alert, routing_key: &str) -> Vec<serde_json::Value
 }
 
 pub fn build_payload(alert: &Alert, routing_key: &str) -> serde_json::Value {
-    let event_action = match alert.event_type {
-        AlertEventType::MitigationWithdrawn | AlertEventType::MitigationExpired => "resolve",
-        _ => "trigger",
+    let event_action = if alert.resolves() {
+        "resolve"
+    } else {
+        "trigger"
     };
 
-    let dedup_key = alert.mitigation_id.as_deref().unwrap_or(&alert.title);
+    let dedup_key = alert.incident_key().unwrap_or(&alert.title);
 
     let mut custom_details = serde_json::json!({
         "event_type": alert.event_type.to_string(),
@@ -65,6 +66,7 @@ pub fn build_payload(alert: &Alert, routing_key: &str) -> serde_json::Value {
     if let Some(ref pop) = alert.pop {
         custom_details["pop"] = serde_json::json!(pop);
     }
+    super::operations_details(alert, |key, value| custom_details[key] = value);
 
     serde_json::json!({
         "routing_key": routing_key,

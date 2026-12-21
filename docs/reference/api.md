@@ -4333,7 +4333,8 @@ Returns configured alert destinations with secrets redacted.
       "routing_key": "***",
       "routing_key_env": "PAGERDUTY_ROUTING_KEY",
       "events_url": "https://events.pagerduty.com/v2/enqueue",
-      "events": ["mitigation.created"]
+      "events": ["mitigation.created"],
+      "operations": true
     }
   ],
   "events": ["mitigation.created", "mitigation.expired"]
@@ -4346,6 +4347,8 @@ not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
 **Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
+
+**Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `{"errors": ["..."]}`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
 ### Update Alerting Config
 
@@ -5441,7 +5444,7 @@ Content-Type: application/json
 }
 ```
 
-Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours.
+Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours. Mutes and quiet hours apply to this operator's dashboard toasts only; they never change what alert destinations receive.
 
 **Response:** `200 OK` with no body on success.
 

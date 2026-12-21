@@ -109,6 +109,16 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         }));
     }
 
+    if let Some(ref incident) = alert.incident_id {
+        blocks.push(serde_json::json!({
+            "type": "context",
+            "elements": [{
+                "type": "mrkdwn",
+                "text": format!("Incident ID: `{}`", incident)
+            }]
+        }));
+    }
+
     let mut payload = serde_json::json!({
         "text": format!("{}: {}", alert.title, alert.message),
         "blocks": blocks,

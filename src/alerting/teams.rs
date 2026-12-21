@@ -47,6 +47,9 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
     if let Some(ref mid) = alert.mitigation_id {
         facts.push(serde_json::json!({"title": "Mitigation ID", "value": mid}));
     }
+    if let Some(ref incident) = alert.incident_id {
+        facts.push(serde_json::json!({"title": "Incident ID", "value": incident}));
+    }
 
     serde_json::json!({
         "type": "message",

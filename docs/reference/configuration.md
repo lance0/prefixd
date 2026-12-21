@@ -1987,6 +1987,30 @@ refuses a new or changed variable name, or a changed destination, before
 reading any variable. Otherwise an administrator could send any variable in the
 controller's environment, such as `DATABASE_URL`, to a URL of their choosing.
 
+## Alert destination operations
+
+Every destination type accepts `operations`, a boolean that defaults to
+`false`. With `operations: true` the destination receives
+`operations.degraded` and `operations.recovered` for the POP's
+operational incidents; without it, it receives neither, whatever its `events`
+filter. Event filters never select or block these two events, and startup,
+reload, `prefixd --check` and the alerting editor refuse either name in the
+top-level or a destination's `events` list, naming the key path. A value other
+than a boolean is refused when the file is parsed.
+
+```yaml
+destinations:
+  - type: opsgenie
+    api_key_env: OPSGENIE_API_KEY
+    events: [mitigation.created, mitigation.withdrawn, mitigation.expired]
+    operations: true
+```
+
+`GET /v1/config/alerting` shows `"operations": true` on an opted-in destination
+and omits the key otherwise. No migration is needed. See
+[operational incidents](../how-to/alerting.md#send-operational-incidents) for
+payloads, pairing and delivery limits.
+
 ## Alert destination URLs
 
 Startup, reload and the alerting configuration editor require HTTPS for

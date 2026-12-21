@@ -82,6 +82,13 @@ pub fn build_message(alert: &Alert) -> String {
         ));
     }
 
+    if let Some(ref incident) = alert.incident_id {
+        lines.push(format!(
+            "<b>Incident:</b> <code>{}</code>",
+            html_escape(incident)
+        ));
+    }
+
     lines.push(String::new());
     lines.push(format!(
         "<i>prefixd | {}</i>",

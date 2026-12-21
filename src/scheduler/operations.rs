@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -339,6 +339,10 @@ pub(crate) struct IncidentEvaluator {
     /// `None` until the first read, and again after any failed write: an
     /// unknown COMMIT outcome means the durable row must be read again.
     last_reread: Option<Instant>,
+    /// Committed transitions waiting for the alerting lock, in commit order.
+    alerts: Option<AlertQueue>,
+    #[cfg(test)]
+    queued: usize,
 }
 
 impl IncidentEvaluator {
@@ -579,6 +583,7 @@ impl IncidentEvaluator {
                         }
                         if transition.opened || transition.updated {
                             broadcast_incident(state, &transition.incident, "open");
+                            self.alert(state, &transition.incident);
                         }
                         self.note_upsert(transition, causes);
                     })
@@ -596,6 +601,7 @@ impl IncidentEvaluator {
                 .map(|resolved| match resolved {
                     Some(incident) => {
                         broadcast_incident(state, &incident, "resolved");
+                        self.alert(state, &incident);
                         self.note_resolved();
                     }
                     // The row is gone or changed: read it again before acting.
@@ -627,6 +633,27 @@ impl IncidentEvaluator {
             }
         }
         Ok(signals.clean())
+    }
+
+    /// An evaluator for one fence tenure that queues its alerts on `alerts`,
+    /// the runner's queue, so alerts stay in commit order across tenures.
+    pub(crate) fn new(alerts: AlertQueue) -> Self {
+        Self {
+            alerts: Some(alerts),
+            ..Self::default()
+        }
+    }
+
+    /// Queue a committed transition for the alert destinations that opted in.
+    /// The step never waits: the send does not block. An evaluator built
+    /// without a queue starts its own on first use.
+    fn alert(&mut self, state: &AppState, incident: &OperationsIncident) {
+        let sender = self.alerts.get_or_insert_with(|| alert_queue(state));
+        let _ = sender.send(crate::alerting::Alert::operations_incident(incident));
+        #[cfg(test)]
+        {
+            self.queued += 1;
+        }
     }
 
     /// Publish a step's outcome for health. Health may say `ok` only after a
@@ -727,7 +754,30 @@ fn signal_for(signals: &IncidentSignals, cause: &str) -> ConditionSignal {
 /// The active controller evaluates incidents every 5 seconds from the same
 /// observation snapshot; the interval only bounds detection latency and takes
 /// no lifecycle lock or database queue slot.
+/// The queue operational alerts wait in for the alerting lock.
+pub(crate) type AlertQueue = mpsc::UnboundedSender<crate::alerting::Alert>;
+
+/// Start the one worker that calls `notify` in queue order, so a stale
+/// degraded alert never reaches a provider after its recovery. Only the worker
+/// waits for the alerting lock a configuration reload can hold. Delivery is at
+/// most once; nothing replays an alert lost to a crash or a failed delivery.
+/// The worker drains the queue and exits once every sender is dropped.
+// ponytail: unbounded, but the evaluator queues at most one transition every 5 s.
+fn alert_queue(state: &AppState) -> AlertQueue {
+    let (sender, mut queue) = mpsc::unbounded_channel();
+    let alerting = Arc::clone(&state.alerting);
+    tokio::spawn(async move {
+        while let Some(alert) = queue.recv().await {
+            alerting.read().await.notify(alert);
+        }
+    });
+    sender
+}
+
 pub async fn run_incident_evaluator(state: Arc<AppState>) {
+    // One queue for the life of the runner: an old tenure's alerts still
+    // waiting for the alerting lock reach it before the next tenure's.
+    let alerts = alert_queue(&state);
     let mut shutdown = state.subscribe_shutdown();
     let mut fence = state.fence.subscribe();
     let mut last_busy_warning: Option<Instant> = None;
@@ -740,7 +790,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
         let Ok(turn) = state.fence.begin_turn() else {
             continue;
         };
-        let mut evaluator = IncidentEvaluator::default();
+        let mut evaluator = IncidentEvaluator::new(alerts.clone());
         let mut ticks = tokio::time::interval(Duration::from_secs(5));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let lost = turn.lost();
@@ -1065,9 +1115,17 @@ mod incident_evaluator_tests {
     fn incident_state(
         mode: crate::config::OperationMode,
     ) -> (Arc<AppState>, Arc<crate::db::MockRepository>) {
+        incident_state_with(mode, Default::default())
+    }
+
+    fn incident_state_with(
+        mode: crate::config::OperationMode,
+        alerting: crate::alerting::AlertingConfig,
+    ) -> (Arc<AppState>, Arc<crate::db::MockRepository>) {
         let repo = Arc::new(crate::db::MockRepository::new());
         let mut settings: crate::config::Settings =
             crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.alerting = alerting;
         settings.pop = "test".into();
         settings.bgp.mode = crate::config::BgpMode::Mock;
         settings.http.auth.mode = crate::config::AuthMode::None;
@@ -1808,5 +1866,477 @@ mod incident_evaluator_tests {
                 );
             }
         }
+    }
+
+    type Sink = tokio::sync::mpsc::UnboundedReceiver<(String, serde_json::Value)>;
+
+    /// A webhook receiver that reports each request's path and JSON body
+    /// before it answers.
+    async fn alert_sink() -> (String, Sink) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+            let tx = tx.clone();
+            async move {
+                let body = serde_json::from_str(&body).unwrap_or_default();
+                let _ = tx.send((uri.path().to_string(), body));
+                axum::http::StatusCode::OK
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), rx)
+    }
+
+    /// A receiver that accepts each connection, reports it and never answers.
+    async fn held_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                let _ = tx.send(());
+                held.push(socket);
+            }
+        });
+        (format!("http://{address}"), rx)
+    }
+
+    fn webhook(url: String, operations: bool) -> crate::alerting::DestinationConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "generic",
+            "url": url,
+            "operations": operations,
+        }))
+        .unwrap()
+    }
+
+    fn alerting(
+        destinations: Vec<crate::alerting::DestinationConfig>,
+    ) -> crate::alerting::AlertingConfig {
+        crate::alerting::AlertingConfig {
+            destinations,
+            events: vec![],
+        }
+    }
+
+    /// One step while the alerting lock is held, as a configuration reload
+    /// holds it. The step must finish anyway. Returns the alerts the step
+    /// queued, in the order `notify` received them after the lock was freed.
+    async fn step_counting_handoffs(
+        evaluator: &mut IncidentEvaluator,
+        state: &AppState,
+        turn: &Turn,
+        stop: &watch::Receiver<bool>,
+    ) -> (crate::error::Result<bool>, Vec<crate::alerting::Alert>) {
+        let service = Arc::clone(&*state.alerting.read().await);
+        let (notified, queued) = (service.lock_notified().len(), evaluator.queued);
+        let reload = state.alerting.write().await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), evaluator.step(state, turn, stop))
+                .await
+                .expect("the evaluator step waited for alerting");
+        drop(reload);
+        let handed_off = notified_since(&service, notified, evaluator.queued - queued).await;
+        (result, handed_off)
+    }
+
+    /// The `count` alerts `notify` received after the first `from`.
+    async fn notified_since(
+        service: &crate::alerting::AlertingService,
+        from: usize,
+        count: usize,
+    ) -> Vec<crate::alerting::Alert> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.lock_notified().len() < from + count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a queued alert never reached notify");
+        service.lock_notified()[from..].to_vec()
+    }
+
+    async fn delivered(sink: &mut Sink) -> (String, serde_json::Value) {
+        tokio::time::timeout(Duration::from_secs(5), sink.recv())
+            .await
+            .expect("no alert was delivered")
+            .expect("alert sink closed")
+    }
+
+    /// Wait until no delivery task holds the alerting service, so a missing
+    /// delivery is final rather than late.
+    async fn deliveries_finished(state: &AppState) {
+        let service = Arc::clone(&*state.alerting.read().await);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&service) > 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an alert delivery did not finish");
+    }
+
+    async fn pass_recovery_hold() {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+    }
+
+    fn speaker_and_reconciliation_degraded(state: &AppState) -> Snapshot {
+        Snapshot {
+            reconciliation: Some(Stream {
+                failure_start: Instant::now() - Duration::from_secs(120),
+                ..stream(5)
+            }),
+            ..speaker_degraded(state)
+        }
+    }
+
+    /// Open, a joining cause and resolve each send one alert after commit, to
+    /// the opted-in destination only, all with the incident's ID. An
+    /// unchanged step sends nothing.
+    #[tokio::test]
+    async fn committed_transitions_alert_only_opted_in_destinations() {
+        let (url, mut sink) = alert_sink().await;
+        let (state, repo) = incident_state_with(
+            crate::config::OperationMode::Enforced,
+            alerting(vec![
+                webhook(format!("{url}/wildcard"), false),
+                webhook(format!("{url}/opted"), true),
+            ]),
+        );
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 1, "open");
+        let (path, opened) = delivered(&mut sink).await;
+        assert_eq!(path, "/opted");
+        assert_eq!(opened["event_type"], "operations.degraded");
+        assert_eq!(opened["severity"], "warning");
+        assert_eq!(
+            opened["causes"],
+            serde_json::json!([CAUSE_SPEAKER_OBSERVATION])
+        );
+        let id = opened["incident_id"].as_str().unwrap().to_string();
+        let open = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, open.incident_id.to_string());
+
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 0, "unchanged causes");
+
+        set_snapshot(&state, &turn, speaker_and_reconciliation_degraded(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 1, "joining cause");
+        let (path, changed) = delivered(&mut sink).await;
+        assert_eq!(path, "/opted");
+        assert_eq!(changed["event_type"], "operations.degraded");
+        assert_eq!(changed["incident_id"], id.as_str());
+        assert_eq!(
+            changed["causes"],
+            serde_json::json!([CAUSE_RECONCILIATION_FAILING, CAUSE_SPEAKER_OBSERVATION])
+        );
+
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 0, "recovery hold started");
+        pass_recovery_hold().await;
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 1, "resolve");
+        let (path, recovered) = delivered(&mut sink).await;
+        assert_eq!(path, "/opted");
+        assert_eq!(recovered["event_type"], "operations.recovered");
+        assert_eq!(recovered["severity"], "info");
+        assert_eq!(recovered["incident_id"], id.as_str());
+        assert!(recovered["resolved_at"].is_string());
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        deliveries_finished(&state).await;
+        assert!(
+            sink.try_recv().is_err(),
+            "an unexpected alert was delivered"
+        );
+    }
+
+    /// After failover the new controller adopts the open row: it sends no
+    /// degraded alert for it, then one recovered alert with its ID.
+    #[tokio::test]
+    async fn adopted_incident_sends_no_degraded_and_one_recovered() {
+        let (url, mut sink) = alert_sink().await;
+        let (state, repo) = incident_state_with(
+            crate::config::OperationMode::Enforced,
+            alerting(vec![webhook(url, true)]),
+        );
+        let previous = repo
+            .record_operations_degraded(
+                "test",
+                &[CAUSE_SPEAKER_OBSERVATION.into()],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .incident;
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 0, "an adopted incident was alerted again");
+
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 0);
+        pass_recovery_hold().await;
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 1);
+        let (_, recovered) = delivered(&mut sink).await;
+        assert_eq!(recovered["event_type"], "operations.recovered");
+        assert_eq!(recovered["incident_id"], previous.incident_id.to_string());
+        deliveries_finished(&state).await;
+        assert!(
+            sink.try_recv().is_err(),
+            "an unexpected alert was delivered"
+        );
+    }
+
+    /// Dry run and a controller that lost its fence commit nothing, so they
+    /// alert nothing.
+    #[tokio::test]
+    async fn dry_run_and_standby_send_no_operations_alert() {
+        let (url, _sink) = alert_sink().await;
+        let (state, repo) = incident_state_with(
+            crate::config::OperationMode::DryRun,
+            alerting(vec![webhook(url.clone(), true)]),
+        );
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        let (result, handed_off) =
+            step_counting_handoffs(&mut IncidentEvaluator::default(), &state, &turn, &stop).await;
+        result.unwrap();
+        assert_eq!(handed_off.len(), 0, "dry run");
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (state, repo) = incident_state_with(
+            crate::config::OperationMode::Enforced,
+            alerting(vec![webhook(url, true)]),
+        );
+        let turn = state.fence.begin_turn().unwrap();
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        state.fence.set(false);
+        let (result, handed_off) =
+            step_counting_handoffs(&mut IncidentEvaluator::default(), &state, &turn, &stop).await;
+        assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
+        assert_eq!(handed_off.len(), 0, "standby");
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A destination that holds its connection does not delay the step, a
+    /// later step, or another destination's delivery.
+    #[tokio::test]
+    async fn held_destination_never_delays_the_evaluator_or_another_destination() {
+        let (held_url, mut accepted) = held_sink().await;
+        let (url, mut sink) = alert_sink().await;
+        let (state, _repo) = incident_state_with(
+            crate::config::OperationMode::Enforced,
+            alerting(vec![webhook(held_url, true), webhook(url, true)]),
+        );
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        for snapshot in [
+            speaker_degraded(&state),
+            speaker_and_reconciliation_degraded(&state),
+        ] {
+            set_snapshot(&state, &turn, snapshot);
+            tokio::time::timeout(Duration::from_secs(5), evaluator.step(&state, &turn, &stop))
+                .await
+                .expect("the step waited for a held destination")
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+                .await
+                .expect("the held destination was not attempted")
+                .unwrap();
+            let (_, body) = delivered(&mut sink).await;
+            assert_eq!(body["event_type"], "operations.degraded");
+        }
+    }
+
+    /// Transitions queued behind a held reload lock reach `notify` in commit
+    /// order once it is released. The steps run on a worker thread, where
+    /// a task spawned per transition would be polled newest first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn queued_transitions_reach_alerting_in_commit_order() {
+        tokio::spawn(async {
+            let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+            let service = Arc::clone(&*state.alerting.read().await);
+            let turn = state.fence.begin_turn().unwrap();
+            let (_tx, stop) = watch::channel(false);
+            let mut evaluator = IncidentEvaluator::default();
+            let reload = state.alerting.write().await;
+
+            set_snapshot(&state, &turn, speaker_degraded(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+            set_snapshot(&state, &turn, speaker_and_reconciliation_degraded(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+            // Both causes have been healthy for longer than the recovery hold.
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            for healthy_since in evaluator.active.values_mut() {
+                *healthy_since = Some(Instant::now() - Duration::from_secs(61));
+            }
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+            assert!(
+                repo.open_operations_incident("test")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(evaluator.queued, 3);
+            assert!(
+                service.lock_notified().is_empty(),
+                "notify ran under the reload lock"
+            );
+            drop(reload);
+
+            let notified = notified_since(&service, 0, 3).await;
+            let shape: Vec<_> = notified
+                .iter()
+                .map(|alert| (alert.event_type, alert.causes.clone()))
+                .collect();
+            assert_eq!(
+                shape,
+                vec![
+                    (
+                        crate::alerting::AlertEventType::OperationsDegraded,
+                        vec![CAUSE_SPEAKER_OBSERVATION.to_string()],
+                    ),
+                    (
+                        crate::alerting::AlertEventType::OperationsDegraded,
+                        vec![
+                            CAUSE_RECONCILIATION_FAILING.to_string(),
+                            CAUSE_SPEAKER_OBSERVATION.to_string(),
+                        ],
+                    ),
+                    (
+                        crate::alerting::AlertEventType::OperationsRecovered,
+                        vec![
+                            CAUSE_RECONCILIATION_FAILING.to_string(),
+                            CAUSE_SPEAKER_OBSERVATION.to_string(),
+                        ],
+                    ),
+                ]
+            );
+            assert!(
+                notified
+                    .iter()
+                    .all(|alert| alert.incident_id == notified[0].incident_id)
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A fence loss replaces the evaluator while a reload holds the alerting
+    /// lock. The old tenure's degraded alert still reaches alerting before
+    /// the new tenure's recovery, because both tenures share one queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn alerts_stay_in_order_across_fence_tenures() {
+        tokio::spawn(async {
+            let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+            let service = Arc::clone(&*state.alerting.read().await);
+            let alerts = alert_queue(&state);
+            let (_tx, stop) = watch::channel(false);
+            let reload = state.alerting.write().await;
+
+            let turn = state.fence.begin_turn().unwrap();
+            let mut old = IncidentEvaluator::new(alerts.clone());
+            set_snapshot(&state, &turn, speaker_degraded(&state));
+            old.step(&state, &turn, &stop).await.unwrap();
+            drop(old);
+            drop(turn);
+            state.fence.set(false);
+            state.fence.set(true);
+
+            let turn = state.fence.begin_turn().unwrap();
+            let mut new = IncidentEvaluator::new(alerts.clone());
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            new.step(&state, &turn, &stop).await.unwrap();
+            for healthy_since in new.active.values_mut() {
+                *healthy_since = Some(Instant::now() - Duration::from_secs(61));
+            }
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            new.step(&state, &turn, &stop).await.unwrap();
+            assert!(
+                repo.open_operations_incident("test")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(new.queued, 1);
+            assert!(
+                service.lock_notified().is_empty(),
+                "notify ran under the reload lock"
+            );
+            drop(reload);
+
+            let notified = notified_since(&service, 0, 2).await;
+            let events: Vec<_> = notified.iter().map(|alert| alert.event_type).collect();
+            assert_eq!(
+                events,
+                vec![
+                    crate::alerting::AlertEventType::OperationsDegraded,
+                    crate::alerting::AlertEventType::OperationsRecovered,
+                ]
+            );
+            assert_eq!(notified[0].incident_id, notified[1].incident_id);
+        })
+        .await
+        .unwrap();
     }
 }
