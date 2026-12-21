@@ -1013,7 +1013,10 @@ withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration` it matches the response `reason`.
 For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
-`warning`. For a refused or failed event it carries the ranked error and any
+`warning`. When a different playbook extends a recorded owner, the extended
+rule's `reason` names both playbooks. `outcome_reason` includes that notice
+with the mitigation ID. The owner's original decision stays unchanged.
+For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
 
 `port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
@@ -1251,7 +1254,14 @@ treat `null` as unknown, never as enforced. The field is always present.
 `deferred_at`; it is `null` otherwise, including on terminal rows. A deferral
 lowers `expires_at` to `unban_hold_until`.
 
-When a mitigation was created via multi-source corroboration (correlation engine enabled), the `correlation` field contains context about the decision:
+For detector mitigations admitted since migration 032, `policy_decision`
+contains `version`, `selection` and a short `reason`. The list omits the
+decision's correlation snapshot. [Get Mitigation](#get-mitigation) returns
+the full decision. Manual and older mitigations omit `policy_decision`:
+the controller cannot recover a decision from the current playbooks.
+
+For correlated mitigations, the separate `correlation` field summarizes
+the group at admission. Older rows can show the group's last known values:
 
 ```json
 {
@@ -1259,9 +1269,7 @@ When a mitigation was created via multi-source corroboration (correlation engine
     "signal_group_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "derived_confidence": 0.75,
     "source_count": 2,
-    "corroboration_met": true,
-    "contributing_sources": ["fastnetmon", "alertmanager"],
-    "explanation": "Corroboration met: 2 distinct source(s) (min=2) with derived confidence 0.75 (threshold=0.50). Sources: fastnetmon(conf=0.90, w=1.0), alertmanager(conf=0.60, w=0.8)"
+    "corroboration_met": true
   }
 }
 ```
@@ -1877,7 +1885,45 @@ GET /v1/mitigations/{id}
 ```
 
 **Response:** Same as list item, including the `correlation` field when present and
-`withdrawal_pending` while a durable deletion has not completed. For correlated mitigations, the correlation object includes:
+`withdrawal_pending` while a durable deletion has not completed.
+
+`policy_decision` explains the original selection, including dry-run and
+blackhole admissions. An extension, a playbook reload or a withdrawal does
+not change it. The top-level `reason` can change on withdrawal.
+
+```json
+{
+  "policy_decision": {
+    "version": "v1",
+    "selection": {
+      "playbook": "udp_flood_police",
+      "step_index": 0,
+      "rule_index": null,
+      "chunk_index": 0,
+      "original_vector": "udp_amplification",
+      "effective_vector": "udp_flood",
+      "fallback_reason": "no_reflector_ports"
+    },
+    "reason": "udp_amplification fell back to udp_flood: no reflector source ports",
+    "correlation": {"status": "disabled"}
+  }
+}
+```
+
+Indices start at zero. The engine runs the first step. `rule_index` is the
+position in `rules`, or `null` for a single action. `chunk_index` identifies
+the port group before ranking, not the order of admission. For prefix
+reflector rules it counts fixed library groups, including skipped groups.
+`fallback_reason` is `null`, `no_matching_playbook` or `no_reflector_ports`.
+
+With correlation enabled, `policy_decision.correlation` has `status: "recorded"`,
+`min_sources`, `confidence_threshold`, `signal_group_id`, `derived_confidence`,
+`source_count`, `contributing_sources` and `explanation`. These are the
+thresholds and evidence at admission, not a fresh evaluation. A group can
+remain corroborated after confidence falls below the threshold.
+
+The separate top-level `correlation` object includes these fields when
+available. Older mitigations have no recorded explanation:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -3882,7 +3928,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 31, "expected": 31},
+  "schema": {"applied": 32, "expected": 32},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -4780,7 +4826,8 @@ Requires session authentication (send session cookie).
 `mitigation` uses the [mitigation response](#get-mitigation) shape, including
 the `blackhole` object for blackholes. Every new mitigation, from a detector
 or from `POST /v1/mitigations` (including a manual blackhole), broadcasts
-`mitigation_created`.
+`mitigation_created`. Mitigation messages carry the list form of
+`policy_decision` when available. Fetch the detail for the admission snapshot.
 
 `diversion_updated` carries a [diversion](#manual-scrubber-diversion) after
 admission, withdrawal and each durable lifecycle transition, including

@@ -49,6 +49,19 @@ A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
 server error during admission.
 
+### Policy decisions and migration 032
+
+Back up PostgreSQL and stop all controllers sharing the database. Upgrade
+them together. Migration 032 adds a nullable `policy_decision` column to
+`mitigations`. It takes a brief exclusive table lock without rewriting
+existing rows. Older binaries refuse schema 32. To downgrade, restore the
+backup using the [database downgrade procedure](#database-schema-version-and-downgrade).
+
+[Mitigation detail](../reference/api.md#get-mitigation) now reports the
+original detector decision. Older and manual mitigations have no record.
+Clients must allow a missing decision and a missing correlation explanation.
+An extension does not fill in missing history.
+
 ### Operations incidents and migration 031
 
 Back up PostgreSQL and stop all controllers sharing the database before

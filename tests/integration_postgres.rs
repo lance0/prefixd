@@ -1744,6 +1744,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         unban_hold_until: None,
         deferred_by: None,
         origin_mode: None,
+        policy_decision: None,
     };
 
     ctx.repo
@@ -1857,6 +1858,7 @@ async fn test_ttl_expiry() {
         unban_hold_until: None,
         deferred_by: None,
         origin_mode: None,
+        policy_decision: None,
     };
 
     // Insert the expired mitigation

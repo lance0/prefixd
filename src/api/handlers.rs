@@ -122,10 +122,11 @@ use crate::AppState;
 use crate::config::EventScope;
 use crate::db::{ListCursor, ListParams, MitigationCursor, MitigationListParams};
 use crate::domain::{
-    ActionParams, ActionType, AttackEvent, AttackEventInput, EventOutcome, EventOutcomeRecord,
-    FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation, MitigationIntent, MitigationRoute,
-    MitigationStatus, PacketLengthRange, PortCoverage, TcpFlagsMatch, find_mitigation_owner,
-    mitigation_rule, validate_confidence, validate_top_src_ports,
+    ActionParams, ActionType, AdmissionCorrelation, AttackEvent, AttackEventInput, DecisionVersion,
+    EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation,
+    MitigationIntent, MitigationRoute, MitigationStatus, PacketLengthRange, PolicyDecisionRecord,
+    PolicySelection, PortCoverage, TcpFlagsMatch, find_mitigation_owner, mitigation_rule,
+    validate_confidence, validate_top_src_ports,
 };
 use crate::error::{
     ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
@@ -279,7 +280,7 @@ pub struct EventRuleOutcome {
     /// Stable refusal cause, only for rejected rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
-    /// Why the rule was rejected.
+    /// Reason for refusal, or a change of playbook on extension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present only when this rule's intent was committed without a successful speaker reply.
@@ -310,6 +311,64 @@ pub struct CorrelationContext {
     /// Human-readable explanation of the correlation decision (populated on detail endpoint only)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+}
+
+impl CorrelationContext {
+    fn at_admission(snapshot: &AdmissionCorrelation, detail: bool) -> Option<Self> {
+        let AdmissionCorrelation::Recorded {
+            signal_group_id,
+            derived_confidence,
+            source_count,
+            contributing_sources,
+            explanation,
+            ..
+        } = snapshot
+        else {
+            return None;
+        };
+        Some(Self {
+            signal_group_id: *signal_group_id,
+            derived_confidence: *derived_confidence,
+            source_count: *source_count,
+            corroboration_met: true,
+            contributing_sources: detail.then(|| contributing_sources.clone()),
+            explanation: detail.then(|| explanation.clone()),
+        })
+    }
+}
+
+/// The original detector decision, even after an extension or withdrawal.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct PolicyDecisionResponse {
+    pub version: DecisionVersion,
+    pub selection: PolicySelection,
+    /// Compact explanation based only on the captured selection.
+    pub reason: String,
+    /// Detail only. Disabled is distinct from an unavailable decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<AdmissionCorrelation>,
+}
+
+impl PolicyDecisionResponse {
+    fn summary(record: &PolicyDecisionRecord) -> Self {
+        let selection = &record.selection;
+        let reason = match selection.fallback_reason {
+            Some(why) => format!(
+                "{} fell back to {}: {why}",
+                selection.original_vector, selection.effective_vector
+            ),
+            None => format!(
+                "{} matched playbook {}",
+                selection.effective_vector, selection.playbook
+            ),
+        };
+        Self {
+            version: record.version,
+            selection: selection.clone(),
+            reason,
+            correlation: None,
+        }
+    }
 }
 
 /// A durable withdrawal request that has not completed yet. The request is
@@ -421,8 +480,11 @@ pub struct MitigationResponse {
     pub last_event_id: Uuid,
     /// Scope hash for deduplication
     pub scope_hash: String,
-    /// Reason for the mitigation
+    /// Current lifecycle reason, replaced on withdrawal.
     pub reason: String,
+    /// Omitted for manual and pre-migration mitigations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<Box<PolicyDecisionResponse>>,
     /// When the mitigation was acknowledged by an operator
     pub acknowledged_at: Option<String>,
     /// Operator who acknowledged the mitigation
@@ -525,6 +587,11 @@ impl From<&Mitigation> for MitigationResponse {
             last_event_id: m.last_event_id,
             scope_hash: m.scope_hash.clone(),
             reason: m.reason.clone(),
+            policy_decision: m
+                .policy_decision
+                .as_deref()
+                .map(PolicyDecisionResponse::summary)
+                .map(Box::new),
             acknowledged_at: m.acknowledged_at.map(|t| t.to_rfc3339()),
             acknowledged_by: m.acknowledged_by.clone(),
             origin_mode: m.origin_mode.map(|mode| mode.as_str().to_owned()),
@@ -539,10 +606,10 @@ impl From<&Mitigation> for MitigationResponse {
                     source: d.source.clone(),
                     deferred_at: d.deferred_at.to_rfc3339(),
                 }),
-            // Correlation context is populated asynchronously by handlers
-            // that have access to the signal group data. The basic From impl
-            // sets it to None — callers enrich it when needed.
-            correlation: None,
+            correlation: m
+                .policy_decision
+                .as_ref()
+                .and_then(|d| CorrelationContext::at_admission(&d.correlation, false)),
             blackhole: m.action_params.blackhole.as_ref().map(Into::into),
             export_evidence: None,
         }
@@ -2422,7 +2489,7 @@ async fn admit_ban(
             decision
                 .intents
                 .iter()
-                .any(|intent| intent.action_type == ActionType::Blackhole)
+                .any(|selected| selected.intent.action_type == ActionType::Blackhole)
         })
     {
         return Err(refuse(
@@ -2444,7 +2511,7 @@ async fn admit_ban(
         if decision
             .intents
             .iter()
-            .any(|intent| intent.action_type == ActionType::Blackhole)
+            .any(|selected| selected.intent.action_type == ActionType::Blackhole)
         {
             return Err(AppError(PrefixdError::InvalidRequest(
                 "VPN default scope cannot originate a global blackhole".into(),
@@ -2453,8 +2520,8 @@ async fn admit_ban(
         // Scope support is checked locally on the selected backend before
         // persistence; extensions and decisions that produce no intent perform
         // no speaker read.
-        for intent in &mut decision.intents {
-            intent.match_criteria.scope = Some(scope.clone());
+        for selected in &mut decision.intents {
+            selected.intent.match_criteria.scope = Some(scope.clone());
         }
     }
     // Only allowlisted detectors reach a blackhole, whether it creates or extends (ADR 027).
@@ -2462,7 +2529,7 @@ async fn admit_ban(
         && decision
             .intents
             .iter()
-            .any(|intent| intent.action_type == ActionType::Blackhole)
+            .any(|selected| selected.intent.action_type == ActionType::Blackhole)
         && let Err(error) =
             crate::guardrails::check_detector_source(&state.settings.blackhole, &event.source)
     {
@@ -2479,8 +2546,8 @@ async fn admit_ban(
     // stored, so the same detector event remains retryable.
     let mut owners = Vec::new();
     if let Ok(decision) = &decision {
-        for intent in &decision.intents {
-            let owner = rule_owner(&state, repo, intent).await;
+        for selected in &decision.intents {
+            let owner = rule_owner(&state, repo, &selected.intent).await;
             owners.push(owner.map_err(ban_storage_error));
         }
         // With no admitted rule, a transient refusal must remain retryable.
@@ -2509,7 +2576,8 @@ async fn admit_ban(
         // admission refuses each new rule on its own, so a full budget cannot
         // block the extension of a sibling rule (ADR 033 amendment).
         let extends = owners.iter().any(|owner| matches!(owner, Ok(Some(_))));
-        for (intent, owner) in decision.intents.iter().zip(&owners) {
+        for (selected, owner) in decision.intents.iter().zip(&owners) {
+            let intent = &selected.intent;
             if intent.action_type == ActionType::Blackhole {
                 continue;
             }
@@ -2600,8 +2668,7 @@ async fn admit_ban(
     let matching_playbook = playbooks.find_playbook(vector, has_ports, event_scope);
     let playbook_override = matching_playbook.and_then(|p| p.correlation.as_ref());
 
-    let mut signal_group_id: Option<Uuid> = None;
-    let mut correlation_context: Option<CorrelationContext> = None;
+    let mut admission_correlation = AdmissionCorrelation::Disabled;
 
     if correlation_config.enabled {
         use crate::correlation::CorrelationEngine;
@@ -2847,8 +2914,6 @@ async fn admit_ban(
             .with_label_values(&[&vector_str])
             .observe(source_count as f64);
 
-        signal_group_id = Some(group.group_id);
-
         // Build contributing sources list
         let unique_sources: Vec<String> = {
             let mut seen = std::collections::HashSet::new();
@@ -2879,14 +2944,16 @@ async fn admit_ban(
             playbook_override,
         );
 
-        correlation_context = Some(CorrelationContext {
+        admission_correlation = AdmissionCorrelation::Recorded {
             signal_group_id: group.group_id,
+            min_sources: correlation_config.effective_min_sources(playbook_override),
+            confidence_threshold: correlation_config
+                .effective_confidence_threshold(playbook_override),
             derived_confidence,
             source_count,
-            corroboration_met: true,
-            contributing_sources: Some(unique_sources),
-            explanation: Some(explanation.explanation),
-        });
+            contributing_sources: unique_sources,
+            explanation: explanation.explanation,
+        };
 
         tracing::info!(
             group_id = %group.group_id,
@@ -2942,7 +3009,8 @@ async fn admit_ban(
     let mut rules = Vec::with_capacity(decision.intents.len());
     let mut errors = Vec::new();
     let mut created_any = false;
-    for (intent, owner) in decision.intents.into_iter().zip(owners) {
+    for (selected, owner) in decision.intents.into_iter().zip(owners) {
+        let crate::policy::SelectedIntent { intent, selection } = selected;
         let scope = intent.match_criteria.clone();
         let scope_hash = scope.scope_hash_for(intent.action_type);
         let action_type = intent.action_type;
@@ -3011,11 +3079,28 @@ async fn admit_ban(
                     quota_type: None,
                     mitigation_id: Some(existing.mitigation_id),
                     code: None,
-                    reason: None,
+                    reason: existing
+                        .policy_decision
+                        .as_ref()
+                        .filter(|original| original.selection.playbook != selection.playbook)
+                        .map(|original| {
+                            format!(
+                                "extended an owner admitted by playbook {}; this event selected {}",
+                                original.selection.playbook.escape_debug(),
+                                selection.playbook.escape_debug()
+                            )
+                        }),
                     announcement_outcome: None,
                 });
             }
 
+            let decision_record = || {
+                Box::new(PolicyDecisionRecord {
+                    version: DecisionVersion::V1,
+                    selection,
+                    correlation: admission_correlation.clone(),
+                })
+            };
             let (mitigation, announcement_outcome) = if intent.action_type == ActionType::Blackhole
             {
                 admit_detector_blackhole(
@@ -3024,7 +3109,7 @@ async fn admit_ban(
                     intent,
                     &actor,
                     decision.vector,
-                    signal_group_id,
+                    decision_record(),
                     turn,
                 )
                 .await?
@@ -3052,7 +3137,7 @@ async fn admit_ban(
                     mitigation.expires_at - mitigation.created_at,
                     state.settings.guardrails.max_lifetime_seconds,
                 )?;
-                mitigation.signal_group_id = signal_group_id;
+                mitigation.record_policy(decision_record());
                 let announcement_outcome =
                     persist_new_mitigation(&state, repo, &mut mitigation, &actor, turn, None)
                         .await?;
@@ -3061,7 +3146,8 @@ async fn admit_ban(
 
             // Build response with optional correlation context
             let mut mit_response = MitigationResponse::from(&mitigation);
-            mit_response.correlation = correlation_context.clone();
+            mit_response.correlation =
+                CorrelationContext::at_admission(&admission_correlation, true);
             publish_mitigation_created(&state, &mitigation, mit_response, turn).await;
             tracing::info!(
                 mitigation_id = %mitigation.mitigation_id,
@@ -3282,11 +3368,24 @@ async fn admit_ban(
         append_omitted_ports(&mut coverage, &gaps.omitted);
         warning = Some(coverage);
     }
-    let outcome_reason = match (first_reason, &warning) {
+    let mut outcome_reason = match (first_reason, &warning) {
         (Some(reason), Some(notice)) => Some(format!("{reason}; {notice}")),
         (reason, None) => reason,
         (None, notice) => notice.clone(),
     };
+
+    for rule in &rules {
+        if rule.outcome == RuleOutcome::Extended
+            && let (Some(id), Some(reason)) = (rule.mitigation_id, &rule.reason)
+        {
+            use std::fmt::Write;
+            let text = outcome_reason.get_or_insert_default();
+            if !text.is_empty() {
+                text.push_str("; ");
+            }
+            write!(text, "{id}: {reason}").unwrap();
+        }
+    }
 
     let mut record = EventOutcomeRecord::new(
         if state.is_dry_run() {
@@ -3302,7 +3401,7 @@ async fn admit_ban(
     record.port_coverage = port_coverage;
     trace.outcome = Some(record);
 
-    if let (true, Some(group_id)) = (created_any, signal_group_id) {
+    if let (true, Some(group_id)) = (created_any, admission_correlation.signal_group_id()) {
         // A stale controller leaves the group open for the one that took over.
         if turn.ensure().is_ok() {
             match repo.get_signal_group(group_id).await {
@@ -3726,15 +3825,14 @@ pub async fn list_mitigations(
     let count = mitigations.len();
     let include_withdrawal_details = principal.has_role(crate::domain::OperatorRole::Operator);
 
-    // Collect signal group IDs and fetch group data for correlation summaries
-    let group_ids: Vec<Uuid> = mitigations
-        .iter()
-        .filter_map(|row| row.mitigation.signal_group_id)
-        .collect();
-
+    // Only legacy rows need a live group lookup.
     let mut group_map = std::collections::HashMap::new();
-    for gid in &group_ids {
-        if let Ok(Some(g)) = state.repo.get_signal_group(*gid).await {
+    for gid in mitigations
+        .iter()
+        .filter(|row| row.mitigation.policy_decision.is_none())
+        .filter_map(|row| row.mitigation.signal_group_id)
+    {
+        if let Ok(Some(g)) = state.repo.get_signal_group(gid).await {
             group_map.insert(g.group_id, g);
         }
     }
@@ -3749,7 +3847,9 @@ pub async fn list_mitigations(
                 include_withdrawal_details,
             );
             // Add lightweight correlation summary for correlated mitigations
-            if let Some(group_id) = m.signal_group_id {
+            if m.policy_decision.is_none()
+                && let Some(group_id) = m.signal_group_id
+            {
                 if let Some(group) = group_map.get(&group_id) {
                     resp.correlation = Some(CorrelationContext {
                         signal_group_id: group_id,
@@ -3836,63 +3936,36 @@ pub async fn get_mitigation(
         });
     }
 
-    // Enrich with correlation context if signal_group_id is set
-    if let Some(group_id) = mitigation.signal_group_id {
-        if let Ok(Some(group)) = state.repo.get_signal_group(group_id).await {
-            if let Ok(events) = state.repo.list_signal_group_events(group_id).await {
-                let correlation_config = state.correlation_config.read().await.clone();
-                let playbooks = state.playbooks.read().await.clone();
-                let playbook_override = playbooks
-                    .find_playbook(
-                        mitigation.vector,
-                        !mitigation.match_criteria.dst_ports.is_empty(),
-                        crate::domain::parse_flowspec_destination(
-                            &mitigation.match_criteria.dst_prefix,
-                        )
-                        .map(|destination| EventScope::for_destination(&destination))
-                        .unwrap_or_default(),
-                    )
-                    .and_then(|p| p.correlation.as_ref());
-
-                let contributions: Vec<crate::correlation::SourceContribution> = events
-                    .iter()
-                    .map(|ge| {
-                        let conf = ge.confidence.unwrap_or(0.0);
-                        crate::correlation::SourceContribution {
-                            source: ge.source.clone().unwrap_or_default(),
-                            confidence: conf,
-                            weight: ge.source_weight,
-                            weighted_confidence: conf * ge.source_weight,
-                        }
-                    })
-                    .collect();
-
-                let unique_sources: Vec<String> = {
-                    let mut seen = std::collections::HashSet::new();
-                    events
-                        .iter()
-                        .filter_map(|ge| ge.source.clone())
-                        .filter(|s| seen.insert(s.clone()))
-                        .collect()
-                };
-
-                let explanation = crate::correlation::CorrelationEngine::compute_explanation(
-                    &group,
-                    contributions,
-                    &correlation_config,
-                    playbook_override,
-                );
-
-                response.correlation = Some(CorrelationContext {
-                    signal_group_id: group.group_id,
-                    derived_confidence: group.derived_confidence,
-                    source_count: group.source_count,
-                    corroboration_met: group.corroboration_met,
-                    contributing_sources: Some(unique_sources),
-                    explanation: Some(explanation.explanation),
-                });
-            }
-        }
+    if let (Some(record), Some(view)) = (mitigation.policy_decision, &mut response.policy_decision)
+    {
+        response.correlation = CorrelationContext::at_admission(&record.correlation, true);
+        view.correlation = Some(record.correlation);
+    } else if let Some(group_id) = mitigation.signal_group_id
+        && let Ok(Some(group)) = state.repo.get_signal_group(group_id).await
+    {
+        // The group can still identify sources, but today's playbooks cannot
+        // explain a decision made before admission evidence was recorded.
+        let contributing_sources = state
+            .repo
+            .list_signal_group_events(group_id)
+            .await
+            .ok()
+            .map(|events| {
+                let mut seen = std::collections::HashSet::new();
+                events
+                    .into_iter()
+                    .filter_map(|event| event.source)
+                    .filter(|source| seen.insert(source.clone()))
+                    .collect()
+            });
+        response.correlation = Some(CorrelationContext {
+            signal_group_id: group_id,
+            derived_confidence: group.derived_confidence,
+            source_count: group.source_count,
+            corroboration_met: group.corroboration_met,
+            contributing_sources,
+            explanation: None,
+        });
     }
 
     Ok(Json(response))
@@ -4069,7 +4142,7 @@ async fn admit_detector_blackhole(
     intent: MitigationIntent,
     actor: &CreationActor,
     vector: crate::domain::AttackVector,
-    signal_group_id: Option<Uuid>,
+    policy_decision: Box<PolicyDecisionRecord>,
     turn: &Turn,
 ) -> crate::error::Result<(Mitigation, Option<AnnouncementOutcome>)> {
     let binding = state.verified_speaker_binding()?;
@@ -4082,7 +4155,7 @@ async fn admit_detector_blackhole(
         &inventory,
         intent,
         vector,
-        signal_group_id,
+        Some(policy_decision),
         actor,
         state.announcer.as_ref(),
         binding,
@@ -4191,7 +4264,6 @@ async fn create_blackhole(
         &inventory,
         intent,
         crate::domain::AttackVector::Unknown,
-        None,
         &CreationActor::Operator(operator_id),
         state.announcer.as_ref(),
         binding,
@@ -7162,7 +7234,7 @@ mod tests {
                 intent,
                 &grant.creation_actor(0),
                 original.vector,
-                None,
+                original.policy_decision.clone().unwrap(),
                 &state.fence.begin_turn().unwrap(),
             )
             .await
@@ -7243,6 +7315,9 @@ mod tests {
             assert_eq!(stored.action_type, crate::domain::ActionType::Blackhole);
             assert_eq!(stored.origin_mode, Some(OperationMode::DryRun));
             assert_eq!(stored.vector, crate::domain::AttackVector::UdpFlood);
+            let selection = &stored.policy_decision.as_ref().unwrap().selection;
+            assert_eq!(selection.playbook, "rtbh");
+            assert_eq!(selection.rule_index, None);
             assert_eq!(stored.customer_id.as_deref(), Some("customer-a"));
             assert!(stored.match_criteria.protocol.is_none());
             let created_expiry = stored.expires_at;
@@ -8829,6 +8904,14 @@ playbooks:
                 .fragment,
             Some(FragmentMatch::NonFirst)
         );
+        for (id, expected) in response
+            .mitigation_ids
+            .iter()
+            .zip([(Some(0), 2), (Some(1), 0)])
+        {
+            let selection = get(&f, *id).await.policy_decision.unwrap().selection;
+            assert_eq!((selection.rule_index, selection.chunk_index), expected);
+        }
         assert_eq!(response.rules[2].scope.src_ports, [53, 123]);
         assert_eq!(response.rules[3].scope.src_ports, [17, 19]);
         for rule in &response.rules[2..] {
@@ -9021,6 +9104,11 @@ playbooks:
             // The portless fallback polices UDP without inventing service ports.
             let rule = &saved[0];
             assert_eq!(rule.vector, AttackVector::UdpFlood, "{name}");
+            let selection = &rule.policy_decision.as_ref().unwrap().selection;
+            assert_eq!(selection.playbook, "udp_flood_police");
+            assert_eq!(selection.original_vector, AttackVector::UdpAmplification);
+            assert_eq!(selection.effective_vector, AttackVector::UdpFlood);
+            assert_eq!(selection.fallback_reason.unwrap().to_string(), why);
             assert_eq!(rule.action_type, ActionType::Police);
             assert_eq!(rule.action_params.rate_bps, Some(5_000_000));
             assert_eq!(rule.match_criteria.protocol, Some(17));

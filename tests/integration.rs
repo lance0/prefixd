@@ -5327,6 +5327,10 @@ async fn test_correlation_disabled_mitigation_no_correlation_field() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
+    assert_eq!(
+        json["policy_decision"]["correlation"],
+        serde_json::json!({"status":"disabled"})
+    );
     // correlation should be absent (skipped when None)
     assert!(
         json["correlation"].is_null(),
@@ -5431,7 +5435,108 @@ async fn test_correlation_mitigations_list_includes_summary() {
     );
 }
 
-/// List vs detail consistency: detail endpoint has contributing_sources and explanation
+#[tokio::test]
+async fn policy_decision_survives_reload_extension_and_withdrawal() {
+    let repo = Arc::new(MockRepository::new());
+    let mut playbooks = test_playbooks();
+    playbooks.playbooks[0].correlation = Some(prefixd::correlation::PlaybookCorrelationOverride {
+        min_sources: Some(1),
+        confidence_threshold: Some(0.75),
+        ..Default::default()
+    });
+    let state = AppState::new(
+        test_settings_with_correlation(true, 2, 0.5),
+        test_inventory(),
+        playbooks,
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state.clone());
+    let mut event: serde_json::Value =
+        serde_json::from_str(&make_event_json("detector_a", "203.0.113.10", 0.9)).unwrap();
+    event["raw_details"] = serde_json::json!({"note": "private-detector-payload"});
+    let (status, created) = post_event(&app, &event.to_string()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{created}");
+    let id = created["mitigation_id"].as_str().unwrap();
+    let path = format!("/v1/mitigations/{id}");
+    let detail = async || {
+        let (status, detail) = correlation_config_request(&app, "GET", &path, "").await;
+        assert_eq!(status, StatusCode::OK);
+        detail
+    };
+    let first = detail().await;
+    let decision = &first["policy_decision"];
+    assert_eq!(decision["version"], "v1");
+    assert_eq!(
+        decision["selection"],
+        serde_json::json!({
+            "playbook": "udp_flood_test", "step_index": 0, "rule_index": null, "chunk_index": 0,
+            "original_vector": "udp_flood", "effective_vector": "udp_flood", "fallback_reason": null
+        })
+    );
+    let snapshot = &decision["correlation"];
+    assert_eq!(snapshot["status"], "recorded");
+    assert_eq!(snapshot["min_sources"], 1);
+    assert_eq!(snapshot["confidence_threshold"], 0.75);
+    assert_eq!(
+        snapshot["contributing_sources"],
+        serde_json::json!(["detector_a"])
+    );
+    assert_eq!(snapshot["explanation"], first["correlation"]["explanation"]);
+    assert!(
+        snapshot["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("threshold=0.75")
+    );
+    assert!(!decision.to_string().contains("private-detector-payload"));
+
+    {
+        let mut books = state.playbooks.write().await;
+        let book = &mut books.playbooks[0];
+        book.name = "renamed".into();
+        book.correlation.as_mut().unwrap().confidence_threshold = Some(0.25);
+    }
+    let reloaded = detail().await;
+    assert_eq!(&reloaded["policy_decision"], decision);
+    assert_eq!(reloaded["correlation"], first["correlation"]);
+
+    let (_, extended) = post_event(&app, &make_event_json("detector_b", "203.0.113.10", 0.8)).await;
+    assert_eq!(extended["status"], "extended", "{extended}");
+    let notice =
+        "extended an owner admitted by playbook udp_flood_test; this event selected renamed";
+    assert_eq!(extended["rules"][0]["reason"], notice);
+    let events = repo
+        .list_events(&prefixd::db::ListParams {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected = format!("{id}: {notice}");
+    assert!(
+        events
+            .iter()
+            .any(|row| row.outcome.outcome_reason.as_ref() == Some(&expected))
+    );
+    assert_eq!(&detail().await["policy_decision"], decision);
+
+    let (status, _) = correlation_config_request(
+        &app,
+        "POST",
+        &format!("{path}/withdraw"),
+        r#"{"operator_id":"test_operator","reason":"end of incident"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let withdrawn = detail().await;
+    assert_ne!(withdrawn["reason"], first["reason"]);
+    assert_eq!(&withdrawn["policy_decision"], decision);
+    assert_eq!(withdrawn["correlation"], first["correlation"]);
+}
+
 #[tokio::test]
 async fn test_correlation_detail_has_full_context_list_has_summary() {
     let app = setup_app_correlation(true, 1, 0.5).await;
@@ -5492,6 +5597,13 @@ async fn test_correlation_detail_has_full_context_list_has_summary() {
         .await
         .unwrap();
     let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let summary = &list["mitigations"][0]["policy_decision"];
+    assert_eq!(summary["selection"], detail["policy_decision"]["selection"]);
+    assert_eq!(
+        summary["reason"],
+        "udp_flood matched playbook udp_flood_test"
+    );
+    assert!(summary.get("correlation").is_none());
     let list_corr = &list["mitigations"][0]["correlation"];
     assert!(
         list_corr["signal_group_id"].is_string(),
@@ -13442,6 +13554,11 @@ async fn test_create_mitigation() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let manual: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(manual.get("policy_decision").is_none());
 }
 
 /// A manual creation sends one `mitigation.created` alert, like a detector

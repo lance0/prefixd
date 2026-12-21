@@ -127,6 +127,11 @@ use crate::error::ApiErrorCode;
             super::handlers::ExtendMitigationResponse,
             super::handlers::WithdrawRequest,
             MitigationResponse,
+            super::handlers::PolicyDecisionResponse,
+            crate::domain::DecisionVersion,
+            crate::domain::PolicySelection,
+            crate::domain::PolicyFallback,
+            crate::domain::AdmissionCorrelation,
             WithdrawalPendingResponse,
             PendingWithdrawalAnswer,
             WithdrawalError,
@@ -633,6 +638,42 @@ mod tests {
                 .unwrap()
                 .contains(&"null".into())
         );
+    }
+
+    #[test]
+    fn policy_decision_is_optional_with_nullable_rule_and_distinct_correlation_states() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let response = &schemas["MitigationResponse"];
+        assert!(
+            !response["required"]
+                .as_array()
+                .unwrap()
+                .contains(&"policy_decision".into())
+        );
+        assert!(
+            response["properties"]["policy_decision"]
+                .to_string()
+                .contains("PolicyDecisionResponse")
+        );
+        let selection = &schemas["PolicySelection"];
+        assert!(
+            selection["required"]
+                .as_array()
+                .unwrap()
+                .contains(&"rule_index".into())
+        );
+        assert!(
+            selection["properties"]["rule_index"]["type"]
+                .as_array()
+                .unwrap()
+                .contains(&"null".into())
+        );
+        let correlation = schemas["AdmissionCorrelation"].to_string();
+        for state in ["disabled", "recorded"] {
+            assert!(correlation.contains(state), "{correlation}");
+        }
+        assert!(schemas["AttackVector"].is_object());
     }
 
     #[test]

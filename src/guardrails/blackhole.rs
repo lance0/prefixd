@@ -12,8 +12,8 @@ use crate::config::{
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, AttackVector, BlackholeAnnouncement, BlackholeRule, LeaseKeeper, Mitigation,
-    MitigationIntent, MitigationRoute, VerifiedSpeakerBinding, announce_blackhole,
-    complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route,
+    MitigationIntent, MitigationRoute, PolicyDecisionRecord, VerifiedSpeakerBinding,
+    announce_blackhole, complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route,
     request_withdrawal_at,
 };
 use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result};
@@ -424,7 +424,7 @@ pub struct BlackholeAdmission {
 /// losing it is `Standby` only until the row commits, then unconfirmed.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Detector admission records the event vector and signal group with the row"
+    reason = "Detector admission records the event vector and policy decision with the row"
 )]
 pub async fn admit_blackhole(
     repo: &dyn RepositoryTrait,
@@ -432,7 +432,7 @@ pub async fn admit_blackhole(
     inventory: &Inventory,
     intent: MitigationIntent,
     vector: AttackVector,
-    signal_group_id: Option<Uuid>,
+    policy_decision: Option<Box<PolicyDecisionRecord>>,
     actor: &CreationActor,
     announcer: &dyn FlowSpecAnnouncer,
     binding: Option<&VerifiedSpeakerBinding>,
@@ -446,7 +446,7 @@ pub async fn admit_blackhole(
         inventory,
         intent,
         vector,
-        signal_group_id,
+        policy_decision,
         actor,
         announcer,
         binding,
@@ -460,7 +460,7 @@ pub async fn admit_blackhole(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "Manual admission records the event vector and signal group with the row"
+    reason = "Manual admission shares the guarded blackhole path and records no detector decision"
 )]
 pub(crate) async fn admit_manual_blackhole(
     repo: &dyn RepositoryTrait,
@@ -468,7 +468,6 @@ pub(crate) async fn admit_manual_blackhole(
     inventory: &Inventory,
     intent: MitigationIntent,
     vector: AttackVector,
-    signal_group_id: Option<Uuid>,
     actor: &CreationActor,
     announcer: &dyn FlowSpecAnnouncer,
     binding: Option<&VerifiedSpeakerBinding>,
@@ -482,7 +481,7 @@ pub(crate) async fn admit_manual_blackhole(
         inventory,
         intent,
         vector,
-        signal_group_id,
+        None,
         actor,
         announcer,
         binding,
@@ -504,7 +503,7 @@ async fn admit_blackhole_with(
     inventory: &Inventory,
     mut intent: MitigationIntent,
     vector: AttackVector,
-    signal_group_id: Option<Uuid>,
+    policy_decision: Option<Box<PolicyDecisionRecord>>,
     actor: &CreationActor,
     announcer: &dyn FlowSpecAnnouncer,
     binding: Option<&VerifiedSpeakerBinding>,
@@ -576,7 +575,9 @@ async fn admit_blackhole_with(
     // Sampled after the reads above, so a slow one does not shorten the TTL.
     let now = clock.now();
     let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, now);
-    mitigation.signal_group_id = signal_group_id;
+    if let Some(decision) = policy_decision {
+        mitigation.record_policy(decision);
+    }
     mitigation.activate_at(now);
     mitigation.origin_mode = Some(settings.mode);
     repo.admit_mitigation(

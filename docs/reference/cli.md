@@ -173,7 +173,7 @@ prefixdctl status
 #
 # Components:
 #   ● Database: connected
-#   Schema: applied 31, expected 31
+#   Schema: applied 32, expected 32
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
 #   Automatic mitigations: active
@@ -529,6 +529,13 @@ claims the rule was sent. `-f json` keeps the API status value.
 
 ### Get Mitigation
 
+`Policy` shows the admitting playbook and zero-based step, rule and chunk.
+A single-action step shows `rule none`. A fallback shows both vectors and
+the reason. `Correlation` shows the admission evidence or `disabled`.
+Manual and older rows show `unavailable`. In JSON, `mitigations list`
+returns the [decision summary](api.md#get-mitigation) and `mitigations get`
+adds the recorded correlation snapshot.
+
 ```bash
 prefixdctl mitigations get <id>
 
@@ -542,7 +549,11 @@ prefixdctl mitigations get <id>
 # Scope:          global
 # Rate (bps):     10000000
 # Customer:       acme
-# Reason:         confirmed attack
+# Reason:         udp_flood to dns (playbook: udp_flood_police)
+# Policy:         playbook udp_flood_police, step 0, rule none, chunk 0
+# Policy vector:  udp_flood
+# Policy reason:  udp_flood matched playbook udp_flood_police
+# Correlation:    disabled
 # Created:        2026-01-18T10:30:00Z
 # Expires:        2026-01-18T10:32:00Z
 # Scope Hash:     a1b2c3d4e5f67890
