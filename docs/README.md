@@ -34,6 +34,7 @@ covers the daemon.
 | Change speaker, POP or version safely | [Upgrading and rollback](how-to/upgrading.md) |
 | Verify a downloaded release before installing it | [Release manifest](reference/release-manifest.md) |
 | Find why a mitigation didn't reach the router | [Troubleshooting](how-to/troubleshooting.md) |
+| Watch a FlowSpec rule reach an FRR router on the local Compose stack | [FRR lab overlay](how-to/frr-lab.md) |
 | Script against prefixd | [HTTP API](reference/api.md) · [CLI](reference/cli.md) |
 | Choose between rustbgpd and GoBGP | [Speaker backends](reference/speaker-backends.md) |
 
@@ -71,6 +72,7 @@ Follow a procedure for a specific task.
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
+| [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the detector notify script. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
 | [Corroborating signals](how-to/detectors/corroborating-signals.md) | Add supporting telemetry to signal correlation. |
