@@ -597,7 +597,9 @@ impl Repository {
         )
         .await?;
         let value = Self::incident_prepare(deadline, stop, async {
-            self.limit_transaction(&mut tx, 1000, 2000).await?;
+            self.at_deadline(deadline)
+                .limit_transaction(&mut tx, 1000, 2000)
+                .await?;
             prepare(&mut tx).await
         })
         .await?;
@@ -626,6 +628,30 @@ impl Repository {
                 result.map_err(|_| sqlx::Error::PoolTimedOut)?.map_err(Into::into)
             }
         }
+    }
+
+    /// Keep the session's isolation and active query limits for these writes.
+    async fn begin_startup_or_access_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        Self::limit_idle(&mut tx, 5000).await?;
+        Ok(tx)
+    }
+
+    /// Release locks if the client disappears between commands. PostgreSQL
+    /// reports the setting in milliseconds; zero means no server limit.
+    async fn limit_idle(connection: &mut PgConnection, milliseconds: i32) -> Result<()> {
+        sqlx::query(
+            r#"SELECT pg_catalog.set_config(
+                'idle_in_transaction_session_timeout',
+                LEAST($1::int, NULLIF(setting::int, 0))::text, true
+            ) FROM pg_catalog.pg_settings WHERE name = 'idle_in_transaction_session_timeout'"#,
+        )
+        .bind(milliseconds)
+        .fetch_one(connection)
+        .await?;
+        Ok(())
     }
 
     /// A write transaction with lock and statement limits in milliseconds. A
@@ -999,13 +1025,16 @@ impl Repository {
             Some(deadline) => Self::statement_budget(deadline)?,
             None => i32::MAX,
         };
-        for (setting, limit) in [("lock_timeout", lock), ("statement_timeout", statement)] {
-            sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
-                .bind(setting)
-                .bind(limit.min(budget).to_string())
-                .execute(&mut *connection)
-                .await?;
-        }
+        let statement = statement.min(budget);
+        Self::limit_idle(connection, statement).await?;
+        sqlx::query(
+            "SELECT pg_catalog.set_config('lock_timeout', $1::int::text, true),
+                    pg_catalog.set_config('statement_timeout', $2::int::text, true)",
+        )
+        .bind(lock.min(budget))
+        .bind(statement)
+        .execute(connection)
+        .await?;
         Ok(())
     }
 
@@ -1498,7 +1527,7 @@ impl RepositoryTrait for Repository {
                 "speaker POP must not be empty".into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Also serializes the absent-row case and competing POPs for one target.
         // This is startup ownership registration, not an interprocess runtime lease.
         sqlx::query("LOCK TABLE speaker_pop_bindings IN SHARE ROW EXCLUSIVE MODE")
@@ -1589,7 +1618,7 @@ impl RepositoryTrait for Repository {
         pop: &str,
         mode: crate::config::OperationMode,
     ) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let tagged = sqlx::query("UPDATE mitigations SET origin_mode = $2 WHERE pop = $1 AND origin_mode IS NULL AND status IN ('active', 'escalated')")
             .bind(pop).bind(mode.as_str()).execute(&mut *tx).await?.rows_affected();
         if tagged > 0 {
@@ -3804,7 +3833,7 @@ impl RepositoryTrait for Repository {
         created_by: Option<&str>,
         writer: &AccessWriter,
     ) -> Result<Operator> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let (_, actor) =
             Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
         // Keeps the transaction usable, so an ended session is reported first.
@@ -3860,7 +3889,7 @@ impl RepositoryTrait for Repository {
             OperatorRole::Admin
         };
         let writer = AccessWriter::Session(session.clone());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let (exists, actor) =
             Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await?;
         if !exists {
@@ -3885,7 +3914,7 @@ impl RepositoryTrait for Repository {
         // waited for its lock drops out of the result. The target may not be an
         // Admin. Locking it here too keeps every operator lock in ID order, so
         // two of these transactions cannot deadlock.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let locked: Vec<(Uuid, String, String)> = sqlx::query_as(
             "SELECT operator_id, username, role FROM operators \
              WHERE role = 'admin' OR operator_id = $1 ORDER BY operator_id FOR UPDATE",
@@ -3979,7 +4008,7 @@ impl RepositoryTrait for Repository {
     }
 
     async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Either branch holds the row lock until commit, so a concurrent
         // account deletion sees this grant or runs entirely before it.
         // PostgreSQL locks the row before it checks the WHERE, so a deletion
@@ -4064,7 +4093,7 @@ impl RepositoryTrait for Repository {
     }
 
     async fn delete_sso_account(&self, identity_id: Uuid, actor: &str) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Lock the account before deleting grants: a sign-in that holds the
         // lock commits first, and a later statement then sees its grant.
         let locked = sqlx::query(
@@ -4167,7 +4196,7 @@ impl RepositoryTrait for Repository {
         audit: &AuditEntry,
         writer: &AccessWriter,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
         // Keeps the transaction usable, so an ended session is reported first.
         let inserted = sqlx::query(
@@ -4241,7 +4270,7 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let revoked = sqlx::query_as::<_, ApiTokenRow>(concat!(
             "UPDATE api_tokens SET revoked_at = $2, revoked_by = $3
              WHERE name = $1 AND revoked_at IS NULL
@@ -5520,6 +5549,10 @@ mod checked_timestamp_rows {
     }
 }
 #[cfg(all(test, feature = "test-utils"))]
+#[path = "idle_transaction_tests.rs"]
+mod idle_transaction_tests;
+
+#[cfg(all(test, feature = "test-utils"))]
 mod unban_plan_under_lock {
     //! ADR 036: a pending immutable withdrawal wins over an in-hold deferral,
     //! and a new deferral versions the row it changes.
@@ -5535,6 +5568,96 @@ mod unban_plan_under_lock {
     use testcontainers_modules::postgres::Postgres;
 
     const POP: &str = "unban-plan-pop";
+
+    #[tokio::test]
+    async fn idle_writer_releases_replay_lock_and_late_commit_is_not_success() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let old = Repository::new(pool.clone());
+        let new = Repository::new(pool.clone());
+        let mut event = unban("detector", "192.0.2.3");
+        let old_id = event.event_id;
+        let mut tx = old.write_transaction(1500, 1500).await.unwrap();
+        Repository::lock_unban_replay(
+            &mut tx,
+            POP,
+            &event.source,
+            event.external_event_id.as_deref(),
+        )
+        .await
+        .unwrap();
+        Repository::insert_event_on(&mut tx, &event, Some((POP, &[], &[])))
+            .await
+            .unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+
+        // Stop polling this connection. The next owner needs the very same
+        // key; prove it is waiting on our idle backend, not just a slow query.
+        event.event_id = Uuid::new_v4();
+        let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Utc::now(), None);
+        tokio::pin!(write);
+        let blocked = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+                        WHERE a.pid=$1 AND a.state='idle in transaction'
+                          AND l.locktype='advisory' AND l.granted
+                          AND EXISTS (SELECT FROM pg_locks w WHERE NOT w.granted
+                              AND w.locktype='advisory' AND a.pid=ANY(pg_blocking_pids(w.pid))))",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = blocked => {}
+            _ = &mut write => panic!("the second writer never waited for the replay lock"),
+        }
+        write
+            .await
+            .expect("the idle backend must release the replay lock");
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let error = old
+            .commit_prepared("insert_event", CommitContext::Event(old_id), tx, None)
+            .await
+            .unwrap_err();
+        assert!(error.status_code().is_server_error());
+        let PrefixdError::Database(driver) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            driver.as_database_error().unwrap().code().as_deref(),
+            Some("25P03")
+        );
+        let text = logs.text();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("database commit outcome unknown")
+                    && line.contains("sqlstate=\"25P03\"")
+                    && line.contains(&old_id.to_string())),
+            "{text}"
+        );
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT event_id FROM events")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [event.event_id]);
+    }
 
     fn micros(now: DateTime<Utc>) -> DateTime<Utc> {
         DateTime::from_timestamp_micros(now.timestamp_micros()).expect("valid timestamp")

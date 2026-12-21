@@ -127,6 +127,14 @@ acknowledgment does not prove a rollback. Keep the existing safeguards for
 uncertain detector unban commits, including the conservative lease bound in
 ADR 036.
 
+Limit each idle gap in a repository write transaction so a stalled owner
+cannot keep locks indefinitely. Set `idle_in_transaction_session_timeout`
+locally before taking locks, capped by the statement allowance, the remaining
+phase budget and any stricter server setting. Use five seconds for startup
+and access writes without a phase budget. This clock runs only while
+PostgreSQL waits for the next command, never during a statement or `COMMIT`.
+It does not bound the whole transaction or change the migration or fence sessions.
+
 ### Withdrawal and partial progress
 
 Record the immutable request before deleting anything. Read it back and

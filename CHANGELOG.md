@@ -324,6 +324,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stalled controller no longer holds write locks indefinitely between
+  statements.** PostgreSQL ends an idle repository write transaction after
+  at most five seconds of inactivity, releasing its locks for the next
+  controller. Running statements and commits keep their existing limits.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a
