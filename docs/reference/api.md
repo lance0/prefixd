@@ -3398,7 +3398,8 @@ delivery before [revoking the original](#revoke-api-token). A last-use stamp
 does not prove every client switched. A failed rollout can use the old
 credential only while it is valid. Rotating an expired credential does not
 reactivate it. Revoke a compromised credential immediately instead of
-waiting for overlap. The dashboard rotation dialog comes separately.
+waiting for overlap. In the dashboard, use **Administration → API tokens →
+Rotate**. See [dashboard cutover](../how-to/deployment.md#create-api-tokens).
 
 | Status | Meaning |
 | --- | --- |
