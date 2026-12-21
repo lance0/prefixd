@@ -643,10 +643,32 @@ prefixdctl safelist list
 
 ```bash
 prefixdctl safelist add 10.0.0.1/32 --reason "router loopback"
+
+# Example output:
+# Withdrawn mitigation 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+# Added 10.0.0.1/32 to safelist
+# Covered host FlowSpec rules are not withdrawn.
+
+# The complete response body as JSON
+prefixdctl -f json safelist add 10.0.0.1/32 --reason "router loopback"
 ```
 
 The authenticated API identity is recorded as `added_by`. `--operator` is
 optional, accepted for older scripts and ignored.
+
+The entry is saved before covered withdrawals run. Table output lists each
+withdrawn mitigation ID on stdout and notes that covered host FlowSpec rules are
+not withdrawn. If the response carries `withdrawal_error`, the command prints
+the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout
+still lists any mitigation IDs that finished withdrawing. Inspect active
+mitigations before treating the address as clear. `-f json` prints the whole
+response body on stdout and uses the same exit code. A response without
+`withdrawal_error` is a complete add. Controllers v0.20 and older answer with
+an empty body; that is also a complete add with no withdrawal details, and
+`-f json` prints `{}` on stdout. A malformed non-empty body exits 1, and the
+entry may still be saved; check `prefixdctl safelist list`. A transport failure
+while reading the success body, such as a cut-off response, exits 3 with the
+same hint.
 
 ### Remove from Safelist
 
@@ -893,6 +915,7 @@ prefixdctl -f json mitigations list
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
+| 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
 
 These codes come from the command's own failure, the HTTP response status, or the
 transport error, not from the error text. Any failure sending a request or
@@ -911,6 +934,11 @@ failure or timeout there warns and leaves the exit code to the health request.
 `mitigations withdraw` is also an exception for a `202`: that response is
 saved work still pending, not completion, so the command exits 1 and its text
 distinguishes the pending answer from an unknown `503` and from other failures.
+
+`safelist add` exits 9 on partial success: the `201` may save the entry while
+`withdrawal_error` says covered mitigations were not all withdrawn. Stderr
+carries the warning, stdout lists withdrawn mitigation IDs, and `-f json`
+prints the response body.
 
 `prefixdctl rollback` uses only exit codes 0, 1 and 2. It exits 0 only for a
 successful safe preview, `rollback applied`, `already applied; 0 changes`, or
