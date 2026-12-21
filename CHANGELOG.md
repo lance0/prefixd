@@ -84,6 +84,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
+  `prefixdctl update verify` checks a release online or offline with cosign
+  3.1.6 and reports the signed path, image digests and local Compose evidence.
+  It prints manual steps without replacing containers.
 - **Pause automatic mitigations at one POP.** When a detector sends bad data, an
   Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
   through `POST /v1/automation/pause` without a restart. Detector bans on every
