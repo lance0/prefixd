@@ -565,7 +565,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopped refreshing after about 30 seconds of errors, until you returned to
   the tab or retried, while the page said it was retrying. Failed reads now
   retry until they succeed, at most 30 seconds apart. Documented refusals such
-  as `403 forbidden` and `404 not_found` are no longer retried. See
+  as `403 forbidden` and `404 not_found` are no longer retried. The live feed
+  also keeps reconnecting instead of stopping after ten attempts, and a panel
+  with no data keeps its error and **Retry** button in place during a retry. See
   [realtime and polling](docs/how-to/deployment.md#realtime-and-polling).
 - **The login page explains why the dashboard is unavailable in `mtls`
   mode.** When it can read the mode, it no longer offers a password or SSO

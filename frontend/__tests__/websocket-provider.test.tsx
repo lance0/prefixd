@@ -4,10 +4,11 @@ import type { ReactNode } from "react"
 import useSWR, { SWRConfig, type Key } from "swr"
 import { WebSocketProvider, useWebSocketContext } from "@/components/websocket-provider"
 import { ConnectionStatus } from "@/components/connection-status"
+import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroupsPaginated, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
 import type { NotificationPreferences } from "@/lib/api"
-import { appWrapper, deferred, json, settle, useFakeController } from "./support/fake-controller"
+import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -114,10 +115,15 @@ async function mountProvider() {
   await waitFor(() => expect(controller.calls("GET", "/v1/preferences")).toHaveLength(1))
   await waitFor(() => expect(fetches.size).toBe(probedKeys.length))
   await settle()
+  // The first connection follows no gap, so it repeats none of the panels' own reads.
+  expect([...fetches.values()].every((count) => count === 1)).toBe(true)
   fetches.clear()
 
   return { ...hook, socket, preferenceReads: controller.calls("GET", "/v1/preferences").length }
 }
+
+/** Sockets still connecting or open. */
+const openSockets = () => FakeWebSocket.instances.filter((socket) => socket.readyState <= FakeWebSocket.OPEN)
 
 function toasts() {
   return [...document.querySelectorAll("[data-sonner-toast]")]
@@ -232,26 +238,140 @@ describe("WebSocketProvider server frames", () => {
     expect(controller.calls("GET", "/v1/preferences")).toHaveLength(0)
   })
 
-  it("stops retrying after ten failures until the tab is revisited", async () => {
-    const { result, socket } = await mountProvider()
+  it("keeps reconnecting through a long outage, 30 seconds apart at most, then refreshes once without toasts", async () => {
+    const { result, socket, preferenceReads } = await mountProvider()
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(1)
+    act(() => socket.close())
+    const waits: number[] = []
+
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const before = FakeWebSocket.instances.length
+      let waited = 0
+
+      while (FakeWebSocket.instances.length === before && waited < 120) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+        waited++
+      }
+
+      waits.push(waited)
+      expect(openSockets()).toHaveLength(1)
+      act(() => FakeWebSocket.instances.at(-1)?.onerror?.())
+    }
+
+    expect(waits.slice(0, 11)).toEqual([6, 9, 12, 15, 18, 21, 24, 27, 30, 30, 30])
+    expect(new Set(waits.slice(9))).toEqual(new Set([30]))
+    expect(result.current.connectionState).toBe("polling")
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    fetches.clear()
+    act(() => FakeWebSocket.instances.at(-1)?.open())
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(result.current.connectionState).toBe("connected")
+    expect(invalidatedKeys(preferenceReads)).toEqual(cacheKeys.slice(0, 10))
+    expect([...fetches.values()].every((count) => count === 1)).toBe(true)
+    expect(toasts()).toEqual([])
+  })
+
+  it("keeps backing off when a feed opens and drops at once", async () => {
+    const { socket } = await mountProvider()
     vi.useFakeTimers()
     vi.spyOn(Math, "random").mockReturnValue(0)
     act(() => socket.close())
 
-    for (let attempt = 0; attempt < 10; attempt++) {
-      await act(async () => { await vi.advanceTimersByTimeAsync(3000 * Math.min(attempt + 1, 5)) })
-      act(() => FakeWebSocket.instances.at(-1)?.onerror?.())
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      act(() => FakeWebSocket.instances.at(-1)?.open())
+      act(() => FakeWebSocket.instances.at(-1)?.close())
     }
 
     const attempts = FakeWebSocket.instances.length
-    await act(async () => { await vi.advanceTimersByTimeAsync(60000) })
-    expect(attempts).toBe(11)
+    await act(async () => { await vi.advanceTimersByTimeAsync(26_000) })
     expect(FakeWebSocket.instances).toHaveLength(attempts)
-    expect(result.current.connectionState).toBe("polling")
-    act(() => document.dispatchEvent(new Event("visibilitychange")))
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
     expect(FakeWebSocket.instances).toHaveLength(attempts + 1)
+
+    // A feed that stayed up starts over from the shortest delay.
     act(() => FakeWebSocket.instances.at(-1)?.open())
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    act(() => FakeWebSocket.instances.at(-1)?.close())
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+    expect(FakeWebSocket.instances).toHaveLength(attempts + 2)
+  })
+
+  it("stays disconnected after an explicit disconnect until connect is called", async () => {
+    const { result, socket } = await mountProvider()
+    vi.useFakeTimers()
+    act(() => result.current.disconnect())
+    expect(socket.readyState).toBe(3)
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000) })
+    act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000) })
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(result.current.connectionState).toBe("polling")
+
+    act(() => result.current.connect())
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    act(() => FakeWebSocket.instances[1].open())
     expect(result.current.connectionState).toBe("connected")
+  })
+
+  it("cancels a pending reconnect on disconnect", async () => {
+    const { result, socket } = await mountProvider()
+    vi.useFakeTimers()
+    act(() => socket.close())
+    act(() => result.current.disconnect())
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000) })
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it("opens no sockets while hidden and one when shown", async () => {
+    const { socket } = await mountProvider()
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true)
+    act(() => socket.close())
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000) })
+    expect(FakeWebSocket.instances).toHaveLength(1)
+
+    hidden.mockReturnValue(false)
+    act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(openSockets()).toHaveLength(1)
+  })
+
+  it("stops when the session ends, although a refused upgrade looks like an outage", async () => {
+    // One panel polls an authenticated route.
+    function Poll() {
+      useStats()
+
+      return null
+    }
+
+    vi.useFakeTimers()
+    controller.route("GET", "/v1/auth/me", () => json({ operator_id: "a", username: "alice", role: "admin" }))
+    controller.route("GET", "/v1/stats", () => json({ active_mitigations: 0 }))
+    const { router } = renderApp(<RequireAuth><WebSocketProvider><Poll /></WebSocketProvider></RequireAuth>)
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    act(() => FakeWebSocket.instances[0].open())
+
+    const ended = () => json({ code: "session_ended", error: "session ended" }, 401)
+    controller.route("GET", "/v1/auth/me", ended)
+    controller.route("GET", "/v1/stats", ended)
+    act(() => FakeWebSocket.instances[0].close())
+
+    // Every upgrade is now refused; the browser reports only an error.
+    for (let second = 0; second < 30; second++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      act(() => FakeWebSocket.instances.at(-1)?.onerror?.())
+    }
+
+    expect(router.push).toHaveBeenCalledWith("/login")
+    const attempts = FakeWebSocket.instances.length
+    expect(attempts).toBeLessThanOrEqual(3)
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000) })
+    expect(FakeWebSocket.instances).toHaveLength(attempts)
   })
 
   it("ignores retired sockets and cancels retry work when unmounted", async () => {
