@@ -8,7 +8,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { useAuditLog } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import type { AuditEntry, Mitigation } from "@/lib/api"
+import { apiErrorMessage, type AuditEntry, type Mitigation } from "@/lib/api"
 
 const ACTION_LABELS = new Map([
   ["create", "Created"],
@@ -134,8 +134,8 @@ export function MitigationTimeline({ mitigation, now }: { mitigation: Mitigation
             <ErrorState
               title="Unable to load audit entries"
               detail={data
-                ? `${error.message}. The entries below are from the last successful load and may be missing recent changes; retry.`
-                : `${error.message}. The timestamps below come from the mitigation record; retry.`}
+                ? apiErrorMessage(error, "The entries below are from the last successful load and may be missing recent changes; retry.")
+                : apiErrorMessage(error, "The timestamps below come from the mitigation record; retry.")}
               onRetry={() => { void mutate() }}
             />
           </div>

@@ -16,7 +16,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useEvents } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
-import { EVENT_OUTCOMES, getAllEvents } from "@/lib/api"
+import { apiErrorMessage, EVENT_OUTCOMES, getAllEvents } from "@/lib/api"
 import { downloadCsv } from "@/lib/csv"
 
 /** Every outcome that means the event did not mitigate because it was refused or failed. */
@@ -91,7 +91,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
 
       downloadCsv(`events-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : "Event export failed")
+      setExportError(error instanceof Error ? apiErrorMessage(error) : "Event export failed")
     } finally {
       exportInFlight.current = false
       setIsExporting(false)
@@ -191,7 +191,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
         {error ? (
           <ErrorState
             title="Unable to load events"
-            detail={`${error.message}. Detectors may still be sending signals; this list could not be refreshed.`}
+            detail={apiErrorMessage(error, "Detectors may still be sending signals; this list could not be refreshed.")}
             onRetry={() => { void mutate() }}
             retryLabel="Retry events"
           />

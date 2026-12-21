@@ -266,12 +266,24 @@ describe("Mitigation Detail – load failures", () => {
     await waitFor(() => expect(controller.calls("GET", mitigationPath)).toHaveLength(2))
   })
 
-  it("keeps not-found for a 404", async () => {
-    serve(failure(404, "not found"))
+  it("keeps not-found for a coded 404", async () => {
+    serve(json({ code: "not_found", error: "not found" }, 404))
 
     await renderPage()
 
     expect(screen.getByText("Mitigation not found")).toBeTruthy()
     expect(screen.queryByRole("alert")).toBeNull()
+  })
+
+  it.each([
+    ["missing code", { error: "not found" }],
+    ["wrong code", { code: "route_not_found", error: "not found" }],
+  ])("does not show not-found for a 404 with %s", async (_label, body) => {
+    serve(json(body, 404))
+
+    await renderPage()
+
+    expect(screen.getByRole("alert").textContent).toContain("Unable to load this mitigation")
+    expect(screen.queryByText("Mitigation not found")).toBeNull()
   })
 })

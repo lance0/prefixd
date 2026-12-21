@@ -19,9 +19,15 @@ import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-d
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useDiversions } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { armScrubber, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
+import { ApiError, apiErrorMessage, armScrubber, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { formatTimeRemaining } from "@/lib/format"
+
+// The controller saves withdrawal intent before it sends deletes, and it can
+// answer these codes after either step, so they do not prove nothing changed.
+// ponytail: client-side list until the route reports whether intent was saved.
+const WITHDRAW_AFTER_WRITE_CODES = new Set(["fence_lost", "conflict_scrubber_state"])
+const WITHDRAW_MAY_HAVE_STARTED_MESSAGE = "The controller stopped before confirming the withdrawal. It may already be saved and in progress; refresh before retrying."
 
 const DESCRIPTION = "Manual traffic diversion through a configured scrubber. Withdrawal returns traffic to ordinary routing and may expose the victim to the attack again."
 
@@ -130,7 +136,7 @@ export function ScrubbersContent() {
     setBusy(true); setError(""); setMessage("")
 
     try { await work(); await Promise.all([profiles.mutate(), diversions.mutate()]) }
-    catch (error) { setError(error instanceof Error ? error.message : "The operation could not be confirmed.") }
+    catch (error) { setError(error instanceof Error ? apiErrorMessage(error) : "The operation could not be confirmed.") }
     finally { setBusy(false) }
   }
 
@@ -144,7 +150,10 @@ export function ScrubbersContent() {
 
       return true
     } catch (error) {
-      setWithdrawError(error instanceof Error ? error.message : "The withdrawal could not be confirmed.")
+      if (!(error instanceof Error)) setWithdrawError("The withdrawal could not be confirmed.")
+      else if (requestOutcomeUnknown(error)) setWithdrawError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+      else if (error instanceof ApiError && error.code && WITHDRAW_AFTER_WRITE_CODES.has(error.code)) setWithdrawError(WITHDRAW_MAY_HAVE_STARTED_MESSAGE)
+      else setWithdrawError(apiErrorMessage(error))
 
       return false
     } finally {
