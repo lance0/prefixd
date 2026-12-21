@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Reloading alerting settings no longer lets a trigger retry reopen a
+  resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
+  triggers and stop pending trigger retries across reloads, for both
+  mitigations and operational incidents. Removing or replacing a destination
+  stops its pending trigger retries.
 - **A stalled controller no longer holds write locks indefinitely between
   statements.** PostgreSQL ends an idle repository write transaction after
   at most five seconds of inactivity, releasing its locks for the next
