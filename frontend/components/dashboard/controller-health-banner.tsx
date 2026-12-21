@@ -42,6 +42,8 @@ const degradedText = {
   lease_expired: "Injection lease expired.",
   lease_renewal_overdue: "Injection lease renewal is overdue.",
   router_session_down: "An enabled router session is not connected.",
+  schema_mismatch: "Database and controller schema versions differ.",
+  schema_unavailable: "The applied database schema version could not be read.",
 }
 
 function degradedWarning(health: HealthResponse): string | null {

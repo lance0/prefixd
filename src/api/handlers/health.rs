@@ -472,14 +472,16 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, count, scrubbers, withdrawal_backlog, applied) = tokio::join!(
+    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
+        // Another binary can migrate a shared database while this one is
+        // running, so the version is read on every request, before the count.
         tokio::time::timeout_at(deadline, async {
             // Bound server work too: dropping the SQLx future alone can
             // leave the pool's release ping waiting for a blocked COUNT.
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.count_active_health(&health_pop).await
+            repo.read_health(&health_pop).await
         }),
         async {
             if state.settings.scrubber.enabled {
@@ -490,33 +492,32 @@ pub async fn health_detail(
                 None
             }
         },
-        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
-        // Another binary can migrate a shared database while this one is running.
-        // Keep the version observable even when the count query no longer works.
-        tokio::time::timeout_at(deadline, async {
-            let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.applied_schema_version().await
-        })
+        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
     );
-    let schema = SchemaHealth {
-        applied: match applied {
-            Ok(Ok(version)) => version,
-            _ => None,
-        },
-        expected: crate::db::migrate::LATEST_VERSION,
-    };
-    let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
-    let active_counts = match count {
-        Ok(Ok(counts)) => Some(counts),
+    let (applied, active_counts) = match database_reads {
+        Ok(Ok((applied, counts))) => (
+            applied
+                .inspect_err(|error| tracing::warn!(%error, "schema version health check failed"))
+                .ok()
+                .flatten(),
+            counts
+                .inspect_err(|error| tracing::warn!(%error, "database health check failed"))
+                .ok(),
+        ),
         Ok(Err(error)) => {
             tracing::warn!(%error, "database health check failed");
-            None
+            (None, None)
         }
         Err(_) => {
             tracing::warn!("database health check timed out");
-            None
+            (None, None)
         }
     };
+    let schema = SchemaHealth {
+        applied,
+        expected: crate::db::migrate::LATEST_VERSION,
+    };
+    let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
     let active_mitigations = active_counts.map(|counts| counts.total);
     let withdrawal_backlog = withdrawal_backlog.unwrap_or_else(|_| {
         tracing::warn!("withdrawal backlog health check timed out");
@@ -553,19 +554,6 @@ pub async fn health_detail(
                 code: "database_unavailable".into(),
                 message: "Active mitigation count could not be read; see database and the controller log.".into(),
             });
-        }
-        match schema.applied {
-            None => reasons.push(HealthReason {
-                code: "schema_unavailable".into(),
-                message: "Cannot confirm the applied migration; check schema_migrations.".into(),
-            }),
-            Some(applied) if applied != schema.expected => reasons.push(HealthReason {
-                code: "schema_mismatch".into(),
-                message:
-                    "Database and controller schema versions differ; check schema before upgrading."
-                        .into(),
-            }),
-            Some(_) => {}
         }
         if scrubbers_unavailable {
             reasons.push(HealthReason {
@@ -662,6 +650,21 @@ pub async fn health_detail(
                 code: "router_session_down".into(),
                 message: "An enabled router session is not Established; active rules are not applied there. See router_sessions.".into(),
             });
+        }
+        // Last: the dashboard shows only the first reason, and an expected
+        // mismatch during a shared-database upgrade must not hide enforcement.
+        match schema.applied {
+            None => reasons.push(HealthReason {
+                code: "schema_unavailable".into(),
+                message: "Cannot confirm the applied migration; check schema_migrations.".into(),
+            }),
+            Some(applied) if applied != schema.expected => reasons.push(HealthReason {
+                code: "schema_mismatch".into(),
+                message:
+                    "Database and controller schema versions differ; check schema before upgrading."
+                        .into(),
+            }),
+            Some(_) => {}
         }
     }
     let status = if !fence_active {
@@ -772,6 +775,15 @@ async fn health_reads_release_the_only_connection_while_tables_stay_locked() {
         let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(health["status"], "degraded");
         assert_eq!(health.pointer(field), Some(&serde_json::Value::Null));
+        if field == "/active_mitigations" {
+            // The version is read first, so a blocked count still reports it.
+            assert_eq!(
+                health["schema"]["applied"],
+                crate::db::migrate::LATEST_VERSION,
+                "{health}"
+            );
+            assert_eq!(health["reasons"][0]["code"], "database_unavailable");
+        }
         tokio::time::timeout(
             Duration::from_secs(1),
             sqlx::query("SELECT 1").execute(&pool),
@@ -831,7 +843,9 @@ async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
     .await
     .unwrap();
     let repo = crate::db::Repository::new(pool.clone());
-    let counts = repo.count_active_health("test-pop").await.unwrap();
+    let (schema, counts) = repo.read_health("test-pop").await.unwrap();
+    assert_eq!(schema.unwrap(), Some(crate::db::migrate::LATEST_VERSION));
+    let counts = counts.unwrap();
     assert_eq!(counts.total, 205);
     assert_eq!(counts.non_dry_run, 190);
     let plan: Vec<(String,)> = sqlx::query_as(

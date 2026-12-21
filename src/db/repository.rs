@@ -625,23 +625,30 @@ impl Repository {
         // them rolls back, as in `write_transaction`.
         tokio::time::timeout_at(deadline, async {
             let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
-            let milliseconds = Self::statement_budget(deadline)?;
-            // pg_settings stores this GUC in milliseconds. Preserve a stricter
-            // server limit; zero means disabled and must never be our new limit.
-            let _: String = sqlx::query_scalar(
-                r#"SELECT pg_catalog.set_config(
-                'statement_timeout',
-                LEAST($1::int, COALESCE(NULLIF(setting::int, 0), $1::int))::text,
-                true
-            ) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"#,
-            )
-            .bind(milliseconds)
-            .fetch_one(&mut *transaction)
-            .await?;
+            Self::limit_read_statement(&mut transaction, deadline).await?;
             Ok(ReadConnection::ReadOnly(transaction))
         })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+
+    /// Lower the transaction's `statement_timeout` to what is left before
+    /// `deadline`. It never raises the current limit.
+    async fn limit_read_statement(connection: &mut PgConnection, deadline: Instant) -> Result<()> {
+        let milliseconds = Self::statement_budget(deadline)?;
+        // pg_settings stores this GUC in milliseconds. Preserve a stricter
+        // server limit; zero means disabled and must never be our new limit.
+        let _: String = sqlx::query_scalar(
+            r#"SELECT pg_catalog.set_config(
+                'statement_timeout',
+                LEAST($1::int, COALESCE(NULLIF(setting::int, 0), $1::int))::text,
+                true
+            ) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"#,
+        )
+        .bind(milliseconds)
+        .fetch_one(&mut *connection)
+        .await?;
+        Ok(())
     }
 
     async fn insert_mitigation_on(connection: &mut PgConnection, m: &Mitigation) -> Result<()> {
@@ -2483,32 +2490,44 @@ impl RepositoryTrait for Repository {
         Ok(row.0 as u32)
     }
 
-    async fn applied_schema_version(&self) -> Result<Option<i32>> {
-        self.read_phase("applied_schema_version", async |db| {
+    async fn read_health(
+        &self,
+        pop: &str,
+    ) -> Result<(Result<Option<i32>>, Result<super::ActiveMitigationCounts>)> {
+        self.read_phase("read_health", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            Ok(
-                sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
-                    .fetch_one(&mut *connection)
-                    .await?,
-            )
-        })
-        .await
-    }
-
-    async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
-        self.read_phase("count_active_health", async |db| {
-            let mut connection = db.bounded_read_connection().await?;
-            let (total, non_dry_run): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run') \
-                 FROM mitigations WHERE status IN ('active', 'escalated')",
-            )
-            .bind(pop)
-            .fetch_one(&mut *connection)
-            .await?;
-            Ok(super::ActiveMitigationCounts {
-                total: u32::try_from(total).unwrap_or(u32::MAX),
-                non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
-            })
+            // The version comes first so a failed count still reports it. Its
+            // savepoint keeps the transaction usable for the count if it fails.
+            let mut savepoint = sqlx::Connection::begin(&mut *connection).await?;
+            let schema = sqlx::query_scalar::<_, Option<i32>>("SELECT MAX(version) FROM schema_migrations")
+                .fetch_one(&mut *savepoint)
+                .await;
+            if schema.is_ok() {
+                savepoint.commit().await?;
+            } else {
+                savepoint.rollback().await?;
+            }
+            let schema = schema.map_err(Into::into);
+            let counts: Result<super::ActiveMitigationCounts> = async {
+                if let Some(deadline) = db.read_deadline {
+                    // Spend only what is left: a slow version read must not
+                    // push the count past the request deadline.
+                    Self::limit_read_statement(&mut connection, deadline).await?;
+                }
+                let (total, non_dry_run): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run') \
+                     FROM mitigations WHERE status IN ('active', 'escalated')",
+                )
+                .bind(pop)
+                .fetch_one(&mut *connection)
+                .await?;
+                Ok(super::ActiveMitigationCounts {
+                    total: u32::try_from(total).unwrap_or(u32::MAX),
+                    non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
+                })
+            }
+            .await;
+            Ok((schema, counts))
         })
         .await
     }

@@ -475,17 +475,14 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_global(&self) -> Result<u32>;
-    /// Highest recorded migration, or None when no migration is recorded.
-    async fn applied_schema_version(&self) -> Result<Option<i32>>;
-    /// One bounded read for health: active rows and active non-dry-run rows
-    /// for this POP.
-    async fn count_active_health(&self, _pop: &str) -> Result<ActiveMitigationCounts> {
-        let total = self.count_active_global().await?;
-        Ok(ActiveMitigationCounts {
-            total,
-            non_dry_run: total,
-        })
-    }
+    /// Health reads on one connection: the highest recorded migration (None
+    /// for an empty ledger) first, then active rows and active non-dry-run
+    /// rows for this POP. Each inner read fails on its own; the outer error
+    /// means neither ran.
+    async fn read_health(
+        &self,
+        pop: &str,
+    ) -> Result<(Result<Option<i32>>, Result<ActiveMitigationCounts>)>;
     /// Active FlowSpec rows only, for preflight; admission rechecks under its lock.
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32>;

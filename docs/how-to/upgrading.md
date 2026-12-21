@@ -145,11 +145,16 @@ migrations and refuses a database newer than the binary. A running process
 can still see a different version after another controller migrates the
 shared database or an operator restores an older backup.
 
-On `schema_mismatch`, stop the upgrade and check which database and
-controller versions are in use. Do not restart an older binary against a
-newer database. On `schema_unavailable`, confirm the migration history
-and database access before continuing. Neither condition changes readiness
-or transfers ownership to a standby.
+During a shared-database upgrade, `schema_mismatch` is expected on every
+controller not yet upgraded: the first new controller migrated the database
+under it. Finish upgrading every controller on that database; the reason
+clears as each one restarts on the new binary. Do not restart an older
+binary against a newer database, because startup refuses it. Outside an
+upgrade, a mismatch means a controller or a restored backup is on the wrong
+version: check which database and controller versions are in use. On
+`schema_unavailable`, confirm the migration history and database access
+before continuing. Neither condition changes readiness or transfers
+ownership to a standby.
 
 ### Review router session health
 
