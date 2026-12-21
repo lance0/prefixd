@@ -6707,6 +6707,113 @@ async fn test_alertmanager_resolved_alerts_trigger_withdraw() {
     );
 }
 
+/// Insert a second member after the last one of a JSON object, so a decoder
+/// that keeps the last duplicate would read `value`.
+fn with_duplicate(object: &str, key: &str, value: &str) -> String {
+    let body = object.trim_end().strip_suffix('}').unwrap();
+    format!(r#"{body},"{key}":"{value}"}}"#)
+}
+
+/// A duplicate member is refused, never resolved by its last value: a second
+/// `status` must not turn a firing alert into a withdrawal.
+#[tokio::test]
+async fn test_alertmanager_duplicate_status_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let firing = make_alert("firing", "203.0.113.10", "udp_flood", "critical", "dup_fp");
+    let (status, json) = post_alertmanager(&app, &make_alertmanager_payload(&[firing])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["results"][0]["mitigation_id"].is_string(), "{json}");
+
+    let alert = make_alert("firing", "203.0.113.10", "udp_flood", "critical", "dup_fp");
+    let alert = with_duplicate(&alert.to_string(), "status", "resolved");
+    let payload =
+        make_alertmanager_payload(&[serde_json::json!("ALERT")]).replace(r#""ALERT""#, &alert);
+    let (status, json) = post_alertmanager(&app, &payload).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("alerts[0]: duplicate field `status`")),
+        "{json}"
+    );
+
+    // The mitigation is still active: a real resolve withdraws it now.
+    let resolved = make_alert(
+        "resolved",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "dup_fp",
+    );
+    let (status, json) = post_alertmanager(&app, &make_alertmanager_payload(&[resolved])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["results"][0]["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("withdrawn")),
+        "{json}"
+    );
+}
+
+/// A second `action` must not turn a ban into an unban.
+#[tokio::test]
+async fn test_fastnetmon_duplicate_action_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let ban = make_fastnetmon_payload("ban", "203.0.113.10", Some("dup-uuid"));
+    let (status, json) = post_fastnetmon(&app, &ban).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+
+    let (status, json) = post_fastnetmon(&app, &with_duplicate(&ban, "action", "unban")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+}
+
+/// The detector event decode refuses a duplicate field instead of keeping the
+/// last one, on the single and the batch route.
+#[tokio::test]
+async fn test_event_duplicate_action_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let event = make_event_json("fastnetmon", "203.0.113.10", 0.9);
+    let event = with_duplicate(&with_duplicate(&event, "action", "ban"), "action", "unban");
+    let (status, json) = post_event(&app, &event).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(json["code"], "invalid_body", "{json}");
+    assert!(
+        json["details"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"events":[{event}]}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["rejected"], 1, "{json}");
+    assert_eq!(json["results"][0]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][0]["error"], "duplicate field `action`",
+        "{json}"
+    );
+}
+
 /// VAL-ADAPT-008: The same fingerprint and startsAt firing deduplicates.
 #[tokio::test]
 async fn test_alertmanager_fingerprint_dedup() {

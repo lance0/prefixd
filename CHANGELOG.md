@@ -217,6 +217,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Decode errors no longer include submitted values.** FastNetMon,
+  Alertmanager and every JSON request body name the field, path and decode
+  category instead; detector bodies refuse a duplicate member such as a second
+  `action` or `status`.
 - **Route-specific failures use the same error codes.** Failed batch,
   signal and bulk items include a `code` without changing aggregate statuses.
   Refused or unavailable previews, scrubber and report errors and unavailable

@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -413,17 +413,17 @@ async fn ingest_alertmanager_inner(
             "malformed Alertmanager payload: {reason}"
         )))
     };
-    let raw: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|error| malformed(error.to_string()))?;
-    let payload: AlertmanagerWebhookPayload = serde_path_to_error::deserialize(raw)
-        .map_err(|error| malformed(crate::api::error::decode_failure(&error)))?;
+    // A duplicate member at any depth, such as a second `status`, is refused
+    // rather than letting the last one decide between firing and resolved.
+    let raw = crate::api::error::unique_json(&body).map_err(malformed)?;
+    let payload: AlertmanagerWebhookPayload =
+        crate::api::error::decode_value(&raw).map_err(malformed)?;
 
     // Validate version
     if payload.version != "4" {
-        return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "unsupported Alertmanager webhook version: '{}', expected '4'",
-            payload.version
-        ))));
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "unsupported Alertmanager webhook version, expected '4'".into(),
+        )));
     }
 
     // Validate alerts array is not empty
@@ -892,10 +892,10 @@ async fn ingest_fastnetmon_inner(
             "malformed FastNetMon payload: {reason}"
         )))
     };
-    let raw: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|error| malformed(error.to_string()))?;
-    let payload: FastNetMonPayload = serde_path_to_error::deserialize(&raw)
-        .map_err(|error| malformed(crate::api::error::decode_failure(&error)))?;
+    // A duplicate member at any depth, such as a second `action`, is refused
+    // rather than letting the last one decide between ban and unban.
+    let raw = crate::api::error::unique_json(&body).map_err(malformed)?;
+    let payload: FastNetMonPayload = crate::api::error::decode_value(&raw).map_err(malformed)?;
     // A host alert is `fastnetmon`; any other scope is a hostgroup alert,
     // which has its own source so prefix authority stays separate (ADR 034 §12).
     let claimed = match payload.alert_scope.as_deref() {
@@ -908,10 +908,10 @@ async fn ingest_fastnetmon_inner(
         Some("hostgroup") => {
             return ingest_fastnetmon_hostgroup(state, &grant, payload, raw).await;
         }
-        Some(other) => {
-            return Err(AppError(PrefixdError::InvalidRequest(format!(
-                "unsupported alert_scope {other:?}; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")"
-            ))));
+        Some(_) => {
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "unsupported alert_scope; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")".into(),
+            )));
         }
     }
 
@@ -924,9 +924,9 @@ async fn ingest_fastnetmon_inner(
 
     // Validate IP address
     if ip.parse::<IpAddr>().is_err() {
-        return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "invalid IP address: '{ip}'"
-        ))));
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "ip: invalid IP address".into(),
+        )));
     }
 
     if payload.action.is_empty() {
@@ -1020,15 +1020,15 @@ fn classify_fastnetmon_hostgroup(
     ]) {
         *value = match counter {
             Some(count) if count >= 0 => count,
-            Some(count) => return Err(malformed(format!("{name} is negative ({count})"))),
+            Some(_) => return Err(malformed(format!("{name} is negative"))),
             None => return Err(malformed(format!("{name} is required"))),
         };
     }
     let [_, tcp, syn, _] = counters;
     if syn > tcp {
-        return Err(malformed(format!(
-            "incoming_syn_tcp_pps ({syn}) exceeds incoming_tcp_pps ({tcp})"
-        )));
+        return Err(malformed(
+            "incoming_syn_tcp_pps exceeds incoming_tcp_pps".into(),
+        ));
     }
     Ok(classify_fastnetmon_vector(details))
 }
@@ -1056,12 +1056,11 @@ fn fastnetmon_hostgroup_network(networks: Option<&[String]>) -> Result<String, P
     };
     match network.parse::<ipnet::IpNet>() {
         Ok(prefix) if prefix.prefix_len() < prefix.max_prefix_len() => Ok(network.clone()),
-        Ok(_) => Err(invalid(format!(
-            "hostgroup network {network:?} is a single address; a total hostgroup maps only to a prefix event"
-        ))),
-        Err(_) => Err(invalid(format!(
-            "hostgroup network {network:?} is not a CIDR prefix"
-        ))),
+        Ok(_) => Err(invalid(
+            "hostgroup_networks[0] is a single address; a total hostgroup maps only to a prefix event"
+                .into(),
+        )),
+        Err(_) => Err(invalid("hostgroup_networks[0] is not a CIDR prefix".into())),
     }
 }
 
@@ -1320,9 +1319,10 @@ async fn ingest_webhook_inner(
     };
 
     // Parse body
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+    // A duplicate member is refused: the mapping must not pick the last one.
+    let payload = crate::api::error::unique_json(&body).map_err(|reason| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed JSON payload: {e}"
+            "malformed JSON payload: {reason}"
         )))
     })?;
 

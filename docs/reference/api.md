@@ -5129,7 +5129,11 @@ table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
 optional bounded context. Boundary rejections include `details.reason`, a
 control-stripped, 200-character-bounded framework message for JSON, query, path
-and body rejections; `details.field` is reserved for a later slice. `retry_after_seconds`
+and body rejections; `details.field` is reserved for a later slice. A request
+body that does not decode names the JSON path and decode category, such as
+`ttl_seconds: invalid type or value`, never the submitted value, and a syntax
+error keeps only its position. Detector bodies refuse a duplicate member with
+`duplicate field` instead of reading the last one. `retry_after_seconds`
 is present for rate limiting and `event_outcome` for a duplicate ban.
 `retry_after_seconds` and `Allow` headers are preserved on boundary rewrites.
 Withdrawal errors also carry `withdrawal`; always read that field before

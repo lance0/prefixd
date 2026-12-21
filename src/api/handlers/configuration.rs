@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -249,20 +249,6 @@ pub async fn get_config_playbooks(
     }))
 }
 
-// Keep the field path and diagnostic key for editors, never the value or raw
-// decoder text.
-fn playbook_rejection(rejection: &axum::extract::rejection::JsonRejection) -> String {
-    use std::error::Error;
-    let mut cause = rejection.source();
-    while let Some(error) = cause {
-        if let Some(error) = error.downcast_ref::<serde_path_to_error::Error<serde_json::Error>>() {
-            return crate::api::error::decode_failure(error);
-        }
-        cause = error.source();
-    }
-    "invalid playbook request body".into()
-}
-
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePlaybooksRequest {
@@ -284,7 +270,7 @@ pub struct UpdatePlaybooksRequest {
 pub async fn update_playbooks(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<Json<UpdatePlaybooksRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<UpdatePlaybooksRequest>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::api::auth::require_role;
     use crate::config::Playbooks;
@@ -297,7 +283,11 @@ pub async fn update_playbooks(
         Ok(payload) => payload,
         Err(rejection) => {
             tracing::warn!(target: "prefixd::api::handlers", "invalid playbook update payload");
-            return Ok(validation_failed(vec![playbook_rejection(&rejection)]));
+            return Ok(validation_failed(vec![
+                rejection
+                    .decode_failure()
+                    .unwrap_or_else(|| "invalid playbook request body".into()),
+            ]));
         }
     };
 
@@ -410,7 +400,7 @@ pub enum AlertingUpdate {
 pub async fn update_alerting_config(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<Json<AlertingUpdate>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<AlertingUpdate>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::api::auth::require_role;
     use crate::domain::OperatorRole;
@@ -576,10 +566,7 @@ pub async fn get_correlation_config(
 pub async fn update_correlation_config(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<
-        Json<crate::correlation::CorrelationConfig>,
-        axum::extract::rejection::JsonRejection,
-    >,
+    body: Result<Json<crate::correlation::CorrelationConfig>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::domain::OperatorRole;
     use crate::observability::{ActorType, AuditEntry};

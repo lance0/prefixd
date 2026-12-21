@@ -1,7 +1,7 @@
 //! Side-effect-free manual FlowSpec preparation shared by creation and preview.
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},

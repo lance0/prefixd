@@ -105,8 +105,8 @@ pub use speaker::{
     list_speaker_routes,
 };
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -719,7 +719,7 @@ fn valid_withdrawal_reason(reason: &str) -> bool {
 
 fn validate_ip(ip: &str) -> Result<IpAddr, PrefixdError> {
     ip.parse::<IpAddr>()
-        .map_err(|_| PrefixdError::InvalidRequest(format!("invalid IP address: '{}'", ip)))
+        .map_err(|_| PrefixdError::InvalidRequest("victim_ip: invalid IP address".into()))
 }
 
 fn validate_event_destination(value: &str) -> Result<ipnet::IpNet, PrefixdError> {
@@ -737,39 +737,65 @@ fn validate_event_destination(value: &str) -> Result<ipnet::IpNet, PrefixdError>
 pub struct DetectorEventRequest(AttackEventInput);
 
 impl<'de> serde::Deserialize<'de> for DetectorEventRequest {
+    /// Decodes straight from the body, so a duplicate field is refused and an
+    /// error keeps its path for `decode_failure`; a scope key is refused as
+    /// soon as it is read.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::decode(serde_json::Value::deserialize(deserializer)?)
-            .map_err(serde::de::Error::custom)
-    }
-}
+        use serde::de::{DeserializeSeed, Error, IntoDeserializer, MapAccess, Visitor};
 
-impl DetectorEventRequest {
-    /// Errors name the field and serde category, never a submitted value.
-    fn decode(value: serde_json::Value) -> Result<Self, String> {
-        if let Some(object) = value.as_object()
-            && [
-                "scope",
-                "vpn_scope",
-                "vrf",
-                "rd",
-                "route_targets",
-                "afi_safi",
-                "default_scope",
-            ]
-            .iter()
-            .any(|field| object.contains_key(*field))
-        {
-            return Err("detectors cannot select routing scope".into());
+        struct ScopeGuard<A>(A);
+        impl<'de, A: MapAccess<'de>> MapAccess<'de> for ScopeGuard<A> {
+            type Error = A::Error;
+            fn next_key_seed<K: DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, A::Error> {
+                let Some(key) = self.0.next_key::<String>()? else {
+                    return Ok(None);
+                };
+                if [
+                    "scope",
+                    "vpn_scope",
+                    "vrf",
+                    "rd",
+                    "route_targets",
+                    "afi_safi",
+                    "default_scope",
+                ]
+                .contains(&key.as_str())
+                {
+                    return Err(A::Error::custom(crate::api::error::DETECTOR_SCOPE_REFUSED));
+                }
+                seed.deserialize(key.into_deserializer()).map(Some)
+            }
+            fn next_value_seed<V: DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, A::Error> {
+                self.0.next_value_seed(seed)
+            }
         }
-        serde_path_to_error::deserialize(value)
-            .map(Self)
-            .map_err(|error| crate::api::error::decode_failure(&error))
+
+        struct Event;
+        impl<'de> Visitor<'de> for Event {
+            type Value = AttackEventInput;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a detector event object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AttackEventInput, A::Error> {
+                AttackEventInput::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    ScopeGuard(map),
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(Event).map(Self)
     }
 }
 
 fn reject_internal_vpn_field<'de, D: serde::Deserializer<'de>, T>(_: D) -> Result<T, D::Error> {
     Err(serde::de::Error::custom(
-        "VPN selectors require the scope-aware endpoint",
+        crate::api::error::VPN_SELECTOR_REFUSED,
     ))
 }
 
@@ -4456,8 +4482,9 @@ const MAX_BATCH_EVENTS: usize = 100;
 #[derive(Deserialize, ToSchema)]
 pub struct BatchEventRequest {
     #[schema(value_type = Vec<AttackEventInput>)]
-    /// Deserialized per item so one invalid event does not discard the batch.
-    events: Vec<serde_json::Value>,
+    /// Deserialized per item from its own bytes, so one invalid event does not
+    /// discard the batch and a duplicate field is refused.
+    events: Vec<Box<serde_json::value::RawValue>>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -4549,7 +4576,11 @@ pub async fn ingest_events_batch(
     let items: Vec<_> = req
         .events
         .into_iter()
-        .map(DetectorEventRequest::decode)
+        .map(|event| {
+            let mut deserializer = serde_json::Deserializer::from_str(event.get());
+            serde_path_to_error::deserialize::<_, DetectorEventRequest>(&mut deserializer)
+                .map_err(|error| crate::api::error::decode_failure(&error))
+        })
         .collect();
     let mut grants = Vec::with_capacity(items.len());
     for item in &items {
@@ -7709,7 +7740,7 @@ playbooks:
         let grant = crate::api::auth::SourceGrant::for_test(&input.source);
         handle_ban(f.state.clone(), &grant, input)
             .await
-            .map(|(_, axum::Json(response))| response)
+            .map(|(_, crate::api::error::Json(response))| response)
             .map_err(|AppError(error)| error)
     }
 
@@ -7751,7 +7782,7 @@ playbooks:
                 let grant = crate::api::auth::SourceGrant::for_test(&input.source);
                 handle_ban(state, &grant, input)
                     .await
-                    .map(|(_, axum::Json(response))| response)
+                    .map(|(_, crate::api::error::Json(response))| response)
                     .map_err(|AppError(error)| error)
             })
         }
@@ -8469,7 +8500,7 @@ playbooks:
         let mut unban = event("old", "udp_amplification", None);
         unban.action = "unban".into();
         let grant = crate::api::auth::SourceGrant::for_test(&unban.source);
-        let (_, axum::Json(response)) = handle_unban(f.state.clone(), &grant, unban)
+        let (_, crate::api::error::Json(response)) = handle_unban(f.state.clone(), &grant, unban)
             .await
             .map_err(|AppError(error)| error)
             .unwrap();
@@ -8908,7 +8939,7 @@ playbooks:
         let mut unban = event("u1", "udp_amplification", None);
         unban.action = "unban".into();
         let grant = crate::api::auth::SourceGrant::for_test(&unban.source);
-        let (_, axum::Json(response)) = handle_unban(f.state.clone(), &grant, unban)
+        let (_, crate::api::error::Json(response)) = handle_unban(f.state.clone(), &grant, unban)
             .await
             .map_err(|AppError(error)| error)
             .unwrap();

@@ -1,4 +1,5 @@
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use crate::api::error::Json;
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
