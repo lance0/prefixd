@@ -3,7 +3,7 @@ use super::{
     policy::{Manifest, Upgrade},
     version,
 };
-use crate::{Client, SchemaHealth};
+use crate::{Client, HttpFailure, SchemaHealth};
 use serde::Deserialize;
 use std::{cmp::Ordering, time::Duration};
 
@@ -42,18 +42,21 @@ async fn detail(client: &Client, offline: bool) -> Result<Detail, &'static str> 
         .request(reqwest::Method::GET, "/v1/health/detail")
         .timeout(Duration::from_secs(5));
     let mut response = request.send().await.map_err(|_| UNKNOWN)?;
-    if matches!(response.status().as_u16(), 401 | 403) {
-        return Err("health detail refused credentials");
-    }
-    if !response.status().is_success() {
-        return Err(UNKNOWN);
-    }
+    let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| UNKNOWN)? {
         if chunk.len() > super::LIMIT - body.len() {
             return Err(UNKNOWN);
         }
         body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        return Err(if HttpFailure::new(status, &body).auth_refusal() {
+            "health detail refused credentials"
+        } else {
+            UNKNOWN
+        });
     }
     serde_json::from_slice(&body).map_err(|_| UNKNOWN)
 }
@@ -252,6 +255,24 @@ mod tests {
                 get(move || async move { (status, "private response") }),
             );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = Client::new(url, None).unwrap();
+            assert_eq!(detail(&client, true).await.err(), Some(expected));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_error_verification_distinguishes_auth_from_generic_refusal() {
+        for (code, expected) in [
+            ("forbidden", "health detail refused credentials"),
+            ("validation_failed", "health detail unavailable"),
+            ("invalid_token", "health detail unavailable"),
+        ] {
+            let (url, _, server) = crate::tests::one_response_server(
+                reqwest::StatusCode::FORBIDDEN,
+                serde_json::json!({"code": code, "error": "same message"}),
+            )
+            .await;
             let client = Client::new(url, None).unwrap();
             assert_eq!(detail(&client, true).await.err(), Some(expected));
             server.abort();

@@ -19,7 +19,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
+import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { formatFlowSpecRule } from "./flowspec-preview"
 import { StatusPill } from "./status-pill"
@@ -534,7 +534,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       }
     } catch (error) {
       if (generation === admissionGeneration.current) {
-        setAdmissionError(error instanceof Error ? error.message : "Admission check unavailable. Retry the check.")
+        setAdmissionError(error instanceof Error ? apiErrorMessage(error) : "Admission check unavailable. Retry the check.")
 
         if (!form.sourceOnly && scopeName === "global") setOwnershipUnchecked(true)
       }
@@ -580,7 +580,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to create rule")
       // The controller's reason, verbatim: it names the guardrail that refused the rule.
-      setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : error.message)
+      setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
     } finally {
       setIsSubmitting(false)
     }
@@ -619,7 +619,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
         return
       }
 
-      const message = e instanceof Error ? e.message : "Admission check unavailable. Retry the check."
+      const message = e instanceof Error ? apiErrorMessage(e) : "Admission check unavailable. Retry the check."
       setAdmissionError(message)
 
       if (vpn) {

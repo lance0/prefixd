@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
-import { reloadConfig, reloadStatus, reloadStatusClass, updatePlaybooks, type ConfigPlaybook, type ReloadStatus } from "@/lib/api"
+import { apiErrorMessage, reloadConfig, reloadStatus, reloadStatusClass, serverErrors, updatePlaybooks, type ConfigPlaybook, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useTabParam } from "@/hooks/use-tab-param"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -60,8 +60,7 @@ export default function ConfigPage() {
       await mutatePlaybooks()
       toast.success("Playbooks saved and reloaded")
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "Failed to save playbooks"
-      toast.error(msg)
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to save playbooks")
       throw e
     } finally {
       setSaving(false)
@@ -118,7 +117,7 @@ export default function ConfigPage() {
             <div className="rounded-md border bg-card">
               <ErrorState
                 title="Unable to load settings"
-                detail={`${settingsError.message}. The controller keeps its running configuration; retry, or check that it is reachable.`}
+                detail={apiErrorMessage(settingsError, "The controller keeps its running configuration; retry, or check that it is reachable.")}
                 onRetry={() => { void mutateSettings() }}
               />
             </div>
@@ -146,7 +145,7 @@ export default function ConfigPage() {
             <div className="rounded-md border bg-card">
               <ErrorState
                 title="Unable to load playbooks"
-                detail={`${playbooksError.message}. The running playbooks are unchanged; retry before editing.`}
+                detail={apiErrorMessage(playbooksError, "The running playbooks are unchanged; retry before editing.")}
                 onRetry={() => { void mutatePlaybooks() }}
               />
             </div>

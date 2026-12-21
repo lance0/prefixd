@@ -2,8 +2,8 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import { tokenSnippets } from "@/components/dashboard/api-tokens"
-import type { ApiToken } from "@/lib/api"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type ApiToken } from "@/lib/api"
+import { json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const SECRET = "prefixd_SEEDEDsecretSEEDEDsecretSEEDEDsecret0"
@@ -184,7 +184,7 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
   })
 
   it("shows the controller's refusal and keeps the form", async () => {
-    controller.route("POST", "/v1/tokens", () => json({ error: "name already used; names are never reused" }, 409))
+    controller.route("POST", "/v1/tokens", () => json({ code: "conflict_resource_exists", error: "name already used; names are never reused" }, 409))
     await renderAdmin("credentials", "admin")
     fireEvent.click(await screen.findByRole("button", { name: "Create token" }))
     const dialog = within(await screen.findByRole("dialog", { name: "Create API token" }))
@@ -192,7 +192,9 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     await choose(dialog.getByRole("combobox", { name: "Scope" }), "operator")
     expect(dialog.queryByLabelText("Source")).not.toBeInTheDocument()
     fireEvent.click(dialog.getByRole("button", { name: "Create token" }))
-    expect(await dialog.findByRole("alert")).toHaveTextContent("name already used; names are never reused")
+    const alert = await dialog.findByRole("alert")
+    expect(alert).toHaveTextContent("name already used; names are never reused")
+    expect(alert).not.toHaveTextContent("API error")
     expect(JSON.parse(controller.calls("POST", "/v1/tokens")[0].body ?? "")).toEqual({ name: "old-fnm", scope: "operator" })
     expect(dialog.getByLabelText("Name")).toHaveValue("old-fnm")
   })
@@ -242,13 +244,33 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     expect(await screen.findByText("by-alice")).toBeInTheDocument()
   })
 
-  it("keeps the confirmation open with the controller's reason when a revoke fails", async () => {
-    controller.route("POST", "/v1/tokens/fnm-pop1/revoke", () => failure(503, "controller is in standby"))
+  it.each([
+    ["standby", STANDBY_MESSAGE],
+    ["fence_lost", FENCE_LOST_MESSAGE],
+  ] as const)("keeps the confirmation open with the coded %s message when a revoke fails", async (code, text) => {
+    controller.route("POST", "/v1/tokens/fnm-pop1/revoke", () => json({ code, error: "server wording" }, 503))
     await renderAdmin("credentials", "admin")
     fireEvent.click(await screen.findByRole("button", { name: "Revoke fnm-pop1" }))
     const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke fnm-pop1?" }))
     fireEvent.click(confirm.getByRole("button", { name: "Revoke" }))
-    expect(await confirm.findByRole("alert")).toHaveTextContent("controller is in standby")
+    const alert = await confirm.findByRole("alert")
+    expect(alert).toHaveTextContent(text)
+    expect(alert).not.toHaveTextContent("API error")
+  })
+
+  it("does not treat a 503 without a standby code as a standby banner", async () => {
+    controller.route("POST", "/v1/tokens/fnm-pop1/revoke", () => json({
+      error: "controller is in standby", details: { reason: "submitted value 203.0.113.10" },
+    }, 503))
+    await renderAdmin("credentials", "admin")
+    fireEvent.click(await screen.findByRole("button", { name: "Revoke fnm-pop1" }))
+    const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke fnm-pop1?" }))
+    fireEvent.click(confirm.getByRole("button", { name: "Revoke" }))
+    const alert = await confirm.findByRole("alert")
+    expect(alert).toHaveTextContent("controller is in standby")
+    expect(alert).not.toHaveTextContent(STANDBY_MESSAGE)
+    expect(alert).not.toHaveTextContent("submitted value")
+    expect(alert).not.toHaveTextContent('"error"')
   })
 })
 

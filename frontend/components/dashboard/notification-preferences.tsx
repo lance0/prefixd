@@ -70,9 +70,9 @@ export function NotificationPreferencesPanel() {
       setDirty(false)
       toast.success("Notification preferences saved")
     } catch (e) {
-      const message = e instanceof Error ? e.message : "Failed to save preferences"
+      const error = e instanceof Error ? e : new Error("Failed to save preferences")
 
-      toast.error(serverErrors(message).join("; "))
+      toast.error(serverErrors(error).join("; "))
     } finally {
       setSaving(false)
     }

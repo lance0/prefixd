@@ -29,7 +29,7 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { updateCorrelationConfig } from "@/lib/api"
+import { apiErrorMessage, serverErrors, updateCorrelationConfig } from "@/lib/api"
 import type {
   ConfigPlaybook,
   CorrelationConfig,
@@ -90,7 +90,7 @@ function CorrelationSettingsEditor() {
       setFormState(null)
       toast.success("Correlation config saved")
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to save config")
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     } finally {
       setSaving(false)
     }
@@ -115,7 +115,7 @@ function CorrelationSettingsEditor() {
         </CardHeader>
         <ErrorState
           title="Unable to load correlation settings"
-          detail={`${error.message}. The running configuration is unchanged; retry, or check that the controller is reachable.`}
+          detail={apiErrorMessage(error, "The running configuration is unchanged; retry, or check that the controller is reachable.")}
           onRetry={() => { void mutate() }}
         />
       </Card>
@@ -257,7 +257,7 @@ function SignalSourceCards() {
       await mutate()
       toast.success(`Removed source "${name}"`)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to remove source")
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     } finally {
       setDeleting(false)
       setDeleteConfirm(null)
@@ -279,7 +279,7 @@ function SignalSourceCards() {
       setEditingSource(null)
       setAddingSource(false)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to save source")
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     }
   }
 

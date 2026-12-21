@@ -24,6 +24,7 @@ import { useConfigInventory, useMitigations, usePops, useWithdrawalCache } from 
 import { usePermissions } from "@/hooks/use-permissions"
 import { useSingleWithdrawal, WITHDRAWAL_PENDING_NOTE } from "@/hooks/use-withdrawal"
 import {
+  apiErrorMessage,
   getAllMitigations,
   checkWithdrawalById,
   formatRoutingScope,
@@ -339,7 +340,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
       downloadCsv(`mitigations-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : "Mitigation export failed")
+      setExportError(error instanceof Error ? apiErrorMessage(error) : "Mitigation export failed")
     } finally {
       exportInFlight.current = false
       setIsExporting(false)
@@ -955,7 +956,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         {error && !mitigations ? (
           <ErrorState
             title="Unable to load mitigations"
-            detail={`${error.message}. Rules may still be active; this list could not be refreshed.`}
+            detail={apiErrorMessage(error, "Rules may still be active; this list could not be refreshed.")}
             onRetry={() => { void mutate() }}
             retryLabel="Retry mitigations"
           />

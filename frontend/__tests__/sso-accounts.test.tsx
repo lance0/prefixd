@@ -190,10 +190,12 @@ describe("directory accounts without SSO", () => {
 
 describe("the last local Admin", () => {
   it.each([
-    [409, "root is the last local Admin and cannot be deleted. SSO accounts do not count."],
-    [500, "root could not be deleted. Try again."],
-  ])("explains a %i refusal in the Users tab", async (status, text) => {
-    controller.route("DELETE", "/v1/operators/root-id", () => failure(status))
+    [409, "conflict_last_admin", "root is the last local Admin and cannot be deleted. SSO accounts do not count."],
+    [409, undefined, "root could not be deleted. Try again."],
+    [409, "conflict_resource_exists", "root could not be deleted. Try again."],
+    [500, "internal_error", "root could not be deleted. Try again."],
+  ] as const)("explains a %i %s refusal in the Users tab", async (status, code, text) => {
+    controller.route("DELETE", "/v1/operators/root-id", () => json(code ? { code, error: "delete refused" } : { error: "delete refused" }, status))
     await renderUsers()
     fireEvent.click(await screen.findByRole("button", { name: "Delete root" }))
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }))

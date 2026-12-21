@@ -1209,3 +1209,28 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
     assert!(!text.contains("timed out before commit"), "{text}");
     barrier.rollback().await.unwrap();
 }
+
+/// A speaker without blackhole support cannot finish a saved blackhole
+/// withdrawal. The answer is pending under the saved operation, never a
+/// refusal that would claim nothing was saved.
+#[tokio::test]
+async fn blackhole_withdrawal_without_speaker_support_stays_pending() {
+    let (_container, pool) = postgres().await;
+    let f = fixture(&pool).await;
+    let id = seed_route(&f, Route::Blackhole, 12).await;
+    let repo: Arc<dyn RepositoryTrait> = f.repo.clone();
+    let state = AppState::new(
+        f.state.settings.clone(),
+        Inventory::new(vec![]),
+        Playbooks { playbooks: vec![] },
+        repo,
+        Arc::new(crate::bgp::MuteFlowSpec::default()),
+        ".".into(),
+    )
+    .unwrap();
+
+    let response = withdraw_call(state, id).await.unwrap();
+    let body = answer_body(response, StatusCode::ACCEPTED).await;
+    assert_eq!(body["withdrawal"], "pending", "{body}");
+    assert_eq!(withdrawal_count(&pool, id).await, 1);
+}

@@ -9,7 +9,7 @@ import { PageHeader } from "@/components/dashboard/page-header"
 import { StatusPill, Tag, signalGroupTone } from "@/components/dashboard/status-pill"
 import { Field, FieldList } from "@/components/dashboard/field"
 import { ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { isNotFound } from "@/lib/api"
+import { apiErrorMessage, isNotFound } from "@/lib/api"
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatConfidence, isConfidence } from "@/lib/confidence"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -52,7 +52,7 @@ export default function SignalGroupDetailPage({
         <div className="rounded-md border bg-card">
           <ErrorState
             title="Unable to load this signal group"
-            detail={`${error.message}. Correlation continues on the controller; retry, or check that it is reachable.`}
+            detail={apiErrorMessage(error, "Correlation continues on the controller; retry, or check that it is reachable.")}
             onRetry={() => { void mutate() }}
           />
         </div>

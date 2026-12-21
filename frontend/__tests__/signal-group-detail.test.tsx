@@ -133,8 +133,8 @@ describe("SignalGroupDetailPage", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Signal group" })).toBeInTheDocument()
   })
 
-  it("renders not-found state for unknown group ID", async () => {
-    serveGroup("unknown-id", failure(404, "signal group not found"))
+  it("renders not-found state for a coded unknown group ID", async () => {
+    serveGroup("unknown-id", json({ code: "not_found", error: "signal group not found" }, 404))
 
     await renderPage("unknown-id")
 
@@ -145,6 +145,18 @@ describe("SignalGroupDetailPage", () => {
       ),
     ).toBeInTheDocument()
     expect(screen.getByText("Correlation")).toBeInTheDocument()
+  })
+
+  it.each([
+    ["missing code", { error: "signal group not found" }],
+    ["wrong code", { code: "route_not_found", error: "signal group not found" }],
+  ])("renders an error, not not-found, for a 404 with %s", async (_label, body) => {
+    serveGroup("unknown-id", json(body, 404))
+
+    await renderPage("unknown-id")
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Unable to load this signal group")
+    expect(screen.queryByText("Signal group not found")).not.toBeInTheDocument()
   })
 
   it("renders a retryable error, not not-found, when the request fails", async () => {

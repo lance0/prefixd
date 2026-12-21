@@ -79,11 +79,25 @@ impl WithdrawalError {
         )
     }
 
+    /// Clients trust `not_saved` only for [`ApiErrorCode::WITHDRAWAL_NOT_SAVED`].
+    /// Any other code is sent as `unknown`, so a new refusal path never claims
+    /// a refusal that clients cannot confirm.
     fn refused(status: StatusCode, code: ApiErrorCode, error: &'static str) -> Self {
         debug_assert!(
             code.allows_status(status),
             "withdrawal code {code:?} does not allow status {status}"
         );
+        debug_assert!(
+            code.confirms_withdrawal_refusal(status),
+            "withdrawal refusal {code:?} at {status} is not in WITHDRAWAL_NOT_SAVED"
+        );
+        if !code.confirms_withdrawal_refusal(status) {
+            return Self::unknown(
+                status,
+                code,
+                "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
+            );
+        }
         Self {
             status,
             withdrawal: Failure::NotSaved,
@@ -597,6 +611,63 @@ mod tests {
                 outcome,
             );
         }
+    }
+
+    /// The dashboard reads the same set from a checked-in file.
+    #[test]
+    fn withdrawal_not_saved_set_matches_the_dashboard_file() {
+        for &code in ApiErrorCode::WITHDRAWAL_NOT_SAVED {
+            let status = code.status();
+            assert_outcome(
+                WithdrawalError::refused(status, code, "x"),
+                status,
+                code,
+                "not_saved",
+            );
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/frontend/lib/withdrawal-not-saved.json"
+        );
+        let dashboard: std::collections::BTreeMap<String, u16> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let server: std::collections::BTreeMap<String, u16> = ApiErrorCode::WITHDRAWAL_NOT_SAVED
+            .iter()
+            .map(|code| {
+                let name = serde_json::to_value(code).unwrap();
+                (name.as_str().unwrap().to_owned(), code.status().as_u16())
+            })
+            .collect();
+        assert_eq!(dashboard, server);
+    }
+
+    /// A refusal outside the confirmed set is a bug in debug builds and an
+    /// `unknown` outcome in release builds.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is not in WITHDRAWAL_NOT_SAVED")]
+    fn withdrawal_refused_rejects_an_unlisted_code() {
+        WithdrawalError::refused(
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictPendingWithdrawal,
+            "x",
+        );
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn withdrawal_refused_reports_an_unlisted_code_as_unknown() {
+        let error = WithdrawalError::refused(
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictPendingWithdrawal,
+            "x",
+        );
+        assert_outcome(
+            error,
+            StatusCode::CONFLICT,
+            ApiErrorCode::ConflictPendingWithdrawal,
+            "unknown",
+        );
     }
 
     /// A 503 whose code may mean the withdrawal was saved never reaches the

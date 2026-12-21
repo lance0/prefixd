@@ -8,7 +8,7 @@ import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowsp
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
+import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -446,7 +446,7 @@ describe("manual rule dialog", () => {
   })
 
   it.each([undefined, false, "error"])("never posts a source selector when controller support is %s", async (support) => {
-    controller.route("GET", "/v1/health/detail", () => support === "error" ? failure(503, "unavailable") : json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: support } } } }))
+    controller.route("GET", "/v1/health/detail", () => support === "error" ? json({ code: "storage_unavailable", error: "unavailable" }, 503) : json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: support } } } }))
     const request = toRequest({ ...validForm, srcPrefix: "198.51.100.0/24" })
     await expect(createMitigation(request)).rejects.toThrow(support === "error" ? /unavailable/ : /does not support/)
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
@@ -465,8 +465,11 @@ describe("manual rule dialog", () => {
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
   })
 
-  it("shows the controller's guardrail refusal verbatim and stays open", async () => {
-    controller.route("POST", "/v1/mitigations", () => json({ error: "guardrail violation: packet length matching not allowed (guardrails.allow_packet_length_match=false)" }, 422))
+  it("shows the controller's coded guardrail refusal verbatim and stays open", async () => {
+    controller.route("POST", "/v1/mitigations", () => json({
+      code: "packet_length_match_not_allowed",
+      error: "guardrail violation: packet length matching not allowed (guardrails.allow_packet_length_match=false)",
+    }, 422))
     serveOwnedPreview()
     const close = vi.fn()
     renderApp(<FlowSpecRuleDialog open onOpenChange={close} />, { withoutAuth: true })
@@ -476,12 +479,50 @@ describe("manual rule dialog", () => {
     fill(/Maximum packet length/, "65535")
     fill(/^Reason/, "memcached")
     fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("API error 422")
-    expect(screen.getByRole("alert")).toHaveTextContent("guardrails.allow_packet_length_match=false")
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("guardrails.allow_packet_length_match=false")
+    expect(alert).not.toHaveTextContent("API error")
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toEqual(expect.objectContaining({
       src_ports: [11211], packet_length: { min: 1000, max: 65535 },
     }))
     expect(close).not.toHaveBeenCalled()
+  })
+
+  it("shows coded quota, rate and standby failures and reads the error field without showing raw JSON", async () => {
+    const cases = [
+      [422, { code: "quota_exceeded", error: "quota exceeded: active (8/8)" }, "quota exceeded: active (8/8)"],
+      [429, { code: "rate_limited", error: "rate_limited", retry_after_seconds: 5 }, "Too many requests. Retry after 5 seconds."],
+      [503, { code: "standby", error: "standby wording" }, STANDBY_MESSAGE],
+      [503, { code: "fence_lost", error: "fence wording" }, FENCE_LOST_MESSAGE],
+    ] as const
+
+    for (const [status, body, expected] of cases) {
+      controller.route("POST", "/v1/mitigations", () => json(body, status))
+      serveOwnedPreview()
+      const view = renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+      fill(/^Destination IP or CIDR/, "203.0.113.10")
+      fill(/^Reason/, "quota or limit")
+      fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+      const alert = await screen.findByRole("alert")
+      expect(alert).toHaveTextContent(expected)
+      expect(alert).not.toHaveTextContent("API error")
+      view.unmount()
+    }
+
+    controller.route("POST", "/v1/mitigations", () => json({
+      error: "quota exceeded: active (8/8)",
+      details: { reason: "submitted value 203.0.113.10" },
+      echo: "submitted value 203.0.113.10",
+    }, 422))
+    serveOwnedPreview()
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "uncoded quota")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("quota exceeded: active (8/8)")
+    expect(alert).not.toHaveTextContent("submitted value")
+    expect(alert).not.toHaveTextContent('"error"')
   })
 })
 
@@ -594,11 +635,13 @@ describe("playbook editors with rules and blackhole steps", () => {
 })
 
 describe("controller failure text", () => {
-  it("falls back to the raw message when the body is not JSON", async () => {
-    controller.route("PUT", "/v1/config/playbooks", () => failure(502, "bad gateway"))
+  it("shows only the status when a non-JSON failure body could carry arbitrary text", async () => {
+    controller.route("PUT", "/v1/config/playbooks", () => failure(502, "submitted value 203.0.113.10"))
     renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
     fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("API error 502: bad gateway")
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("API error 502")
+    expect(alert).not.toHaveTextContent("submitted value")
   })
 })
