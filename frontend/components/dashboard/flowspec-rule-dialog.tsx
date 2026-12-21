@@ -592,6 +592,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     if (!isValid || isSubmitting) return
     setError(null)
     setIsSubmitting(true)
+    setIsChecking(false)
     setAdmission(null)
     setAdmissionError(null)
     setOwnershipUnchecked(false)

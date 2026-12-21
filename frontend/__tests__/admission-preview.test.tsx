@@ -216,6 +216,36 @@ describe("optional controller admission check", () => {
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
   })
 
+  it("shows Create anyway when a submit supersedes an in-flight admission check", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory; the rule can still be created."
+    let previews = 0
+    let releaseCheck: ((response: Response) => void) | undefined
+    controller.route("POST", "/v1/mitigations/preview", () => {
+      previews += 1
+
+      if (previews === 1) return new Promise<Response>(resolve => { releaseCheck = resolve })
+
+      return json({
+        ...result, warning,
+        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+      })
+    })
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "superseded", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    await waitFor(() => expect(releaseCheck).toBeDefined())
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/superseded"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+    await act(async () => {
+      releaseCheck?.(json(result))
+    })
+  })
+
   it("requires confirmation when a global preview is unavailable", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({
       ...result, outcome: "unavailable", candidate: null, failed_check: "ownership", reason: "Ownership inventory unavailable",
