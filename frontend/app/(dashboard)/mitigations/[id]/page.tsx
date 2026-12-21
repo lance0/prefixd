@@ -349,13 +349,13 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                 </CardHeader>
                 <CardContent>
                   {victimMitigationsError && (
-                    <div className={victimMitigations ? "mb-3" : undefined}>
+                    <div className={siblings.length > 0 ? "mb-3" : undefined}>
                       <RefreshFailureNotice
                         message={victimMitigations ? undefined : "Could not load the other rules from this event."}
                       />
                     </div>
                   )}
-                  {victimMitigations && (
+                  {siblings.length > 0 && (
                     <>
                       <ul className="space-y-2">
                         {siblings.map((sibling) => (

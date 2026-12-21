@@ -42,8 +42,9 @@ async function renderDetail(siblings: Mitigation[] | Response | Promise<Response
       ? siblings
       : json({ mitigations: siblings, count: siblings.length, next_cursor: null, has_more: false }))
 
+  let handles: ReturnType<typeof renderApp>
   await act(async () => {
-    renderApp(
+    handles = renderApp(
       <Suspense fallback={null}>
         <MitigationDetailPage params={Promise.resolve({ id: "mit-1" })} />
       </Suspense>,
@@ -54,6 +55,8 @@ async function renderDetail(siblings: Mitigation[] | Response | Promise<Response
   await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(1))
   await settle()
   await settle()
+
+  return handles!
 }
 
 describe("other rules from this event", () => {
@@ -67,6 +70,42 @@ describe("other rules from this event", () => {
     expect(within(card).queryByText(/Each rule is withdrawn on its own/)).not.toBeInTheDocument()
     expect(within(card).queryByText(/none/i)).not.toBeInTheDocument()
     expect(screen.getByRole("heading", { level: 1, name: base.victim_ip })).toBeInTheDocument()
+  })
+
+  it("keeps the sibling list and footnote when a later refresh fails", async () => {
+    const sibling = { ...base, mitigation_id: "mit-2", dst_ports: [80] }
+    await renderDetail([sibling])
+    const card = await screen.findByTestId("sibling-rules")
+    expect(within(card).getByRole("link", { name: "UDP dst 80" })).toBeInTheDocument()
+
+    controller.route("GET", "/v1/mitigations", () => failure(502, "controller unavailable"))
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await settle()
+    await settle()
+
+    const refreshed = screen.getByTestId("sibling-rules")
+    expect(within(refreshed).getByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
+    expect(within(refreshed).getByRole("link", { name: "UDP dst 80" })).toBeInTheDocument()
+    expect(within(refreshed).getByText("Each rule is withdrawn on its own.")).toBeInTheDocument()
+  })
+
+  it("shows only the refresh notice after an empty success followed by a refresh failure", async () => {
+    await renderDetail([])
+    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
+
+    controller.route("GET", "/v1/mitigations", () => failure(502, "controller unavailable"))
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await settle()
+    await settle()
+
+    const card = await screen.findByTestId("sibling-rules")
+    expect(within(card).getByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
+    expect(within(card).queryByRole("list")).not.toBeInTheDocument()
+    expect(within(card).queryByText("Each rule is withdrawn on its own.")).not.toBeInTheDocument()
   })
 
   it("stays hidden while loading and after an empty successful lookup", async () => {
