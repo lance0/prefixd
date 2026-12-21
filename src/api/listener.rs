@@ -273,14 +273,22 @@ pub(crate) mod tests {
     /// as the runtime idles, before the kernel delivers the event.
     pub(crate) async fn within_a_wall_clock_minute<F: Future>(future: F, what: &str) -> F::Output {
         let (expired, expiry) = tokio::sync::oneshot::channel::<()>();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(60));
-            let _ = expired.send(());
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                stopped.recv_timeout(Duration::from_secs(60)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = expired.send(());
+            }
         });
-        tokio::select! {
-            output = future => output,
-            _ = expiry => panic!("{what}"),
-        }
+        let result = tokio::select! {
+            output = future => Some(output),
+            _ = expiry => None,
+        };
+        drop(stop);
+        watchdog.join().expect("wall clock watchdog thread");
+        result.unwrap_or_else(|| panic!("{what}"))
     }
 
     /// Reads until the listener closes the connection and returns how long
@@ -311,6 +319,18 @@ pub(crate) mod tests {
             response.push(byte.expect("the listener closed the connection"));
         }
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wall_clock_watchdog_exits_when_the_wait_ends() {
+        let started = std::time::Instant::now();
+        let value = within_a_wall_clock_minute(std::future::ready(7), "unused").await;
+        assert_eq!(value, 7);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "watchdog stayed asleep after the wait ended: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
