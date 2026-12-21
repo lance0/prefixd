@@ -328,6 +328,25 @@ describe("optional controller admission check", () => {
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
   })
 
+  it("says admission checks could not finish when the unavailable preview found no customer", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, outcome: "unavailable", failed_check: "timeout", reason: "Admission check timed out after five seconds.", warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }, 503))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unowned-timed-out", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByText("Admission checks could not finish")).toBeInTheDocument()
+    expect(screen.queryByText("Ownership could not be checked")).not.toBeInTheDocument()
+    expect(within(screen.getByRole("region", { name: "Controller admission" })).getByRole("alert")).toHaveTextContent(warning)
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unowned-timed-out"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+  })
+
   it("shows an unowned-address warning in the form before creation", async () => {
     const warning = "Address 198.51.100.10 belongs to no customer in the inventory."
     controller.route("POST", "/v1/mitigations/preview", () => json({

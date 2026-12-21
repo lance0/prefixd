@@ -1035,7 +1035,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                 : <p className="text-muted-foreground">Optionally check current ownership, safelists, limits and adapter support before creating.</p>}
               {ownershipUnchecked && (
                 <p className="break-words text-warning">
-                  {admission?.candidate?.customer_id ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}
+                  {admission?.candidate ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}
                 </p>
               )}
               {knownWarning && admission?.warning !== knownWarning && (
