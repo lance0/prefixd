@@ -206,6 +206,16 @@ WHERE m.status IN ('active', 'escalated')
 /// Window for `max_new_per_minute`: rows created at the POP, whatever their status now.
 pub(super) const NEW_MITIGATION_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
+/// Only an initial withdrawal transaction can leave recording uncertain. Its
+/// COMMIT step checks the fence before dispatch, so a driver error there is a
+/// lost COMMIT reply.
+pub(super) fn withdrawal_commit(error: PrefixdError) -> PrefixdError {
+    match error {
+        PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
+        other => other,
+    }
+}
+
 pub(super) fn check_new_mitigation_rate(current: u32, max: u32) -> Result<()> {
     if current >= max {
         return Err(PrefixdError::GuardrailViolation(
@@ -1781,11 +1791,10 @@ impl RepositoryTrait for Repository {
             .await;
         // A withdrawal's first save is the only diversion save whose unknown
         // outcome is reported separately from a pre-commit refusal.
-        match committed {
-            Err(PrefixdError::Database(source)) if action == "scrubber_withdraw_requested" => {
-                Err(PrefixdError::WithdrawalCommitUnknown(source))
-            }
-            result => result,
+        if action == "scrubber_withdraw_requested" {
+            committed.map_err(withdrawal_commit)
+        } else {
+            committed
         }
     }
 
@@ -2696,12 +2705,7 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
-        .map_err(|error| match error {
-            // commit_held checks the epoch before dispatch. Only the subsequent
-            // transaction commit can return a driver error here.
-            PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
-            other => other,
-        })?;
+        .map_err(withdrawal_commit)?;
         Ok(stored)
     }
 

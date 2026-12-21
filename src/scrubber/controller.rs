@@ -172,6 +172,15 @@ impl<'a> Observed<'a> {
     }
 }
 
+/// A database error whose row may be stored: a lost COMMIT reply, or the
+/// first withdrawal save's lost COMMIT. Either one stops the turn.
+fn commit_unknown(error: &PrefixdError) -> bool {
+    matches!(
+        error,
+        PrefixdError::Database(_) | PrefixdError::WithdrawalCommitUnknown(_)
+    )
+}
+
 /// The safelist read once per pass, with the repository's overlap semantics.
 fn safelisted(entries: &[crate::db::SafelistEntry], victim: std::net::IpAddr) -> Result<bool> {
     for entry in entries {
@@ -632,12 +641,7 @@ impl ScrubberController {
             return Err(error);
         }
         match saved {
-            Err(error)
-                if matches!(
-                    &error,
-                    PrefixdError::Database(_) | PrefixdError::WithdrawalCommitUnknown(_)
-                ) =>
-            {
+            Err(error) if commit_unknown(&error) => {
                 Self::latch_all(runtime, "durable diversion outcome unknown");
                 Err(error)
             }
@@ -1024,9 +1028,16 @@ impl ScrubberController {
         if !row.dry_run {
             if let Err(error) = self.drive(&db, &mut runtime, &turn, &mut row).await {
                 Self::ensure_epoch(&mut runtime, &turn)?;
-                if matches!(error, PrefixdError::Database(_)) {
+                if commit_unknown(&error) {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
-                    return Err(error);
+                    // The admission committed; a lost COMMIT of the withdrawal
+                    // it then needed leaves the create's outcome unknown.
+                    return Err(match error {
+                        PrefixdError::WithdrawalCommitUnknown(source) => {
+                            PrefixdError::Database(source)
+                        }
+                        error => error,
+                    });
                 }
                 Self::failed(
                     &mut runtime,
@@ -1137,7 +1148,7 @@ impl ScrubberController {
             if let Err(error) = self.drive(&db, &mut runtime, &turn, &mut row).await {
                 Self::ensure_epoch(&mut runtime, &turn)
                     .map_err(DiversionWithdrawalFailure::pending)?;
-                if matches!(error, PrefixdError::Database(_)) {
+                if commit_unknown(&error) {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
                     return Err(DiversionWithdrawalFailure::pending(error));
                 }
@@ -1153,7 +1164,7 @@ impl ScrubberController {
                     }
                     match saved {
                         Ok(()) => {}
-                        Err(error @ PrefixdError::Database(_)) => {
+                        Err(error) if commit_unknown(&error) => {
                             Self::latch_all(&mut runtime, "durable diversion outcome unknown");
                             return Err(DiversionWithdrawalFailure::pending(error));
                         }
@@ -1899,7 +1910,7 @@ impl ScrubberController {
             .await
         {
             Ok(failures) => failures,
-            Err(error @ PrefixdError::Database(_)) => {
+            Err(error) if commit_unknown(&error) => {
                 Self::latch_all(&mut runtime, "durable diversion outcome unknown");
                 return Err(error);
             }

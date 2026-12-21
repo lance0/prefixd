@@ -165,10 +165,12 @@ fn withdrawal<T: Serialize>(
         Err(failure) => {
             let not_saved = failure.withdrawal == WithdrawalOutcome::NotSaved;
             let original = failure.error;
-            let logged_database = matches!(
-                &original,
-                PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_)
-            );
+            // storage_error logs a database cause, so log it only once.
+            let logged = not_saved
+                && matches!(
+                    &original,
+                    PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_)
+                );
             // A pre-commit storage failure is a known refusal: map it to the
             // same 503 storage_unavailable answer as an operator mitigation
             // withdrawal, keeping stored-data decode and other causes typed.
@@ -178,7 +180,7 @@ fn withdrawal<T: Serialize>(
                 original
             };
             let status = error.status_code();
-            if status.is_server_error() && !logged_database {
+            if status.is_server_error() && !logged {
                 crate::api::handlers::log_server_error(&error, "scrubber operation");
             }
             let code = error.code();
@@ -537,6 +539,33 @@ mod tests {
             1,
             "{text}"
         );
+    }
+
+    /// A database cause is logged once at the withdrawal boundary, whether the
+    /// first save was refused, lost its COMMIT reply or committed.
+    #[test]
+    fn diversion_withdrawal_database_failures_are_logged_once() {
+        for outcome in [
+            WithdrawalOutcome::NotSaved,
+            WithdrawalOutcome::Unknown,
+            WithdrawalOutcome::Pending,
+        ] {
+            let logs = CapturedLogs::default();
+            let _subscriber = capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let failure = super::super::controller::DiversionWithdrawalFailure {
+                withdrawal: outcome,
+                error: PrefixdError::Database(sqlx::Error::PoolTimedOut),
+            };
+            drop(withdrawal::<()>(Err(failure)));
+            let text = logs.text();
+            let logged = text.matches("database request failed").count();
+            assert_eq!(logged, 1, "{outcome:?}: {text}");
+        }
     }
 
     #[tokio::test]
