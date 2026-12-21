@@ -6049,6 +6049,40 @@ mod tests {
             }
         }
 
+        /// The incident read finishes in one tenure while a sibling probe is
+        /// still pending; the fence changes before the response is built.
+        #[tokio::test]
+        async fn health_operations_tenure_holds_across_sibling_probes() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::MockPause;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            for regain in [false, true] {
+                let repo = Arc::new(MockRepository::new());
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    Arc::new(MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                seed_incident_evaluation(&state, true);
+                let pause = Arc::new(MockPause::default());
+                *repo.during_health_count.lock().unwrap() = Some(pause.clone());
+                let app = crate::api::create_test_router(state.clone());
+                let request = get(&app, "/v1/health/detail");
+                let interleave = async {
+                    pause.entered.notified().await;
+                    state.fence.set(false);
+                    if regain {
+                        state.fence.set(true);
+                    }
+                    pause.release.notify_one();
+                };
+                let ((_, health), ()) = tokio::join!(request, interleave);
+                let expected = if regain { "unknown" } else { "not_evaluated" };
+                assert_eq!(health["operations"]["status"], expected, "{health}");
+            }
+        }
+
         #[tokio::test]
         async fn health_detail_reads_fence_once_for_status_and_reasons() {
             use crate::bgp::MockAnnouncer;

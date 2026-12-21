@@ -62,6 +62,8 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
     if (operations.reason !== "not_confirmed") return "Operations incident state is unavailable."
     const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
 
+    // 120 s is the evaluator's withdrawal Degraded threshold (signals_for in
+    // src/scheduler/operations.rs); keep the two in step.
     return oldest >= 120
       ? `Operations state is not confirmed: evidence is missing or still being confirmed. Oldest pending withdrawal: ${Math.floor(oldest)}s.`
       : "Operations state is not confirmed: evidence is missing or still being confirmed."

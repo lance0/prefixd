@@ -103,34 +103,31 @@ impl OperationsHealth {
     }
 }
 
-async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) -> OperationsHealth {
+/// The operations state, and the fence epoch of its snapshot and read. The
+/// caller checks that epoch against the fence it reports `status` from.
+async fn observe_operations(
+    state: &AppState,
+    deadline: tokio::time::Instant,
+) -> (OperationsHealth, Option<u64>) {
     // `health_detail` already read `is_active`; `epoch` refuses a standby.
     if state.is_dry_run() {
-        return OperationsHealth::not_evaluated();
+        return (OperationsHealth::not_evaluated(), None);
     }
     let Ok(epoch) = state.fence.epoch() else {
-        return OperationsHealth::not_evaluated();
+        return (OperationsHealth::not_evaluated(), None);
     };
     let snapshot = state.observations.current(Some(epoch));
     if snapshot.reconciliation.is_none() {
-        return OperationsHealth::not_evaluated();
+        return (OperationsHealth::not_evaluated(), Some(epoch));
     }
     let repo = match state.repo.clone().for_bounded_reads(deadline) {
         Ok(repo) => repo,
         Err(error) => {
             tracing::warn!(%error, "operations incident health check failed");
-            return OperationsHealth::unknown("read_failed");
+            return (OperationsHealth::unknown("read_failed"), Some(epoch));
         }
     };
-    let read = repo.open_operations_incident(&state.settings.pop).await;
-    // The read and the snapshot must belong to one tenure. A loss, or a loss
-    // and regain, during the read leaves no state of this tenure to report.
-    match state.fence.epoch() {
-        Err(_) => return OperationsHealth::not_evaluated(),
-        Ok(current) if current != epoch => return OperationsHealth::unknown("not_confirmed"),
-        Ok(_) => {}
-    }
-    match read {
+    let health = match repo.open_operations_incident(&state.settings.pop).await {
         Ok(Some(incident)) => OperationsHealth {
             status: "degraded",
             reason: None,
@@ -154,7 +151,8 @@ async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) ->
             tracing::warn!(%error, "operations incident health check failed");
             OperationsHealth::unknown("read_failed")
         }
-    }
+    };
+    (health, Some(epoch))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -761,6 +759,19 @@ pub async fn health_detail(
             Some(_) => {}
         }
     }
+    // The operations read and `status` must describe one tenure. The fence
+    // can change after that read while a sibling probe is still pending.
+    let operations = match operations {
+        Err(_) => {
+            tracing::warn!("operations incident health check timed out");
+            OperationsHealth::unknown("read_failed")
+        }
+        Ok((_, Some(_))) if !fence_active => OperationsHealth::not_evaluated(),
+        Ok((_, Some(epoch))) if state.fence.epoch().ok() != Some(epoch) => {
+            OperationsHealth::unknown("not_confirmed")
+        }
+        Ok((operations, _)) => operations,
+    };
     let status = if !fence_active {
         "standby"
     } else if reasons.is_empty() {
@@ -804,10 +815,7 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
-        operations: operations.unwrap_or_else(|_| {
-            tracing::warn!("operations incident health check timed out");
-            OperationsHealth::unknown("read_failed")
-        }),
+        operations,
         reasons,
     }))
 }

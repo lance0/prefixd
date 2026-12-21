@@ -178,9 +178,16 @@ pub struct MockRepository {
     /// The next operations-incident read pauses before it answers.
     #[cfg(test)]
     pub during_operations_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// The next health active-mitigation count pauses before it answers.
+    #[cfg(test)]
+    pub during_health_count: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Every operations-incident write fails before COMMIT.
     #[cfg(test)]
     pub fail_operations_writes: std::sync::atomic::AtomicBool,
+    /// The next resolve commits, then reports an error, as a lost COMMIT
+    /// acknowledgement does.
+    #[cfg(test)]
+    pub lose_operations_resolve_ack: std::sync::atomic::AtomicBool,
     /// Highest migration the health read reports.
     #[cfg(test)]
     pub applied_schema: Mutex<Option<i32>>,
@@ -519,7 +526,11 @@ impl MockRepository {
             #[cfg(test)]
             during_operations_read: Default::default(),
             #[cfg(test)]
+            during_health_count: Default::default(),
+            #[cfg(test)]
             fail_operations_writes: Default::default(),
+            #[cfg(test)]
+            lose_operations_resolve_ack: Default::default(),
             #[cfg(test)]
             fail_pending_reads: Default::default(),
             #[cfg(test)]
@@ -614,6 +625,17 @@ fn is_detector_prefix(
 }
 
 impl MockRepository {
+    /// Every operations incident ever opened for `pop`, open or resolved.
+    #[cfg(test)]
+    pub fn operations_incident_count(&self, pop: &str) -> usize {
+        self.operations_incidents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.pop == pop)
+            .count()
+    }
+
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
         self.events
             .lock()
@@ -1931,6 +1953,13 @@ impl RepositoryTrait for MockRepository {
         let now = Utc::now();
         row.resolved_at = Some(now);
         row.updated_at = now;
+        #[cfg(test)]
+        if self
+            .lose_operations_resolve_ack
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
         Ok(Some(row.clone()))
     }
 
@@ -2732,6 +2761,8 @@ impl RepositoryTrait for MockRepository {
         {
             return std::future::pending().await;
         }
+        #[cfg(test)]
+        pause_once(&self.during_health_count).await;
         #[cfg(test)]
         {
             let delay = *self.health_count_delay.lock().unwrap();
