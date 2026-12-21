@@ -65,7 +65,7 @@ export function useStats() {
   )
 }
 
-/** `requestedAt` is the client's monotonic clock when the read was sent. */
+/** `requestedAt` is the client's monotonic clock when this physical request started. */
 export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { requestedAt: number }
 
 export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapshot> {

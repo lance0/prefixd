@@ -1,4 +1,4 @@
-import { cleanup, renderHook, waitFor } from "@testing-library/react"
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it } from "vitest"
 import { buildEvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import type { Mitigation, SpeakerRoutesResponse } from "@/lib/api"
@@ -41,5 +41,56 @@ describe("ladder speaker evidence freshness", () => {
 
     second.resolve(json(empty))
     await waitFor(() => expect(observed().state).toBe("failed"))
+  })
+
+  it("never lets a read already in flight when a row appears cover that row", async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let reads = 0
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+    controller.route("GET", "/v1/speaker/routes", () => (++reads === 1 ? first.promise : second.promise))
+
+    const { wrapper } = appWrapper({ withoutAuth: true })
+    const noRows: Mitigation[] = []
+    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    const observed = () => buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!
+
+    await waitFor(() => expect(result.current.controllerPop).toBe("iad1"))
+    expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(1)
+
+    rerender({ rows: [row] })
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2))
+
+    await act(async () => {
+      first.resolve(json(empty))
+      await first.promise
+    })
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    expect(observed().state).toBe("not_yet")
+
+    second.resolve(json(empty))
+    await waitFor(() => expect(observed().state).toBe("failed"))
+  })
+
+  it("treats a status change that keeps updated_at as a new row version", async () => {
+    const second = deferred<Response>()
+    let reads = 0
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+    controller.route("GET", "/v1/speaker/routes", () => (++reads <= 2 ? json(empty) : second.promise))
+
+    const { wrapper } = appWrapper({ withoutAuth: true })
+    const noRows: Mitigation[] = []
+    const pending: Mitigation = { ...row, status: "pending" }
+    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+
+    await waitFor(() => expect(result.current.controllerPop).toBe("iad1"))
+    await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
+    rerender({ rows: [pending] })
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2))
+    await waitFor(() => expect(result.current.speaker.state === "ready" && result.current.speaker.covers?.(pending)).toBe(true))
+
+    rerender({ rows: [row] })
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(3))
+    expect(buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!.state).toBe("not_yet")
   })
 })

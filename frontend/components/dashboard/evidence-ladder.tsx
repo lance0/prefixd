@@ -76,7 +76,7 @@ export interface LadderSpeakerEvidence {
 }
 
 function rowVersion(mitigation: Mitigation): string {
-  return `${mitigation.mitigation_id}@${mitigation.updated_at}`
+  return `${mitigation.mitigation_id}@${mitigation.updated_at}@${mitigation.status}`
 }
 
 /**
