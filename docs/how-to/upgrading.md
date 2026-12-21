@@ -217,6 +217,86 @@ or omit the field to inherit the global value. Startup, reload and
 A failed reload or update keeps the running configuration. The PUT returns
 `400` and leaves the file unchanged.
 
+### Check playbook order and matchers
+
+Before upgrading, run the new release's `prefixd --check --config <dir>`. It
+can refuse a `playbooks.yaml` that the running release accepts, and the new
+controller does not start with a refused file:
+
+```text
+playbook[1] ("syn_flood_strict") can never be selected: playbook[0] ("syn_flood") comes first and matches every event it matches; remove one, move "syn_flood_strict" first or narrow "syn_flood"
+```
+
+The first matching playbook has always won, so the named later playbook never
+ran. Delete it to keep the current behavior. Moving it first changes which
+playbook answers attacks. A `udp_flood` entry that follows another `udp_flood`
+entry with the same `match` is the common case.
+
+Startup and reload now also run every check that `PUT /v1/config/playbooks`
+runs. Fix these in the file first:
+
+- an empty `playbooks` list, a playbook without steps, or an empty, repeated or
+  over-long name;
+- `ttl_seconds: 0`, which earlier releases replaced with
+  `timers.default_ttl_seconds`, or a value above 86400;
+- `require_confidence_at_least` or `require_persistence_seconds` on the first
+  step, or a confidence outside 0.0 through 1.0.
+
+Playbooks can now match on [`source`, `customer_id`, `service_id`, `min_pps` and
+`min_bps`](../reference/configuration.md#match-criteria). A file without these
+fields selects the same playbooks as before. When upgrading from 0.26.0 or
+earlier, look for `match.source`: those releases ignored it, and it now limits
+the playbook to that detector.
+
+A `udp_amplification` event that falls back to a `udp_flood` playbook now uses
+that playbook's correlation thresholds, not those of the `udp_amplification`
+playbook. If you relied on a stricter `udp_amplification` override to hold such
+events, set the same `correlation` on the `udp_flood` playbook. A signal group
+that passed under one playbook no longer admits an event that selects another,
+except for groups left open by the earlier release.
+
+Those groups keep the playbook name and pass that release stored. It could store
+a pass one playbook earned under the name of another, so until its window ends
+such a group can still admit an event for the playbook it names, even if that
+playbook's thresholds were never met. [Stop every controller that shares the
+database](#policy-decisions-and-migration-032) before starting the new release:
+an earlier controller left running keeps writing such passes. For a clean
+boundary, pause the detectors, stop every earlier controller and run this query
+until it returns `0`, before you start the new release and resume ingestion:
+
+```sql
+SELECT count(*) FROM signal_groups WHERE status = 'open' AND window_expires_at > clock_timestamp();
+```
+
+Do not wait a fixed time instead. A group keeps the deadline it was created
+with, so an earlier `correlation.window_seconds` or another POP's longer window
+can leave it open past the current setting. If you start while the count is above
+zero, you accept that those groups can admit an event on an earlier pass. A group
+that passed with no playbook recorded stays without one and admits no event that
+selects a playbook.
+
+An event that waits at the selected playbook's gate does not extend a rule
+another playbook created, so that rule can expire during the attack. Before you
+add a playbook for one customer or for larger attacks, make sure its
+`correlation` is no stricter than the general playbook's if one source may be
+all you get. A larger event also does not change the action or rate of an active
+rule with the same match; see
+[match criteria](../reference/configuration.md#match-criteria).
+
+`--check` also warns about a `customer_id` or `service_id` that `inventory.yaml`
+does not contain. Correct the ID or add the entry; the playbook matches nothing
+until then.
+
+Before a downgrade, restore the `playbooks.yaml` from before you added the new
+fields, or remove or replace the affected playbooks as a whole. **Do not delete
+only the fields.** A discard limited to one customer would then match every event
+of its vector. Check the order and `correlation` of what remains, and run the
+target release's `prefixd --check` if it has one. Releases 0.27.0 to 0.30.0
+refuse the fields. Releases up to 0.26.0 ignore them and apply the playbook to
+every event of its vector. The
+[database downgrade procedure](#database-schema-version-and-downgrade) still
+applies. Update the dashboard with the controller.
+
 ### Withdrawal answers
 
 Upgrade the dashboard and `prefixdctl` with the controller. In scripts, replace
@@ -2439,9 +2519,10 @@ never took effect. Before upgrading, edit `playbooks.yaml`:
 - Rename `correlation_override:` to `correlation:`. ADR 022 and the 0.18.0
   changelog used the wrong name, and earlier releases ignored the per-playbook
   override written that way.
-- Delete `match.source` and `match.protocol`. Playbooks never honored them, so
-  a playbook scoped to one detector or protocol applied to every event of its
-  vector.
+- Delete `match.protocol`, and `match.source` unless the release you install
+  [supports it](#check-playbook-order-and-matchers). Earlier playbooks never
+  honored them, so a playbook scoped to one detector or protocol applied to
+  every event of its vector.
 - Delete `default_playbook`. Events of an unknown vector use the playbook that
   matches `vector: unknown`.
 - Delete any other key not in the

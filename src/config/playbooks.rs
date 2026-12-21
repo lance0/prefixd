@@ -5,11 +5,15 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::bgp::FlowSpecMatchSupport;
-use crate::config::GuardrailsConfig;
+use crate::config::{GuardrailsConfig, Inventory};
 use crate::domain::{
     ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, FragmentMatch, MatchCriteria,
-    PacketLengthRange, canonical_ports,
+    MatchedConstraints, MatchedFloor, PacketLengthRange, canonical_ports,
 };
+
+/// 2^53 - 1, the largest integer the dashboard's JSON numbers carry exactly. A
+/// larger floor would be rounded by an unrelated save from the editor.
+const MAX_FLOOR: u64 = (1 << 53) - 1;
 
 /// Unknown keys fail closed at every level: an ignored match key would widen a
 /// playbook, and an ignored step or override key would change its response.
@@ -67,6 +71,139 @@ pub struct PlaybookMatch {
     /// select a `prefix` playbook.
     #[serde(default)]
     pub scope: EventScope,
+    /// Exact detector source, as the ingest credential authorized it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub source: Option<String>,
+    /// Exact inventory customer. Detector labels never satisfy it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub customer_id: Option<String>,
+    /// Exact inventory service. Detector labels never satisfy it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub service_id: Option<String>,
+    /// Inclusive floor on the event's `pps`; an event without one never matches.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub min_pps: Option<u64>,
+    /// Inclusive floor on the event's `bps`; an event without one never matches.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub min_bps: Option<u64>,
+}
+
+/// A written matcher needs a value: an empty `source:` read as "not set" would
+/// widen the playbook to every detector.
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// What one event offers the playbook matchers. Customer and service come from
+/// the inventory, `source` from the ingest grant.
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybookQuery<'a> {
+    pub vector: AttackVector,
+    pub scope: EventScope,
+    pub has_ports: bool,
+    pub source: &'a str,
+    pub customer_id: Option<&'a str>,
+    pub service_id: Option<&'a str>,
+    pub pps: Option<i64>,
+    pub bps: Option<i64>,
+}
+
+impl PlaybookMatch {
+    /// Every host event of one vector.
+    pub fn new(vector: AttackVector) -> Self {
+        Self {
+            vector,
+            require_top_ports: false,
+            scope: EventScope::default(),
+            source: None,
+            customer_id: None,
+            service_id: None,
+            min_pps: None,
+            min_bps: None,
+        }
+    }
+
+    /// Every supplied field must match.
+    fn matches(&self, event: &PlaybookQuery<'_>) -> bool {
+        let equal =
+            |wanted: &Option<String>, actual| wanted.is_none() || wanted.as_deref() == actual;
+        // A missing value never satisfies a floor, not even a floor of 0.
+        let reaches = |floor: Option<u64>, actual: Option<i64>| {
+            floor.is_none_or(|floor| {
+                actual
+                    .and_then(|actual| u64::try_from(actual).ok())
+                    .is_some_and(|actual| actual >= floor)
+            })
+        };
+        self.vector == event.vector
+            && self.scope == event.scope
+            && (!self.require_top_ports || event.has_ports)
+            && equal(&self.source, Some(event.source))
+            && equal(&self.customer_id, event.customer_id)
+            && equal(&self.service_id, event.service_id)
+            && reaches(self.min_pps, event.pps)
+            && reaches(self.min_bps, event.bps)
+    }
+
+    /// Whether every event `later` matches also matches `self`, so an entry
+    /// after `self` could never be selected.
+    fn covers(&self, later: &Self) -> bool {
+        let equal = |mine: &Option<String>, theirs| mine.is_none() || mine == theirs;
+        let floor = |mine: Option<u64>, theirs: Option<u64>| {
+            mine.is_none_or(|mine| theirs.is_some_and(|theirs| mine <= theirs))
+        };
+        self.vector == later.vector
+            && self.scope == later.scope
+            && (!self.require_top_ports || later.require_top_ports)
+            && equal(&self.source, &later.source)
+            && equal(&self.customer_id, &later.customer_id)
+            && equal(&self.service_id, &later.service_id)
+            && floor(self.min_pps, later.min_pps)
+            && floor(self.min_bps, later.min_bps)
+    }
+
+    /// The source, inventory and size matchers of a selected playbook with the
+    /// measured values, for the recorded decision. `None` when it has none.
+    pub fn constraints(&self, pps: Option<i64>, bps: Option<i64>) -> Option<MatchedConstraints> {
+        let floor = |minimum: Option<u64>, actual: Option<i64>| {
+            Some(MatchedFloor {
+                minimum: minimum?,
+                actual: actual?,
+            })
+        };
+        let matched = MatchedConstraints {
+            source: self.source.clone(),
+            customer_id: self.customer_id.clone(),
+            service_id: self.service_id.clone(),
+            pps: floor(self.min_pps, pps),
+            bps: floor(self.min_bps, bps),
+        };
+        (matched != MatchedConstraints::default()).then_some(matched)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -262,21 +399,15 @@ impl Playbooks {
     /// without a file, as `--check` does.
     pub fn from_yaml(content: &str) -> Result<Self> {
         let playbooks: Playbooks = crate::config::parse_yaml(content)?;
-        playbooks.validate_steps()?;
+        playbooks.ensure_valid()?;
         Ok(playbooks)
     }
 
-    fn validate_steps(&self) -> Result<()> {
-        let errors = self.playbook_errors();
+    /// [`Playbooks::validate`] as one error, for startup, reload, `--check`
+    /// and save, so each refuses what `PUT /v1/config/playbooks` refuses.
+    fn ensure_valid(&self) -> Result<()> {
+        let errors = self.validate();
         anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
-        for (i, playbook) in self.playbooks.iter().enumerate() {
-            for (j, step) in playbook.steps.iter().enumerate() {
-                step.check(playbook.match_criteria.vector)
-                    .map_err(|error| {
-                        anyhow::anyhow!("playbook[{i}] ({:?}) step[{j}]: {error}", playbook.name)
-                    })?;
-            }
-        }
         Ok(())
     }
 
@@ -411,7 +542,7 @@ impl Playbooks {
         errors
     }
 
-    /// Playbook-level checks shared by load, save and the API.
+    /// Correlation, matcher and prefix-scope checks of [`Playbooks::validate`].
     fn playbook_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (i, pb) in self.playbooks.iter().enumerate() {
@@ -433,11 +564,42 @@ impl Playbooks {
                 }
             }
 
+            for (key, value) in [
+                ("source", &pb.match_criteria.source),
+                ("customer_id", &pb.match_criteria.customer_id),
+                ("service_id", &pb.match_criteria.service_id),
+            ] {
+                if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
+                    errors.push(format!(
+                        "playbook[{i}] ({:?}): match.{key} must not be empty",
+                        pb.name
+                    ));
+                }
+            }
+
+            for (key, floor) in [
+                ("min_pps", pb.match_criteria.min_pps),
+                ("min_bps", pb.match_criteria.min_bps),
+            ] {
+                if floor.is_some_and(|floor| floor > MAX_FLOOR) {
+                    errors.push(format!(
+                        "playbook[{i}] ({:?}): match.{key} must be at most {MAX_FLOOR}",
+                        pb.name
+                    ));
+                }
+            }
+
             // ADR 033: only UDP police may run without a destination port.
             if pb.match_criteria.scope != EventScope::Prefix {
                 continue;
             }
             let ctx = format!("playbook[{}] ({:?})", i, pb.name);
+            // Service data belongs to single assets, never to a whole prefix.
+            if pb.match_criteria.service_id.is_some() {
+                errors.push(format!(
+                    "{ctx}: prefix playbooks cannot set service_id; a prefix has no inventory service, so it would never match"
+                ));
+            }
             if pb.steps.len() != 1 {
                 errors.push(format!(
                     "{ctx}: prefix playbooks support exactly one step in this slice"
@@ -557,21 +719,90 @@ impl Playbooks {
             .collect()
     }
 
+    /// Discard or blackhole playbooks that answer every host event of their
+    /// vector, whatever its detector, customer or size.
+    pub fn catch_all_warnings(&self) -> Vec<String> {
+        self.playbooks
+            .iter()
+            .filter_map(|playbook| {
+                let action = match playbook.steps.first()?.action? {
+                    PlaybookAction::Discard => "discard",
+                    PlaybookAction::Blackhole => "blackhole",
+                    PlaybookAction::Police => return None,
+                };
+                let criteria = &playbook.match_criteria;
+                let any = !criteria.require_top_ports && criteria.constraints(Some(0), Some(0)).is_none();
+                any.then(|| {
+                    format!(
+                        "{action} playbook {:?} matches {} events of any size from every source; set match.min_pps or match.min_bps to add a floor",
+                        playbook.name, criteria.vector
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Playbooks whose customer or service `inventory` does not hold, so they
+    /// match nothing. A warning: the two files can be updated separately.
+    pub fn inventory_warnings(&self, inventory: &Inventory) -> Vec<String> {
+        self.playbooks
+            .iter()
+            .filter_map(|playbook| {
+                let criteria = &playbook.match_criteria;
+                let customer = criteria.customer_id.as_ref();
+                let mut customers = inventory
+                    .customers
+                    .iter()
+                    .filter(|c| customer.is_none_or(|id| *id == c.customer_id))
+                    .peekable();
+                let missing = match (customer, &criteria.service_id) {
+                    (Some(id), _) if customers.peek().is_none() => {
+                        format!("customer_id {id:?}, which inventory.yaml does not contain")
+                    }
+                    (_, Some(id))
+                        if !customers.any(|c| c.services.iter().any(|s| s.service_id == *id)) =>
+                    {
+                        match customer {
+                            Some(customer) => format!(
+                                "service_id {id:?}, which inventory.yaml does not contain for customer {customer:?}"
+                            ),
+                            None => {
+                                format!("service_id {id:?}, which inventory.yaml does not contain")
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(format!(
+                    "playbook {:?} matches {missing}; it matches no events until the inventory has it",
+                    playbook.name
+                ))
+            })
+            .collect()
+    }
+
     /// Log the non-fatal warnings once playbooks take effect, at startup,
     /// reload and `PUT /v1/config/playbooks`.
-    pub fn log_warnings(&self, settings: &crate::config::Settings) {
+    pub fn log_warnings(&self, settings: &crate::config::Settings, inventory: &Inventory) {
+        for warning in self.inventory_warnings(inventory) {
+            tracing::warn!(%warning, "playbook names an unknown customer or service");
+        }
         for warning in self.prefix_scope_warnings(&settings.guardrails) {
             tracing::warn!(%warning, "prefix playbook is unreachable");
         }
         for warning in self.unexecuted_steps_warnings() {
             tracing::warn!(%warning, "playbook steps are not executed");
         }
+        for warning in self.catch_all_warnings() {
+            tracing::warn!(%warning, "playbook has no measurement floor");
+        }
         for warning in self.unban_hold_warnings(settings) {
             tracing::warn!(%warning, "detector unban hold exceeds a playbook TTL");
         }
     }
 
-    /// Validate all playbook rules, returning a list of errors (empty = valid).
+    /// The one validator of load, reload, `--check`, `PUT` and save. Returns
+    /// every error found (empty = valid).
     pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let mut names = HashSet::new();
@@ -635,12 +866,27 @@ impl Playbooks {
             }
         }
 
+        // The first match in file order wins, so an entry an earlier one covers
+        // is dead policy that looks live.
+        for (j, later) in self.playbooks.iter().enumerate() {
+            if let Some((i, earlier)) = self.playbooks[..j]
+                .iter()
+                .enumerate()
+                .find(|(_, earlier)| earlier.match_criteria.covers(&later.match_criteria))
+            {
+                errors.push(format!(
+                    "playbook[{j}] ({:?}) can never be selected: playbook[{i}] ({:?}) comes first and matches every event it matches; remove one, move {:?} first or narrow {:?}",
+                    later.name, earlier.name, later.name, earlier.name
+                ));
+            }
+        }
+
         errors
     }
 
     /// Save playbooks to a YAML file, creating a .bak backup first.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.validate_steps()?;
+        self.ensure_valid()?;
         let path = path.as_ref();
         let parent = path
             .parent()
@@ -676,17 +922,12 @@ impl Playbooks {
         Ok(())
     }
 
-    pub fn find_playbook(
-        &self,
-        vector: AttackVector,
-        has_ports: bool,
-        scope: EventScope,
-    ) -> Option<&Playbook> {
-        self.playbooks.iter().find(|p| {
-            p.match_criteria.vector == vector
-                && p.match_criteria.scope == scope
-                && (!p.match_criteria.require_top_ports || has_ports)
-        })
+    /// The first match in file order. There is no priority and no preference
+    /// for a narrower playbook.
+    pub fn find_playbook(&self, event: &PlaybookQuery<'_>) -> Option<&Playbook> {
+        self.playbooks
+            .iter()
+            .find(|playbook| playbook.match_criteria.matches(event))
     }
 
     pub fn get_initial_step<'a>(&self, playbook: &'a Playbook) -> Option<&'a PlaybookStep> {
@@ -705,6 +946,7 @@ mod tests {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: false,
                 scope: Default::default(),
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -1125,7 +1367,16 @@ mod tests {
         ] {
             assert!(
                 playbooks
-                    .find_playbook(vector, false, EventScope::Host)
+                    .find_playbook(&PlaybookQuery {
+                        vector,
+                        scope: EventScope::Host,
+                        has_ports: false,
+                        source: "fastnetmon",
+                        customer_id: None,
+                        service_id: None,
+                        pps: None,
+                        bps: None,
+                    })
                     .is_some(),
                 "no shipped playbook for {vector}"
             );
@@ -1258,7 +1509,7 @@ mod tests {
     }
 
     /// An unknown key at any playbook level is refused on load and named: an
-    /// ignored `match.source` would apply a detector-scoped playbook to every
+    /// ignored `match.detector` would apply a detector-scoped playbook to every
     /// detector.
     #[test]
     fn load_refuses_and_names_unknown_keys_at_every_level() {
@@ -1270,7 +1521,7 @@ mod tests {
         for (anchor, key) in [
             ("        ttl_seconds: 120\n", "default_playbook: {}\n"),
             ("  - name: udp\n", "    description: scoped\n"),
-            ("      vector: udp_flood\n", "      source: fastnetmon\n"),
+            ("      vector: udp_flood\n", "      detector: fastnetmon\n"),
             ("      vector: udp_flood\n", "      protocol: udp\n"),
             ("      min_sources: 2\n", "      min_source: 3\n"),
             ("        ttl_seconds: 120\n", "        ttl: 60\n"),
@@ -1287,9 +1538,9 @@ mod tests {
     }
 
     /// Negative control: the released `PlaybookMatch` shape, without
-    /// `deny_unknown_fields`, accepts `source:` and drops it.
+    /// `deny_unknown_fields`, accepts `detector:` and drops it.
     #[test]
-    fn released_match_shape_silently_accepted_source() {
+    fn released_match_shape_silently_accepted_an_unknown_key() {
         #[derive(Debug, Deserialize)]
         #[allow(dead_code, reason = "fixture mirrors the released schema")]
         struct ReleasedMatch {
@@ -1297,12 +1548,12 @@ mod tests {
             #[serde(default)]
             require_top_ports: bool,
         }
-        let yaml = "vector: udp_flood\nsource: fastnetmon\n";
+        let yaml = "vector: udp_flood\ndetector: fastnetmon\n";
         crate::config::parse_yaml::<ReleasedMatch>(yaml).unwrap();
         let error = crate::config::parse_yaml::<PlaybookMatch>(yaml)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("unknown field `source`"), "{error}");
+        assert!(error.contains("unknown field `detector`"), "{error}");
     }
 
     /// A blackhole drops all traffic, so it never combines with `rules` or an
@@ -1513,6 +1764,7 @@ playbooks:
                     vector: AttackVector::UdpFlood,
                     require_top_ports: false,
                     scope: Default::default(),
+                    ..PlaybookMatch::new(AttackVector::UdpFlood)
                 },
                 correlation: Some(PlaybookCorrelationOverride {
                     min_sources: Some(2),
@@ -1548,7 +1800,6 @@ playbooks:
     /// Parse, then the load/save check; errors from either are returned.
     fn check(yaml: &str) -> std::result::Result<Playbooks, String> {
         let playbooks: Playbooks = crate::config::parse_yaml(yaml).map_err(|e| e.to_string())?;
-        playbooks.validate_steps().map_err(|e| e.to_string())?;
         let errors = playbooks.validate();
         if !errors.is_empty() {
             return Err(errors.join("; "));
@@ -1898,5 +2149,356 @@ mod unban_hold_config_tests {
         let warnings = playbooks.unban_hold_warnings(&settings);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("playbook \"drop\""));
+    }
+}
+
+#[cfg(test)]
+mod matcher_tests {
+    use super::*;
+
+    fn parsed(yaml: &str) -> Playbooks {
+        crate::config::parse_yaml(yaml).unwrap()
+    }
+
+    /// One police playbook per `(name, match)` pair, in order.
+    fn ordered(entries: &[(&str, &str)]) -> String {
+        entries.iter().fold("playbooks:\n".into(), |yaml, (name, criteria)| {
+            format!(
+                "{yaml}  - name: {name}\n    match: {{vector: udp_flood{criteria}}}\n    steps:\n      - {{action: police, rate_bps: 5000000, ttl_seconds: 120}}\n"
+            )
+        })
+    }
+
+    fn query() -> PlaybookQuery<'static> {
+        PlaybookQuery {
+            vector: AttackVector::UdpFlood,
+            scope: EventScope::Host,
+            has_ports: false,
+            source: "fastnetmon",
+            customer_id: Some("cust"),
+            service_id: Some("svc"),
+            pps: Some(1000),
+            bps: Some(2000),
+        }
+    }
+
+    /// Every supplied field must match exactly; floors are inclusive and a
+    /// missing or negative measurement never reaches one, not even 0.
+    #[test]
+    fn matchers_are_exact_inclusive_and_all_required() {
+        let base = query();
+        let none = PlaybookQuery {
+            customer_id: None,
+            service_id: None,
+            pps: None,
+            bps: None,
+            ..base
+        };
+        let negative = PlaybookQuery {
+            pps: Some(-1),
+            ..base
+        };
+        for (criteria, event, selected) in [
+            ("", none, true),
+            (", source: fastnetmon", base, true),
+            (", source: FastNetMon", base, false),
+            (", source: fastnet", base, false),
+            (", customer_id: cust", base, true),
+            (", customer_id: other", base, false),
+            (", customer_id: cust", none, false),
+            (", service_id: svc", base, true),
+            (", service_id: other", base, false),
+            (", service_id: svc", none, false),
+            (", min_pps: 1000", base, true),
+            (", min_pps: 1001", base, false),
+            (", min_bps: 2000", base, true),
+            (", min_bps: 2001", base, false),
+            (", min_pps: 0", none, false),
+            (", min_bps: 0", none, false),
+            (", min_pps: 0", negative, false),
+            (", min_pps: 9007199254740991", base, false),
+            (
+                ", source: fastnetmon, customer_id: cust, service_id: svc, min_pps: 1000, min_bps: 2000",
+                base,
+                true,
+            ),
+            (
+                ", source: fastnetmon, customer_id: cust, service_id: svc, min_pps: 1000, min_bps: 2001",
+                base,
+                false,
+            ),
+        ] {
+            let books = Playbooks::from_yaml(&ordered(&[("only", criteria)])).unwrap();
+            assert_eq!(
+                books.find_playbook(&event).is_some(),
+                selected,
+                "{criteria} {event:?}"
+            );
+        }
+    }
+
+    /// File order decides, never how narrow an entry is.
+    #[test]
+    fn the_first_match_in_file_order_wins() {
+        let books = Playbooks::from_yaml(&ordered(&[
+            ("large", ", min_pps: 500"),
+            ("customer", ", customer_id: cust, min_pps: 100"),
+            ("default", ""),
+        ]))
+        .unwrap();
+        let name = |event: PlaybookQuery<'_>| books.find_playbook(&event).unwrap().name.clone();
+        assert_eq!(name(query()), "large");
+        assert_eq!(
+            name(PlaybookQuery {
+                pps: Some(499),
+                ..query()
+            }),
+            "customer"
+        );
+        assert_eq!(
+            name(PlaybookQuery {
+                pps: None,
+                ..query()
+            }),
+            "default"
+        );
+    }
+
+    /// An entry an earlier one covers is refused on load, validation and save,
+    /// and the error names both. Overlap without coverage loads.
+    #[test]
+    fn a_covered_playbook_is_refused_and_names_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playbooks.yaml");
+        for (first, second) in [
+            ("", ""),
+            ("", ", require_top_ports: true"),
+            ("", ", source: fastnetmon, min_bps: 0"),
+            (", source: a", ", source: a, customer_id: c"),
+            (", customer_id: c", ", customer_id: c, service_id: s"),
+            (", min_pps: 100", ", min_pps: 100"),
+            (", min_pps: 100", ", min_pps: 101, min_bps: 5"),
+        ] {
+            let yaml = ordered(&[("wide", first), ("dead", second)]);
+            let expected = "playbook[1] (\"dead\") can never be selected: playbook[0] (\"wide\") comes first and matches every event it matches; remove one, move \"dead\" first or narrow \"wide\"";
+            assert_eq!(
+                Playbooks::from_yaml(&yaml).unwrap_err().to_string(),
+                expected,
+                "{first} / {second}"
+            );
+            assert_eq!(parsed(&yaml).validate(), [expected]);
+            assert!(parsed(&yaml).save(&path).is_err());
+            assert!(!path.exists());
+        }
+        for (first, second) in [
+            (", require_top_ports: true", ""),
+            (", scope: prefix", ""),
+            (", source: a", ", source: b"),
+            (", source: a", ""),
+            (", source: a", ", customer_id: a"),
+            (", customer_id: c", ", service_id: s"),
+            (", service_id: s", ""),
+            (", service_id: s", ", service_id: t"),
+            (", min_bps: 101", ", min_bps: 100"),
+            (", min_bps: 101", ""),
+            (", min_pps: 101", ", min_pps: 100"),
+            // A floor of 0 still needs a value.
+            (", min_pps: 0", ""),
+            (", min_pps: 0", ", min_bps: 100"),
+        ] {
+            let yaml = ordered(&[("first", first), ("second", second)]);
+            Playbooks::from_yaml(&yaml).unwrap_or_else(|e| panic!("{first} / {second}: {e}"));
+        }
+    }
+
+    /// Startup, reload, `--check` and save refuse exactly what `PUT` refuses.
+    #[test]
+    fn load_and_save_run_the_validator_of_the_api() {
+        let valid = ordered(&[("only", "")]);
+        let first_step = "{action: police, rate_bps: 5000000, ttl_seconds: 120}";
+        let dir = tempfile::tempdir().unwrap();
+        for yaml in [
+            "playbooks: []\n".to_string(),
+            valid.replace("name: only", "name: ''"),
+            valid.replace("ttl_seconds: 120", "ttl_seconds: 0"),
+            valid.replace("ttl_seconds: 120", "ttl_seconds: 86401"),
+            valid.replace(
+                first_step,
+                "{action: discard, ttl_seconds: 60, require_persistence_seconds: 5}",
+            ),
+            valid.replace(&format!("\n      - {first_step}"), " []"),
+            ordered(&[("same", ", min_pps: 5"), ("same", "")]),
+        ] {
+            let errors = parsed(&yaml).validate();
+            assert_eq!(errors.len(), 1, "{yaml}: {errors:?}");
+            assert_eq!(
+                Playbooks::from_yaml(&yaml).unwrap_err().to_string(),
+                errors[0]
+            );
+            let error = parsed(&yaml).save(dir.path().join("p.yaml")).unwrap_err();
+            assert_eq!(error.to_string(), errors[0]);
+        }
+    }
+
+    /// A matcher without a usable value never loads as "not set".
+    #[test]
+    fn empty_matcher_values_are_refused() {
+        for key in ["source", "customer_id", "service_id", "min_pps", "min_bps"] {
+            for value in ["", "~", "null", "''", "' '"] {
+                let yaml = format!(
+                    "playbooks:\n  - name: only\n    match:\n      vector: udp_flood\n      {key}: {value}\n    steps:\n      - {{action: police, rate_bps: 5000000, ttl_seconds: 120}}\n"
+                );
+                assert!(Playbooks::from_yaml(&yaml).is_err(), "{key}: {value:?}");
+            }
+            let json = serde_json::json!({"vector": "udp_flood", key: null});
+            assert!(
+                serde_json::from_value::<PlaybookMatch>(json).is_err(),
+                "{key}"
+            );
+        }
+        for value in ["-1", "1.5"] {
+            let yaml = ordered(&[("only", &format!(", min_pps: {value}"))]);
+            assert!(Playbooks::from_yaml(&yaml).is_err(), "{value}");
+        }
+    }
+
+    /// The dashboard's numbers are exact only up to 2^53 - 1.
+    #[test]
+    fn a_floor_the_dashboard_would_round_is_refused() {
+        for key in ["min_pps", "min_bps"] {
+            let books = |floor: u64| parsed(&ordered(&[("only", &format!(", {key}: {floor}"))]));
+            assert!(books(9007199254740991).validate().is_empty(), "{key}");
+            for floor in [9007199254740992, 9007199254740993, u64::MAX] {
+                assert_eq!(
+                    books(floor).validate(),
+                    [format!(
+                        "playbook[0] (\"only\"): match.{key} must be at most 9007199254740991"
+                    )]
+                );
+            }
+        }
+    }
+
+    /// A customer or service the inventory lacks warns, and never refuses.
+    #[test]
+    fn an_unknown_customer_or_service_warns() {
+        let inventory = Inventory::from_yaml(
+            "customers:
+  - {customer_id: a, name: A, prefixes: [203.0.113.0/24], services: [{service_id: dns, name: DNS}]}
+  - {customer_id: b, name: B, prefixes: [198.51.100.0/24]}
+",
+        )
+        .unwrap();
+        for (criteria, expected) in [
+            ("", None),
+            (", source: gone", None),
+            (", customer_id: b", None),
+            (", service_id: dns", None),
+            (", customer_id: a, service_id: dns", None),
+            (
+                ", customer_id: gone",
+                Some("customer_id \"gone\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", customer_id: gone, service_id: dns",
+                Some("customer_id \"gone\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", service_id: web",
+                Some("service_id \"web\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", customer_id: b, service_id: dns",
+                Some(
+                    "service_id \"dns\", which inventory.yaml does not contain for customer \"b\";",
+                ),
+            ),
+        ] {
+            let books = Playbooks::from_yaml(&ordered(&[("only", criteria)])).unwrap();
+            let warnings = books.inventory_warnings(&inventory);
+            assert_eq!(
+                warnings.len(),
+                usize::from(expected.is_some()),
+                "{criteria}: {warnings:?}"
+            );
+            if let Some(expected) = expected {
+                assert!(
+                    warnings[0].starts_with(&format!("playbook \"only\" matches {expected}")),
+                    "{warnings:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefix_playbook_refuses_a_service() {
+        let error = Playbooks::from_yaml(&ordered(&[("p", ", scope: prefix, service_id: s")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cannot set service_id"), "{error}");
+    }
+
+    #[test]
+    fn only_an_unbounded_discard_or_blackhole_warns() {
+        let warnings = |criteria: &str, step: &str| {
+            parsed(&ordered(&[("only", criteria)]).replace(
+                "{action: police, rate_bps: 5000000, ttl_seconds: 120}",
+                step,
+            ))
+            .catch_all_warnings()
+        };
+        const DISCARD: &str = "{action: discard, ttl_seconds: 60}";
+        const BLACKHOLE: &str = "{action: blackhole, ttl_seconds: 60}";
+        for step in [DISCARD, BLACKHOLE] {
+            assert_eq!(warnings("", step).len(), 1);
+            assert!(warnings("", step)[0].contains("\"only\""));
+            for bounded in [
+                ", min_pps: 1",
+                ", min_bps: 1",
+                ", source: a",
+                ", customer_id: a",
+                ", require_top_ports: true",
+            ] {
+                assert!(warnings(bounded, step).is_empty(), "{bounded}");
+            }
+        }
+        let police = "{action: police, rate_bps: 5000000, ttl_seconds: 120}";
+        assert!(warnings("", police).is_empty());
+    }
+
+    /// Every playbooks.yaml this repository ships, or shipped, still loads.
+    #[test]
+    fn shipped_and_lab_playbooks_pass_the_validator() {
+        for yaml in [
+            include_str!("../../configs/playbooks.yaml"),
+            include_str!("../../lab/interop/configs/playbooks.yaml"),
+            include_str!("../../lab/interop/configs/playbooks-fastnetmon.yaml"),
+            include_str!("../../tests/fixtures/playbooks/shipped-0.27.0.yaml"),
+        ] {
+            Playbooks::from_yaml(yaml).unwrap();
+        }
+    }
+
+    #[test]
+    fn matchers_survive_save_and_unset_ones_stay_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playbooks.yaml");
+        let books = Playbooks::from_yaml(&ordered(&[
+            (
+                "large",
+                ", source: a, customer_id: c, service_id: s, min_pps: 5, min_bps: 6",
+            ),
+            ("default", ""),
+        ]))
+        .unwrap();
+        books.save(&path).unwrap();
+        let loaded = Playbooks::load(&path).unwrap();
+        let criteria = &loaded.playbooks[0].match_criteria;
+        assert_eq!(criteria.source.as_deref(), Some("a"));
+        assert_eq!(criteria.customer_id.as_deref(), Some("c"));
+        assert_eq!(criteria.service_id.as_deref(), Some("s"));
+        assert_eq!((criteria.min_pps, criteria.min_bps), (Some(5), Some(6)));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("min_pps").count(), 1, "{saved}");
     }
 }

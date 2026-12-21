@@ -233,9 +233,17 @@ fn check_accepts_the_shipped_configuration_and_names_skipped_checks() {
         assert!(stdout.contains(file), "{stdout}");
     }
     assert!(stdout.contains("skipped: playbook checks"), "{stdout}");
-    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(stderr.trim_end(), icmp_warning(directory.path()));
     // No `oidc` block, so nothing mentions single sign-on.
     assert_eq!(sso_words(&stdout), Vec::<String>::new(), "{stdout}");
+}
+
+/// The one warning the shipped playbooks give: ICMP is discarded at any size.
+fn icmp_warning(directory: &Path) -> String {
+    format!(
+        "{}: discard playbook \"icmp_flood_discard\" matches icmp_flood events of any size from every source; set match.min_pps or match.min_bps to add a floor",
+        directory.join("playbooks.yaml").display()
+    )
 }
 
 /// Whole words that name single sign-on, in lowercase.
@@ -281,10 +289,13 @@ fn check_warns_about_an_unknown_key_and_exits_zero() {
     assert!(output.status.success(), "{stdout}");
     assert_eq!(
         stderr_lines(&output),
-        vec![format!(
-            "{}: unknown key `guardrails.max_port`; ignored",
-            directory.path().join("prefixd.yaml").display()
-        )]
+        vec![
+            format!(
+                "{}: unknown key `guardrails.max_port`; ignored",
+                directory.path().join("prefixd.yaml").display()
+            ),
+            icmp_warning(directory.path()),
+        ]
     );
     assert!(stdout.contains("1 unknown key(s) ignored"), "{stdout}");
 }
@@ -302,7 +313,7 @@ fn check_reports_every_error_one_per_line() {
     );
     assert_eq!(output.status.code(), Some(1));
     let lines = stderr_lines(&output);
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 5, "{lines:?}");
     for reason in [
         "quotas.max_active_prefix_per_customer must be nonzero",
         "configuration error: blackhole.lease_seconds must be 5..=3600, got 2",

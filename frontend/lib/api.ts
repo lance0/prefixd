@@ -2388,6 +2388,12 @@ export interface ConfigPlaybook {
     require_top_ports?: boolean
     /** `prefix` playbooks handle detector CIDR events only (ADR 033); omitted means `host`. */
     scope?: "host" | "prefix"
+    /** Absent when unset; the controller refuses null. Editors must round-trip all five: a dropped matcher widens the playbook. */
+    source?: string
+    customer_id?: string
+    service_id?: string
+    min_pps?: number
+    min_bps?: number
   }
   /** Per-playbook correlation override; the API sends null when none is set. Editors must round-trip it. */
   correlation?: {

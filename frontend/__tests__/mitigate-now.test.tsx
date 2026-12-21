@@ -391,12 +391,36 @@ describe("mitigate now dialog stacking and focus", () => {
 describe("playbook prefill", () => {
   const blank = { victimIp: "", dstPorts: "" }
 
-  it("matches the controller's first host playbook for the vector", () => {
+  it("uses the first general host playbook for the vector", () => {
     expect(playbookPrefill("udp_flood", playbooks, blank)).toEqual({
       playbook: "udp_flood_police_first",
       fields: { protocol: "udp", action: "police", rateBps: "5000000", ttl: "120" },
     })
     expect(playbookPrefill("udp_flood", playbooks, { victimIp: "", dstPorts: "53" }).playbook).toBe("udp_ported")
+  })
+
+  // The dialog knows none of these values, so a narrow playbook must never fill the form.
+  it.each([
+    { source: "fastnetmon" }, { customer_id: "cust_a" }, { service_id: "svc_dns" }, { min_pps: 0 }, { min_bps: 0 },
+  ])("skips a playbook limited by %o", (matcher) => {
+    const narrow: ConfigPlaybook = { name: "narrow", match: { vector: "udp_flood", ...matcher }, steps: [{ action: "discard", ttl_seconds: 600 }] }
+    expect(playbookPrefill("udp_flood", [narrow, ...playbooks], blank).playbook).toBe("udp_flood_police_first")
+    expect(playbookPrefill("udp_flood", [narrow], blank)).toEqual({
+      playbook: null, fields: { protocol: "udp" }, note: "No general playbook matches this vector. Choose the action.",
+    })
+  })
+
+  it("never proposes one customer's 40 Gbit/s discard for another address", () => {
+    const customer: ConfigPlaybook = {
+      name: "cust_a_40g", match: { vector: "udp_flood", customer_id: "cust_a", min_bps: 40_000_000_000 },
+      steps: [{ action: "discard", ttl_seconds: 3600 }],
+    }
+
+    const prefill = playbookPrefill("udp_flood", [customer, ...playbooks], { victimIp: "198.51.100.20", dstPorts: "" })
+    expect(prefill).toEqual({
+      playbook: "udp_flood_police_first",
+      fields: { protocol: "udp", action: "police", rateBps: "5000000", ttl: "120" },
+    })
   })
 
   it("uses ICMPv6 for an IPv6 destination", () => {
@@ -409,7 +433,7 @@ describe("playbook prefill", () => {
     expect(blackhole.fields).toEqual({ protocol: "tcp", ttl: "600" })
     expect(blackhole.note).toMatch(/syn_blackhole has no single police or discard action/)
     const none = playbookPrefill("ack_flood", playbooks, blank)
-    expect(none).toEqual({ playbook: null, fields: { protocol: "tcp" }, note: "No playbook matches this vector. Choose the action." })
+    expect(none).toEqual({ playbook: null, fields: { protocol: "tcp" }, note: "No general playbook matches this vector. Choose the action." })
     expect(playbookPrefill("unknown", [], blank).fields.protocol).toBe("any")
   })
 })

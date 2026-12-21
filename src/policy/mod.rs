@@ -1,5 +1,6 @@
 use crate::config::{
-    AmplificationConfig, EventScope, IpContext, Playbook, PlaybookStep, Playbooks, SrcPortsSpec,
+    AmplificationConfig, EventScope, IpContext, Playbook, PlaybookQuery, PlaybookStep, Playbooks,
+    SrcPortsSpec,
 };
 
 use crate::domain::{
@@ -143,7 +144,16 @@ impl PolicyEngine {
         // Find matching playbook
         let playbook = self
             .playbooks
-            .find_playbook(vector, has_ports, scope)
+            .find_playbook(&PlaybookQuery {
+                vector,
+                scope,
+                has_ports,
+                source: &event.source,
+                customer_id: context.map(|c| c.customer_id.as_str()),
+                service_id: context.and_then(|c| c.service_id.as_deref()),
+                pps: event.pps,
+                bps: event.bps,
+            })
             .ok_or_else(|| PrefixdError::NoPlaybookFound(vector.to_string()))?;
 
         // Get initial step
@@ -213,6 +223,7 @@ impl PolicyEngine {
                 original_vector: event.attack_vector(),
                 effective_vector: vector,
                 fallback_reason,
+                matched: playbook.match_criteria.constraints(event.pps, event.bps),
             };
             return Ok(Some(PolicyDecision {
                 vector,
@@ -264,6 +275,7 @@ impl PolicyEngine {
             original_vector: event.attack_vector(),
             effective_vector: vector,
             fallback_reason,
+            matched: playbook.match_criteria.constraints(event.pps, event.bps),
         };
         let intents = self.destination_intents(SelectedIntent { intent, selection }, &ranked)?;
         Ok(Some(PolicyDecision {
@@ -396,6 +408,7 @@ impl PolicyEngine {
                     original_vector: event.attack_vector(),
                     effective_vector: vector,
                     fallback_reason,
+                    matched: playbook.match_criteria.constraints(event.pps, event.bps),
                 };
                 let original = intents.len();
                 intents.push((
@@ -568,6 +581,7 @@ mod tests {
                         vector: AttackVector::UdpFlood,
                         require_top_ports: false,
                         scope: Default::default(),
+                        ..PlaybookMatch::new(AttackVector::UdpFlood)
                     },
                     correlation: None,
                     unban_hold_seconds: None,
@@ -586,6 +600,7 @@ mod tests {
                         vector: AttackVector::SynFlood,
                         require_top_ports: false,
                         scope: Default::default(),
+                        ..PlaybookMatch::new(AttackVector::SynFlood)
                     },
                     correlation: None,
                     unban_hold_seconds: None,
@@ -634,6 +649,7 @@ mod tests {
                         original_vector: vector,
                         effective_vector: vector,
                         fallback_reason: None,
+                        matched: None,
                     }
                 );
                 let intent = selected.intent;
@@ -652,6 +668,7 @@ mod tests {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: true,
                 scope: crate::config::EventScope::Prefix,
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -684,6 +701,7 @@ mod tests {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: false,
                 scope: crate::config::EventScope::Prefix,
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -725,6 +743,7 @@ mod tests {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: true,
                 scope: crate::config::EventScope::Prefix,
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -754,6 +773,7 @@ mod tests {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: true,
                 scope: crate::config::EventScope::Prefix,
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -820,6 +840,7 @@ mod tests {
                 original_vector: AttackVector::UdpFlood,
                 effective_vector: AttackVector::UdpFlood,
                 fallback_reason: None,
+                matched: None,
             }
         );
         let intent = &decision.intents[0].intent;
@@ -1144,6 +1165,7 @@ mod tests {
                     vector: AttackVector::UdpFlood,
                     require_top_ports: false,
                     scope: Default::default(),
+                    ..PlaybookMatch::new(AttackVector::UdpFlood)
                 },
                 correlation: None,
                 unban_hold_seconds: None,
@@ -1329,6 +1351,7 @@ mod tests {
                 original_vector: AttackVector::UdpAmplification,
                 effective_vector: AttackVector::UdpAmplification,
                 fallback_reason: None,
+                matched: None,
             }
         );
         assert_eq!(
@@ -1341,6 +1364,7 @@ mod tests {
                 original_vector: AttackVector::UdpAmplification,
                 effective_vector: AttackVector::UdpAmplification,
                 fallback_reason: None,
+                matched: None,
             }
         );
         event.top_src_ports_json = None;
@@ -1356,6 +1380,7 @@ mod tests {
                 original_vector: AttackVector::UdpAmplification,
                 effective_vector: AttackVector::UdpFlood,
                 fallback_reason: Some(PolicyFallback::NoReflectorPorts),
+                matched: None,
             }
         );
         assert_eq!(fallback.intents.len(), 8);
@@ -1590,6 +1615,7 @@ playbooks:
                 original_vector: AttackVector::UdpAmplification,
                 effective_vector: AttackVector::UdpFlood,
                 fallback_reason: Some(PolicyFallback::NoReflectorPorts),
+                matched: None,
             }
         );
         let intent = &decision.intents[0].intent;
@@ -1694,13 +1720,14 @@ playbooks:
                 original_vector: AttackVector::UdpAmplification,
                 effective_vector: AttackVector::UdpFlood,
                 fallback_reason: Some(PolicyFallback::NoMatchingPlaybook),
+                matched: None,
             }
         );
         assert!(
             decision.intents[0]
                 .intent
                 .reason
-                .ends_with("[udp_amplification fallback: no udp_amplification playbook]"),
+                .ends_with("[udp_amplification fallback: no matching udp_amplification playbook]"),
             "{}",
             decision.intents[0].intent.reason
         );
@@ -1741,6 +1768,7 @@ playbooks:
                         original_vector: AttackVector::UdpFlood,
                         effective_vector: AttackVector::UdpFlood,
                         fallback_reason: None,
+                        matched: None,
                     }
                 );
             }
@@ -1790,6 +1818,228 @@ playbooks:
                 AttackVector::UdpAmplification
             );
             assert_eq!(selected.selection.fallback_reason, None);
+        }
+    }
+
+    const MATCHERS: &str = "
+playbooks:
+  - name: amp_customer
+    match: {vector: udp_amplification, customer_id: cust, min_bps: 100}
+    steps:
+      - ttl_seconds: 300
+        rules:
+          - {match: {src_ports: from_event}, action: discard}
+  - name: large
+    match: {vector: udp_flood, source: fastnetmon, min_bps: 100}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+  - name: hole
+    match: {vector: icmp_flood, service_id: svc_1, min_pps: 10}
+    steps: [{action: blackhole, ttl_seconds: 120}]
+  - name: service
+    match: {vector: udp_flood, customer_id: cust, service_id: svc_1}
+    steps: [{action: police, rate_bps: 2000000, ttl_seconds: 120}]
+";
+
+    fn matcher_event(ip: &str, vector: &str, source: &str, bps: Option<i64>) -> AttackEvent {
+        let mut event = make_event(ip, vector, &[]);
+        event.source = source.into();
+        event.bps = bps;
+        event.pps = None;
+        event.top_src_ports_json = Some("[53]".into());
+        event
+    }
+
+    /// Both address families, matched, unmatched and unknown-customer events,
+    /// and an amplification fallback that applies the udp_flood matchers too.
+    #[test]
+    fn selection_applies_matchers_before_and_after_the_fallback() {
+        use crate::domain::{MatchedConstraints, MatchedFloor};
+        let engine = PolicyEngine::new(Playbooks::from_yaml(MATCHERS).unwrap(), "p".into(), 120);
+        let known = make_context("cust", vec![], vec![]);
+        let other = make_context("other", vec![], vec![]);
+        for ip in ["203.0.113.10", "2001:db8::10"] {
+            for (vector, source, bps, context, expected) in [
+                ("udp_flood", "fastnetmon", Some(100), None, Some("large")),
+                (
+                    "udp_flood",
+                    "fastnetmon",
+                    Some(99),
+                    Some(&known),
+                    Some("service"),
+                ),
+                (
+                    "udp_flood",
+                    "fastnetmon",
+                    None,
+                    Some(&known),
+                    Some("service"),
+                ),
+                (
+                    "udp_flood",
+                    "radware",
+                    Some(100),
+                    Some(&known),
+                    Some("service"),
+                ),
+                ("udp_flood", "radware", Some(100), Some(&other), None),
+                ("udp_flood", "fastnetmon", None, None, None),
+                (
+                    "udp_amplification",
+                    "x",
+                    Some(100),
+                    Some(&known),
+                    Some("amp_customer"),
+                ),
+                // Fallback: the size, customer or inventory context is missing.
+                (
+                    "udp_amplification",
+                    "x",
+                    None,
+                    Some(&known),
+                    Some("service"),
+                ),
+                (
+                    "udp_amplification",
+                    "fastnetmon",
+                    Some(100),
+                    Some(&other),
+                    Some("large"),
+                ),
+                ("udp_amplification", "x", Some(100), Some(&other), None),
+                ("udp_amplification", "x", Some(100), None, None),
+            ] {
+                let event = matcher_event(ip, vector, source, bps);
+                let case = format!("{ip} {vector} {source} {bps:?}");
+                match (engine.evaluate(&event, context), expected) {
+                    (Ok(decision), Some(name)) => {
+                        assert_eq!(decision.intents[0].selection.playbook, name, "{case}")
+                    }
+                    (Err(PrefixdError::NoPlaybookFound(_)), None) => {}
+                    (other, _) => panic!("{case}: {other:?}"),
+                }
+            }
+        }
+        // The record carries what matched, with the measured value.
+        let event = matcher_event("203.0.113.10", "udp_flood", "fastnetmon", Some(250));
+        let decision = engine.evaluate(&event, Some(&known)).unwrap();
+        assert_eq!(
+            decision.intents[0].selection.matched,
+            Some(MatchedConstraints {
+                source: Some("fastnetmon".into()),
+                bps: Some(MatchedFloor {
+                    minimum: 100,
+                    actual: 250
+                }),
+                ..Default::default()
+            })
+        );
+    }
+
+    /// Blackhole and `rules` steps build their records separately from a
+    /// single-action step, and must carry the matched values too.
+    #[test]
+    fn blackhole_and_rules_steps_record_what_matched() {
+        use crate::domain::{MatchedConstraints, MatchedFloor};
+        let engine = PolicyEngine::new(Playbooks::from_yaml(MATCHERS).unwrap(), "p".into(), 120);
+        let known = make_context("cust", vec![], vec![]);
+        let mut event = matcher_event("203.0.113.10", "icmp_flood", "x", None);
+        event.pps = Some(12);
+        let hole = engine.evaluate(&event, Some(&known)).unwrap().intents;
+        assert_eq!(hole[0].intent.action_type, ActionType::Blackhole);
+        let event = matcher_event("203.0.113.10", "udp_amplification", "x", Some(250));
+        let rules = engine.evaluate(&event, Some(&known)).unwrap().intents;
+        assert_eq!(rules[0].selection.rule_index, Some(0));
+        assert_eq!(
+            [&hole[0], &rules[0]].map(|selected| selected.selection.matched.clone()),
+            [
+                Some(MatchedConstraints {
+                    service_id: Some("svc_1".into()),
+                    pps: Some(MatchedFloor {
+                        minimum: 10,
+                        actual: 12
+                    }),
+                    ..Default::default()
+                }),
+                Some(MatchedConstraints {
+                    customer_id: Some("cust".into()),
+                    bps: Some(MatchedFloor {
+                        minimum: 100,
+                        actual: 250
+                    }),
+                    ..Default::default()
+                }),
+            ]
+        );
+    }
+
+    /// A guardrail refusal of the selected playbook is final: the next entry,
+    /// which would police the event, is never tried.
+    #[test]
+    fn a_guardrail_refusal_never_falls_through_to_the_next_playbook() {
+        let books = Playbooks::from_yaml(
+            "
+playbooks:
+  - name: large
+    match: {vector: udp_flood, min_bps: 100}
+    steps: [{action: discard, ttl_seconds: 120}]
+  - name: default
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+",
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(books, "p".into(), 120);
+        let mut event = matcher_event("203.0.113.10", "udp_flood", "a", Some(100));
+        assert!(matches!(
+            engine.evaluate(&event, None),
+            Err(PrefixdError::GuardrailViolation(
+                GuardrailError::DestinationPortsRequired
+            ))
+        ));
+        // Control: below the floor the second playbook answers.
+        event.bps = Some(99);
+        let decision = engine.evaluate(&event, None).unwrap();
+        assert_eq!(decision.intents[0].selection.playbook, "default");
+    }
+
+    /// The inventory decides the customer and service, for both families.
+    #[test]
+    fn inventory_context_feeds_the_matchers() {
+        use crate::config::{Asset, Customer, Inventory, Service};
+        let inventory = Inventory::new(vec![Customer {
+            customer_id: "cust".into(),
+            name: "Customer".into(),
+            prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
+            policy_profile: PolicyProfile::Normal,
+            services: vec![Service {
+                service_id: "svc_1".into(),
+                name: "Service".into(),
+                assets: ["203.0.113.10", "2001:db8::10"]
+                    .map(|ip| Asset {
+                        ip: ip.into(),
+                        role: None,
+                        interface: None,
+                    })
+                    .into(),
+                allowed_ports: AllowedPorts::default(),
+            }],
+        }]);
+        let engine = PolicyEngine::new(Playbooks::from_yaml(MATCHERS).unwrap(), "p".into(), 120);
+        for (ip, selected) in [
+            ("203.0.113.10", true),
+            ("2001:db8::10", true),
+            // The customer's address without a service, and nobody's address.
+            ("203.0.113.11", false),
+            ("2001:db8::11", false),
+            ("198.51.100.1", false),
+        ] {
+            let event = matcher_event(ip, "udp_flood", "radware", Some(1));
+            let context = inventory.lookup_ip(ip);
+            assert_eq!(
+                engine.evaluate(&event, context.as_ref()).is_ok(),
+                selected,
+                "{ip}"
+            );
         }
     }
 }

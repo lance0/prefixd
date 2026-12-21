@@ -518,6 +518,7 @@ fn prefix_state(
             vector: AttackVector::UdpFlood,
             require_top_ports: true,
             scope: EventScope::Prefix,
+            ..PlaybookMatch::new(AttackVector::UdpFlood)
         },
         correlation: None,
         unban_hold_seconds: None,

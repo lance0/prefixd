@@ -70,6 +70,78 @@ describe("playbook YAML editor", () => {
   })
 })
 
+// Neither editor shows these fields as inputs yet; dropping one would widen the playbook.
+describe("match fields the form does not edit", () => {
+  const match = {
+    vector: "udp_flood", require_top_ports: false, scope: "host",
+    source: "fastnetmon", customer_id: "cust_example", service_id: "svc_dns", min_pps: 500000, min_bps: Number.MAX_SAFE_INTEGER,
+  } as const
+
+  const matched = [{ ...fromApi[0], match }, fromApi[1]] satisfies ConfigPlaybook[]
+
+  it("survive a form edit of the same playbook", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    fireEvent.click(screen.getByRole("checkbox"))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0][0].match).toEqual({ ...match, require_top_ports: true })
+    expect(JSON.stringify(onSave.mock.calls[0][0])).toContain('"min_bps":9007199254740991')
+  })
+
+  it("survive a YAML edit", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookYamlEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: yamlText().replace("ttl_seconds: 1800", "ttl_seconds: 900") } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0][0].match).toEqual(match)
+    expect(JSON.stringify(onSave.mock.calls[0][0])).toContain('"min_bps":9007199254740991')
+  })
+
+  // What the controller receives must still be a value it refuses: over the limit, fractional,
+  // null or a string. A literal that would round to an allowed integer is stopped here.
+  it.each([
+    ["9007199254740992", "9007199254740992"],
+    ["9007199254740993", "9007199254740992"],
+    ["18446744073709551615", "18446744073709552000"],
+    ["0x20000000000001", "9007199254740992"],
+    ["1e400", '"1e400"'],
+    ["9".repeat(400), `"${"9".repeat(400)}"`],
+    [".inf", "null"],
+    [".nan", "null"],
+    ["500000.5", "500000.5"],
+    ["9007199254740991.4", null],
+    ["4503599627370497.5", null],
+    ["9007199254740990999e-3", null],
+    ["500000.00000000000000001", null],
+  ])("never turns a typed floor of %s into an allowed one", async (typed, sent) => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookYamlEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: yamlText().replace("min_bps: 9007199254740991", `min_bps: ${typed}`) } })
+    const apply = screen.getByRole("button", { name: "Apply" })
+
+    if (sent === null) {
+      expect(apply).toBeDisabled()
+      expect(screen.getByText(/YAML parse error/)).toBeVisible()
+    } else {
+      fireEvent.click(apply)
+      await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+      expect(JSON.stringify(onSave.mock.calls[0][0])).toContain(`"min_bps":${sent}`)
+    }
+  })
+
+  it.each([["5e5", 500000], ["1.5e3", 1500], ["500000.0", 500000]])("still accepts %s, which is a whole number", async (typed, value) => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookYamlEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: yamlText().replace("min_pps: 500000", `min_pps: ${typed}`) } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0][0].match.min_pps).toBe(value)
+  })
+})
+
 describe("unexecuted steps", () => {
   it("marks only steps after the first as not executed in the card view", () => {
     render(<PlaybookEditor playbooks={fromApi} onSave={vi.fn()} saving={false} />)

@@ -9,8 +9,32 @@ import { AlertCircle, Save, Undo2 } from "lucide-react"
 import { serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
 import { SaveErrors, validatePlaybooks } from "@/components/dashboard/playbook-editor"
 
+/**
+ * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
+ * does. The controller refuses fractions and integers it cannot trust, but would accept this one.
+ */
+function lostFraction(source: string, value: number): boolean {
+  if (!Number.isInteger(value)) return false
+  const [mantissa, exponent = "0"] = source.toLowerCase().split("e")
+  const [whole, fraction = ""] = mantissa.split(".")
+  const decimals = fraction.length - Number(exponent)
+
+  return decimals > 0 && /[1-9]/.test((whole + fraction).slice(-decimals))
+}
+
+const exactFloatTag = yaml.defineScalarTag<number>(yaml.floatCoreTag.tagName, {
+  ...yaml.floatCoreTag,
+  resolve: (source, isExplicit, tagName) => {
+    const value = yaml.floatCoreTag.resolve(source, isExplicit, tagName)
+
+    if (value !== yaml.NOT_RESOLVED && lostFraction(source, value)) throw new Error(`${source} cannot be represented exactly`)
+
+    return value
+  },
+})
+
 // Preserve merge keys accepted by the editor while keeping YAML 1.2 core types.
-const PLAYBOOK_YAML_SCHEMA = yaml.CORE_SCHEMA.withTags(yaml.mergeTag)
+const PLAYBOOK_YAML_SCHEMA = yaml.CORE_SCHEMA.withTags(yaml.mergeTag, exactFloatTag)
 
 interface PlaybookYamlEditorProps {
   playbooks: ConfigPlaybook[]

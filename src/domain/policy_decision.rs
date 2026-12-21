@@ -20,6 +20,52 @@ pub struct PolicySelection {
     #[schema(required = true)]
     #[serde(deserialize_with = "present_nullable")]
     pub fallback_reason: Option<PolicyFallback>,
+    /// The playbook's source, inventory and size matchers that this event
+    /// satisfied; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched: Option<MatchedConstraints>,
+}
+
+/// Matchers beyond vector, scope and ports. Only configured ones are present.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MatchedConstraints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pps: Option<MatchedFloor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bps: Option<MatchedFloor>,
+}
+
+/// A configured `min_pps` or `min_bps` and the event's value that reached it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MatchedFloor {
+    pub minimum: u64,
+    pub actual: i64,
+}
+
+impl std::fmt::Display for MatchedConstraints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let exact = [
+            ("source", &self.source),
+            ("customer", &self.customer_id),
+            ("service", &self.service_id),
+        ];
+        let floors = [("pps", self.pps), ("bps", self.bps)];
+        let parts: Vec<String> = exact
+            .into_iter()
+            .filter_map(|(name, value)| Some(format!("{name} {}", value.as_ref()?)))
+            .chain(floors.into_iter().filter_map(|(name, floor)| {
+                let MatchedFloor { minimum, actual } = floor?;
+                Some(format!("{name} {actual} (minimum {minimum})"))
+            }))
+            .collect();
+        f.write_str(&parts.join(", "))
+    }
 }
 
 /// A required key that may be null. Without `default`, a record missing the
@@ -42,7 +88,7 @@ pub enum PolicyFallback {
 impl std::fmt::Display for PolicyFallback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NoMatchingPlaybook => "no udp_amplification playbook",
+            Self::NoMatchingPlaybook => "no matching udp_amplification playbook",
             Self::NoReflectorPorts => "no reflector source ports",
         })
     }
@@ -64,8 +110,8 @@ pub enum AdmissionCorrelation {
         contributing_sources: Vec<String>,
         explanation: String,
         /// Playbook whose correlation override sets `min_sources` or
-        /// `confidence_threshold`; null when both thresholds are global. The gate uses the playbook matching the event's
-        /// original vector, which can differ from the selection after a fallback.
+        /// `confidence_threshold`; null when both thresholds are global. The
+        /// gate is the selected playbook's, after any fallback.
         #[schema(required = true)]
         #[serde(deserialize_with = "present_nullable")]
         gate_playbook: Option<String>,
@@ -92,7 +138,8 @@ pub enum DecisionVersion {
     V1,
 }
 
-/// Stored once with detector intent. No event payload, configuration or operator text.
+/// Stored once with detector intent. Beyond the matched constraints it holds
+/// no event payload, configuration or operator text.
 ///
 /// Rows are immutable, so only additive changes (a new optional field) may
 /// keep `V1`. Renaming or removing a field, or adding an enum variant that an

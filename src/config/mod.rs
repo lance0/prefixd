@@ -487,6 +487,13 @@ impl AppConfig {
                     .prefix_scope_warnings(&settings.guardrails)
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
+                    .chain(playbooks.catch_all_warnings())
+                    .chain(
+                        loaded
+                            .inventory
+                            .iter()
+                            .flat_map(|inventory| playbooks.inventory_warnings(inventory)),
+                    )
                     .chain(playbooks.unban_hold_warnings(settings))
                     .map(|warning| format!("{}: {warning}", path.display())),
             );
@@ -1272,11 +1279,18 @@ mod tests {
     }
 
     /// The check prints the playbook warnings startup logs, under the
-    /// playbooks file; a one-step playbook set prints none.
+    /// playbooks file. The shipped set has one: its ICMP discard has no floor.
     #[test]
     fn check_reports_unexecuted_playbook_steps() {
         let directory = fixture();
-        assert!(AppConfig::check(directory.path()).warnings.is_empty());
+        let shipped = AppConfig::check(directory.path()).warnings;
+        assert_eq!(shipped.len(), 1, "{shipped:?}");
+        assert!(
+            shipped[0].contains(
+                "discard playbook \"icmp_flood_discard\" matches icmp_flood events of any size"
+            ),
+            "{shipped:?}"
+        );
         std::fs::write(
             directory.path().join("playbooks.yaml"),
             "playbooks:\n  - name: two_steps\n    match: {vector: udp_flood}\n    steps:\n      \
@@ -1292,6 +1306,21 @@ mod tests {
                 "{}: playbook \"two_steps\" has 2 steps; only the first step runs",
                 directory.path().join("playbooks.yaml").display()
             )),
+            "{:?}",
+            check.warnings
+        );
+        // A customer the inventory lacks is a warning too, not an error.
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            "playbooks:\n  - name: typo\n    match: {vector: udp_flood, customer_id: cust_exmaple}\n    steps:\n      \
+             - {action: police, rate_bps: 5000000, ttl_seconds: 120}\n",
+        )
+        .unwrap();
+        let check = AppConfig::check(directory.path());
+        assert!(check.is_ok(), "{:?}", check.errors);
+        assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
+        assert!(
+            check.warnings[0].contains("playbook \"typo\" matches customer_id \"cust_exmaple\""),
             "{:?}",
             check.warnings
         );
@@ -1454,13 +1483,13 @@ mod tests {
         let path = directory.path().join("playbooks.yaml");
         let playbooks = std::fs::read_to_string(&path).unwrap().replacen(
             "    match:\n",
-            "    match:\n      source: fastnetmon\n",
+            "    match:\n      detector: fastnetmon\n",
             1,
         );
         std::fs::write(&path, playbooks).unwrap();
         let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
         assert!(error.contains("playbooks.yaml"), "{error}");
-        assert!(error.contains("unknown field `source`"), "{error}");
+        assert!(error.contains("unknown field `detector`"), "{error}");
     }
 
     fn alerting(url: &str) -> String {

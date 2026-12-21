@@ -39,6 +39,7 @@ fn record(
             original_vector: AttackVector::UdpAmplification,
             effective_vector: AttackVector::UdpFlood,
             fallback_reason: fallback,
+            matched: None,
         },
         correlation: if correlated {
             AdmissionCorrelation::Recorded {

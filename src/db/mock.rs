@@ -3726,6 +3726,7 @@ impl RepositoryTrait for MockRepository {
                 existing.status = SignalGroupStatus::Resolved;
             } else if existing.status == SignalGroupStatus::Open {
                 let met = existing.corroboration_met;
+                let named = existing.playbook_name.clone();
                 let stored = &existing.primary_dimensions;
                 let union = |stored: &[String], incoming: &[String]| {
                     let mut values: Vec<String> =
@@ -3743,7 +3744,13 @@ impl RepositoryTrait for MockRepository {
                 primary_dimensions.interfaces =
                     union(&stored.interfaces, &group.primary_dimensions.interfaces);
                 *existing = group.clone();
-                existing.corroboration_met |= met;
+                // As in PostgreSQL: the first name stays, an unnamed group that
+                // passed gains none, and only the group's playbook sets the pass.
+                if met || named.is_some() {
+                    existing.playbook_name = named;
+                }
+                existing.corroboration_met = met
+                    || (group.corroboration_met && existing.playbook_name == group.playbook_name);
                 existing.primary_dimensions = primary_dimensions;
             }
         }

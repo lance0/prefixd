@@ -1323,6 +1323,7 @@ fn test_playbooks() -> Playbooks {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: false,
                 scope: Default::default(),
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
             unban_hold_seconds: None,
@@ -3081,6 +3082,67 @@ async fn test_update_playbooks_checks_and_keeps_the_unban_hold() {
     assert_eq!(written.playbooks[0].unban_hold_seconds, Some(240));
 }
 
+/// `PUT`, the file reload and `--check` refuse a covered playbook with one
+/// text, and the editor returns the matchers it was sent.
+#[tokio::test]
+async fn covered_playbooks_are_refused_everywhere_and_matchers_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let path = "/v1/config/playbooks";
+    let file = directory.path().join("playbooks.yaml");
+    let entry = |name: &str, criteria: serde_json::Value| {
+        serde_json::json!({"name": name, "match": criteria,
+            "steps": [{"action": "police", "rate_bps": 5000000, "ttl_seconds": 120}]})
+    };
+    let wide = entry("wide", serde_json::json!({"vector": "udp_flood"}));
+    let narrow = entry(
+        "narrow",
+        serde_json::json!({"vector": "udp_flood", "source": "fastnetmon", "customer_id": "c",
+            "service_id": "s", "min_pps": 1000, "min_bps": 2000}),
+    );
+    let bad = serde_json::json!({"playbooks": [wide, narrow]}).to_string();
+    let error =
+        "playbook[1] (\"narrow\") can never be selected: playbook[0] (\"wide\") comes first";
+    let before = std::fs::read(&file).unwrap();
+    let (status, refused) = correlation_config_request(&app, "PUT", path, &bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let text = refused["details"]["errors"][0].as_str().unwrap();
+    assert!(text.starts_with(error), "{refused}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    // JSON is YAML, so the refused body also serves as the file.
+    std::fs::write(&file, &bad).unwrap();
+    let (status, refused) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains(error),
+        "{refused}"
+    );
+    let check = prefixd::config::AppConfig::check(directory.path());
+    assert!(
+        check.errors.iter().any(|e| e.contains(error)),
+        "{:?}",
+        check.errors
+    );
+
+    let good = serde_json::json!({"playbooks": [narrow, wide]}).to_string();
+    let (status, body) = correlation_config_request(&app, "PUT", path, &good).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, saved) = correlation_config_request(&app, "GET", path, "").await;
+    for (field, value) in narrow["match"].as_object().unwrap() {
+        assert_eq!(&saved["playbooks"][0]["match"][field], value, "{saved}");
+    }
+    assert!(
+        saved["playbooks"][1]["match"].get("source").is_none(),
+        "{saved}"
+    );
+    let (status, _) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, again) = correlation_config_request(&app, "GET", path, "").await;
+    assert_eq!(again["playbooks"], saved["playbooks"]);
+}
+
 #[tokio::test]
 async fn test_update_playbooks_invalid_json_returns_400() {
     let app = setup_app().await;
@@ -3202,7 +3264,7 @@ async fn test_update_playbooks_unknown_key_returns_400_and_keeps_file() {
             "default_playbook",
             body(r#","default_playbook":{}"#, "", ""),
         ),
-        ("source", body("", r#","source":"fastnetmon""#, "")),
+        ("detector", body("", r#","detector":"fastnetmon""#, "")),
         ("ttl", body("", "", r#","ttl":60"#)),
     ] {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -9622,6 +9684,63 @@ async fn reload_warns_about_unknown_keys() {
     assert!(warnings(&capture).is_empty());
 }
 
+/// Reload checks playbook customers against the inventory it is loading, and
+/// `PUT` against the running one. Both apply the playbooks and only warn.
+#[tokio::test]
+async fn reload_and_put_warn_about_customers_missing_from_the_inventory() {
+    let capture = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(capture.clone())
+            .finish(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let warnings = || -> Vec<String> {
+        capture
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| {
+                event["fields"]["message"] == "playbook names an unknown customer or service"
+            })
+            .map(|event| event["fields"]["warning"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let expected = [
+        "playbook \"gone\" matches customer_id \"cust_gone\", which inventory.yaml does not contain; it matches no events until the inventory has it",
+    ];
+    // Only the file on disk holds cust_new until the reload publishes it.
+    std::fs::write(
+        directory.path().join("inventory.yaml"),
+        "customers:\n  - {customer_id: cust_new, name: New, prefixes: [198.51.100.0/24]}\n",
+    )
+    .unwrap();
+    let playbook = |name: &str, customer: &str| {
+        serde_json::json!({
+            "name": name, "match": {"vector": "udp_flood", "customer_id": customer},
+            "steps": [{"action": "police", "rate_bps": 5_000_000, "ttl_seconds": 120}],
+        })
+    };
+    let body = serde_json::json!({
+        "playbooks": [playbook("new", "cust_new"), playbook("gone", "cust_gone")],
+    })
+    .to_string();
+    std::fs::write(directory.path().join("playbooks.yaml"), &body).unwrap();
+    let (status, answer) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(warnings(), expected);
+
+    capture.clear();
+    let (status, answer) =
+        correlation_config_request(&app, "PUT", "/v1/config/playbooks", &body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(warnings(), expected);
+}
+
 /// Reload refuses the removed `bearer` mode with 422, and the refused reload
 /// applies nothing: a valid playbook change in the same reload is not loaded.
 #[tokio::test]
@@ -11748,6 +11867,7 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
                 vector: AttackVector::UdpFlood,
                 require_top_ports: false,
                 scope: Default::default(),
+                ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: Some(PlaybookCorrelationOverride {
                 min_sources: Some(2),

@@ -941,6 +941,9 @@ impl MitigationResponse {
                 if let Some(reason) = decision["reason"].as_str() {
                     lines.push(format!("Policy reason:  {reason}"));
                 }
+                if let Some(matched) = &selection.matched {
+                    lines.push(format!("Policy match:   {matched}"));
+                }
                 if let Some(fallback) = &selection.fallback_reason {
                     lines.push(format!("Fallback:       {fallback}"));
                 }
@@ -5023,7 +5026,11 @@ mod tests {
                     "chunk_index": 2,
                     "original_vector": "udp_amplification",
                     "effective_vector": "udp_flood",
-                    "fallback_reason": "no_reflector_ports"
+                    "fallback_reason": "no_reflector_ports",
+                    "matched": {
+                        "source": "arbor\u{1b}[0m", "customer_id": "cust\nforged",
+                        "pps": {"minimum": 1000, "actual": 2500}
+                    }
                 },
                 "reason": "chose café\u{1b}[2J\nnext",
                 "correlation": {
@@ -5046,6 +5053,7 @@ mod tests {
                 "Policy:         playbook dns\\u{1b}[31m\\nplaybook, step 0, rule none, chunk 2",
                 "Policy vector:  udp_amplification -> udp_flood",
                 "Policy reason:  chose café\\u{1b}[2J\\nnext",
+                "Policy match:   source arbor\\u{1b}[0m, customer cust\\nforged, pps 2500 (minimum 1000)",
                 "Fallback:       no reflector source ports",
                 "Correlation:    group 7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
                 "Sources:        2 (minimum 2): arbor\\u{1b}[0m, fastnetmon",
@@ -5144,7 +5152,7 @@ mod tests {
                 "Policy:         playbook udp_default, step 0, rule none, chunk 0",
                 "Policy vector:  udp_amplification -> udp_flood",
                 "Policy reason:  fallback",
-                "Fallback:       no udp_amplification playbook",
+                "Fallback:       no matching udp_amplification playbook",
                 "Correlation:    unavailable",
             ]
         );

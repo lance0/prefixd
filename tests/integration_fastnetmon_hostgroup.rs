@@ -122,6 +122,7 @@ fn prefix_playbook(vector: AttackVector, action: PlaybookAction) -> Playbook {
             require_top_ports: action == PlaybookAction::Discard
                 || vector != AttackVector::UdpFlood,
             scope: EventScope::Prefix,
+            ..PlaybookMatch::new(vector)
         },
         correlation: None,
         unban_hold_seconds: None,

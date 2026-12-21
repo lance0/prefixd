@@ -135,6 +135,8 @@ use crate::error::ApiErrorCode;
             crate::domain::DecisionVersion,
             crate::domain::PolicySelection,
             crate::domain::PolicyFallback,
+            crate::domain::MatchedConstraints,
+            crate::domain::MatchedFloor,
             crate::domain::AdmissionCorrelation,
             WithdrawalPendingResponse,
             PendingWithdrawalAnswer,
@@ -754,6 +756,15 @@ mod tests {
                 .unwrap()
                 .contains(&"null".into())
         );
+        let matched = selection["properties"]["matched"].to_string();
+        assert!(matched.contains("MatchedConstraints"), "{matched}");
+        for field in ["source", "customer_id", "service_id", "pps", "bps"] {
+            assert!(schemas["MatchedConstraints"]["properties"][field].is_object());
+        }
+        assert!(schemas["MatchedFloor"]["properties"]["actual"].is_object());
+        for field in ["source", "customer_id", "service_id", "min_pps", "min_bps"] {
+            assert!(schemas["PlaybookMatch"]["properties"][field].is_object());
+        }
         let correlation = schemas["AdmissionCorrelation"].to_string();
         for state in ["disabled", "recorded", "gate_playbook"] {
             assert!(correlation.contains(state), "{correlation}");
