@@ -2532,6 +2532,9 @@ mod tests {
         tokio::time::advance(Duration::from_secs(40)).await;
         assert!(keeper.renewal_overdue());
         tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(keeper.health().state, LeaseState::EstimateLapsed);
+        assert_eq!(keeper.health().remaining_seconds, None);
+        keeper.confirm_lapse(&speaker).await;
         assert_eq!(keeper.health().state, LeaseState::Live);
         assert_eq!(keeper.health().remaining_seconds, Some(120));
 

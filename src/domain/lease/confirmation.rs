@@ -85,6 +85,11 @@ impl LeaseKeeper {
             && let Some(sample) = held.live
             && sample.deadline > now
         {
+            // A long adoption outlasts local proof. Only a positive owner
+            // confirmation can keep its countdown visible past that boundary.
+            if held.confirmation.is_none() && now >= sample.at + self.lease_duration() {
+                return (EstimateLapsed, None, None);
+            }
             let left = sample.deadline - now;
             return (
                 held.state,

@@ -247,6 +247,35 @@ impl InjectionLeases for ReadGate {
 }
 
 #[tokio::test(start_paused = true)]
+async fn pending_owner_read_hides_long_adoption_after_local_lapse() {
+    let keeper = LeaseKeeper::new(OWNER.into(), 60);
+    keeper.recover(&LostRenewal::new().inner).await.unwrap();
+    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    advance(LEASE - Duration::from_millis(1)).await;
+    assert_eq!(keeper.health().remaining_seconds, Some(121));
+
+    let speaker = ReadGate::new(Ok(Some(LeaseObservation {
+        generation: PAIR,
+        remaining_ms: 120_000,
+    })));
+    advance(Duration::from_millis(1)).await;
+    let mut read = std::pin::pin!(keeper.confirm_lapse(&speaker));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert_eq!(speaker.reads.load(SeqCst), 1);
+    let pending = keeper.health();
+    assert_eq!(pending.state, LeaseState::EstimateLapsed);
+    assert_eq!(pending.remaining_seconds, None);
+    assert!(pending.overdue_at_lapse);
+    assert_eq!(keeper.metric_state(Some(0)), LeaseState::EstimateLapsed);
+
+    speaker.release.notify_one();
+    read.await;
+    assert_eq!(keeper.health().remaining_seconds, Some(120));
+    assert_eq!(keeper.metric_state(Some(0)), LeaseState::Live);
+    assert!(keeper.health().renewal_overdue);
+}
+
+#[tokio::test(start_paused = true)]
 async fn confirmation_worker_retries_timeout_and_failure_without_refreshing_proof() {
     let keeper = active();
     let speaker = ReadGate::new(Err(PrefixdError::Internal("unavailable".into())));
