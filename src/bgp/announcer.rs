@@ -646,10 +646,41 @@ pub struct PeerExport {
     pub advertised_path_id: u32,
 }
 
+/// Maximum number of input keys in one rustbgpd export walk.
+pub const MAX_EXPORT_KEYS: usize = 1_000;
+
+/// Per-key result of a complete walk: absent, present (possibly no peers), or rejected.
+pub type ExportRead = Result<Option<Vec<PeerExport>>>;
+
 /// Optional, read-only export observation of local routes and FlowSpec rules. It is
 /// separate from every writer and mutates nothing.
 #[async_trait]
 pub trait ExportObserver: Send + Sync {
+    /// Single-key observers keep their individual deadlines and error boundaries.
+    fn export_batch_size(&self) -> usize {
+        1
+    }
+
+    /// Results in input order. A failed walk returns no partial results.
+    async fn blackhole_export_batch(&self, keys: &[ipnet::IpNet]) -> Result<Vec<ExportRead>> {
+        let [prefix] = keys else {
+            return Err(PrefixdError::InvalidRequest(
+                "expected one blackhole key".into(),
+            ));
+        };
+        Ok(vec![self.blackhole_exports(prefix).await])
+    }
+
+    /// As for blackholes, with the complete global or VPN match key.
+    async fn flowspec_export_batch(&self, keys: &[&FlowSpecNlri]) -> Result<Vec<ExportRead>> {
+        let [nlri] = keys else {
+            return Err(PrefixdError::InvalidRequest(
+                "expected one FlowSpec key".into(),
+            ));
+        };
+        Ok(vec![self.flowspec_exports(nlri).await])
+    }
+
     /// Every configured addressed peer's disposition of the blackhole at `prefix`
     /// (`path_id` 0), read to the last page. `None` when the speaker holds no
     /// local route at that key. Peers without a session use `NotEstablished`.

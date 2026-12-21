@@ -260,6 +260,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
+  blackhole walks share the same 10-second budget. Log parsers should use the
+  [export summary fields](docs/reference/speaker-backends.md#export-evidence)
+  instead of per-rule `prefix`, `kind`, `reason` and `error` fields.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
   timeouts.** When the lifecycle deadline expires during connection checkout,
   the log now reports `cause=client_deadline`. A timeout from the pool still
@@ -413,6 +417,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **One export warning per pass when no peer is Established.** The summary
+  replaces a warning for each rule. Mitigation detail and health still show
+  which rules have no committed export.
 - **Sign-in failures show readable messages instead of raw JSON.** `401` and
   the `400 validation_failed` the controller returns for a malformed username or
   an empty or over-long password show "Invalid username or password"; a `401`

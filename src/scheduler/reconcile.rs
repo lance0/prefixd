@@ -47,19 +47,7 @@ struct ExpiryBatch {
     failure: Option<anyhow::Error>,
 }
 
-enum ExportTarget {
-    Blackhole(ipnet::IpNet),
-    FlowSpec(crate::domain::FlowSpecNlri),
-}
-
-impl ExportTarget {
-    fn prefix(&self) -> String {
-        match self {
-            Self::Blackhole(prefix) => prefix.to_string(),
-            Self::FlowSpec(nlri) => nlri.dst_prefix.clone(),
-        }
-    }
-}
+mod exports;
 
 /// Audit reason for a local blackhole route withdrawn because its row is already terminal.
 pub const ORPHANED_AFTER_DOWNTIME: &str = "orphaned after controller downtime";
@@ -2101,143 +2089,6 @@ impl ReconciliationLoop {
     ) {
         self.observe_exports(blackholes, None, sessions, epoch)
             .await;
-    }
-
-    /// Both route kinds share one rotating, bounded read pass. Unknown inventories
-    /// retain their previous snapshot; partial speaker reads are never empty.
-    async fn observe_exports(
-        &self,
-        blackholes: Option<Vec<(uuid::Uuid, ipnet::IpNet)>>,
-        flowspec: Option<Vec<(uuid::Uuid, crate::domain::FlowSpecNlri)>>,
-        sessions: Option<&crate::error::Result<Vec<crate::bgp::PeerStatus>>>,
-        epoch: Option<u64>,
-    ) {
-        use crate::domain::BlackholeExportEvidence;
-        let (Some(state), Some(epoch)) = (&self.state, epoch) else {
-            return;
-        };
-        if !state
-            .fence
-            .with_observation_epoch(|current| current == Some(epoch))
-        {
-            return;
-        }
-        let known_blackholes = blackholes.is_some() && self.announcer.export_observer().is_some();
-        let known_flowspec =
-            flowspec.is_some() && self.announcer.flowspec_export_observer().is_some();
-        let mut candidates = Vec::new();
-        if let (Some(routes), Some(observer)) = (blackholes, self.announcer.export_observer()) {
-            candidates.extend(
-                routes
-                    .into_iter()
-                    .map(|(id, prefix)| (id, ExportTarget::Blackhole(prefix), observer)),
-            );
-        }
-        if let (Some(routes), Some(observer)) =
-            (flowspec, self.announcer.flowspec_export_observer())
-        {
-            candidates.extend(
-                routes
-                    .into_iter()
-                    .map(|(id, nlri)| (id, ExportTarget::FlowSpec(nlri), observer)),
-            );
-        }
-        candidates.sort_unstable_by_key(|(id, _, _)| *id);
-        let count = candidates.len();
-        if count > 0 {
-            let start = self
-                .export_cursor
-                .load(std::sync::atomic::Ordering::Relaxed)
-                % count;
-            candidates.rotate_left(start);
-        }
-        let sessions = match sessions {
-            Some(Ok(peers)) => Some(peers.as_slice()),
-            _ => None,
-        };
-        let now = chrono::Utc::now();
-        // shortcut: one fixed pass budget, revisit if qualified rule tables need longer.
-        let deadline = tokio::time::Instant::now() + EXPORT_OBSERVATION_BUDGET;
-        let mut blackhole_routes = std::collections::HashMap::new();
-        let mut flowspec_routes = std::collections::HashMap::new();
-        let mut cut_off = None;
-        for (index, (id, target, observer)) in candidates.into_iter().enumerate() {
-            let read = async {
-                match &target {
-                    ExportTarget::Blackhole(prefix) => observer.blackhole_exports(prefix).await,
-                    ExportTarget::FlowSpec(nlri) => observer.flowspec_exports(nlri).await,
-                }
-            };
-            let (read, budget_exhausted) = match tokio::time::timeout_at(deadline, read).await {
-                Ok(result) => (result, false),
-                Err(_) => {
-                    cut_off.get_or_insert(index);
-                    (
-                        Err(crate::error::PrefixdError::Internal(
-                            "export observation budget for this pass exhausted".into(),
-                        )),
-                        true,
-                    )
-                }
-            };
-            let prefix = target.prefix();
-            let (store, routes, kind) = match target {
-                ExportTarget::Blackhole(_) => {
-                    (&state.export_evidence, &mut blackhole_routes, "blackhole")
-                }
-                ExportTarget::FlowSpec(_) => (
-                    &state.flowspec_export_evidence,
-                    &mut flowspec_routes,
-                    "flowspec",
-                ),
-            };
-            let mut evidence = BlackholeExportEvidence::from_read(&read, sessions, now);
-            if let Some(error) = evidence.error.clone() {
-                tracing::warn!(%prefix, kind, error, "export read failed; export unknown");
-                if let Some(previous) = store.get(id, Some(epoch)) {
-                    if kind == "flowspec" {
-                        evidence = previous;
-                        evidence.status = crate::domain::ExportObservation::Error;
-                        evidence.error = Some(error);
-                        evidence.counts = Default::default();
-                    } else {
-                        // Preserve the existing blackhole error response contract.
-                        evidence.warning = previous.warning;
-                    }
-                }
-                // A retained row can have a different failure on this pass.
-                evidence.set_read_cause(if budget_exhausted {
-                    crate::domain::ExportReadCause::BudgetExhausted
-                } else {
-                    crate::domain::ExportReadCause::Failed
-                });
-            }
-            if let Some(warning) = &evidence.warning {
-                tracing::warn!(%prefix, kind, reason = warning.reason,
-                    "last complete export observation has no committed Established peer");
-            }
-            routes.insert(id, (prefix, evidence));
-        }
-        state.fence.with_observation_epoch(|current| {
-            if current != Some(epoch) {
-                return;
-            }
-            if known_blackholes {
-                state.export_evidence.replace(now, epoch, blackhole_routes);
-            }
-            if known_flowspec {
-                state
-                    .flowspec_export_evidence
-                    .replace(now, epoch, flowspec_routes);
-            }
-            if count > 0 {
-                self.export_cursor.fetch_add(
-                    cut_off.unwrap_or(count).max(1),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            }
-            crate::observability::metrics::update_export_metrics(state, current);
-        });
     }
 
     fn build_flowspec_rule(
@@ -9680,6 +9531,7 @@ mod tests {
     #[cfg(feature = "test-utils")]
     mod replay_budget_tests;
 
+    mod export_batches;
     mod operations;
     mod turns;
 }

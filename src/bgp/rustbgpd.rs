@@ -40,6 +40,9 @@ pub(crate) const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
 #[path = "rustbgpd_guarded.rs"]
 mod guarded;
 
+#[path = "rustbgpd/export_batch.rs"]
+mod export_batch;
+
 /// `major.minor.patch`, ignoring any pre-release or build suffix.
 pub(crate) fn parse_version(version: &str) -> Option<[u64; 3]> {
     let core = version.split(['-', '+']).next()?;
@@ -2370,6 +2373,24 @@ impl ExportObserver for RustBgpdAnnouncer {
             }
         })
         .await
+    }
+
+    fn export_batch_size(&self) -> usize {
+        crate::bgp::MAX_EXPORT_KEYS
+    }
+
+    async fn blackhole_export_batch(
+        &self,
+        keys: &[ipnet::IpNet],
+    ) -> Result<Vec<crate::bgp::ExportRead>> {
+        export_batch::blackhole_batch(self, keys).await
+    }
+
+    async fn flowspec_export_batch(
+        &self,
+        keys: &[&FlowSpecNlri],
+    ) -> Result<Vec<crate::bgp::ExportRead>> {
+        export_batch::flowspec_batch(self, keys).await
     }
 }
 
