@@ -1005,8 +1005,8 @@ impl ScrubberController {
         reason: String,
     ) -> Result<Diversion> {
         if reason.trim().is_empty() || reason.len() > 1024 {
-            return Err(PrefixdError::InvalidRequest(
-                "reason must contain text and be at most 1024 UTF-8 bytes".into(),
+            return Err(PrefixdError::InvalidReason(
+                "reason must contain text and be at most 1024 UTF-8 bytes",
             ));
         }
         let mut runtime = self.runtime.lock().await;

@@ -737,7 +737,7 @@ async fn a_bulk_withdrawal_stops_at_the_end_of_its_turn() {
                 assert_eq!(result["status"], "pending", "{at}");
             } else {
                 assert_eq!(result["status"], "not_saved", "{at}");
-                assert_eq!(result["code"], "standby", "{at}");
+                assert_eq!(result["code"], "fence_lost", "{at}");
             }
             assert_eq!(stored(&f, *id).await.is_active(), index >= done, "{at}");
         }

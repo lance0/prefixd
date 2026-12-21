@@ -165,7 +165,7 @@ function bulkSuccess(ids: string[]): BulkWithdrawResponse {
   }
 }
 
-function bulkFailure(ids: string[], code = "withdrawal_failed", error = "withdrawal failed"): BulkWithdrawResponse {
+function bulkFailure(ids: string[], code = "storage_unavailable", error = "withdrawal failed"): BulkWithdrawResponse {
   return {
     withdrawn: 0,
     pending: 0,
@@ -305,7 +305,7 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
 
   it("announces a not-saved rejection and preserves the reason for a retry", async () => {
     withdrawals(
-      () => json({ error: "Speaker reply lost", code: "invalid_request", withdrawal: "not_saved" }, 400),
+      () => json({ error: "Speaker reply lost", code: "validation_failed", withdrawal: "not_saved" }, 400),
       () => completed(),
     )
     await renderView(view)
@@ -551,7 +551,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
 
   it.each(["pending", "expired"] as const)("records the submitted target as not saved when another becomes %s before a whole-request not-saved answer", async (state) => {
     bulkWithdrawals(
-      () => json({ error: "request rejected", code: "invalid_request", withdrawal: "not_saved" }, 400),
+      () => json({ error: "request rejected", code: "validation_failed", withdrawal: "not_saved" }, 400),
       () => json(bulkSuccess([targets[1].mitigation_id])),
     )
     await renderView("list")
@@ -650,7 +650,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
         unknown: 1,
         results: [
           { mitigation_id: targets[0].mitigation_id, status: "unknown", error: "commit answer lost", code: "withdrawal_unknown" },
-          { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "speaker down" },
+          { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker down" },
         ],
       }),
       () => json(bulkSuccess([targets[1].mitigation_id])),
@@ -679,7 +679,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
 
   it("does not resend a failed bulk target that becomes pending after the dialog opened", async () => {
     bulkWithdrawals(
-      () => json(bulkFailure([targets[0].mitigation_id, targets[1].mitigation_id], "withdrawal_failed", "speaker down")),
+      () => json(bulkFailure([targets[0].mitigation_id, targets[1].mitigation_id], "storage_unavailable", "speaker down")),
       () => json(bulkSuccess([targets[1].mitigation_id])),
     )
     await renderView("list")
@@ -722,7 +722,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
   })
 
   it.each(["list", "detail"] as const)("blocks an open confirmation after not_saved when a poll shows a pending withdrawal on the %s", async (view) => {
-    withdrawals(() => json({ error: "not saved", code: "withdrawal_failed", withdrawal: "not_saved" }, 400))
+    withdrawals(() => json({ error: "not saved", code: "storage_unavailable", withdrawal: "not_saved" }, 400))
     await renderView(view)
     const pendingRow: Mitigation = { ...targets[0], withdrawal_pending: pendingMeta }
 
@@ -1135,7 +1135,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       unknown: 0,
       results: [
         { mitigation_id: targets[0].mitigation_id, status: "withdrawn" },
-        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "speaker withdrawal failed" },
+        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker withdrawal failed" },
       ],
     }))
     await renderView("list")
@@ -1177,7 +1177,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       unknown: 0,
       results: [
         { mitigation_id: first.mitigation_id, status: "withdrawn" },
-        { mitigation_id: second.mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "speaker withdrawal failed" },
+        { mitigation_id: second.mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker withdrawal failed" },
       ],
     }))
     await renderView("list")
@@ -1298,7 +1298,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
         failed: 1,
         unknown: 0,
         results: [
-          { mitigation_id: targets[0].mitigation_id, status: "not_saved", code: "not_active", error: "not active" },
+          { mitigation_id: targets[0].mitigation_id, status: "not_saved", code: "mitigation_not_active", error: "not active" },
           { mitigation_id: targets[1].mitigation_id, status: "withdrawn" },
         ],
       }),
@@ -1323,8 +1323,8 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       failed: 2,
       unknown: 0,
       results: [
-        { mitigation_id: targets[0].mitigation_id, status: "not_saved", code: "not_active", error: "not active" },
-        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "withdrawal failed" },
+        { mitigation_id: targets[0].mitigation_id, status: "not_saved", code: "mitigation_not_active", error: "not active" },
+        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "storage_unavailable", error: "withdrawal failed" },
       ],
     }), () => json(bulkSuccess([targets[1].mitigation_id])))
     await renderView("list")
@@ -1368,7 +1368,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       unknown: 0,
       results: [
         { mitigation_id: targets[0].mitigation_id, status: "withdrawn" },
-        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "withdrawal failed" },
+        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "storage_unavailable", error: "withdrawal failed" },
       ],
     }), () => Promise.reject(new Error("connection reset")))
     await renderView("list")
@@ -1410,7 +1410,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       unknown: 0,
       results: [
         { mitigation_id: targets[0].mitigation_id, status: "withdrawn" },
-        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "withdrawal_failed", error: "speaker withdrawal failed" },
+        { mitigation_id: targets[1].mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker withdrawal failed" },
       ],
     }))
     expect(dialog).toBeVisible()
@@ -1436,7 +1436,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
 
   it.each([400, 500])("keeps the selection and allows a reason correction after HTTP %i", async (status) => {
     bulkWithdrawals(
-      () => json({ error: "Request failed", code: "invalid_request", withdrawal: "not_saved" }, status),
+      () => json({ error: "Request failed", code: status === 400 ? "validation_failed" : "internal_error", withdrawal: "not_saved" }, status),
       () => json(bulkSuccess(targets.map((target) => target.mitigation_id))),
     )
     await renderView("list")

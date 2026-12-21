@@ -1,12 +1,12 @@
 use super::*;
+use crate::api::error::Json;
 use crate::{
     AppState,
     api::{auth::AuthPrincipal, detached, handlers::ErrorResponse},
     domain::OperatorRole,
-    error::{PrefixdError, Result},
+    error::{ApiErrorCode, PrefixdError, Result},
 };
 use axum::{
-    Json,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -112,6 +112,14 @@ fn reader(principal: &AuthPrincipal) -> std::result::Result<(), StatusCode> {
     crate::api::require_auth(principal)
 }
 fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
+    render(result, status, ApiErrorCode::InternalError)
+}
+
+fn mutation<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
+    render(result, status, ApiErrorCode::MutationOutcomeUnknown)
+}
+
+fn render<T: Serialize>(result: Result<T>, status: StatusCode, fallback: ApiErrorCode) -> Response {
     match result {
         Ok(value) => (status, Json(value)).into_response(),
         Err(error) => {
@@ -124,11 +132,11 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
             } else {
                 error.to_string()
             };
-            (
-                code,
-                Json(serde_json::json!({"code": error.code(), "error": text})),
-            )
-                .into_response()
+            let cause = match error.code() {
+                ApiErrorCode::InternalError => fallback,
+                cause => cause,
+            };
+            (code, Json(ErrorResponse::new(cause, text))).into_response()
         }
     }
 }
@@ -183,7 +191,7 @@ pub async fn arm(
     Json(req): Json<ArmProfile>,
 ) -> std::result::Result<Response, StatusCode> {
     let actor = admin(&principal)?;
-    Ok(response(
+    Ok(mutation(
         state
             .scrubber
             .arm(&state, &profile, &req.revision, &actor)
@@ -237,7 +245,7 @@ pub async fn create(
         state.scrubber.create(&state, &req, &actor).await
     })
     .await;
-    Ok(response(result, StatusCode::ACCEPTED))
+    Ok(mutation(result, StatusCode::ACCEPTED))
 }
 #[utoipa::path(post,path="/v1/vpn/diversions/preview",tag="scrubbers",request_body=VpnDiversionRequest,responses(
     (status=200,body=DiversionPreview,description="Named VPN profile and exact scoped rule acknowledged; no speaker mutation"),
@@ -324,7 +332,7 @@ pub async fn get(
 }
 #[utoipa::path(post,path="/v1/diversions/{id}/withdraw",tag="scrubbers",params(("id"=Uuid,Path)),request_body=WithdrawDiversion,responses(
     (status=202,body=Diversion,description="Withdrawal retained until authorization expiry, final fenced delete and complete local absence"),
-    (status=400,body=ErrorResponse,description="Blank or oversized reason; an empty or malformed JSON body returns 400 with a plain-text body"),
+    (status=400,body=ErrorResponse,description="Blank or oversized reason, empty body or malformed JSON"),
     (status=401,description="Authentication required"),
     (status=403,description="Administrator role required"),
     (status=404,body=ErrorResponse,description="Unknown diversion"),
@@ -345,7 +353,7 @@ pub async fn withdraw(
         state.scrubber.withdraw(&state, id, &actor, reason).await
     })
     .await;
-    Ok(response(result, StatusCode::ACCEPTED))
+    Ok(mutation(result, StatusCode::ACCEPTED))
 }
 
 #[cfg(test)]
@@ -431,6 +439,42 @@ mod tests {
             1,
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn scrubber_mutations_preserve_typed_causes_and_hide_internal_failures() {
+        use crate::error::ConflictCause;
+        for (cause, expected) in [
+            (
+                PrefixdError::InvalidReason("blank reason"),
+                ApiErrorCode::InvalidReason,
+            ),
+            (
+                PrefixdError::conflict(ConflictCause::WrongPop, "wrong POP"),
+                ApiErrorCode::ConflictWrongPop,
+            ),
+            (
+                PrefixdError::conflict(ConflictCause::ScrubberState, "not armed"),
+                ApiErrorCode::ConflictScrubberState,
+            ),
+            (PrefixdError::Standby, ApiErrorCode::Standby),
+            (PrefixdError::FenceLost, ApiErrorCode::FenceLost),
+            (
+                PrefixdError::DatabaseBudgetExceeded,
+                ApiErrorCode::MutationOutcomeUnknown,
+            ),
+            (
+                PrefixdError::Internal("speaker-canary".into()),
+                ApiErrorCode::MutationOutcomeUnknown,
+            ),
+        ] {
+            let reply = mutation::<()>(Err(cause), StatusCode::ACCEPTED);
+            assert_eq!(reply.status(), expected.status());
+            let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], serde_json::json!(expected));
+            assert!(!body.to_string().contains("speaker-canary"));
+        }
     }
 
     #[tokio::test]

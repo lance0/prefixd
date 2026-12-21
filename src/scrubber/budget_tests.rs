@@ -386,7 +386,7 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"code":"internal_error","error":"scrubber operation could not be confirmed"})
+        serde_json::json!({"code":"mutation_outcome_unknown","error":"scrubber operation could not be confirmed"})
     );
     assert!(state.mitigation_lock.try_lock().is_ok());
     held.rollback().await.unwrap();
