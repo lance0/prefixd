@@ -3,15 +3,18 @@ use super::{
     policy::{Manifest, Upgrade},
     version,
 };
-use crate::Client;
+use crate::{Client, SchemaHealth};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{cmp::Ordering, time::Duration};
 
 #[derive(Deserialize)]
 struct Detail {
     version: String,
     speaker: Speaker,
     gobgp: Component,
+    /// Absent from controllers that predate schema reporting.
+    #[serde(default)]
+    schema: Option<SchemaHealth>,
 }
 #[derive(Deserialize)]
 struct Component {
@@ -87,10 +90,30 @@ fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
     }
 }
 
+// Compare the live schema with the serving controller and the signed start
+// of the hop only; the target schema and this binary say nothing about it.
+fn schema(observed: Option<&SchemaHealth>, before: u32) -> String {
+    let Some((applied, expected)) = observed.and_then(|s| Some((s.applied?, s.expected))) else {
+        return "observed unknown".into();
+    };
+    if applied == expected && i64::from(applied) == i64::from(before) {
+        return format!("observed {applied}; matches controller and signed path");
+    }
+    let path = match i64::from(applied).cmp(&i64::from(before)) {
+        Ordering::Less => "older than",
+        Ordering::Equal => "matches",
+        Ordering::Greater => "newer than",
+    };
+    format!(
+        "mismatch: observed {applied}, controller expects {expected}; {path} signed start {before}"
+    )
+}
+
 pub(super) async fn observe(
     args: &Args,
     controller: &Client,
     manifest: &Manifest,
+    upgrade: &Upgrade,
     report: &mut Report,
 ) {
     let (health, platform) = tokio::join!(
@@ -109,6 +132,12 @@ pub(super) async fn observe(
     };
     let minimum = &manifest.speaker.rustbgpd.minimum_version;
     let profile = deployment.as_ref().ok().map(|d| d.profile.as_str());
+    let observed = health.as_ref().ok().and_then(|d| d.schema.as_ref());
+    report.schema = format!(
+        "{}; {}",
+        report.schema,
+        schema(observed, upgrade.migration.schema_before)
+    );
     let (running, observation) = match health {
         Ok(detail) => {
             let state = if detail.version == args.from_version {
@@ -196,8 +225,37 @@ mod tests {
     }
 
     #[test]
+    fn schema_is_compared_with_controller_and_signed_start_only() {
+        let at = |applied: Option<i32>, expected: i32| SchemaHealth { applied, expected };
+        assert_eq!(
+            schema(Some(&at(Some(27), 27)), 27),
+            "observed 27; matches controller and signed path"
+        );
+        for (applied, expected, path) in [
+            (26, 26, "older than"),
+            (26, 27, "older than"),
+            (28, 28, "newer than"),
+            (28, 27, "newer than"),
+            (27, 28, "matches"),
+        ] {
+            let text = schema(Some(&at(Some(applied), expected)), 27);
+            assert!(text.starts_with("mismatch:"), "{text}");
+            assert!(text.contains(&format!("{path} signed start 27")), "{text}");
+        }
+        assert_eq!(schema(Some(&at(None, 27)), 27), "observed unknown");
+        assert_eq!(schema(None, 27), "observed unknown");
+        let old: Detail = serde_json::from_str(
+            r#"{"version":"0.29.1","gobgp":{"status":"connected"},
+                "speaker":{"backend":"gobgp","daemon":{"status":"observed"}}}"#,
+        )
+        .unwrap();
+        assert!(old.schema.is_none());
+    }
+
+    #[test]
     fn version_checks_require_matching_backend_observation_and_readiness() {
         let mut detail = Detail {
+            schema: None,
             version: "0.29.1".into(),
             gobgp: Component {
                 status: "connected".into(),

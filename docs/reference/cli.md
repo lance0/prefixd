@@ -293,8 +293,14 @@ including a custom mirror set there.
 - The usual API credential goes only to the configured controller's
   `/v1/health/detail` request, without redirects. A 401 or 403 reports
   `health detail refused credentials`. An unavailable API leaves controller
-  and speaker observations unknown. The signed schema numbers
-  describe the path; the API does not report the live schema.
+  and speaker observations unknown. `schema` shows the signed transition,
+  then the applied schema from health detail. It matches only when the
+  applied version equals both the serving controller's expected version and
+  the signed starting version. Otherwise it reports a mismatch, including
+  whether the database is older or newer than the signed start. A missing
+  field (an older controller), an unknown applied version or an unavailable
+  read leaves it `observed unknown`. A match or mismatch does not change the
+  status: the upgrade stays manual only.
 - Host checks use the local default Docker context and Compose v2. Run from
   the project root with one `COMPOSE_PROFILES=rustbgpd` or `COMPOSE_PROFILES=gobgp`
   line in `.env`. Use `docker-compose.yml` alone or set

@@ -345,11 +345,8 @@ async fn check(
     let upgrade = hop(&manifest, &args.from_version)?;
     report.hop = "listed";
     let m = &upgrade.migration;
-    report.schema = format!(
-        "{} → {} ({}); observed unknown",
-        m.schema_before, m.schema_after, m.kind
-    );
-    host::observe(args, controller, &manifest, report).await;
+    report.schema = format!("{} → {} ({})", m.schema_before, m.schema_after, m.kind);
+    host::observe(args, controller, &manifest, upgrade, report).await;
     report.plan = host::plan(&manifest, upgrade);
     Ok(())
 }

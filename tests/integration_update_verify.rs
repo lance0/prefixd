@@ -167,15 +167,25 @@ fn recorded_release_and_tampered_copies() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Docker Compose and independently installed cosign 3.1.6"]
 async fn authenticated_health_and_rendered_env_stay_private() {
-    use axum::{Json, Router, http::HeaderMap, routing::get};
+    use axum::{
+        Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::get,
+    };
+    use std::sync::{Arc, Mutex};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().route("/v1/health/detail", get(|headers: HeaderMap| async move {
+    // None makes the health detail read unavailable.
+    let served: Arc<Mutex<Option<Value>>> = Arc::default();
+    let state = served.clone();
+    let app = Router::new().route("/v1/health/detail", get(move |headers: HeaderMap| async move {
         assert!(headers["authorization"] == format!("Bearer {SECRET}"));
+        let Some(schema) = state.lock().unwrap().clone() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         Json(serde_json::json!({
-            "version":"0.29.1", "pop":SECRET, "gobgp":{"status":"connected"},
+            "version":"0.29.1", "pop":SECRET, "gobgp":{"status":"connected"}, "schema":schema,
             "speaker":{"backend":"rustbgpd","daemon":{"version":"0.83.0","status":"observed","ready":true}}
         }))
+        .into_response()
     }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cwd = tempfile::tempdir().unwrap();
@@ -190,7 +200,33 @@ async fn authenticated_health_and_rendered_env_stay_private() {
     )
     .unwrap();
     fs::write(path.join("token"), SECRET).unwrap();
-    for format in ["json", "table"] {
+    // The signed hop starts at schema 27.
+    let mismatch = "mismatch: observed";
+    for (schema, expected, format) in [
+        (
+            Some(serde_json::json!({"applied":27,"expected":27})),
+            "observed 27; matches controller and signed path",
+            "json",
+        ),
+        (
+            Some(serde_json::json!({"applied":26,"expected":26})),
+            "older than signed start 27",
+            "table",
+        ),
+        (
+            Some(serde_json::json!({"applied":28,"expected":27})),
+            "newer than signed start 27",
+            "json",
+        ),
+        (
+            Some(serde_json::json!({"applied":null,"expected":27})),
+            "observed unknown",
+            "table",
+        ),
+        (None, "observed unknown", "json"),
+    ] {
+        let available = schema.is_some();
+        *served.lock().unwrap() = schema;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
         cmd.current_dir(path)
             .env_clear()
@@ -214,10 +250,22 @@ async fn authenticated_health_and_rendered_env_stay_private() {
             ])
             .arg(Path::new(TRUST).join("trusted-root.json"));
         let report = output(tags(&mut cmd), 7);
-        assert!(
-            report.contains("controller version matches") && report.contains("below minimum"),
+        assert!(report.contains("27 → 28 (one_way); "), "{report}");
+        assert!(report.contains(expected), "{report}");
+        assert_eq!(
+            report.contains(mismatch),
+            expected.contains("signed start"),
             "{report}"
         );
+        assert!(report.contains("manual only"), "{report}");
+        if available {
+            assert!(
+                report.contains("controller version matches") && report.contains("below minimum"),
+                "{report}"
+            );
+        } else {
+            assert!(report.contains("health detail unavailable"), "{report}");
+        }
         assert!(report.contains("image selection disagrees"), "{report}");
         assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), env);
     }
