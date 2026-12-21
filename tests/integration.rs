@@ -1974,16 +1974,23 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
     #[async_trait::async_trait]
     impl PeerObserver for HealthSpeaker {
         async fn session_status(&self) -> prefixd::error::Result<Vec<PeerStatus>> {
-            self.peer_calls.fetch_add(1, SeqCst);
+            let call = self.peer_calls.fetch_add(1, SeqCst);
             match self.mode {
                 1 => Err(prefixd::error::PrefixdError::BgpAnnouncementFailed(
-                    "peer RPC failed".into(),
+                    if call == 0 {
+                        "peer RPC failed"
+                    } else {
+                        "private upstream diagnostic"
+                    }
+                    .into(),
                 )),
                 2 => Ok(vec![]),
                 3..=5 => Ok(vec![PeerStatus {
                     name: "router".into(),
                     address: "192.0.2.1".into(),
                     state: SessionState::Established,
+                    description: Some("https://example.invalid/hook/PRIVATE_LABEL".into()),
+                    session_age_seconds: Some(90.5),
                     ..PeerStatus::default()
                 }]),
                 6 => std::future::pending().await,
@@ -2000,7 +2007,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             }
             if self.mode == 1 {
                 return Err(prefixd::error::PrefixdError::Internal(
-                    "private upstream diagnostic".into(),
+                    "private daemon diagnostic".into(),
                 ));
             }
             Ok(prefixd::bgp::DaemonHealth {
@@ -2030,9 +2037,10 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         )
         .unwrap();
         let started = tokio::time::Instant::now();
+        let app = create_test_router(state);
         let response = tokio::time::timeout(
             prefixd::bgp::GUARDED_RPC_DEADLINE + std::time::Duration::from_secs(1),
-            create_test_router(state).oneshot(
+            app.clone().oneshot(
                 Request::builder()
                     .uri("/v1/health/detail")
                     .body(Body::empty())
@@ -2163,11 +2171,160 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 assert_eq!(daemon["version"], "actual-daemon-version");
             }
         }
-        assert!(!json.to_string().contains("private upstream diagnostic"));
+        assert!(!json.to_string().contains("private daemon diagnostic"));
         if (3..=5).contains(&mode) {
             assert_eq!(json["bgp_sessions"]["router"], "established");
         }
+
+        let peer_response = tokio::time::timeout(
+            prefixd::bgp::GUARDED_RPC_DEADLINE + std::time::Duration::from_secs(1),
+            app.oneshot(
+                Request::builder()
+                    .uri("/v1/health/peers")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("peer projection must finish within the speaker deadline")
+        .unwrap();
+        assert_eq!(peer_response.status(), StatusCode::OK);
+        assert_eq!(
+            speaker.peer_calls.load(SeqCst),
+            if mode == 0 { 0 } else { 2 }
+        );
+        let peer_body = axum::body::to_bytes(peer_response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let peer_json: serde_json::Value = serde_json::from_slice(&peer_body).unwrap();
+        assert!(
+            peer_json["observed_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .is_ok()
+        );
+        match mode {
+            0 => {
+                assert_eq!(peer_json["status"], "unsupported");
+                assert!(peer_json.get("peers").is_none());
+            }
+            1 | 6 => {
+                assert_eq!(peer_json["status"], "error");
+                assert!(peer_json.get("peers").is_none());
+            }
+            2 => {
+                assert_eq!(peer_json["status"], "no_peers");
+                assert_eq!(peer_json["peers"], serde_json::json!([]));
+            }
+            3..=5 => {
+                assert_eq!(peer_json["status"], "observed");
+                let peers = peer_json["peers"].as_array().unwrap();
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0]["peer"], "router");
+                assert_eq!(peers[0]["address"], "192.0.2.1");
+                assert_eq!(peers[0]["state"], "established");
+                assert_eq!(peers[0]["admin_state"], "enabled");
+                assert_eq!(peers[0]["session_age_seconds"], 90.5);
+                assert!(!peer_json.to_string().contains("PRIVATE_LABEL"));
+                assert!(peers[0].get("description").is_none());
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !peer_json
+                .to_string()
+                .contains("private upstream diagnostic")
+        );
     }
+}
+
+#[tokio::test]
+async fn peer_projection_omits_session_age_for_down_peers() {
+    use prefixd::bgp::{FlowSpecAnnouncer, PeerObserver, PeerStatus, SessionState};
+    struct AgeSpeaker;
+
+    #[async_trait::async_trait]
+    impl FlowSpecWriter for AgeSpeaker {
+        async fn announce(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _auth: prefixd::bgp::AddAuth<'_>,
+        ) -> prefixd::error::Result<()> {
+            panic!("peer projection must not mutate rules")
+        }
+        async fn withdraw(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _turn: &prefixd::fence::Turn,
+        ) -> prefixd::error::Result<()> {
+            panic!("peer projection must not mutate rules")
+        }
+    }
+
+    impl FlowSpecAnnouncer for AgeSpeaker {
+        fn backend(&self) -> &'static str {
+            "age-test"
+        }
+        fn peer_observer(&self) -> Option<&dyn PeerObserver> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerObserver for AgeSpeaker {
+        async fn session_status(&self) -> prefixd::error::Result<Vec<PeerStatus>> {
+            Ok(vec![
+                PeerStatus {
+                    name: "down".into(),
+                    address: "192.0.2.1".into(),
+                    state: SessionState::Active,
+                    session_age_seconds: Some(90.5),
+                    ..PeerStatus::default()
+                },
+                PeerStatus {
+                    name: "up".into(),
+                    address: "192.0.2.2".into(),
+                    state: SessionState::Established,
+                    session_age_seconds: Some(90.5),
+                    ..PeerStatus::default()
+                },
+            ])
+        }
+    }
+
+    let state = AppState::new(
+        test_settings(),
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        Arc::new(AgeSpeaker),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/health/peers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let peers = json["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    let down = peers.iter().find(|peer| peer["peer"] == "down").unwrap();
+    assert_eq!(down["state"], "active");
+    assert!(down.get("session_age_seconds").is_none());
+    let up = peers.iter().find(|peer| peer["peer"] == "up").unwrap();
+    assert_eq!(up["state"], "established");
+    assert_eq!(up["session_age_seconds"], 90.5);
 }
 
 #[tokio::test]

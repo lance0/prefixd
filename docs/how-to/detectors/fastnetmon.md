@@ -110,8 +110,11 @@ revoking prefix authority never touches host mitigation
 `fastnetmon` gets `403` for a hostgroup alert:
 
 ```bash
-(umask 077; prefixdctl tokens create --name fnm-hostgroup-pop1 --scope ingest --source fastnetmon-hostgroup --pop iad1 > fnm-hostgroup-pop1.token)
+(set -C; umask 077; prefixdctl tokens create --name fnm-hostgroup-pop1 --scope ingest --source fastnetmon-hostgroup --pop iad1 > fnm-hostgroup-pop1.token)
 ```
+
+`set -C` keeps an existing file, which may hold a working token. If the command
+fails, remove the file only if it is empty, then retry.
 
 FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
 stdin. Its web callback cannot carry a credential, so use a script that adds
@@ -279,16 +282,19 @@ sudo chmod +x /usr/local/bin/prefixd-fastnetmon.sh
    is printed once, on stdout, so write it straight to a file:
 
 ```bash
-(umask 077; prefixdctl tokens create --name fnm-pop1 --scope ingest --source fastnetmon --pop iad1 > fnm-pop1.token)
+(set -C; umask 077; prefixdctl tokens create --name fnm-pop1 --scope ingest --source fastnetmon --pop iad1 > fnm-pop1.token)
 ```
+
+   `set -C` keeps an existing file, which may hold a working token. If the
+   command fails, remove the file only if it is empty, then retry.
 
    Copy the file to the FastNetMon host, install it where only the FastNetMon
    user can read it, and delete the copies:
 
 ```bash
 sudo install -d -m 0755 /etc/prefixd
-sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token
-rm fnm-pop1.token
+sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token &&
+  rm fnm-pop1.token
 ```
 
    An ingest token cannot read data or withdraw anything; it can post events

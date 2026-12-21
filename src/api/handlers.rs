@@ -77,9 +77,10 @@ pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 
 mod health;
 pub use health::{
-    __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,
-    HealthResponse, OperationsHealth, PublicHealthResponse, ReadinessResponse, ReadinessStatus,
-    SchemaHealth, SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
+    __path_health, __path_health_detail, __path_health_peers, __path_ready, ComponentHealth,
+    DaemonHealthObservation, HealthResponse, OperationsHealth, PeerSessionEntry,
+    PeerSessionsResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
+    SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, health_peers, ready,
 };
 
 mod manual_flowspec;
