@@ -4,8 +4,8 @@
 
 Accepted 2026-12-20. Implemented for detector bans and correlation, manual
 FlowSpec, VPN destination, source-only and blackhole creation, operator
-withdrawals, lifetime extensions, scheduler mutations and safelist additions.
-Detector unbans and the scrubber remain design only.
+withdrawals, lifetime extensions, scheduler mutations, safelist additions and
+the scrubber. Detector unbans remain design only.
 
 ## Context
 
@@ -120,8 +120,9 @@ whole read on the client too. For a write, stop on exhaustion before sending
 original fence epoch immediately before committing. Keep the transaction-local
 settings until the transaction ends.
 
-Do not charge speaker calls or `COMMIT`. Do not put a new timeout around a
-handler or an in-flight commit, except for the refusal audits above. A lost
+Do not charge speaker calls or `COMMIT` to the database budget. Do not put a
+new timeout around a handler or an in-flight commit, except for the refusal
+audits above. Keep the scrubber's existing whole-pass limit. A lost
 acknowledgment does not prove a rollback. Keep the existing safeguards for
 uncertain detector unban commits, including the conservative lease bound in
 ADR 036.
@@ -183,6 +184,28 @@ The one-second reserve and half-second server cleanup margin leave about
 every pass can fail even while PostgreSQL answers individual queries. Check
 reconciliation errors, timeout operation and phase, pool saturation, lock
 waits and the cost of ownership scans. Retrying does not raise the limit.
+
+### Scrubber
+
+Arming a profile, creating a diversion and requesting withdrawal each take
+the mutex once. Share five seconds across the inventory, safelist and quota
+reads, admission and every save in that turn, including both legs of a pair.
+Keep the last second for the arm audit, recording speaker results or saving
+a latch. The admission, a window authorizing an add and the first withdrawal
+request must fit before that reserve. Check the original fence epoch before
+committing the arm and readiness audits. Do not publish an armed profile
+without a confirmed audit and still-current readiness.
+
+A failed inventory read authorizes no add and proves no withdrawal. Record
+the first requester and reason with the withdrawal before deleting either
+leg. If a save's commit is uncertain, stop using the snapshot and latch the
+profiles. The next pass reads durable intent again before draining. Keep
+the original revision, authorization barrier and final check for absence.
+
+The scheduled pass still has four seconds from before the readiness probes,
+including lock waits, speaker calls and commits. Cap database phases at
+that same deadline. An incomplete pass latches the profiles even if a
+cancelled commit later lands.
 
 ## Consequences
 
