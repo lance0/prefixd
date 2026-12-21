@@ -159,6 +159,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containers. See
   [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
   and [Log size](docs/how-to/deployment.md#log-size).
+- **Update matches on the old Unix socket refusal phrase.** The `cause` log
+  field and the `RPC failed: Unavailable: …` error for a refused rustbgpd Unix
+  socket now name the path, the failed check and the mode or UID instead of a
+  fixed phrase. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 
 ### Added
 
@@ -450,6 +455,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refused Unix rustbgpd socket names the failed check, path and owner or
+  mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
+  directory or socket has the wrong mode or owner, is a symlink or not a socket,
+  has a noncanonical parent, or has a mismatched peer UID, with the actual and
+  required values. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 - **A controller restart loop no longer keeps leased rules past their TTL.**
   Before its first renewal, an enforced controller seeds the renewal bound from
   the POP's stored active leased rows that the startup lease check already
