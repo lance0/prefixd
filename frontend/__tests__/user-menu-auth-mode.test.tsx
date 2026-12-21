@@ -1,12 +1,12 @@
 import { act, type MouseEvent } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { fireEvent, screen, waitFor } from "@testing-library/react"
 import { toast, type Action } from "sonner"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { RequireAuth } from "@/components/require-auth"
 import { UserMenu } from "@/components/user-menu"
 import { useAuth } from "@/hooks/use-auth"
-import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeController, type Deferred } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -29,6 +29,36 @@ function session({ mode = "credentials", health = "ok", auth = "ok", operator = 
 
 async function openMenu() {
   fireEvent.keyDown(await screen.findByRole("button", { name: "Operator menu for alice" }), { key: "Enter" })
+  // Let the auth-loading render's effect cleanup run, and finish any sonner
+  // dismissal frames left by the previous test, before a toast can exist.
+  await settle()
+  await act(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+  })
+}
+
+/** Lets the request settle and sonner's 0 ms update timer render the toast. */
+async function settleLogout(response: Deferred<Response>, result: Response | Error) {
+  await act(async () => {
+    if (result instanceof Error) response.reject(result)
+    else response.resolve(result)
+    await response.promise.catch(() => {})
+  })
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+}
+
+/** Past sonner's frame and 200 ms removal delays. */
+async function waitPastToastRemoval() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  })
 }
 
 /** The Retry callback sonner holds for the sign-out error, as a stale toast would still run it. */
@@ -130,20 +160,23 @@ describe("operator menu authentication mode", () => {
     { label: "401", respond: () => failure(401, "unauthorized"), signedOut: true },
     { label: "500", respond: () => failure(500), signedOut: false },
     { label: "503", respond: () => failure(503, "session lookup timed out"), signedOut: false },
-    { label: "network error", respond: () => Promise.reject(new TypeError("Failed to fetch")), signedOut: false },
+    { label: "network error", respond: () => new TypeError("Failed to fetch"), signedOut: false },
   ])("sign out answered by $label redirects only when the session is gone", async ({ respond, signedOut }) => {
     session({ mode: "credentials" })
-    controller.route("POST", "/v1/auth/logout", respond)
+    const response = deferred<Response>()
+    controller.route("POST", "/v1/auth/logout", () => response.promise)
     const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
 
+    await settleLogout(response, respond())
+
     if (signedOut) {
-      await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
+      expect(router.push).toHaveBeenCalledWith("/login")
       expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
     } else {
-      expect(await screen.findByText("Sign-out did not finish")).toBeInTheDocument()
+      expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
       expect(screen.getByRole("button", { name: "Operator menu for alice" })).toBeInTheDocument()
       expect(router.push).not.toHaveBeenCalled()
     }
@@ -151,42 +184,54 @@ describe("operator menu authentication mode", () => {
 
   it("retries a failed sign out from the keyboard", async () => {
     session({ mode: "credentials" })
-    controller.route("POST", "/v1/auth/logout", () => failure(503, "session lookup timed out"))
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let logoutCalls = 0
+    controller.route("POST", "/v1/auth/logout", () => {
+      logoutCalls += 1
+
+      return logoutCalls === 1 ? first.promise : second.promise
+    })
     const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
-    const retry = await screen.findByRole("button", { name: "Retry" })
+    await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
+    await settleLogout(first, failure(503, "session lookup timed out"))
+    const retry = screen.getByRole("button", { name: "Retry" })
     expect(retry.tagName).toBe("BUTTON")
     expect(retry).not.toHaveAttribute("tabindex", "-1")
     retry.focus()
     expect(retry).toHaveFocus()
 
-    controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
     fireEvent.click(retry)
-    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
-    await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
+    await settleLogout(second, new Response(null, { status: 204 }))
+    expect(router.push).toHaveBeenCalledWith("/login")
+    await waitPastToastRemoval()
+    expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
   })
 
   it("keeps the error when a retry fails fast", async () => {
     session({ mode: "credentials" })
-    controller.route("POST", "/v1/auth/logout", () => failure(502, "bad gateway"))
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let logoutCalls = 0
+    controller.route("POST", "/v1/auth/logout", () => {
+      logoutCalls += 1
+
+      return logoutCalls === 1 ? first.promise : second.promise
+    })
     const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
-    const retry = await screen.findByRole("button", { name: "Retry" })
+    await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
+    await settleLogout(first, failure(503, "session lookup timed out"))
+    const retry = screen.getByRole("button", { name: "Retry" })
 
-    vi.useFakeTimers()
-
-    try {
-      fireEvent.click(retry)
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
-      // Past sonner's 200 ms removal delay.
-      await act(() => vi.advanceTimersByTimeAsync(1000))
-    } finally {
-      vi.useRealTimers()
-    }
+    fireEvent.click(retry)
+    expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
+    await settleLogout(second, failure(502, "bad gateway"))
+    await waitPastToastRemoval()
 
     expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument()
@@ -195,11 +240,14 @@ describe("operator menu authentication mode", () => {
 
   it.each(["new operator", "unmount"])("drops a stale Retry after the session ends (%s)", async (change) => {
     session({ mode: "credentials" })
-    controller.route("POST", "/v1/auth/logout", () => failure(503, "session lookup timed out"))
+    const first = deferred<Response>()
+    controller.route("POST", "/v1/auth/logout", () => first.promise)
     const { unmount } = renderApp(<TimeZoneProvider><UserMenu /><AuthProbe /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
-    expect(await screen.findByText("Sign-out did not finish")).toBeInTheDocument()
+    await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
+    await settleLogout(first, failure(503, "session lookup timed out"))
+    expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
     const staleRetry = retryCallback()
 
     if (change === "unmount") {
@@ -216,7 +264,8 @@ describe("operator menu authentication mode", () => {
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1)
     expect(toast.getToasts().some((item) => item.id === "logout-failed")).toBe(false)
     // Sonner keeps a dismissed toast on screen for its exit animation.
-    await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
+    await waitPastToastRemoval()
+    expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
   })
 
   it("drops a sign-out failure that lands after the session changed", async () => {
