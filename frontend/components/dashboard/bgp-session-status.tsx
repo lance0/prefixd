@@ -2,7 +2,7 @@
 
 import { useId, useState } from "react"
 import { ChevronDown } from "lucide-react"
-import type { PeerSessionsResponse, RouterDownPeer, RouterSessionsHealth } from "@/lib/api"
+import type { HealthResponse, PeerSessionsResponse, RouterDownPeer, RouterSessionsHealth } from "@/lib/api"
 import { useHealthDetail, useHealthPeers } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -37,7 +37,22 @@ function adminDownStateName(adminState: string): string | undefined {
   }
 }
 
-function routerSessionsFromProjection(projection: PeerSessionsResponse): RouterSessionsHealth {
+function detailPeerDescriptions(health: HealthResponse | undefined): Map<string, string> {
+  const descriptions = new Map<string, string>()
+
+  for (const peer of health?.router_sessions?.down ?? []) {
+    const description = peer.description?.trim()
+
+    if (description) descriptions.set(peer.peer, description)
+  }
+
+  return descriptions
+}
+
+function routerSessionsFromProjection(
+  projection: PeerSessionsResponse,
+  descriptions: ReadonlyMap<string, string>,
+): RouterSessionsHealth {
   const rows = projection.peers ?? []
   const adminState: Record<string, string> = {}
   const down: RouterDownPeer[] = []
@@ -54,7 +69,12 @@ function routerSessionsFromProjection(projection: PeerSessionsResponse): RouterS
     if (!adminDisabled && held === undefined && peer.state === "established") established += 1
 
     if (!adminDisabled && (held !== undefined || peer.state !== "established")) {
-      down.push({ peer: peer.peer, state: held ?? peer.state })
+      const entry: RouterDownPeer = { peer: peer.peer, state: held ?? peer.state }
+      const description = descriptions.get(peer.peer)
+
+      if (description) entry.description = description
+
+      down.push(entry)
     }
   }
 
@@ -84,13 +104,16 @@ export function BgpSessionStatus() {
   const peerProjection = peersQuery.data
   const observedAt = peerProjection?.observed_at
   const peerReceiptAge = peersQuery.receiptAge
+  const peerDescriptions = detailPeerDescriptions(observed)
 
   const freshPeerProjection = peersOpen && observed && peerProjection
     && !peersQuery.error && !peersQuery.isStale
     && (peerProjection.status === "observed" || peerProjection.status === "no_peers")
     ? peerProjection : undefined
 
-  const router = freshPeerProjection ? routerSessionsFromProjection(freshPeerProjection) : observed?.router_sessions
+  const router = freshPeerProjection
+    ? routerSessionsFromProjection(freshPeerProjection, peerDescriptions)
+    : observed?.router_sessions
 
   const peerSessions = freshPeerProjection
     ? Object.fromEntries((freshPeerProjection.peers ?? []).map(peer => [peer.peer, peer.state]))
@@ -112,7 +135,9 @@ export function BgpSessionStatus() {
 
       if (!admin) continue
 
-      adminNotices.push({ peer, description: downByPeer.get(peer)?.description?.trim(), fsm: peerSessions[peer], admin })
+      const description = downByPeer.get(peer)?.description?.trim() ?? peerDescriptions.get(peer)
+
+      adminNotices.push({ peer, description, fsm: peerSessions[peer], admin })
       downByPeer.delete(peer)
     }
   }
@@ -136,6 +161,24 @@ export function BgpSessionStatus() {
 
   const peers = observed ? Object.values(peerSessions) : []
   const established = peers.filter(state => state === "established").length
+
+  const peerPanelAlert = peersQuery.error
+    ? "Peer list unavailable. Retrying automatically."
+    : peerProjection && !peersQuery.isStale && peerProjection.status === "error"
+      ? "BGP peer observation failed"
+      : null
+
+  const peerPanelStatus = peersQuery.error || peerPanelAlert
+    ? ""
+    : !peerProjection
+      ? "Loading peers…"
+      : peersQuery.isStale
+        ? "Peer observation is stale. Retrying automatically."
+        : peerProjection.status === "unsupported"
+          ? "BGP peer observation is unsupported by this speaker"
+          : peerProjection.status === "no_peers"
+            ? "No BGP peers configured"
+            : ""
 
   return (
     <section aria-label="Speaker and controller health" className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-md border bg-card px-4 py-3 text-sm">
@@ -214,30 +257,32 @@ export function BgpSessionStatus() {
           <span className="text-muted-foreground sm:ml-auto">Controller <span className="font-mono text-foreground">v{health.version}</span>{controllerBuild && <> · <span className="font-mono text-foreground">{controllerBuild}</span></>} · up <span className="tabular-nums">{formatControllerUptime(health.uptime_seconds)}</span></span>
           {peersOpen && (
             <div id={peersId} className="w-full border-t pt-2">
-              {peersQuery.error ? (
-                <p role="alert" className="text-xs text-destructive">Peer list unavailable. Retrying automatically.</p>
-              ) : !peerProjection ? (
-                <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Skeleton className="h-3 w-24" />Loading peers…</div>
-              ) : peersQuery.isStale ? (
-                <p role="status" className="text-xs text-destructive">Peer observation is stale. Retrying automatically.</p>
-              ) : peerProjection.status === "unsupported" ? (
-                <p aria-live="polite" className="text-xs text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
-              ) : peerProjection.status === "error" ? (
-                <p role="alert" className="text-xs text-destructive">BGP peer observation failed</p>
-              ) : peerProjection.status === "no_peers" ? (
-                <p aria-live="polite" className="text-xs text-muted-foreground">No BGP peers configured</p>
-              ) : (
-                <>
-                  <div role="region" tabIndex={0} aria-label="BGP peer sessions" className="max-h-64 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+              <div role="region" tabIndex={0} aria-label="BGP peer sessions" className="max-h-64 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={cn(
+                    "text-xs",
+                    !peerPanelStatus && "sr-only",
+                    peerPanelStatus === "Peer observation is stale. Retrying automatically." ? "text-destructive" : "text-muted-foreground",
+                  )}
+                >
+                  {!peersQuery.error && !peerProjection && <Skeleton aria-hidden="true" className="mr-2 inline-block h-3 w-16 align-middle" />}
+                  {peerPanelStatus}
+                </div>
+                {peerPanelAlert ? (
+                  <p role="alert" className="text-xs text-destructive">{peerPanelAlert}</p>
+                ) : peerProjection && !peersQuery.isStale && peerProjection.status === "observed" ? (
+                  <>
                     <dl className="space-y-2">
                       {peerProjectionRows(peerProjection).map(({ key, ...row }) => (
                         <PeerStateRow key={key} {...row} />
                       ))}
                     </dl>
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">Peer sessions show BGP state only; they are not evidence that mitigations are installed or enforced.</p>
-                </>
-              )}
+                    <p className="mt-2 text-xs text-muted-foreground">Peer sessions show BGP state only; they are not evidence that mitigations are installed or enforced.</p>
+                  </>
+                ) : null}
+              </div>
               {observedAt && peerReceiptAge !== null && !peersQuery.error && !peersQuery.isStale && (
                 <time dateTime={observedAt} title={formatTime(observedAt)} className="text-xs tabular-nums text-muted-foreground">
                   Received {Math.max(0, Math.floor(peerReceiptAge / 1000))}s ago
