@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
@@ -37,12 +37,17 @@ struct Pass<'a> {
     sessions: Option<&'a [PeerStatus]>,
     deadline: Instant,
     cutoff: Option<usize>,
+    /// Whether a walk returned a complete batch before the deadline.
+    completed: bool,
+    /// Walk key caps for paths, then FlowSpec rules.
+    caps: &'a [AtomicUsize; 2],
 }
 
 impl Pass<'_> {
     /// The batch result is atomic. A missing key must not shift the rest of
     /// the answers to different mitigation IDs, or publish a partial walk.
     /// Returns the longest peer roster a complete walk listed for a found key.
+    /// A walk the deadline cuts off before any walk completed halves its cap.
     async fn observe(
         &mut self,
         start: usize,
@@ -52,16 +57,23 @@ impl Pass<'_> {
         snapshot: &mut Snapshot,
         flowspec: bool,
     ) -> Option<usize> {
-        let result = if self.cutoff.is_some() || Instant::now() >= self.deadline {
-            None
-        } else {
+        let attempted = self.cutoff.is_none() && Instant::now() < self.deadline;
+        let result = if attempted {
             timeout_at(self.deadline, read).await.ok()
+        } else {
+            None
         };
         let walk = match result {
-            Some(Ok(values)) if values.len() == rows.len() => Ok(values),
+            Some(Ok(values)) if values.len() == rows.len() => {
+                self.completed = true;
+                Ok(values)
+            }
             Some(Ok(_)) => Err(PrefixdError::Internal("incomplete export batch".into())),
             Some(Err(error)) => Err(error),
             None => {
+                if attempted && !self.completed {
+                    self.caps[usize::from(flowspec)].store((rows.len() / 2).max(1), Relaxed);
+                }
                 self.cutoff.get_or_insert(start);
                 Err(PrefixdError::Internal(
                     "export observation budget for this pass exhausted".into(),
@@ -99,7 +111,9 @@ impl Pass<'_> {
                 } else {
                     ExportReadCause::Failed
                 });
-            } else if let Some(warning) = &evidence.warning {
+            }
+            // Count what health shows, including a warning kept across a failed read.
+            if let Some(warning) = &evidence.warning {
                 *snapshot.reasons.entry(warning.reason).or_default() += 1;
             }
             if evidence.counts.committed > 0 {
@@ -165,6 +179,8 @@ impl ReconciliationLoop {
             sessions: sessions.and_then(|s| s.as_deref().ok()),
             deadline: Instant::now() + EXPORT_OBSERVATION_BUDGET,
             cutoff: None,
+            completed: false,
+            caps: &self.export_walk_caps,
         };
         let mut path_snapshot = Snapshot::default();
         let mut rule_snapshot = Snapshot::default();
@@ -175,11 +191,15 @@ impl ReconciliationLoop {
         // rustbgpd lists every configured peer for each found key, so a key
         // costs at most this pass's session count or the longest roster a
         // complete walk returned. Until one is known, a batch is one key.
+        // A page bounds rows, not time, so each kind's cap also limits a walk.
         let mut roster = pass.sessions.map(<[_]>::len);
-        let keys = |roster: Option<usize>, observer: &dyn ExportObserver| {
-            roster.map_or(1, |rows| {
-                (EXPORT_PAGE_ROWS / rows.max(1)).clamp(1, batch_size(observer))
-            })
+        let [path_cap, rule_cap] = &self.export_walk_caps;
+        let keys = |roster: Option<usize>, observer: &dyn ExportObserver, cap: &AtomicUsize| {
+            roster
+                .map_or(1, |rows| {
+                    (EXPORT_PAGE_ROWS / rows.max(1)).clamp(1, batch_size(observer))
+                })
+                .min(cap.load(Relaxed))
         };
         loop {
             let path = path_rows.peek().map_or(count, |row| row.0);
@@ -190,7 +210,7 @@ impl ReconciliationLoop {
             if path < rule {
                 let (_, observer) = paths.as_ref().expect("path candidate");
                 path_keys.clear();
-                for (_, id, prefix) in path_rows.by_ref().take(keys(roster, *observer)) {
+                for (_, id, prefix) in path_rows.by_ref().take(keys(roster, *observer, path_cap)) {
                     ids.push((id, prefix.to_string()));
                     path_keys.push(prefix);
                 }
@@ -208,7 +228,7 @@ impl ReconciliationLoop {
             } else {
                 let (rows, observer) = rules.as_ref().expect("FlowSpec candidate");
                 rule_keys.clear();
-                for (_, id, index) in rule_rows.by_ref().take(keys(roster, *observer)) {
+                for (_, id, index) in rule_rows.by_ref().take(keys(roster, *observer, rule_cap)) {
                     let nlri = &rows[index].1;
                     ids.push((id, nlri.dst_prefix.clone()));
                     rule_keys.push(nlri);
@@ -224,6 +244,11 @@ impl ReconciliationLoop {
                     )
                     .await;
                 roster = roster.max(listed);
+            }
+        }
+        if pass.cutoff.is_none() {
+            for cap in &self.export_walk_caps {
+                cap.store((cap.load(Relaxed) * 2).min(MAX_EXPORT_KEYS), Relaxed);
             }
         }
         let published = state.fence.with_observation_epoch(|current| {

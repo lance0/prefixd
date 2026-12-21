@@ -1028,6 +1028,18 @@ RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
 rules take 20 RPCs. When the budget ends first, the walks that finished are
 published and the next pass starts at the first unread mitigation.
 
+A page bounds rows, not time, so each kind also has a walk cap, starting at
+1,000 keys and kept in process memory. When the budget cuts off a walk before
+any walk in the pass returned a complete batch, the next pass caps that kind
+at half the keys the cut walk took, down to one key. After a pass in which no
+walk was cut off, both caps double, up to 1,000. A walk takes the smaller of
+its page size and its cap, and a restart resets both caps. A walk that is too
+slow therefore shrinks until one fits, and the cursor and rotation are
+unchanged. If even a one-key walk cannot finish within the budget, nothing is
+refreshed: each pass cuts off its first walk, and every unread key keeps its
+budget-exhausted cause and counts in `flowspec_errors` or `blackhole_errors`
+with `budget_exhausted` set.
+
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's
 warning from its last complete read, so a transient error neither clears nor
@@ -1099,7 +1111,7 @@ observation summary` warning in place of per-rule warnings with `prefix`,
 | `mitigations` | Blackholes and FlowSpec rules observed in the pass |
 | `committed` | Of those, how many a complete read showed committed to at least one peer |
 | `all_down` | `true` if the pass's session read found no Established FSM; omitted if that read failed or was unsupported |
-| `blackhole_reasons`, `flowspec_reasons` | A JSON object of warning reason to count, keys sorted, as a string; `{}` when none. For example `{"no_established_peer":1050}` |
+| `blackhole_reasons`, `flowspec_reasons` | A JSON object of warning reason to count, keys sorted, as a string; `{}` when none. For example `{"no_established_peer":1050}`. Counts every warning the published evidence holds, including one kept from the last complete read when this pass's read failed or was cut off, so a key can count in both its reason and its errors |
 | `blackhole_errors`, `flowspec_errors` | Keys whose read failed, including cutoffs |
 | `budget_exhausted` | `true` if the budget ended the pass |
 

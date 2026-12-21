@@ -15,9 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any export warning or read error logs one `export observation summary`
   instead, with counts by kind and reason; a clean pass logs nothing. A rule's
   `prefix` and `error` text no longer appear in logs: read them from
-  `export_evidence` in `GET /v1/mitigations/{id}`, health detail
-  `speaker.blackhole_exports` and `speaker.flowspec_exports`, or
-  `prefixdctl doctor`. Update log alerts that match the old messages. See
+  `export_evidence` in `GET /v1/mitigations/{id}`. Health detail
+  `speaker.blackhole_exports` and `speaker.flowspec_exports` count read errors
+  and `prefixdctl doctor` reports reasons, but neither returns the error text.
+  Update log alerts that match the old messages. See
   [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
   [summary fields](docs/reference/speaker-backends.md#export-evidence).
 - **Reinstall the FastNetMon script after upgrading the controller.**

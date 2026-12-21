@@ -246,8 +246,9 @@ warning per reconciliation pass instead of `export read failed; export
 unknown` or `last complete export observation has no committed Established
 peer`, which the controller no longer logs for each rule. The summary carries
 counts by kind and reason, not a rule's `prefix` or `error`. Read those from
-`export_evidence` in the mitigation detail, health detail
-`speaker.*_exports` or `prefixdctl doctor`. See
+`export_evidence` in `GET /v1/mitigations/{id}`. Health detail
+`speaker.*_exports` counts read errors and `prefixdctl doctor` reports
+reasons, but neither returns the error text. See
 [export evidence](../reference/speaker-backends.md#export-evidence).
 
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,

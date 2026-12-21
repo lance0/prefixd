@@ -166,6 +166,10 @@ pub struct ReconciliationLoop {
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
+    /// Most keys one export walk may take, for paths then FlowSpec rules.
+    /// A walk cut off before any walk in its pass completed halves its kind's
+    /// cap; a pass with no cutoff doubles both. Process memory only.
+    export_walk_caps: [std::sync::atomic::AtomicUsize; 2],
     /// Lifecycle clock for expiry and hold decisions (ADR 036 §8). When shared
     /// application state is wired, its clock wins.
     clock: Arc<dyn crate::clock::Clock>,
@@ -192,6 +196,8 @@ impl ReconciliationLoop {
             lease: None,
             last_cache_sources: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             export_cursor: std::sync::atomic::AtomicUsize::new(0),
+            export_walk_caps: [crate::bgp::MAX_EXPORT_KEYS; 2]
+                .map(std::sync::atomic::AtomicUsize::new),
             clock: Arc::new(crate::clock::SystemClock),
         }
     }

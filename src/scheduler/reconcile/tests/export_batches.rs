@@ -16,7 +16,7 @@ struct CountingSpeaker {
     proceed: Notify,
     /// Configured peers listed for every found key; 0 means one.
     peers: usize,
-    /// Time per page of EXPORT_PAGE_ROWS rows, as rustbgpd pages a walk.
+    /// Time per EXPORT_PAGE_ROWS rows; a walk takes time in proportion to its rows.
     page: Duration,
 }
 
@@ -49,10 +49,10 @@ impl CountingSpeaker {
         ))
     }
 
-    /// Walk time: one page per EXPORT_PAGE_ROWS rows, every key found.
+    /// Walk time in proportion to the rows listed, every key found.
     async fn walk(&self, keys: usize) {
-        let pages = (keys * self.peers.max(1)).div_ceil(EXPORT_PAGE_ROWS);
-        tokio::time::sleep(self.page * pages as u32).await;
+        let rows = (keys * self.peers.max(1)) as u32;
+        tokio::time::sleep(self.page * rows / EXPORT_PAGE_ROWS as u32).await;
     }
 }
 
@@ -391,4 +391,144 @@ async fn new_session_mid_pass_uses_the_export_roster() {
     let last = store.get(uuid::Uuid::from_u128(1050), Some(0)).unwrap();
     assert_eq!(last.counts.committed, 1);
     assert_eq!(last.not_established_peers, Some(vec![]));
+}
+
+/// A failed or cut-off read keeps the previous warning in evidence, so the
+/// summary counts it too and matches what health shows.
+#[tokio::test(start_paused = true)]
+async fn summary_counts_warnings_kept_across_a_cutoff() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = paused();
+    let reconciler = speaker.reconciler();
+    // Pass 1 observes 1,000 rules and cuts off the last 50.
+    reconciler
+        .observe_exports(None, Some(rules()), Some(&idle()), Some(0))
+        .await;
+    // Pass 2 starts at those 50, so its paused second walk cuts off 50 rules
+    // that already carry an observed warning.
+    speaker.reads.lock().unwrap().clear();
+    let (logs, _capture) = json_logs();
+    reconciler
+        .observe_exports(None, Some(rules()), Some(&idle()), Some(0))
+        .await;
+    let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+    let summary = store.summary(Some(0));
+    assert_eq!((summary.unexported.len(), summary.errors), (1050, 50));
+    assert_eq!(
+        fields(&logs),
+        [serde_json::json!({
+            "message": "export observation summary",
+            "mitigations": 1050,
+            "committed": 0,
+            "all_down": true,
+            "blackhole_reasons": "{}",
+            "flowspec_reasons": r#"{"no_established_peer":1050}"#,
+            "blackhole_errors": 0,
+            "flowspec_errors": 50,
+            "budget_exhausted": true,
+        })]
+    );
+}
+
+fn slow_walks(page: Duration) -> Arc<CountingSpeaker> {
+    Arc::new(CountingSpeaker {
+        peers: 20,
+        page,
+        ..Default::default()
+    })
+}
+
+/// Rules this pass refreshed; the rest are cut off or keep an earlier read.
+fn observed(
+    reconciler: &ReconciliationLoop,
+    rules: &[(uuid::Uuid, FlowSpecNlri)],
+) -> HashSet<uuid::Uuid> {
+    let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+    rules
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            let row = store.get(*id, Some(0)).unwrap();
+            if row.status == ExportObservation::Observed {
+                // Complete walks only: every configured peer is listed.
+                assert_eq!(row.not_established_peers.unwrap().len(), 20);
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
+/// A page bounds rows, not time. At 12 s per 1,000 rows, the one-page walk of
+/// 50 keys × 20 peers never fits the 10 s budget, but 25 keys take 6 s. After
+/// a first-walk cutoff the next pass halves the walk and refreshes again;
+/// a pass with no cutoff doubles it back.
+#[tokio::test(start_paused = true)]
+async fn first_walk_cutoff_halves_the_next_walk() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = slow_walks(Duration::from_secs(12));
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let mut passes = Vec::new();
+    let mut refreshed = HashSet::new();
+    for _ in 0..3 {
+        reconciler
+            .observe_exports(None, Some(rules.clone()), Some(&roster), Some(0))
+            .await;
+        let pass = observed(&reconciler, &rules);
+        passes.push((
+            std::mem::take(&mut *speaker.reads.lock().unwrap()),
+            pass.len(),
+            reconciler.export_cursor.load(SeqCst),
+        ));
+        refreshed.extend(pass);
+    }
+    // An empty pass still moves the cursor one key; each later pass refreshes
+    // 25 new rules and moves the cursor exactly that far.
+    assert_eq!(refreshed.len(), 50);
+    assert_eq!(
+        passes,
+        [
+            (vec![50], 0, 1),
+            (vec![25, 25], 25, 26),
+            (vec![25, 25], 25, 51),
+        ]
+    );
+
+    // 40 rules fit as 25 + 15 keys (9.6 s), so the cap doubles back to 50
+    // and the next pass reads all 40 in one walk.
+    let few = &rules[..40];
+    for _ in 0..2 {
+        reconciler
+            .observe_exports(None, Some(few.to_vec()), Some(&roster), Some(0))
+            .await;
+    }
+    assert_eq!(*speaker.reads.lock().unwrap(), [25, 15, 40]);
+}
+
+/// When even one key cannot finish inside the budget, the cap stops at one
+/// key, nothing refreshes and every row keeps the budget-exhausted cause.
+#[tokio::test(start_paused = true)]
+async fn walks_shrink_to_one_key_and_keep_the_budget_signal() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    // 1 key × 20 peers = 20 rows = 20 s.
+    let speaker = slow_walks(Duration::from_secs(1000));
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(100).collect();
+    let roster = sessions(20, SessionState::Idle);
+    for _ in 0..7 {
+        reconciler
+            .observe_exports(None, Some(rules.clone()), Some(&roster), Some(0))
+            .await;
+    }
+    assert_eq!(*speaker.reads.lock().unwrap(), [50, 25, 12, 6, 3, 1, 1]);
+    assert!(observed(&reconciler, &rules).is_empty());
+    let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+    assert!(
+        rules
+            .iter()
+            .all(|(id, _)| store.get(*id, Some(0)).unwrap().budget_exhausted())
+    );
 }
