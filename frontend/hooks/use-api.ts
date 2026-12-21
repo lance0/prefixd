@@ -38,16 +38,34 @@ export async function fetchPeerSessionsSnapshot(): Promise<PeerSessionsSnapshot>
   return { ...await api.getPeerSessions(), receivedAt: performance.now() }
 }
 
-/** Fetches the narrow peer list only while the Overview disclosure is open. */
-export function useHealthPeers(enabled: boolean) {
+const SNAPSHOT_STALE_AFTER_MS = 15000
+
+function useReceiptFreshness(receivedAt: number | undefined, active: boolean) {
   const [now, setNow] = useState(() => performance.now())
   useEffect(() => {
-    if (!enabled) return
+    if (!active) return
     const timer = setInterval(() => setNow(performance.now()), REFRESH_INTERVAL)
 
     return () => clearInterval(timer)
-  }, [enabled])
+  }, [active])
+  useEffect(() => {
+    if (!active || receivedAt === undefined) return
+    const waits = Math.max(0, Math.ceil(SNAPSHOT_STALE_AFTER_MS - (performance.now() - receivedAt)))
+    const timer = setTimeout(() => setNow(receivedAt + SNAPSHOT_STALE_AFTER_MS), waits)
 
+    return () => clearTimeout(timer)
+  }, [active, receivedAt])
+
+  const receiptAge = healthReceiptAge(receivedAt, Math.max(now, performance.now()))
+
+  return {
+    receiptAge,
+    isStale: receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
+  }
+}
+
+/** Fetches the narrow peer list only while the Overview disclosure is open. */
+export function useHealthPeers(enabled: boolean) {
   const query = useSWR(
     enabled ? "health-peers" : null,
     fetchPeerSessionsSnapshot,
@@ -57,19 +75,10 @@ export function useHealthPeers(enabled: boolean) {
     }
   )
 
-  const receiptAge = healthReceiptAge(query.data?.receivedAt, Math.max(now, performance.now()))
-
-  return { ...query, receiptAge, isStale: Boolean(query.data) && (receiptAge === null || receiptAge > 15000) }
+  return { ...query, ...useReceiptFreshness(query.data?.receivedAt, enabled) }
 }
 
 export function useHealthDetail() {
-  const [now, setNow] = useState(() => performance.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(performance.now()), REFRESH_INTERVAL)
-
-    return () => clearInterval(timer)
-  }, [])
-
   const query = useSWR(
     "health-detail",
     fetchHealthDetailSnapshot,
@@ -79,9 +88,7 @@ export function useHealthDetail() {
     }
   )
 
-  const receiptAge = healthReceiptAge(query.data?.receivedAt, Math.max(now, performance.now()))
-
-  return { ...query, receiptAge, isStale: Boolean(query.data) && (receiptAge === null || receiptAge > 15000) }
+  return { ...query, ...useReceiptFreshness(query.data?.receivedAt, true) }
 }
 
 export function useStats() {

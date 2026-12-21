@@ -2,6 +2,7 @@
 
 import { useId, useState } from "react"
 import { ChevronDown } from "lucide-react"
+import type { PeerSessionsResponse, RouterDownPeer, RouterSessionsHealth } from "@/lib/api"
 import { useHealthDetail, useHealthPeers } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -10,6 +11,7 @@ import { heldPeerState, peerAdminState, peerAdminValue, type PeerAdminStateDescr
 import { PeerStateRow, peerProjectionRows } from "@/components/dashboard/peer-session-list"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { compactControllerBuild } from "@/lib/controller-build"
+import { formatControllerUptime } from "@/lib/format"
 
 interface PeerAdminNotice {
   peer: string
@@ -18,18 +20,54 @@ interface PeerAdminNotice {
   admin: PeerAdminStateDescription
 }
 
-export function formatControllerUptime(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "unavailable"
-  const minutes = Math.floor(seconds / 60)
+function isAdminDisabled(adminState: string): boolean {
+  return adminState === "admin_disabled" || adminState === "operator_disabled" || adminState === "config_admin_down"
+}
 
-  if (minutes === 0) return `${Math.floor(seconds)}s`
+function adminDownStateName(adminState: string): string | undefined {
+  switch (adminState) {
+    case "max_prefix_latched":
+    case "session_crash_latched":
+    case "pfx_ct":
+      return adminState
+    case "unknown":
+      return "admin_state_unknown"
+    default:
+      return undefined
+  }
+}
 
-  if (minutes < 60) return `${minutes}m`
-  const hours = Math.floor(minutes / 60)
+function routerSessionsFromProjection(projection: PeerSessionsResponse): RouterSessionsHealth {
+  const rows = projection.peers ?? []
+  const adminState: Record<string, string> = {}
+  const down: RouterDownPeer[] = []
+  let disabled = 0
+  let established = 0
 
-  if (hours < 24) return `${hours}h ${minutes % 60}m`
+  for (const peer of rows) {
+    adminState[peer.peer] = peer.admin_state
+    const adminDisabled = isAdminDisabled(peer.admin_state)
+    const held = adminDownStateName(peer.admin_state)
 
-  return `${Math.floor(hours / 24)}d ${hours % 24}h`
+    if (adminDisabled) disabled += 1
+
+    if (!adminDisabled && held === undefined && peer.state === "established") established += 1
+
+    if (!adminDisabled && (held !== undefined || peer.state !== "established")) {
+      down.push({ peer: peer.peer, state: held ?? peer.state })
+    }
+  }
+
+  down.sort((left, right) => left.peer < right.peer ? -1 : left.peer > right.peer ? 1 : 0)
+
+  return {
+    status: rows.length === 0 ? "no_peers" : "observed",
+    configured: rows.length,
+    disabled,
+    established,
+    admin_state: adminState,
+    down: down.slice(0, 32),
+  }
 }
 
 export function BgpSessionStatus() {
@@ -43,10 +81,21 @@ export function BgpSessionStatus() {
 
   const observed = error || stale ? undefined : health
   const controllerBuild = observed ? compactControllerBuild(observed.build) : null
-  const router = observed?.router_sessions
-  const peerSessions = observed?.bgp_sessions ?? {}
   const peerProjection = peersQuery.data
   const observedAt = peerProjection?.observed_at
+  const peerReceiptAge = peersQuery.receiptAge
+
+  const freshPeerProjection = peersOpen && observed && peerProjection
+    && !peersQuery.error && !peersQuery.isStale
+    && (peerProjection.status === "observed" || peerProjection.status === "no_peers")
+    ? peerProjection : undefined
+
+  const router = freshPeerProjection ? routerSessionsFromProjection(freshPeerProjection) : observed?.router_sessions
+
+  const peerSessions = freshPeerProjection
+    ? Object.fromEntries((freshPeerProjection.peers ?? []).map(peer => [peer.peer, peer.state]))
+    : observed?.bgp_sessions ?? {}
+
   const peerCount = router?.configured ?? Object.keys(peerSessions).length
   const routerConfigured = router?.configured ?? 0
   const routerDisabled = router?.disabled ?? 0
@@ -189,9 +238,9 @@ export function BgpSessionStatus() {
                   <p className="mt-2 text-xs text-muted-foreground">Peer sessions show BGP state only; they are not evidence that mitigations are installed or enforced.</p>
                 </>
               )}
-              {observedAt && !peersQuery.error && !peersQuery.isStale && (
+              {observedAt && peerReceiptAge !== null && !peersQuery.error && !peersQuery.isStale && (
                 <time dateTime={observedAt} title={formatTime(observedAt)} className="text-xs tabular-nums text-muted-foreground">
-                  Observed {Math.max(0, Math.floor((Date.now() - Date.parse(observedAt)) / 1000))}s ago
+                  Received {Math.max(0, Math.floor(peerReceiptAge / 1000))}s ago
                 </time>
               )}
             </div>

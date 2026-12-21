@@ -1,6 +1,7 @@
 import type { HealthResponse, PeerSessionsResponse } from "@/lib/api"
 import { StatusPill, Tag, healthTone } from "@/components/dashboard/status-pill"
 import { heldPeerAdminState, peerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
+import { formatControllerUptime } from "@/lib/format"
 
 export interface PeerSessionRowData {
   key: string
@@ -65,7 +66,7 @@ export function PeerStateRow({ peer, name, address, sessionAge, fsm, fallbackSta
         {address && address !== name && address !== peer ? <span className="block font-mono text-xs text-muted-foreground">{address}</span> : null}
       </dt>
       <dd className="flex flex-wrap items-center justify-end gap-1.5">
-        {sessionAge !== undefined && <span className="text-xs tabular-nums text-muted-foreground">Session age {Math.floor(sessionAge)}s</span>}
+        {sessionAge !== undefined && <span className="text-xs tabular-nums text-muted-foreground">Session age {formatControllerUptime(sessionAge)}</span>}
         {admin ? (
           <>
             {fsm ? <Tag>FSM {fsm}</Tag> : null}
