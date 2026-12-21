@@ -19,8 +19,12 @@ backend selection and deployment defaults, use the
   confidence and destination ports; automatic policy derives protocol from vector
 - Deduplication: repeated source/external ban IDs return a conflict; a distinct
   event for an existing canonical owner can extend that mitigation's TTL
-- Rate-limited: one configured token bucket shared by HTTP routes
+- Rate-limited: per-class, per-client HTTP token buckets for ingest, signals,
+  mutation, read and auth requests, sized by `http.rate_limit` (100/s, burst
+  500 defaults); health, readiness and metrics requests are exempt
 - `raw_details`: JSONB field for storing forensic data from detectors
+- Error responses carry a required snake_case `code` and optional `details`,
+  including boundary rejections ([ADR 040](docs/adr/040-api-error-codes.md))
 
 ### Supported Detectors
 
@@ -85,13 +89,14 @@ playbooks:
 
 ### Port Handling
 
-Policy uses equality matches, not port exclusions. For UDP/TCP floods, explicit
-nonempty event ports and service `allowed_ports` are intersected. Disjoint
-nonempty lists are rejected with `422` / `NoAllowedPorts` before mitigation
-creation or owner TTL extension. With no event ports, configured service ports
-are used; with no service restriction, event ports are used. Deliberately
-unconstrained inputs retain no destination-port restriction. The adapters do not
-encode a rule such as "UDP except port 53".
+Policy uses equality matches, not port exclusions. For UDP/TCP floods, nonempty
+event ports are intersected with the service's `allowed_ports` when configured.
+Disjoint nonempty lists are rejected with `422` / `no_allowed_ports` before
+mitigation creation or owner TTL extension. Missing event ports are never filled
+from `allowed_ports`: a UDP/TCP detector discard without destination ports is
+refused with `422` / `destination_ports_required`, while police can use a
+protocol-only match. The adapters do not encode a rule such as "UDP except port
+53".
 
 ### Supported Attack Vectors
 
@@ -158,17 +163,21 @@ Safety limits that prevent accidental broad impact.
 - **Mandatory TTL** - Every mitigation must have an expiration
 - **Min/max bounds** - Configurable `min_ttl_seconds` and `max_ttl_seconds`
 - **Auto-expiry** - The running reconciliation loop requests withdrawal and
-  retries failed cleanup. The shipped rustbgpd config enables
-  `bgp.rustbgpd.leased_flowspec` (and `blackhole.leased` is available on
-  rustbgpd), so rustbgpd withdraws leased rules within one lease if prefixd
-  stops; unleased rules, including every GoBGP rule, still require the running
-  controller to withdraw them
+  retries failed cleanup. For rustbgpd, the shipped config sets
+  `bgp.rustbgpd.leased_flowspec: true`, so new enforced FlowSpec rules are leased
+  and the speaker withdraws them within one lease after renewal stops. The opt-in
+  `blackhole.leased` setting leases new enforced blackhole routes the same way;
+  it is off in the shipped config. GoBGP has no lease, and existing unleased
+  rules on either speaker still require the running controller.
 
 ### Quotas
 
-- **Per-customer limit** - Max active mitigations per customer
-- **Per-POP limit** - Max active mitigations per point of presence
-- **Global limit** - Hard cap across all mitigations
+- **Per-customer limit** - Max active mitigations per customer (default 20)
+- **Per-POP limit** - Max active mitigations per POP (default 200)
+- **Global limit** - Hard cap across all mitigations (default 500)
+- **Creation rate** - Max new mitigations per minute per POP (default 30)
+- **Detector prefix budget** - Separate per-customer default of 5 for detector
+  prefix rules
 
 ### Port Limits
 
@@ -187,10 +196,15 @@ guardrails:
   max_ports: 5
 
 quotas:
-  max_active_per_customer: 10
-  max_active_per_pop: 100
+  max_active_per_customer: 20
+  max_active_per_pop: 200
   max_active_global: 500
+  max_new_per_minute: 30
 ```
+
+The shipped `configs/prefixd.yaml` uses these values, and the code defaults
+match them. Detector prefix rules use the separate
+`max_active_prefix_per_customer` default of 5.
 
 ---
 
@@ -198,10 +212,11 @@ quotas:
 
 ### Selectable Speakers
 
-rustbgpd is preferred; GoBGP remains supported and selectable through
-configuration. Both use the same policy and lifecycle logic and support IPv4 and
-IPv6 FlowSpec with discard or policing. Exact build, selection, transport and
-observation details are in the [backend reference](docs/reference/speaker-backends.md).
+rustbgpd is preferred (0.88.0 or later); GoBGP remains supported and selectable
+through configuration. Both use the same policy and lifecycle logic and support
+IPv4 and IPv6 FlowSpec with discard or policing. Exact build, selection,
+transport and observation details are in the
+[backend reference](docs/reference/speaker-backends.md).
 
 Rules match a destination host by default, or a guarded manual destination
 CIDR with explicit prefix-bound opt-in, optional protocol and discrete
@@ -246,10 +261,15 @@ drops all traffic to the victim. Current limits:
 - **Stricter guardrails.** IPv4 `/32` or IPv6 `/128` only, a TTL capped at
   `blackhole.max_ttl_seconds` (3600 s by default), separate quotas, victim
   checks and a safelist recheck before every add.
-- **Router qualification: FRR only.** prefixd records the route and the
-  speaker's acceptance. Whether a router drops the traffic depends on its RTBH
-  import policy. FRR 10.7.1 is qualified in the control plane and FIB; see the
-  [FRR blackhole receipt](docs/reference/qualification/blackhole-frr-2026-10-19.md).
+- **Router qualification: FRR and virtual Juniper.** prefixd records the route
+  and the speaker's acceptance. Whether a router drops the traffic depends on
+  its RTBH import policy. FRR 10.7.1 is qualified in the control plane and FIB
+  ([receipt](docs/reference/qualification/blackhole-frr-2026-10-19.md)), and
+  vJunos-router 25.4R1.12 has virtual-router receipts for FlowSpec and blackhole
+  discard routes, including one driven through prefixd
+  ([import recipe](docs/reference/qualification/junos-import-recipe-2026-12-20.md),
+  [end to end](docs/reference/qualification/junos-end-to-end-2026-12-20.md)).
+  Hardware, TCAM, scale and other Junos releases are unproven.
 
 Blackholes are listed, shown and withdrawn by the existing dashboard views,
 withdrawal endpoints and `prefixdctl mitigations` commands. See the
@@ -305,7 +325,8 @@ FastNetMon Community ban, into a blackhole for the victim
 
 An Admin can divert one owned host's traffic to a configured scrubber with a
 guarded FlowSpec redirect ([ADR 030](docs/adr/030-scrubber-diversion.md)). It
-is disabled by default and needs rustbgpd v0.88.0 or later:
+is disabled by default and requires rustbgpd 0.88.0 or later (the controller
+minimum):
 
 - **Configured profiles only.** A request names a profile, never a target. Each
   profile freezes its targets, router peers, policy binding and revision into
@@ -332,7 +353,7 @@ Opt-in VPNv4 and VPNv6 FlowSpec scopes
 targets for a mitigation. Global FlowSpec stays the default until
 `bgp.vpn_scopes` is configured:
 
-- **rustbgpd 0.88.0 or later only.** Both VPN families are supported.
+- **rustbgpd only (0.88.0 is the minimum).** Both VPN families are supported.
   GoBGP refuses VPN requests before
   any RPC, and no refused VPN operation falls back to global FlowSpec.
 - **Frozen scope identity.** Admission snapshots the scope name, family, exact
@@ -367,8 +388,19 @@ failed read is not an empty RIB. See the
 
 ### TTL and Recovery Limits
 
-- The running controller enforces expiry; a separate speaker can retain rules
-  past their deadline while prefixd is down. There is no router TTL lease.
+- The running controller requests expiry withdrawal for every rule and retries
+  failed cleanup. A separate speaker can retain unleased rules past their
+  deadline while prefixd is down.
+- **rustbgpd:** the shipped config sets `bgp.rustbgpd.leased_flowspec: true`;
+  new enforced FlowSpec rules carry the controller's owner-scoped lease. Opt-in
+  `blackhole.leased` leases new enforced blackhole routes the same way.
+  rustbgpd withdraws leased rules and routes within one lease after renewal
+  stops, plus its RIB queue lag. Existing unleased rules stay unleased until
+  withdrawn or expired. This is speaker lease behavior, not router forwarding
+  enforcement.
+- **GoBGP:** GoBGP has no TTL lease. Every GoBGP rule requires the running
+  controller to withdraw it, and a separate GoBGP speaker can retain rules past
+  their deadline while prefixd is down.
 - Lost local intent can be repaired after speaker restart; no fixed recovery
   time is promised.
 - Dry-run cannot acknowledge deletion of previously enforced rules.
@@ -593,9 +625,10 @@ Real-time visibility into mitigation state:
 
 ### prefixdctl
 
-The CLI reads status, peers and the speaker's local FlowSpec routes; previews,
-creates, lists, inspects, extends and withdraws mitigations, including manual VPN
-rules; manages the safelist; inspects and re-arms scrubber profiles and manages
+The CLI reads status, peers, the speaker's local FlowSpec routes and a read-only
+FlowSpec bring-up report (`prefixdctl doctor`); previews, creates, lists,
+inspects, extends and withdraws mitigations, including manual VPN rules; manages
+the safelist; inspects and re-arms scrubber profiles and manages
 manual diversions; reloads configuration; lists applied migrations; and sends
 corroborating signals. JSON and table output are available. The operator and
 migration commands use direct database access. See the [CLI reference](docs/reference/cli.md)
@@ -610,8 +643,8 @@ for commands and mode-specific authentication.
 | Mode | Use Case | Configuration |
 |------|----------|---------------|
 | `none` | Development/testing | `http.auth.mode: none` |
-| `credentials` | Dashboard login and API tokens | `auth.mode: credentials` with operators and API tokens |
-| `mtls` | Machine-to-machine | `auth.mode: mtls` + TLS client certs |
+| `credentials` | Dashboard login and API tokens | `http.auth.mode: credentials` with operators and API tokens |
+| `mtls` | Machine-to-machine | `http.auth.mode: mtls` + TLS client certs |
 
 ### Mode-Aware Model
 
@@ -646,7 +679,9 @@ Account administration and self-service password changes are described in the
   sessions last up to a fixed limit, 8 hours by default
 - **CORS configuration** - Whitelist dashboard origins
 - **Request size limits** - 1MB body limit
-- **Rate limiting** - Shared HTTP token bucket, plus login-attempt throttling
+- **Rate limiting** - Per-class, per-client HTTP token buckets (ingest, signals,
+  mutation, read and auth; IPv4 client or IPv6 /64), plus per-username
+  login-attempt throttling
 
 ---
 
@@ -708,6 +743,7 @@ pending. See the [audit API](docs/reference/api.md#audit-log).
 | `GET /v1/health` | Public | Lightweight liveness, package version and auth mode |
 | `GET /v1/ready` | Public | `200` only while this controller holds its POP's fence and is not draining; use for load balancers and detector routing |
 | `GET /v1/health/detail` | Mode-aware authentication | Controller uptime, database/status counts, selected backend/capabilities, peer observation and separate daemon metadata |
+| `GET /v1/doctor` | Mode-aware authentication (Viewer or higher for this POP) | Read-only FlowSpec bring-up report: controller, lease, speaker, peer scope and negotiation, inventory and export evidence; a pass proves neither router receipt nor enforcement |
 
 Top-level uptime belongs to the controller. `speaker.daemon` separately reports
 observed rustbgpd version, process uptime, readiness and observation time; GoBGP

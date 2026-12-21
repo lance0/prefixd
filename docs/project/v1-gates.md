@@ -164,17 +164,25 @@ label every other combination individually.
 **Existing evidence:**
 
 - The [Interop workflow](../../.github/workflows/interop.yml) runs FlowSpec,
-  blackhole and amplification scenarios against FRR 10.7.1 with rustbgpd 0.81.0
-  and GoBGP on every change to runtime paths and nightly. Its receipts check
-  FRR's received rules, and for blackholes its zebra and kernel discard state.
+  blackhole and amplification scenarios against FRR 10.7.1 with the current
+  rustbgpd pin (0.88.0) and GoBGP on every change to runtime paths and nightly.
+  Its receipts check FRR's received rules, and for blackholes its zebra and
+  kernel discard state.
   [Run 43631309138](https://github.com/lance0/prefixd/actions/runs/43631309138)
-  passed all five legs on `main` on 2026-11-14.
+  passed all five legs on `main` on 2026-11-14 (then with rustbgpd 0.81.0).
 - [FRR receipts](../reference/vendors.md#frr--verified-control-plane) and the
   [amplification](../reference/qualification/amplification-frr-2026-10-19.md),
   [blackhole](../reference/qualification/blackhole-frr-2026-10-19.md) and
   [RPKI blackhole](../reference/qualification/blackhole-rpki-frr-2026-10-20.md)
   receipts, each with its versions and limits.
-- Juniper and Arista results in [vendor compatibility](../reference/vendors.md)
+- The [Junos import recipe receipt](../reference/qualification/junos-import-recipe-2026-12-20.md)
+  drove rustbgpd 0.88.0 directly, without prefixd, and showed control-plane
+  acceptance and low-rate forwarding through a virtual PFE. The
+  [end-to-end Junos receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)
+  exercised prefixd 0.30.0 with rustbgpd 0.88.0 at low packet rates on the same
+  virtual platform. Neither covers hardware, TCAM, scale, other Junos releases,
+  or a deployment enforcement receipt.
+- The older Juniper and Arista results in [vendor compatibility](../reference/vendors.md)
   used GoBGP, not the default rustbgpd speaker.
 
 **Status:** Partial. FRR evidence is control plane only, and FRR installed none
