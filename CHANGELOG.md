@@ -162,6 +162,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`prefixdctl update verify` compares running mounts and network mode.**
+  Running containers must match the rendered Compose volume and bind sources,
+  targets, read-only mode and network mode, and a bind that shadows
+  `/usr/local/bin/prefixd` is reported as drift. Bind sources are compared by
+  their physical host path, so a symlinked checkout is not drift. A test pins
+  the exact release-claim flags the verifier passes to `cosign verify-blob`.
 - **One evidence ladder for each mitigation.** The dashboard Overview, mitigation
   list and detail page now show stored intent, sent-to-speaker, speaker
   observation, export and router-enforcement evidence separately; unsupported
