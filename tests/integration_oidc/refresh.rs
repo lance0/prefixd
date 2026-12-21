@@ -10,14 +10,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use prefixd::AppState;
-use prefixd::auth::{AuthBackend, AuthLayer, SessionCookie};
+use prefixd::auth::{AuthBackend, AuthLayer, BoundedSessionStore, SessionCookie};
 use prefixd::config::AuthMode;
 use prefixd::domain::OperatorRole;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
-use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::common::TestContext;
 use crate::fixture::{Browser, PASSWORD, Reply, World, issuer_test, router};
@@ -59,9 +58,9 @@ fn state(ctx: &TestContext, mode: AuthMode, secure: Option<bool>, standby: bool)
 /// The production auth layer without its cleanup task, which deletes expired
 /// sessions at unpredictable points. Tests here load expired rows and assert
 /// on what each request left behind, so nothing else may delete them.
-fn layer(ctx: &TestContext, state: &AppState) -> AuthLayer<PostgresStore> {
+fn layer(ctx: &TestContext, state: &AppState) -> AuthLayer<BoundedSessionStore> {
     AuthLayer::new(
-        PostgresStore::new(ctx.pool.clone()),
+        BoundedSessionStore::new(ctx.pool.clone(), ctx.repo.clone()),
         AuthBackend::new(ctx.repo.clone(), state.settings.http.auth.clone()),
         SessionCookie::new(state.settings.http.secure_cookies()),
     )

@@ -2821,6 +2821,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rmp-serde",
  "rustix",
  "rustls",
  "rustls-native-certs",
