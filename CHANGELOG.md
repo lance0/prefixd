@@ -58,7 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Withdrawal answers](docs/how-to/upgrading.md#withdrawal-answers).
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
-  `active_mitigations: null` when PostgreSQL cannot answer.
+  `active_mitigations: null` when PostgreSQL cannot answer. Shutdown logs now
+  omit `active_mitigations` when the count is unknown;
+  [update log parsers](docs/how-to/upgrading.md#update-monitoring) to treat a
+  missing field as unknown, not zero.
 - **Replace `mitigation.escalated` filters before upgrading.** Check both
   `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
   specific events or remove the destination. Clearing the list can enable
