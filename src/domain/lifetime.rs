@@ -110,7 +110,7 @@ pub async fn extend_flowspec_lifetime(
     let reads = tokio::time::timeout_at(deadline, async {
         let guard = state.mitigation_lock.lock().await;
         let writer = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
-            Some(deadline),
+            Some(start..deadline),
             std::time::Duration::ZERO,
         ))?;
         let fence_epoch = state.fence.epoch()?;

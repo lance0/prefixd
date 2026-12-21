@@ -7,14 +7,14 @@ use tokio::time::Instant;
 /// Only a read or write preparation takes a phase, never COMMIT or a speaker call.
 pub struct DbBudget {
     left: Mutex<Option<Duration>>,
-    cap: Option<Instant>,
+    cap: Option<std::ops::Range<Instant>>,
     reserve: Duration,
 }
 
 const TOTAL: Duration = Duration::from_secs(5);
 
 impl DbBudget {
-    pub(crate) fn new(cap: Option<Instant>, reserve: Duration) -> Self {
+    pub(crate) fn new(cap: Option<std::ops::Range<Instant>>, reserve: Duration) -> Self {
         Self {
             left: Mutex::new(Some(TOTAL)),
             cap,
@@ -37,7 +37,10 @@ impl DbBudget {
             budget: self,
             start,
             left,
-            deadline: self.cap.map_or(deadline, |cap| cap.min(deadline)),
+            deadline: self
+                .cap
+                .as_ref()
+                .map_or(deadline, |cap| cap.end.min(deadline)),
         })
     }
 
@@ -98,11 +101,10 @@ impl DbPhase<'_> {
         } else {
             None
         };
-        let elapsed = || match self.budget.cap {
-            Some(cap) => {
-                TOTAL.saturating_sub(cap.saturating_duration_since(self.start))
-                    + self.start.elapsed()
-            }
+        // A capped turn also charges the time before its first DB phase
+        // (e.g. readiness probes). Its wall-clock limit need not be TOTAL.
+        let elapsed = || match &self.budget.cap {
+            Some(cap) => cap.start.elapsed(),
             None => TOTAL - self.left + self.start.elapsed(),
         };
         DbBudget::before_commit(operation, phase, elapsed, result)
@@ -118,6 +120,33 @@ impl Drop for DbPhase<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_timeout_reports_time_since_the_turn_started() {
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let started = Instant::now();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let budget = DbBudget::new(
+            Some(started..started + Duration::from_secs(4)),
+            Duration::ZERO,
+        );
+        let phase = budget.phase(false).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let result = phase.run("list_diversions", "read", async { Ok(()) }).await;
+        assert!(matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)));
+        let text = logs.text();
+        assert!(
+            text.split_whitespace()
+                .any(|field| field == "elapsed_ms=4000"),
+            "{text}"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_ready_result_at_the_cutoff_cannot_reach_commit() {

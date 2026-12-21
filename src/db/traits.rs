@@ -206,11 +206,18 @@ pub trait RepositoryTrait: Send + Sync {
             "scrubber persistence unsupported".into(),
         ))
     }
+    /// Arm and readiness evidence belongs to the epoch that checked the profile.
+    async fn insert_scrubber_audit(
+        &self,
+        entry: &AuditEntry,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()>;
     /// One lifecycle acquisition. Bounds get_mitigation, active inventory,
     /// pending withdrawal lists and operations, safelist checks, victim history,
     /// FlowSpec quota and rate reads, mitigation admission preparation, and
     /// preparation of begin/finish withdrawal, speaker audit and lifetime
-    /// extension. A COMMIT is never part of a cancellable phase.
+    /// extension, diversion inventory, admission, saves and profile audits.
+    /// A COMMIT is never part of a cancellable database phase.
     fn for_lifecycle(
         self: Arc<Self>,
         _budget: super::DbBudget,
