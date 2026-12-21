@@ -134,7 +134,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
             size="icon"
             className="size-9 shrink-0"
             onClick={() => mutate()}
-            disabled={isLoading}
+            disabled={isLoading && !error}
             aria-label="Refresh events"
           >
             <RefreshCw className={cn("size-4", isLoading && "animate-spin")} aria-hidden="true" />

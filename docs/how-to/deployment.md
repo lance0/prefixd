@@ -335,10 +335,14 @@ failing requests for more than 15 seconds: a failure after a recent success
 keeps the current status until that success is 15 seconds old, so **Live** and
 **Polling** do not prove that the latest request succeeded. Focus or hover the status for the feed requirements and
 fallback details. Failed handshakes, including ones pending
-for 10 seconds, switch to polling while the feed retries up to ten times with
-backoff. Returning to the tab starts another attempt. Network and authentication
+for 10 seconds, switch to polling while the feed keeps retrying, at most 30
+seconds apart, for as long as the page is open. A hidden tab does not reconnect;
+returning to it starts another attempt. Network and authentication
 failures can also interrupt a correctly proxied feed; browsers do not expose
-the failed handshake's HTTP status to the dashboard.
+the failed handshake's HTTP status to the dashboard, so it retries a refused
+upgrade too. An ended session stops the feed when the next API request is
+refused and the dashboard returns to the login page. After an interruption, the
+dashboard refreshes the data the feed covers once.
 
 HTTP polling remains active in both modes. While the tab is visible and the API
 is reachable, mitigations (list and detail), events, stats, health and signal
@@ -346,6 +350,12 @@ groups (including loaded paginated groups) refresh every 5 seconds. POPs,
 time series and signal sources refresh every 30 seconds; configuration and
 operator pages refresh on focus or explicit actions. Hidden or offline tabs
 pause periodic refresh, and failed API requests retain their page's error state.
+A failed read retries for as long as its page is open, after 5 to 10 seconds at
+first and at most 30 seconds later, so a page recovers without a reload when the
+controller returns. Its error stays on screen until a read succeeds. A hidden
+tab sends no retries and reads each failed item once when you return to it. A
+documented refusal, such as `403 forbidden` or `404 not_found`, is not retried
+until you return to the tab, retry or reload.
 A fresh status reflects only the dashboard's API responses; it does not prove
 router enforcement. Live event toasts are unavailable without the feed, and
 polling does not replay missed notifications.

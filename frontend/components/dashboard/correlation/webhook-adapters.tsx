@@ -120,7 +120,7 @@ export function WebhookAdaptersEditor() {
     if (refused) toast.error("Failed to save", { description: refused.join(" ") })
   }
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return (
       <Card>
         <CardHeader>

@@ -310,7 +310,7 @@ export default function AdminPage() {
           <section aria-labelledby="system-status" className="space-y-3">
             <h2 id="system-status" className="text-sm font-semibold">System status</h2>
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-              {healthLoading ? (
+              {healthLoading && !healthError ? (
                 <LoadingCard title="Daemon status" />
               ) : healthError ? (
                 <ErrorCard title="Daemon status" error="Unable to reach the controller" onRetry={() => { void mutateHealth() }} />
@@ -338,7 +338,7 @@ export default function AdminPage() {
                 </Card>
               ) : null}
 
-              {healthLoading ? (
+              {healthLoading && !healthError ? (
                 <LoadingCard title="BGP peers" />
               ) : healthError ? (
                 <ErrorCard title="BGP peers" error="Unable to reach the controller" onRetry={() => { void mutateHealth() }} />
@@ -375,7 +375,7 @@ export default function AdminPage() {
                 </Card>
               ) : null}
 
-              {healthLoading ? (
+              {healthLoading && !healthError ? (
                 <LoadingCard title="Operations incident" />
               ) : healthError ? (
                 <ErrorCard title="Operations incident" error="Unable to reach the controller" onRetry={() => { void mutateHealth() }} />
@@ -406,7 +406,7 @@ export default function AdminPage() {
                 </Card>
               ) : null}
 
-              {statsLoading ? (
+              {statsLoading && !statsError ? (
                 <LoadingCard title="Current usage" />
               ) : statsError ? (
                 <ErrorCard title="Current usage" error="Unable to load usage" onRetry={() => { void mutateStats() }} />
@@ -429,7 +429,7 @@ export default function AdminPage() {
 
           <section aria-labelledby="points-of-presence" className="space-y-3">
             <h2 id="points-of-presence" className="text-sm font-semibold">Points of presence</h2>
-            {popsLoading ? (
+            {popsLoading && !popsError ? (
               <LoadingCard title="POPs" />
             ) : popsError ? (
               <ErrorCard title="POPs" error="Unable to load POPs" onRetry={() => { void mutatePops() }} />
@@ -530,7 +530,7 @@ export default function AdminPage() {
               )}
 
               {/* Safelist table */}
-              {safelistLoading ? (
+              {safelistLoading && !safelistError ? (
                 <LoadingRows label="Loading safelist" rows={3} />
               ) : safelistError ? (
                 <ErrorState title="Unable to load the safelist" detail="Safelist entries still apply; this view could not be refreshed. Retry before adding or removing prefixes." onRetry={() => { void mutateSafelist() }} />
@@ -695,7 +695,7 @@ export default function AdminPage() {
                     {deleteUserError}
                   </div>
                 )}
-                {operatorsLoading ? (
+                {operatorsLoading && !operatorsError ? (
                   <LoadingRows label="Loading operators" rows={3} />
                 ) : operatorsError ? (
                   <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutateOperators() }} />

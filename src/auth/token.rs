@@ -255,6 +255,13 @@ pub async fn rotate(
                 error
             }
         })?;
+    tracing::info!(
+        token = %record.name,
+        scope = %record.scope,
+        rotated_from = %original,
+        created_by = %record.created_by,
+        "API token rotated"
+    );
     Ok((record, plaintext))
 }
 

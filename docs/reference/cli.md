@@ -914,8 +914,10 @@ prefixdctl tokens revoke fnm-pop1
 Revocation takes effect on the next request. Revoking a revoked token changes
 nothing; an unknown name exits 1.
 
-To rotate a token, create a new one under a new name, update the client, check
-that its last use advances, then revoke the old one.
+To rotate a token, use the [Rotate API Token](api.md#rotate-api-token) endpoint.
+It issues a replacement under a new name with the same scope, source and POP.
+Install it on every client, reload each and verify authenticated delivery before
+revoking the old one. A last-use stamp does not prove every client switched.
 
 If a token leaked, revoke it first, then review `GET /v1/audit` for actor `token:<name>` to find what it did, including configuration changes such as alerting destinations, playbooks and correlation settings, and undo them.
 

@@ -1731,6 +1731,15 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
     assert!(logs.contains("expired API token presented"), "{logs}");
     assert!(logs.contains("token=expired"), "{logs}");
     assert!(logs.contains("API token bound to another POP"), "{logs}");
+    assert!(logs.contains("API token rotated"), "{logs}");
+    for field in [
+        "token=good-r1",
+        "scope=operator",
+        "rotated_from=good",
+        "created_by=admin",
+    ] {
+        assert!(logs.contains(field), "missing {field}: {logs}");
+    }
     for secret in secrets.iter().chain([&unknown, &malformed]) {
         let body = &secret[8..];
         let hash = hex::encode(prefixd::auth::token::hash(secret));

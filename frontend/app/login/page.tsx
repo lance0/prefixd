@@ -31,7 +31,9 @@ function LoginForm() {
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const { login, isAuthenticated, isLoading: authLoading } = useAuth()
-  const { data: health, isLoading: healthLoading } = useHealth()
+  const { data: health, error: healthError, isLoading: healthPending } = useHealth()
+  // A retry keeps the last failure on screen instead of announcing it again.
+  const healthLoading = healthPending && !healthError
   const apiOnly = health?.auth_mode === "mtls"
   const settled = !apiOnly && !authLoading && !healthLoading && !!health
   const authDisabled = health?.auth_mode === "none"

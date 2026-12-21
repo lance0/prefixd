@@ -16,7 +16,7 @@ function SourceStatusCards() {
   const { formatTime } = useTimeFormat()
   const { data: sources, error, isLoading, mutate } = useSignalSources()
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return (
       <div role="status" aria-label="Loading signal sources" className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {[1, 2, 3].map((i) => (
@@ -152,7 +152,7 @@ function RecentSignalsTable() {
       <div className="border-b px-4 py-3">
         <h2 id="recent-signal-groups" className="text-sm font-semibold">Recent signal groups</h2>
       </div>
-      {isLoading ? (
+      {isLoading && !error ? (
         <LoadingRows label="Loading recent signal groups" rows={5} />
       ) : error ? (
         <ErrorState

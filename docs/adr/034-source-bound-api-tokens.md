@@ -1455,7 +1455,10 @@ expiry or no expiry. The controller copies the scope, source and POP from
 the locked original. Both ingest credentials still represent one source.
 
 The transaction locks the acting account and grant before the original
-token. If revocation wins, rotation fails. An expired but unrevoked original
+token. Under the [ADR 035 lock order](035-directory-group-mapping.md#12-writes-that-create-lasting-access),
+it then takes the replacement name's unique key while inserting the new token.
+Revocation takes only the original token row, so a revocation that commits first
+makes rotation fail and no cycle is possible. An expired but unrevoked original
 can still supply the binding for recovery. The replacement and one
 `api_token.create` audit row commit together after the final writer check.
 The audit targets the new name and adds `rotated_from` to the usual details.

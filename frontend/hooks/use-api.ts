@@ -268,17 +268,11 @@ async function fetchApiTokensSnapshot() {
  */
 export function useApiTokens() {
   const [tick, setTick] = useState(() => Date.now())
-  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: 0, revalidateOnFocus: true })
+  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: TOKEN_REFRESH_INTERVAL, revalidateOnFocus: true })
 
   useEffect(() => {
     const update = () => setTick(Date.now())
-
-    // SWR's refreshInterval stops polling after an error, so the tick refreshes the list itself.
-    const timer = setInterval(() => {
-      update()
-
-      if (document.visibilityState !== "hidden") void mutate()
-    }, TOKEN_REFRESH_INTERVAL)
+    const timer = setInterval(update, TOKEN_REFRESH_INTERVAL)
 
     window.addEventListener("focus", update)
     document.addEventListener("visibilitychange", update)
@@ -288,7 +282,7 @@ export function useApiTokens() {
       window.removeEventListener("focus", update)
       document.removeEventListener("visibilitychange", update)
     }
-  }, [mutate])
+  }, [])
 
   const now = Math.max(tick, data?.receivedAt ?? 0)
 
@@ -296,7 +290,8 @@ export function useApiTokens() {
     tokens: data?.tokens,
     receivedAt: data?.receivedAt,
     now,
-    isLoading,
+    // A failed first load stays on screen while it retries.
+    isLoading: isLoading && !error,
     isStale: data !== undefined && (Boolean(error) || now - data.receivedAt > TOKENS_STALE_AFTER_MS),
     mutate,
   }
