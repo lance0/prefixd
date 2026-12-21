@@ -37,5 +37,6 @@ mod test_support;
 #[cfg(test)]
 mod test_support_tests;
 
+pub use api::build_identity::BuildIdentity;
 pub use config::*;
 pub use state::*;
