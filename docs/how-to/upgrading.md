@@ -52,6 +52,32 @@ not as evidence that a peer is enabled. The [health detail reference](../referen
 lists the values. The `bgp_sessions` map and `prefixd_bgp_session_up` still
 report only the BGP session state.
 
+### Review database timeout alerts
+
+If an alert counts all database timeouts by matching `cause=pool_timeout`,
+include `cause=client_deadline` as well. The latter includes a request that
+has too little time left to start a statement. Keep the causes separate
+when diagnosing pool pressure. These are [log fields](../reference/speaker-backends.md#scheduler-database-waits),
+not new Prometheus metrics.
+
+Outside a lifecycle phase, a client deadline now logs `error=database work
+timed out before commit` instead of `database error: pool timed out while
+waiting for an open connection`. These lines carry no `operation`, `phase` or
+`cause`:
+
+- `withdrawal backlog health check failed`
+- `hostgroup unban ban lookup failed`
+- `detector unban storage access failed`
+- `API token lookup failed`
+- `operations incident evaluation failed`
+
+`prefixdctl tokens verify` reports the same text. Update alerts that match the
+SQLx text. A filter on `database work timed out before commit` now also
+matches these lines, so select lifecycle timeouts by `operation` or `cause`.
+The message names the client deadline, not the commit boundary: a credential
+read has no commit, and a session write's deadline includes its commit, so
+the write may have landed.
+
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of

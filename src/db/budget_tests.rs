@@ -499,6 +499,20 @@ fn assert_timeout_in(text: &str, operation: &str, phase: &str, cause: &str) {
 }
 
 #[tokio::test]
+async fn deadline_cause_write_setup_logs_client_not_pool() {
+    let (_container, pool) = postgres().await;
+    // Leave only the release reserve, without exhausting the pool.
+    let repo = scoped(&pool, DbBudget::new(None, Duration::from_millis(4500)));
+    let (logs, _capture) = capture_timeouts();
+    let result = repo.find_ban_event_by_external_id("test", "reserve").await;
+    assert!(matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)));
+    let text = logs.text();
+    assert!(text.contains("phase=\"prepare\""), "{text}");
+    assert!(text.contains("cause=\"client_deadline\""), "{text}");
+    assert!(!text.contains("pool_timeout"), "{text}");
+}
+
+#[tokio::test]
 async fn withdrawal_server_statement_timeout_is_logged_once() {
     let (_container, pool) = postgres().await;
     let single = lifecycle_pool(&pool, APP).await;
