@@ -351,6 +351,42 @@ describe("WebSocketProvider server frames", () => {
     expect(toast.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "info")
   })
 
+  it("toasts an incident open and resolve, and stays silent when a cause clears", async () => {
+    const { socket, preferenceReads } = await mountProvider()
+
+    const incident = {
+      incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
+      pop: "test",
+      status: "open" as const,
+      causes: ["reconciliation_failing", "speaker_observation"],
+      opened_at: "2026-12-21T02:00:00Z",
+      updated_at: "2026-12-21T02:00:00Z",
+      resolved_at: null,
+    }
+
+    const healthReads = () => fetches.get(JSON.stringify("health-detail")) ?? 0
+
+    act(() => socket.receive({ type: "operations_incident", incident }))
+    await settle()
+    expect(invalidatedKeys(preferenceReads)).toEqual(["health-detail"])
+    const opened = await screen.findByText("Operations incident opened or changed")
+    expect(opened.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "warning")
+
+    fetches.clear()
+    act(() => socket.receive({ type: "operations_incident", incident: { ...incident, causes: ["speaker_observation"] } }))
+    await settle()
+    expect(healthReads()).toBeGreaterThan(0)
+    expect(toasts()).toHaveLength(1)
+
+    fetches.clear()
+    act(() => socket.receive({ type: "operations_incident", incident: { ...incident, status: "resolved", causes: ["speaker_observation"], resolved_at: "2026-12-21T02:10:00Z" } }))
+    await settle()
+    expect(healthReads()).toBeGreaterThan(0)
+    const resolved = await screen.findByText("Operations incident resolved")
+    expect(resolved.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "success")
+    expect(toasts()).toHaveLength(2)
+  })
+
   it.each(["diversion_updated", "scrubber_updated"] as const)("refreshes scrubber resources for %s without changing ordinary mitigation state", async (type) => {
     const { socket, preferenceReads } = await mountProvider()
 

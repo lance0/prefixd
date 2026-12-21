@@ -58,7 +58,14 @@ function degradedWarning(health: HealthResponse): string | null {
 function operationsWarning(health: HealthResponse, formatTime: (value: string) => string): string | null {
   const operations = health.operations
 
-  if (operations?.status === "unknown") return "Operations incident state is unavailable."
+  if (operations?.status === "unknown") {
+    if (operations.reason !== "not_confirmed") return "Operations incident state is unavailable."
+    const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
+
+    return oldest >= 120
+      ? `Operations state is not confirmed: evidence is missing or still being confirmed. Oldest pending withdrawal: ${Math.floor(oldest)}s.`
+      : "Operations state is not confirmed: evidence is missing or still being confirmed."
+  }
 
   if (operations?.status !== "degraded" || !operations.incident) return null
   const { opened_at: opened, causes } = operations.incident
