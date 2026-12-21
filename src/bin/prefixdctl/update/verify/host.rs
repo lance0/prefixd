@@ -90,9 +90,6 @@ fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
     }
 }
 
-const PREFLIGHT: &str =
-    r#"docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check"#;
-
 // Compare the live schema with the serving controller and the signed start
 // of the hop only; the target schema and this binary say nothing about it.
 fn schema(observed: Option<&SchemaHealth>, before: u32) -> String {
@@ -112,15 +109,13 @@ fn schema(observed: Option<&SchemaHealth>, before: u32) -> String {
     )
 }
 
-/// Returns whether the deployment was verified, including a controller
-/// entrypoint that passes `--check` to prefixd.
 pub(super) async fn observe(
     args: &Args,
     controller: &Client,
     manifest: &Manifest,
     upgrade: &Upgrade,
     report: &mut Report,
-) -> bool {
+) {
     let (health, platform) = tokio::join!(
         detail(controller, args.bundle_dir.is_some()),
         compose::platform()
@@ -156,56 +151,57 @@ pub(super) async fn observe(
     };
     report.speaker = format!("rustbgpd minimum {minimum}; {observation}");
     let layout = match &deployment {
-        Ok(d) => format!("Compose {}; {}", d.profile, images::source(args, d).await),
+        Ok(d) => format!(
+            "Compose {}: rendered config, running images and users checked; {}",
+            d.profile,
+            images::source(args, d).await
+        ),
         Err(error) if version(&args.from_version) < Some([0, 30, 0]) => {
             format!("{error}; unverified source: release predates signed manifests")
         }
         Err(error) => (*error).into(),
     };
-    report.host = format!("{running}; {layout}; image-only compatibility not established");
-    deployment.is_ok()
+    report.host = format!(
+        "{running}; {layout}; mounts, network and database identity not checked; image-only compatibility not established"
+    );
 }
 
-// Print the preflight command only for a verified deployment. Under another
-// entrypoint, `--check` may not reach prefixd and `run` could start a
-// migrating controller before the stop and the final backup.
-pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade, verified: bool) -> Vec<String> {
-    let mut steps = vec![format!("Manual guide: {}",upgrade.guide),
-        "Freeze writes, drain diversions and check pending withdrawals. Leases can lapse during restart; unleased rules can outlive TTL.".into()];
+// Name each step and link to the guide section that gives its command. A
+// printed preflight or backup command cannot know the deployment's command,
+// mounts or database, and a wrong one can migrate without a backup.
+pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
+    let guide = &upgrade.guide;
+    let mut steps = vec![
+        format!("Manual guide: {guide}"),
+        "Freeze writes, drain diversions and check pending withdrawals. Leases can lapse during restart; unleased rules can outlive TTL.".into(),
+    ];
+    // Steps 2 and 3 of this section give the preflight and backup commands.
+    let mut section = guide.clone();
     if upgrade.from == "0.29.1" && manifest.release.tag == "v0.30.0" {
+        let base = guide
+            .split_once('#')
+            .map_or(guide.as_str(), |(base, _)| base);
+        section = format!("{base}#upgrade-prefixd");
         steps.extend([
-            "Upgrade rustbgpd to 0.88.0 first if selected. Migration 028 runs before the speaker version check. Leave GoBGP and its shared network namespace running.",
-            "git status --short",
-            "Follow the guide to preserve local edits, check out v0.30.0 and save .env privately. Remove timers.quiet_period_after_withdraw_seconds. Set PREFIXD_PROFILE and PREFIXD_SERVICE for your deployment.",
-        ].map(String::from));
+            "Upgrade rustbgpd to 0.88.0 first if selected. Migration 028 runs before the speaker version check. Leave GoBGP and its shared network namespace running.".into(),
+            format!("Preserve local edits, check out v0.30.0 and save .env privately as step 1 of {section} describes. Remove timers.quiet_period_after_withdraw_seconds."),
+        ]);
     }
     for (key, image) in [
         ("PREFIXD_IMAGE", &manifest.images.controller),
         ("PREFIXD_DASHBOARD_IMAGE", &manifest.images.dashboard),
     ] {
-        let pin = format!("{}@{}", image.repository, image.index_digest);
-        steps.push(format!("Pin in .env, not the shell: {key}={pin}"));
-        steps.push(format!("docker pull {pin}"));
+        steps.push(format!(
+            "Pin in .env, not the shell: {key}={}@{}",
+            image.repository, image.index_digest
+        ));
     }
     steps.extend([
-        "Use the guide's profile and service variables. Do not recreate containers during preflight.",
-    ].map(String::from));
-    steps.push(if verified {
-        PREFLIGHT.into()
-    } else {
-        format!("Deployment not verified: no preflight command is printed. Run the preflight exactly as the manual guide describes: {}", upgrade.guide)
-    });
-    steps.extend([
-        "If preflight fails, stop here. Coordinate the stop of every controller sharing the database, standbys first. Take and verify the guide's private final backup before starting a new controller.",
-        r#"After all controllers stop, set a fresh private backup path per the guide. Run: ( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "${backup:?set backup}" )"#,
-        r#"test -s "$backup" && grep -Fq 'PostgreSQL database dump' "$backup" && tail -n 20 "$backup" | grep -Fq 'PostgreSQL database dump complete'"#,
-        "Do not proceed if the dump or any check fails.",
-        "Follow the manual procedure for the change. Check readiness, version, schema, running image IDs, health detail, reconciliation and pending withdrawals before restarting standbys.",
-        "curl -fsS http://localhost/v1/ready",
-        "curl -fsS http://localhost/v1/health",
-        r#"docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations"#,
-        "prefixdctl status",
-    ].map(String::from));
+        format!("Pull the pinned images and run the configuration preflight with the new controller image while the old controller still runs, using the command in {section}. Do not recreate or start containers during preflight. If preflight fails, stop here."),
+        format!("Stop every controller sharing the database, standbys first. Take and verify a private final backup of the database the controller actually uses, using the command in {section}. Do not start the new controller unless that backup is verified."),
+        format!("Start the new controller only as {section} describes. Check readiness, version, schema (prefixdctl migrations), running image IDs, health detail, reconciliation and pending withdrawals before restarting standbys."),
+        "prefixdctl status".into(),
+    ]);
     if upgrade.migration.kind == "one_way" {
         steps.push("One-way migration: no rolling upgrade. Never start the old controller against the migrated database. Keep the verified backup and use the guide's recovery procedure.".into());
     }
@@ -240,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_command_needs_a_verified_deployment() {
+    fn plan_links_to_the_guide_instead_of_printing_migrating_commands() {
         let manifest = super::super::policy::parse(
             &std::fs::read(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -250,21 +246,21 @@ mod tests {
             "v0.30.0",
         )
         .unwrap();
-        let upgrade = &manifest.upgrades[0];
-        let preflight = |verified| {
-            plan(&manifest, upgrade, verified)
-                .iter()
-                .filter(|s| s.contains("--check"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(preflight(true), [PREFLIGHT]);
-        assert!(preflight(false).is_empty());
-        assert!(
-            plan(&manifest, upgrade, false)
-                .iter()
-                .any(|s| s.contains(&upgrade.guide) && s.starts_with("Deployment not verified"))
-        );
+        let steps = plan(&manifest, &manifest.upgrades[0]);
+        for step in &steps {
+            for text in ["docker", "--check", "pg_dump", " up "] {
+                assert!(!step.contains(text), "{step}");
+            }
+        }
+        let section = "https://github.com/lance0/prefixd/blob/v0.30.0/docs/how-to/upgrading.md#upgrade-prefixd";
+        for step in ["configuration preflight", "final backup"] {
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| s.contains(step) && s.contains(section)),
+                "{step}"
+            );
+        }
     }
 
     #[test]

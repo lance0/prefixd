@@ -95,10 +95,12 @@ async fn check_version(home: &Path) -> Result<(), Failure> {
     require_version(&capture(version).await.map_err(operational)?)
 }
 
-// Only a clean failure to load trust is incomplete verification.
+// Only a clean failure or a timeout while loading trust is incomplete
+// verification. Every verify-blob uses the initialized root, so a slow
+// initialize cannot hide a tampered bundle.
 fn initialize_failure(error: CommandError) -> Failure {
     match error {
-        CommandError::Exited(1) => TRUST_UNAVAILABLE,
+        CommandError::Exited(1) | CommandError::TimedOut => TRUST_UNAVAILABLE,
         error => operational(error),
     }
 }
@@ -192,14 +194,12 @@ mod tests {
 
     #[test]
     fn only_a_clean_trust_failure_is_incomplete() {
-        assert_eq!(
-            initialize_failure(CommandError::Exited(1)),
-            TRUST_UNAVAILABLE
-        );
+        for error in [CommandError::Exited(1), CommandError::TimedOut] {
+            assert_eq!(initialize_failure(error), TRUST_UNAVAILABLE);
+        }
         assert_eq!(initialize_failure(CommandError::Unavailable), REQUIRED);
         for error in [
             CommandError::Crashed,
-            CommandError::TimedOut,
             CommandError::Exited(2),
             CommandError::Output,
         ] {

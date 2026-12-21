@@ -585,7 +585,8 @@ prefixdctl --token-file .prefixd/cli.token update verify \
 Expect `manual only` (exit 7) for this path. The target signature and tag can
 verify even though 0.29.1 has no signed source manifest. Check any unknown
 or drifted host facts separately. The plan prints the signed image digests
-and preflight commands; it changes nothing. **Stop** on `refused` (also 7),
+and links each step, including preflight and the final backup, to the guide
+section that gives its command; it changes nothing. **Stop** on `refused` (also 7),
 `incomplete verification` (8) or an error. See the
 [CLI reference](../reference/cli.md#verify-an-upgrade) for offline trust files
 and JSON output.

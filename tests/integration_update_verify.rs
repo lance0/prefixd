@@ -114,11 +114,15 @@ fn recorded_release_and_tampered_copies() {
     assert!(text.contains("one_way") && text.contains("27 → 28") && text.contains("manual only"));
     assert!(!text.contains(" up -d"));
     assert!(text.contains("unverified source") && text.contains("observed unknown"));
-    assert!(text.contains("docker pull ghcr.io/lance0/prefixd@sha256:6bd9cf41"));
-    assert!(text.contains("docker pull ghcr.io/lance0/prefixd-dashboard@sha256:a47f1a2d"));
-    // No verified deployment here, so no command may run the new controller.
-    assert!(!text.contains("--check") && text.contains("no preflight command is printed"));
-    assert!(text.contains("private final backup"));
+    assert!(text.contains("PREFIXD_IMAGE=ghcr.io/lance0/prefixd@sha256:6bd9cf41"));
+    assert!(
+        text.contains("PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard@sha256:a47f1a2d")
+    );
+    // The plan links to the guide; it prints no command that could migrate.
+    for command in ["docker ", "--check", "pg_dump"] {
+        assert!(!text.contains(command), "{command}");
+    }
+    assert!(text.contains("private final backup") && text.contains("upgrading.md#upgrade-prefixd"));
     assert_eq!(refused(&mut offline(release), 8)["signature"], "verified");
     let bad_root = dir.path().join("bad-root.json");
     fs::write(&bad_root, "{}").unwrap();

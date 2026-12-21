@@ -280,7 +280,10 @@ latest or verify the downloaded binaries, SBOM or registry tags.
 
 The report separates `signature`, `tag`, `hop`, `schema`, `speaker`, `platform`
 and `host`. Use `-f json` for one object with those fields, `status`, `reason`
-and a `plan` array. No commands in the plan run. The verifier never pulls or
+and a `plan` array. No commands in the plan run. The plan pins the signed
+image digests and names each step with a link to the upgrade guide section
+that gives its command. It prints no preflight, backup or container command,
+because those depend on the deployment. The verifier never pulls or
 replaces images, changes `.env`, starts containers or connects to PostgreSQL.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
@@ -307,10 +310,12 @@ including a custom mirror set there.
   `COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml` in `.env`.
   Unset shell overrides for images, Compose project, files, profile, Docker
   host/context and database password. A different layout needs manual review.
-  The controller must use the image entrypoint, so `--check` reaches prefixd.
-  Each running container must still run as the user its service sets. If the
-  deployment is not verified, the plan omits the preflight command and points
-  to the upgrade guide.
+  The controller must use the image entrypoint or exactly `["prefixd"]`.
+  Each running container must still run as the user its service sets.
+- The host check covers the rendered Compose config and the running
+  containers' images and users. It does not check mounts, network mode or
+  which database the controller uses; the report says so. Re-run the verifier
+  after the checkout, or add no override files after it.
 - For signed sources the verifier checks the running controller and dashboard
   image IDs against the signed **source** index digest, the selected platform
   manifest digest or that manifest's config digest. Docker image stores differ
