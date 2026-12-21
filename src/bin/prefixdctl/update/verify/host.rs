@@ -152,7 +152,7 @@ pub(super) async fn observe(
     report.speaker = format!("rustbgpd minimum {minimum}; {observation}");
     let layout = match &deployment {
         Ok(d) => format!(
-            "Compose {}: rendered config, running images and users checked; {}",
+            "Compose {}: rendered config, running images, users, mounts and network mode checked; {}",
             d.profile,
             images::source(args, d).await
         ),
@@ -162,7 +162,7 @@ pub(super) async fn observe(
         Err(error) => (*error).into(),
     };
     report.host = format!(
-        "{running}; {layout}; mounts, network and database identity not checked; image-only compatibility not established"
+        "{running}; {layout}; database identity not checked; image-only compatibility not established"
     );
 }
 
