@@ -6,8 +6,14 @@
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
 `401` or `500`. A database failure while loading a session or its user is
-`503`. Only a corrupt record or a failed session save after the handler ran
-is `500`. Keep the cookie and check database availability and pool pressure.
+`503`. A corrupt record still returns `500`. Keep the cookie and check
+database availability and pool pressure.
+
+`POST /v1/auth/login` now returns `503 storage_unavailable` instead of `500`
+when it cannot confirm session rotation or save. It issues no new cookie.
+Check the current session before retrying: rotation may have ended the old one.
+Other routes can still return `500` after a handler ran but its session save
+failed. Do not assume a mutation rolled back.
 A `503` from `GET /v1/scrubbers` can also mean a busy controller. Retry the
 read rather than treating the profile list as empty. See
 [authentication](../reference/api.md#authentication).
@@ -124,6 +130,19 @@ A failed reload or update keeps the running configuration. The PUT returns
 
 ### Withdrawal answers
 
+Upgrade the dashboard and `prefixdctl` with the controller. In scripts, replace
+`not_active` with `mitigation_not_active` and `wrong_pop` with `conflict_wrong_pop`.
+Handle specific `conflict_*` codes, distinguish `fence_lost` from `standby`,
+and expect `storage_unavailable` for storage outages. `withdrawal_not_saved`
+is no longer a catch-all. Refusals before the handler no longer use
+`unauthorized` or `invalid_request`. A `401` carries `authentication_required`
+or the specific credential code, such as `invalid_token`, `token_expired`,
+`token_revoked` or `session_ended`. A rejected body carries `validation_failed`,
+`malformed_json`, `invalid_body` or `unsupported_media_type`. A session failure
+can return `500` with `mutation_outcome_unknown` (formerly `withdrawal_unknown`)
+and `"withdrawal": "unknown"`; check state before retrying. Configuration
+clients now read validation lists from `details.errors`.
+
 Operator withdrawals now report whether completion was confirmed. A `200` is
 the terminal mitigation response and the only answer that means done. A `202`
 means the intent was saved but completion is unconfirmed; its top-level fields
@@ -157,7 +176,7 @@ but their meanings changed:
 - Per-item `status` is now `withdrawn`, `pending`, `not_saved` or `unknown`
   instead of `error` for failures. Pending items carry `mitigation_status`,
   `operation_id`, `requested_at`, `actor` and `reason`; failure items carry
-  `error` and a stable `code` (`not_active` for a non-active mitigation,
+  `error` and a stable `code` (`mitigation_not_active` for a non-active mitigation,
   `withdrawal_unknown` for an unknown outcome). See
   [Bulk Withdraw Mitigations](../reference/api.md#bulk-withdraw-mitigations).
 

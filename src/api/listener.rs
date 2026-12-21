@@ -241,9 +241,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// How long a test waits for a close that should already have happened.
-    const NEVER: Duration = Duration::from_secs(600);
-
     /// Serves `/`, `/slow/{seconds}` and a WebSocket echo at `/ws` through
     /// [`bounded_server`].
     async fn listen() -> SocketAddr {
@@ -272,14 +269,41 @@ pub(crate) mod tests {
         address
     }
 
+    /// Fails after a wall-clock minute. A paused-time timeout would fire as soon
+    /// as the runtime idles, before the kernel delivers the event.
+    pub(crate) async fn within_a_wall_clock_minute<F: Future>(future: F, what: &str) -> F::Output {
+        let (expired, expiry) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                stopped.recv_timeout(Duration::from_secs(60)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = expired.send(());
+            }
+        });
+        let result = tokio::select! {
+            output = future => Some(output),
+            _ = expiry => None,
+        };
+        drop(stop);
+        watchdog.join().expect("wall clock watchdog thread");
+        result.unwrap_or_else(|| panic!("{what}"))
+    }
+
     /// Reads until the listener closes the connection and returns how long
-    /// that took. The listener sends nothing first.
+    /// that took. The listener sends nothing first. Under host load, loopback
+    /// can deliver the server's FIN some time after its timer fired; the
+    /// runtime's I/O poll then sees nothing, and paused-time auto-advance would
+    /// fire any paused-time guard first. So the guard is a wall-clock one.
     pub(crate) async fn closed_after(stream: &mut (impl AsyncRead + Unpin)) -> Duration {
         let start = Instant::now();
         let mut buffer = [0; 64];
-        let read = tokio::time::timeout(NEVER, stream.read(&mut buffer))
-            .await
-            .expect("the listener kept the connection open");
+        let read = within_a_wall_clock_minute(
+            stream.read(&mut buffer),
+            "the listener kept the connection open",
+        )
+        .await;
         // A close without TLS close_notify is an error for a TLS client.
         assert!(!matches!(read, Ok(n) if n > 0), "{read:?}");
         start.elapsed()
@@ -295,6 +319,18 @@ pub(crate) mod tests {
             response.push(byte.expect("the listener closed the connection"));
         }
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wall_clock_watchdog_exits_when_the_wait_ends() {
+        let started = std::time::Instant::now();
+        let value = within_a_wall_clock_minute(std::future::ready(7), "unused").await;
+        assert_eq!(value, 7);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "watchdog stayed asleep after the wait ended: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -381,9 +417,8 @@ pub(crate) mod tests {
         frame.extend(b"hi".iter().zip(mask).map(|(byte, key)| byte ^ key));
         socket.write_all(&frame).await.unwrap();
         let mut echo = [0; 4];
-        tokio::time::timeout(NEVER, socket.read_exact(&mut echo))
+        within_a_wall_clock_minute(socket.read_exact(&mut echo), "no echo")
             .await
-            .expect("no echo")
             .expect("the WebSocket closed");
         assert_eq!(echo, [0x81, 2, b'h', b'i']);
     }

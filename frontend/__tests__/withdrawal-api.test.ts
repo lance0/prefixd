@@ -58,11 +58,11 @@ describe("withdrawMitigation outcomes", () => {
   })
 
   it("maps only a valid not-saved error body to not_saved", async () => {
-    singleRoute({ error: "mitigation is not active", code: "not_active", withdrawal: "not_saved" }, 400)
+    singleRoute({ error: "mitigation is not active", code: "mitigation_not_active", withdrawal: "not_saved" }, 400)
     await expect(withdrawMitigation(first, "resolved")).resolves.toEqual({
       outcome: "not_saved",
       error: "mitigation is not active",
-      code: "not_active",
+      code: "mitigation_not_active",
     })
 
     singleRoute({ error: "withdrawal attempt before commit failed", code: "storage_unavailable", withdrawal: "not_saved" }, 503)
@@ -76,6 +76,9 @@ describe("withdrawMitigation outcomes", () => {
       error: "commit answer lost",
       code: "withdrawal_unknown",
     })
+
+    singleRoute({ error: "lost", withdrawal: "not_saved", code: "mutation_outcome_unknown" }, 500)
+    await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
 
     singleRoute({ error: "lost", withdrawal: "not_saved" }, 500)
     await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
@@ -95,7 +98,7 @@ describe("bulkWithdrawMitigations outcomes", () => {
       results: [
         { mitigation_id: first, status: "withdrawn" },
         { mitigation_id: second, status: "pending", mitigation_status: "escalated", ...pendingFields },
-        { mitigation_id: third, status: "not_saved", error: "mitigation is not active", code: "not_active" },
+        { mitigation_id: third, status: "not_saved", error: "mitigation is not active", code: "mitigation_not_active" },
         { mitigation_id: fourth, status: "unknown", error: "commit answer lost", code: "withdrawal_unknown" },
       ],
     }))
@@ -110,7 +113,7 @@ describe("bulkWithdrawMitigations outcomes", () => {
         results: [
           { mitigation_id: first, status: "withdrawn" },
           { mitigation_id: second, status: "pending", mitigation_status: "escalated", pending: pendingFields },
-          { mitigation_id: third, status: "not_saved", error: "mitigation is not active", code: "not_active" },
+          { mitigation_id: third, status: "not_saved", error: "mitigation is not active", code: "mitigation_not_active" },
           { mitigation_id: fourth, status: "unknown", error: "commit answer lost", code: "withdrawal_unknown" },
         ],
       },
@@ -159,13 +162,13 @@ describe("bulkWithdrawMitigations outcomes", () => {
   it("maps whole-request errors from the same contract as single withdrawals", async () => {
     controller.route("POST", "/v1/mitigations/withdraw", () => json({
       error: "reason is required",
-      code: "invalid_request",
+      code: "validation_failed",
       withdrawal: "not_saved",
     }, 400))
     await expect(bulkWithdrawMitigations([first, second], "resolved")).resolves.toEqual({
       outcome: "not_saved",
       error: "reason is required",
-      code: "invalid_request",
+      code: "validation_failed",
     })
 
     controller.route("POST", "/v1/mitigations/withdraw", () => new Response("gateway", { status: 502 }))

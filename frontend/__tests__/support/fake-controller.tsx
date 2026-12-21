@@ -3,7 +3,7 @@ import { act, render } from "@testing-library/react"
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime"
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime"
 import { Toaster, toast } from "sonner"
-import { SWRConfig, useSWRConfig, type ScopedMutator } from "swr"
+import { SWRConfig, useSWRConfig, type ScopedMutator, type SWRConfiguration } from "swr"
 import { afterEach, beforeEach, vi } from "vitest"
 import { AuthProvider } from "@/hooks/use-auth"
 import { resetApiReceipt } from "@/lib/freshness"
@@ -165,6 +165,8 @@ export interface AppOptions {
   withoutAuth?: boolean
   /** Replay mount effects at the React root, including the app providers. */
   reactStrictMode?: boolean
+  /** Called when SWR discards a superseded request, so tests can wait for it to settle. */
+  onDiscarded?: (key: string) => void
 }
 
 export interface AppHandles {
@@ -189,6 +191,16 @@ export function appWrapper(options: AppOptions = {}): AppWrapper {
   const url = new URL(options.url ?? "/", "http://dashboard.test")
   const router = options.router ?? routerSpies()
   const cache = new Map()
+
+  const swrConfig: SWRConfiguration = {
+    provider: () => cache,
+    dedupingInterval: 0,
+    focusThrottleInterval: 0,
+    shouldRetryOnError: false,
+  }
+
+  if (options.onDiscarded) swrConfig.onDiscarded = options.onDiscarded
+
   let mutator: ScopedMutator | null = null
 
   const handles: AppHandles = {
@@ -207,7 +219,7 @@ export function appWrapper(options: AppOptions = {}): AppWrapper {
       <AppRouterContext.Provider value={router}>
         <PathnameContext.Provider value={url.pathname}>
           <SearchParamsContext.Provider value={url.searchParams}>
-            <SWRConfig value={{ provider: () => cache, dedupingInterval: 0, focusThrottleInterval: 0, shouldRetryOnError: false }}>
+            <SWRConfig value={swrConfig}>
               <MutatorProbe onMutator={(m) => { mutator = m }} />
               {tree}
               <Toaster />

@@ -753,6 +753,8 @@ pub trait RepositoryTrait: Send + Sync {
         created_by: Option<&str>,
         writer: &AccessWriter,
     ) -> Result<Operator>;
+    /// Advisory, like [`Self::touch_api_token`]: skipped, returning `Ok`,
+    /// unless it can take a connection without queueing and leave one free.
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()>;
     /// An account may change its own password; any other needs an Admin.
     /// Writes `operator.password_change` (never a password or hash) in the
@@ -810,7 +812,8 @@ pub trait RepositoryTrait: Send + Sync {
     /// later than `cap`, when that moves it later by more than `step`. Only an
     /// existing row changes, and only its expiry, so a deleted or expired
     /// session stays gone. Returns the whole seconds left after the change, or
-    /// `None` when nothing changed.
+    /// `None` when nothing changed. Advisory, like [`Self::touch_api_token`]:
+    /// skipped with `None` when no connection stays free.
     async fn extend_session(
         &self,
         session_id: &str,

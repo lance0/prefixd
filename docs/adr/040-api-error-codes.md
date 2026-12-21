@@ -5,8 +5,9 @@
 Accepted 2026-12-20. This ADR records the API error-code contract. The first
 implementation slice adds the shared code registry with typed error causes,
 `ErrorResponse` fields, the `/v1` boundary conversion, OpenAPI schema and the
-guarded-call turn check; route-specific shapes and existing consumers follow in
-subsequent slices.
+guarded-call turn check. Slice 2 is complete: route-specific responses use
+the registry and the dashboard and CLI handle the new withdrawal codes.
+Full consumer migration is slice 3.
 
 ## Context
 
@@ -40,7 +41,15 @@ Use a flat JSON error body for API errors:
 `error` is the human-readable, allowlisted message and may change. `details` is
 optional bounded context; boundary rejections put the framework message from
 the client's own JSON, query, path or body input in `details.reason`, stripped
-of control characters and bounded to 200 characters. `details.field` is
+of control characters and bounded to 200 characters. Request-body decode
+errors on every route name the field, path and decode category, never the
+submitted value: handlers decode JSON bodies through one shared extractor,
+and a syntax error keeps only its position. Detector ingest refuses a repeated
+object key at any depth rather than reading the last one, including inside
+`raw_details`, unknown members and vendor fields no mapping reads: detector
+events, single or per batch item, corroborator signals and the Alertmanager,
+FastNetMon and generic webhook payloads. A duplicate in one batch item refuses
+only that item. `details.field` is
 reserved for a later slice. Existing optional fields stay at the top level
 where consumers rely on them: `retry_after_seconds`, `event_outcome` and
 `withdrawal`. Multi-error validation lists move under `details.errors` when
@@ -92,13 +101,11 @@ specific cause, and no fallback code duplicates a typed one. The auth guards
 remain an explicit fallback because their handlers return status codes; the
 mitigation lookup, login, logout, account management and notification
 preferences use typed errors. Codes not yet emitted are documented as reserved:
-`invalid_reason`, `mitigation_not_active`, `mutation_outcome_unknown`,
-`no_playbook_found` and `automation_paused`. Scrubber API error
-envelopes keep their `error` field and gain the standard `code`. Withdrawal
-routes keep their legacy `code` values (`not_active`, `wrong_pop`, `conflict`,
-`unavailable`, `standby`) until slice 2. Batch and adapter result envelopes will
-carry `code` on each failed item rather than changing their envelope contract;
-admission previews will gain `code` when refused or unavailable. OIDC browser
+`no_playbook_found` and `automation_paused`. Scrubber errors keep `error`;
+withdrawals keep `withdrawal` and the original operation metadata. Batch and
+adapter result envelopes carry `code` on failed items. Admission previews
+include `code` when refused or unavailable. Configuration validation puts
+the per-field messages under `details.errors`. OIDC browser
 routes keep their 303 redirects and stable `sso_error` values.
 
 `docs/reference/api.md` lists the code table and the versioning policy treats
@@ -114,9 +121,8 @@ database driver text, tokens, webhook URLs or untrusted speaker text.
 - Empty or plain-text error bodies on `/v1` now return JSON with a code while
   keeping their status and headers; callers must parse the documented error
   shape. Framework detail is retained in `details.reason`.
-- Route-specific shapes and their consumers are migrated separately. Until
-  then, those routes retain their documented bodies and withdrawal routes keep
-  their legacy code strings.
+- Clients use `withdrawal` to decide whether a withdrawal was saved. The
+  registered `code` identifies the cause, not the outcome.
 - Every new error path must choose a registered code and status; tests pin the
   enum-to-status and enum-to-serde-name mapping, cause-to-code tables, OpenAPI
   drift and the `/v1` route error-body walk.
