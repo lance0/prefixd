@@ -88,6 +88,26 @@ jobs:
       - name: ${{ matrix.suite.step }}
         run: just ${{ matrix.suite.recipe }}
 
+      - name: Install cosign for recorded release checks
+        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # Fail if a rename leaves a filter matching nothing.
+      - name: Verify recorded release, trust failures and report privacy
+        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --bin prefixdctl --test integration_update_verify -- --ignored \
+            recorded_ unreachable_sigstore_trust_is_incomplete_not_invalid \
+            initialized_root_is_the_only_trust_source \
+            authenticated_health_and_rendered_env_stay_private \
+            rendered_secret_stays_private_on_both_profiles 2>&1 | tee "$RUNNER_TEMP/update-verify.log"
+          passed=$(awk '/^test result: ok\./ { n += $4 } END { print n + 0 }' "$RUNNER_TEMP/update-verify.log")
+          echo "passed=$passed"
+          [ "$passed" -eq 6 ]
+
   # One stable check for every suite. Anything but success fails it,
   # except a docs-only change that skipped the suites on purpose.
   test:

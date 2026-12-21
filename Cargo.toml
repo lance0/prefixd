@@ -69,6 +69,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.11"
+tempfile = "3"
 getrandom = "0.4"
 hmac = "0.13"
 hex = "0.4"
@@ -97,7 +98,6 @@ prost-build = "0.14"
 
 [dev-dependencies]
 tokio-test = "0.4"
-tempfile = "3"
 criterion = { version = "0.8", features = ["async_tokio"] }
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
