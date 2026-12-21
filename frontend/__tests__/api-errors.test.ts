@@ -39,6 +39,7 @@ describe("ApiError contract fields", () => {
     expect(parsed.eventOutcome).toEqual({ outcome: "mitigated", outcome_reason: null, port_coverage: null })
     expect(parsed.retry_after_seconds).toBe(12)
     expect(serverErrors(parsed)).toEqual(["duplicate event"])
+    expect(error(409, { code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "pending" }).withdrawal).toBe("pending")
   })
 
   it("shows the readable error field without trusting structured fields when code is missing or invalid", () => {

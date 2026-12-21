@@ -2,9 +2,13 @@ use super::*;
 use crate::api::error::{Json, Path};
 use crate::{
     AppState,
-    api::{auth::AuthPrincipal, detached, handlers::ErrorResponse},
+    api::{
+        auth::AuthPrincipal,
+        detached,
+        handlers::{DiversionWithdrawalError, ErrorResponse},
+    },
     domain::OperatorRole,
-    error::{ApiErrorCode, PrefixdError, Result},
+    error::{ApiErrorCode, PrefixdError, Result, WithdrawalOutcome},
 };
 use axum::{
     extract::State,
@@ -97,6 +101,40 @@ pub struct ConfiguredProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_leg: Option<ReturnLeg>,
 }
+pub struct DiversionWithdrawalJson<T>(pub T);
+
+impl<T, S> axum::extract::FromRequest<S> for DiversionWithdrawalJson<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = DiversionWithdrawalError;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                use axum::extract::rejection::JsonRejection;
+                let status = rejection.status();
+                let code = match rejection {
+                    JsonRejection::JsonDataError(_) => ApiErrorCode::InvalidBody,
+                    JsonRejection::JsonSyntaxError(_) => ApiErrorCode::MalformedJson,
+                    JsonRejection::MissingJsonContentType(_) => ApiErrorCode::UnsupportedMediaType,
+                    _ => crate::api::error::status_fallback(status).0,
+                };
+                Err(DiversionWithdrawalError::refused(
+                    status,
+                    code,
+                    "Invalid diversion withdrawal request. No diversion withdrawal saved.",
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct DiversionPreview {
     pub candidate: Diversion,
@@ -117,6 +155,45 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
 
 fn mutation<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
     render(result, status, ApiErrorCode::MutationOutcomeUnknown)
+}
+
+fn withdrawal<T: Serialize>(
+    result: std::result::Result<T, super::controller::DiversionWithdrawalFailure>,
+) -> Response {
+    match result {
+        Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+        Err(failure) => {
+            let error = failure.error;
+            let status = error.status_code();
+            if status.is_server_error() {
+                crate::api::handlers::log_server_error(&error, "scrubber operation");
+            }
+            let code = error.code();
+            if failure.withdrawal == WithdrawalOutcome::NotSaved {
+                // Nothing was written, so the code keeps its typed cause and
+                // the text does not call the outcome unconfirmed.
+                let text = match code {
+                    _ if !status.is_server_error() => error.to_string(),
+                    ApiErrorCode::Standby | ApiErrorCode::FenceLost => {
+                        "Controller lost ownership. This request saved no diversion withdrawal."
+                            .into()
+                    }
+                    _ => "This request saved no diversion withdrawal and sent no delete. Check the diversion before retrying.".into(),
+                };
+                return DiversionWithdrawalError::refused(status, code, text).into_response();
+            }
+            let text = if status.is_server_error() {
+                "scrubber operation could not be confirmed".into()
+            } else {
+                error.to_string()
+            };
+            let cause = match code {
+                ApiErrorCode::InternalError => ApiErrorCode::MutationOutcomeUnknown,
+                cause => cause,
+            };
+            DiversionWithdrawalError::new(status, failure.withdrawal, cause, text).into_response()
+        }
+    }
 }
 
 fn render<T: Serialize>(result: Result<T>, status: StatusCode, fallback: ApiErrorCode) -> Response {
@@ -332,28 +409,36 @@ pub async fn get(
 }
 #[utoipa::path(post,path="/v1/diversions/{id}/withdraw",tag="scrubbers",params(("id"=Uuid,Path)),request_body=WithdrawDiversion,responses(
     (status=202,body=Diversion,description="Withdrawal retained until authorization expiry, final fenced delete and complete local absence"),
-    (status=400,body=ErrorResponse,description="Blank or oversized reason, empty body or malformed JSON"),
-    (status=401,description="Authentication required"),
-    (status=403,description="Administrator role required"),
-    (status=404,body=ErrorResponse,description="Unknown diversion"),
-    (status=409,body=ErrorResponse,description="Diversion belongs to another POP"),
-    (status=415,description="No `Content-Type: application/json` header, such as a bare POST with no body"),
-    (status=422,description="Request body does not match the schema, such as a missing `reason`"),
-    (status=503,body=ErrorResponse,description="Controller in standby"),
-    (status=500,body=ErrorResponse,description="Durable withdrawal could not be confirmed"),
+    (status=400,body=DiversionWithdrawalError,description="Blank or oversized reason, empty body or malformed JSON; withdrawal not saved"),
+    (status=401,body=DiversionWithdrawalError,description="Authentication required; withdrawal not saved"),
+    (status=403,body=DiversionWithdrawalError,description="Administrator role required; withdrawal not saved"),
+    (status=404,body=DiversionWithdrawalError,description="Unknown diversion; withdrawal not saved"),
+    (status=408,body=DiversionWithdrawalError,description="Request body timed out; withdrawal not saved"),
+    (status=409,body=DiversionWithdrawalError,description="Diversion belongs to another POP or its state changed; withdrawal says whether intent was saved"),
+    (status=413,body=DiversionWithdrawalError,description="Request body too large; withdrawal not saved"),
+    (status=415,body=DiversionWithdrawalError,description="No `Content-Type: application/json` header, such as a bare POST with no body; withdrawal not saved"),
+    (status=422,body=DiversionWithdrawalError,description="Request body does not match the schema, such as a missing `reason`; withdrawal not saved"),
+    (status=429,body=DiversionWithdrawalError,description="Rate limited; withdrawal not saved"),
+    (status=500,body=DiversionWithdrawalError,description="Storage failure or unconfirmed durable outcome; withdrawal says whether intent was saved"),
+    (status=503,body=DiversionWithdrawalError,description="Controller standby or fence lost; withdrawal says whether intent was saved"),
 ))]
 pub async fn withdraw(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
-    Json(WithdrawDiversion { reason }): Json<WithdrawDiversion>,
+    DiversionWithdrawalJson(WithdrawDiversion { reason }): DiversionWithdrawalJson<
+        WithdrawDiversion,
+    >,
 ) -> std::result::Result<Response, StatusCode> {
     let actor = admin(&principal)?;
     let result = detached(&state, move |state| async move {
-        state.scrubber.withdraw(&state, id, &actor, reason).await
+        state
+            .scrubber
+            .withdraw_with_outcome(&state, id, &actor, reason)
+            .await
     })
     .await;
-    Ok(mutation(result, StatusCode::ACCEPTED))
+    Ok(withdrawal(result))
 }
 
 #[cfg(test)]
