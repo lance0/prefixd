@@ -1,6 +1,11 @@
 mod backend;
 mod failures;
+#[cfg(all(test, feature = "test-utils"))]
+mod lookup_tests;
 pub mod oidc;
+mod sessions;
+pub use sessions::BoundedSessionStore;
+pub(crate) use sessions::with_lookup_status;
 pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
@@ -237,14 +242,14 @@ pub async fn create_auth_layer(
     repo: Arc<dyn RepositoryTrait>,
     config: impl Into<crate::config::AuthConfig>,
     secure_cookies: bool,
-) -> AuthLayer<PostgresStore> {
+) -> AuthLayer<BoundedSessionStore> {
     tokio::spawn(delete_expired_forever(
         PostgresStore::new(pool.clone()),
         repo.clone(),
         Duration::from_secs(60),
     ));
     AuthLayer::new(
-        PostgresStore::new(pool),
+        BoundedSessionStore::new(pool, repo.clone()),
         AuthBackend::new(repo, config),
         SessionCookie::new(secure_cookies),
     )
