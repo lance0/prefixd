@@ -446,16 +446,25 @@ impl LeaseKeeper {
 
     /// One warning per outage, naming the bound rather than a renewal failure.
     fn report_ttl_bound(&self) {
-        let renew_until = {
+        let (renew_until, startup) = {
             let mut held = self.held.lock().unwrap();
             if std::mem::replace(&mut held.ttl_bound, true) {
                 return;
             }
-            held.renew_until.map(|bound| bound.at)
+            (
+                held.renew_until.map(|bound| bound.at),
+                held.renew_until.is_some_and(|bound| bound.stop_now),
+            )
         };
-        tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
-            "injection lease renewal stopped at the TTL bound: no successful database read \
-             refreshed leased intent, so the speaker removes leased routes within one lease");
+        if startup {
+            tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
+                "injection lease renewal stopped at startup: the stored active leased rows have \
+                 no future expiry, so the speaker removes leased routes within one lease");
+        } else {
+            tracing::warn!(owner = %self.owner, renew_until = ?renew_until,
+                "injection lease renewal stopped at the TTL bound: no successful database read \
+                 refreshed leased intent, so the speaker removes leased routes within one lease");
+        }
     }
 
     /// Seed the startup renewal bound from the POP's active leased rows read
@@ -480,27 +489,6 @@ impl LeaseKeeper {
         } else {
             read.later(written)
         });
-    }
-
-    /// Read and seed startup leased state. Required at startup for an enforced
-    /// controller: a failed read is an error and no renewal task may start.
-    pub async fn seed_from_stored_state(
-        &self,
-        repo: &dyn crate::db::RepositoryTrait,
-        pop: &str,
-    ) -> Result<()> {
-        let rows = repo
-            .active_mitigation_inventory(Some(pop))
-            .await
-            .map_err(|error| {
-                PrefixdError::Config(format!(
-                    "cannot read stored leased state at startup for POP {pop} ({}); \
-                     refusing to renew without the stored TTL bound",
-                    storage_error_class(&error)
-                ))
-            })?;
-        self.seed_from_active_rows(&rows);
-        Ok(())
     }
 
     /// `ListInjectionLeases(owner)`: recovers the live generation after a
@@ -820,68 +808,6 @@ pub fn start_lease_renewals_from_rows(
     }
     keeper.seed_from_active_rows(active_rows);
     tokio::spawn(run_lease_renewals(keeper, announcer));
-}
-
-/// Seed the renewal bound from stored leased state, then start the renewal
-/// loop when the keeper is allowed to renew. A dry-run keeper returns Ok
-/// without reading stored state or renewing; a failed enforced read returns an
-/// error before any renewal task exists.
-pub async fn start_lease_renewals(
-    keeper: std::sync::Arc<LeaseKeeper>,
-    announcer: std::sync::Arc<dyn FlowSpecAnnouncer>,
-    repo: &dyn crate::db::RepositoryTrait,
-    pop: &str,
-) -> Result<()> {
-    if !keeper.renewing {
-        return Ok(());
-    }
-    keeper.seed_from_stored_state(repo, pop).await?;
-    tokio::spawn(run_lease_renewals(keeper, announcer));
-    Ok(())
-}
-
-/// Redacted reason class for a startup leased-state read failure. Never
-/// includes storage error text, SQL or connection details.
-fn storage_error_class(error: &PrefixdError) -> &'static str {
-    use sqlx::Error as SqlxError;
-    match error {
-        PrefixdError::DatabaseBudgetExceeded => "timeout",
-        PrefixdError::SchemaNewerThanBinary { .. }
-        | PrefixdError::Migration(_)
-        | PrefixdError::MigrationFailed { .. } => "schema",
-        PrefixdError::Database(SqlxError::PoolTimedOut) => "timeout",
-        PrefixdError::Database(SqlxError::Io(error))
-            if error.kind() == std::io::ErrorKind::TimedOut =>
-        {
-            "timeout"
-        }
-        PrefixdError::Database(
-            SqlxError::Io(_)
-            | SqlxError::Tls(_)
-            | SqlxError::Protocol(_)
-            | SqlxError::PoolClosed
-            | SqlxError::WorkerCrashed
-            | SqlxError::Configuration(_)
-            | SqlxError::BeginFailed,
-        ) => "connection",
-        PrefixdError::Database(SqlxError::Database(error)) => match error.code().as_deref() {
-            Some(code) if code.starts_with("08") => "connection",
-            Some(code)
-                if code.starts_with("42") || code.starts_with("3F") || code.starts_with("28") =>
-            {
-                "schema"
-            }
-            _ => "query",
-        },
-        PrefixdError::Database(
-            SqlxError::ColumnNotFound(_)
-            | SqlxError::TypeNotFound { .. }
-            | SqlxError::ColumnIndexOutOfBounds { .. }
-            | SqlxError::ColumnDecode { .. }
-            | SqlxError::Decode(_),
-        ) => "schema",
-        _ => "query",
-    }
 }
 
 /// Independent renewal and restart-probe loops, for the life of the process.
@@ -1286,6 +1212,12 @@ mod tests {
         }
     }
 
+    /// Seed from the rows startup validation reads: the POP's active
+    /// mitigations, as `check_lease_startup_snapshot` returns them.
+    async fn seed(keeper: &LeaseKeeper, repo: &crate::db::MockRepository) {
+        keeper.seed_from_active_rows(&repo.active_mitigations_for_pop("pop-a").await.unwrap());
+    }
+
     /// Regression: a crash loop after startup checks must not keep renewing past
     /// the stored leased TTL. Every start seeds its bound from the database;
     /// once the bound is reached, renewal stops and the speaker lease laps
@@ -1328,7 +1260,7 @@ mod tests {
                 LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
             );
             keeper.recover(speaker.as_ref()).await.unwrap();
-            keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+            seed(&keeper, &repo).await;
             if keeper.generation().is_none() {
                 assert!(!speaker.live(), "start {start} did not adopt a dead lease");
                 if let Some(deadline) = *speaker.deadline.lock().unwrap() {
@@ -1451,9 +1383,11 @@ mod tests {
         assert_eq!(keeper.generation(), Some(first));
         let start = Instant::now();
         let renewed = speaker.renewed.notified();
-        start_lease_renewals(keeper.clone(), speaker.clone(), repo.as_ref(), "pop-a")
-            .await
-            .unwrap();
+        start_lease_renewals_from_rows(
+            keeper.clone(),
+            speaker.clone(),
+            &repo.active_mitigations_for_pop("pop-a").await.unwrap(),
+        );
         tokio::pin!(renewed);
         let mut yields = 0;
         loop {
@@ -1492,12 +1426,10 @@ mod tests {
         assert!(speaker.live(), "the live lease is not dropped");
     }
 
-    /// A dry-run keeper never renews, so it must not read startup seed state
-    /// or let that read refuse startup.
+    /// A dry-run keeper never renews: even with live leased rows in the
+    /// startup snapshot it neither seeds a bound nor spawns renewal.
     #[tokio::test(start_paused = true)]
-    async fn dry_run_start_does_not_seed_or_refuse() {
-        let repo = std::sync::Arc::new(crate::db::MockRepository::new());
-        repo.fail_active_reads.store(true, SeqCst);
+    async fn dry_run_start_does_not_seed_or_renew() {
         let speaker = std::sync::Arc::new(FaultyBlackholes::default());
         speaker
             .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
@@ -1505,65 +1437,59 @@ mod tests {
             .unwrap();
         let keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60).without_renewal());
         keeper.recover(speaker.as_ref()).await.unwrap();
-        start_lease_renewals(keeper.clone(), speaker.clone(), repo.as_ref(), "pop-a")
-            .await
-            .unwrap();
-        assert_eq!(speaker.renewals.load(SeqCst), 0);
+        let mut row = leased_rule(300);
+        row.expires_at = Utc::now() + chrono::Duration::seconds(300);
+        start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &[row]);
+        assert_eq!(keeper.health().renew_until, None, "dry-run does not seed");
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(speaker.renewals.load(SeqCst), 0);
     }
 
-    /// Startup must read stored leased state before renewal starts. A failed
-    /// read refuses startup with a clear error that keeps the storage error out.
+    /// A startup stop logs its own reason: the startup read succeeded, so the
+    /// runtime wording about a missing database read would be wrong.
     #[tokio::test(start_paused = true)]
-    async fn startup_seed_failure_refuses_renewal_with_a_clear_error() {
-        let repo = std::sync::Arc::new(crate::db::MockRepository::new());
-        repo.fail_active_reads.store(true, SeqCst);
-        let speaker = std::sync::Arc::new(FaultyBlackholes::default());
-        speaker
-            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
-            .await
-            .unwrap();
-        let keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60));
-        keeper.recover(speaker.as_ref()).await.unwrap();
-        assert!(keeper.generation().is_some());
-        let error = start_lease_renewals(keeper.clone(), speaker.clone(), repo.as_ref(), "pop-a")
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "configuration error: cannot read stored leased state at startup for POP pop-a \
-             (query); refusing to renew without the stored TTL bound"
-        );
-        assert!(!error.to_string().contains("internal error"));
-        assert!(!error.to_string().contains("postgres://"));
-        assert_eq!(speaker.renewals.load(SeqCst), 0);
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert_eq!(speaker.renewals.load(SeqCst), 0);
-    }
-
-    #[test]
-    fn startup_storage_failure_class_is_redacted() {
-        assert_eq!(
-            storage_error_class(&PrefixdError::Database(sqlx::Error::PoolTimedOut)),
-            "timeout"
-        );
-        assert_eq!(
-            storage_error_class(&PrefixdError::Database(sqlx::Error::Io(
-                std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "postgres://secret",),
-            ))),
-            "connection"
-        );
-        assert_eq!(
-            storage_error_class(&PrefixdError::Database(sqlx::Error::ColumnNotFound(
-                "postgres://secret".into(),
-            ))),
-            "schema"
-        );
-        assert_eq!(
-            storage_error_class(&PrefixdError::Internal("postgres://secret".into())),
-            "query"
-        );
+    async fn startup_stop_logs_the_startup_reason() {
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const STARTUP: &str = "injection lease renewal stopped at startup";
+        const RUNTIME: &str = "no successful database read refreshed leased intent";
+        for startup in [true, false] {
+            let logs = Logs::default();
+            let writer = logs.clone();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let speaker = FaultyBlackholes::default();
+            speaker
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            let keeper = LeaseKeeper::new(OWNER.into(), 60);
+            keeper.recover(&speaker).await.unwrap();
+            if startup {
+                keeper.seed_from_active_rows(&[]);
+            } else {
+                keeper.observe_intent_expiry(None);
+                tokio::time::advance(Duration::from_secs(61)).await;
+            }
+            keeper.renew_once(&speaker).await;
+            assert_eq!(speaker.renewals.load(SeqCst), 0, "startup={startup}");
+            let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(logs.contains(STARTUP), startup, "{logs}");
+            assert_eq!(logs.contains(RUNTIME), !startup, "{logs}");
+        }
     }
 
     /// Empty stored leased state stops renewal at startup until a leased write
@@ -1579,7 +1505,7 @@ mod tests {
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.recover(&speaker).await.unwrap();
         assert!(keeper.generation().is_some());
-        keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+        seed(&keeper, &repo).await;
         assert_eq!(keeper.health().has_leased_intent, Some(false));
         assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
         keeper.renew_once(&speaker).await;
@@ -1628,7 +1554,7 @@ mod tests {
             };
             let keeper = LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30);
             keeper.recover(&speaker).await.unwrap();
-            keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+            seed(&keeper, &repo).await;
             let health = keeper.health();
             assert_eq!(health.state, LeaseState::Live, "overdue={overdue:?}");
             assert_eq!(
@@ -1678,7 +1604,7 @@ mod tests {
                 LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30),
             );
             keeper.recover(speaker.as_ref()).await.unwrap();
-            keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+            seed(&keeper, &repo).await;
             if keeper.generation().is_some() {
                 assert_eq!(
                     keeper.health().renewal_stopped,
@@ -1722,10 +1648,7 @@ mod tests {
         };
         let keeper = LeaseKeeper::new(OWNER.into(), LEASE_SECONDS).with_reconcile_interval(30);
         keeper.recover(&speaker).await.unwrap();
-        keeper
-            .seed_from_stored_state(repo.as_ref(), "pop-a")
-            .await
-            .unwrap();
+        seed(&keeper, &repo).await;
         assert_eq!(keeper.health().renew_until, Some(row.expires_at));
         let deadline = *speaker.deadline.lock().unwrap();
         keeper.renew_once(&speaker).await;
@@ -2507,7 +2430,7 @@ mod tests {
                 .unwrap()
                 .0,
         );
-        keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+        seed(&keeper, &repo).await;
         let leases = fenced.injection_leases().unwrap();
         tokio::time::advance(Duration::from_secs(30)).await;
         keeper.renew_once(leases).await;
@@ -2527,7 +2450,7 @@ mod tests {
     /// Startup seeding uses the same owner predicate as reconciliation: an
     /// unleased, dry-run or foreign row never raises the renewal bound.
     #[tokio::test]
-    async fn seed_from_stored_state_ignores_rows_not_leased_by_this_owner() {
+    async fn startup_seed_ignores_rows_not_leased_by_this_owner() {
         let repo = crate::db::MockRepository::new();
         let mut unleased = leased_rule(300);
         unleased.action_params.injection_owner.clear();
@@ -2539,7 +2462,7 @@ mod tests {
             repo.insert_mitigation(row).await.unwrap();
         }
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
-        keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+        seed(&keeper, &repo).await;
         let observed = keeper
             .health()
             .renew_until
@@ -2549,7 +2472,7 @@ mod tests {
         leased.expires_at = Utc::now() + chrono::Duration::seconds(120);
         repo.insert_mitigation(&leased).await.unwrap();
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
-        keeper.seed_from_stored_state(&repo, "pop-a").await.unwrap();
+        seed(&keeper, &repo).await;
         assert_eq!(keeper.health().renew_until, Some(leased.expires_at));
     }
 

@@ -1392,7 +1392,9 @@ impl LeasedHarness {
         }
     }
 
-    /// What a controller does at startup: probe, adopt and refuse collisions.
+    /// What a controller does at startup: probe, adopt, refuse collisions and
+    /// seed the renewal bound from the guardrail snapshot, as main.rs does.
+    /// Tests drive renewal with `renew_once` instead of the spawned loop.
     async fn controller(&self) -> std::sync::Arc<prefixd::domain::LeaseKeeper> {
         let keeper = std::sync::Arc::new(prefixd::domain::LeaseKeeper::new(
             self.binding.owner(),
@@ -1406,7 +1408,7 @@ impl LeasedHarness {
         )
         .await
         .unwrap();
-        prefixd::guardrails::check_lease_startup(
+        let rows = prefixd::guardrails::check_lease_startup_snapshot(
             &self.settings,
             self.speaker.as_ref(),
             self.repo.as_ref(),
@@ -1414,6 +1416,7 @@ impl LeasedHarness {
         )
         .await
         .unwrap();
+        keeper.seed_from_active_rows(&rows);
         keeper
     }
 

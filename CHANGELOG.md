@@ -9,13 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Enforced controllers refuse to start when they cannot read leased state.**
-  An enforced controller with leased FlowSpec or leased blackhole configuration,
-  including a standby, reads the POP's active rows before starting renewal. If
-  that read fails, startup stops with a clear error instead of renewing without
-  a stored TTL bound; dry-run controllers do not seed renewal and are
-  unaffected. Check PostgreSQL connectivity and schema compatibility if startup
-  fails this way.
 - **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
   list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
   newer CLI fails against an older controller.
@@ -422,12 +415,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A controller restart loop no longer keeps leased rules past their TTL.**
   Before its first renewal, an enforced controller seeds the renewal bound from
-  the POP's stored active leased rows, so failed restarts cannot reset the
-  bound to a fresh margin. An already-past latest expiry or an empty stored set
-  stops renewal at once until a read or leased write confirms active intent.
-  Runtime reads keep the margin, and health estimates a stopped lease's lapse
-  from the last confirmed-live observation plus one lease. If the startup read
-  fails, startup refuses instead of renewing without a stored bound.
+  the POP's stored active leased rows that the startup lease check already
+  reads, so failed restarts cannot reset the bound to a fresh margin. An
+  already-past latest expiry or an empty stored set stops renewal at once until
+  a read or leased write confirms active intent. Runtime reads keep the margin,
+  and health estimates a stopped lease's lapse from the last confirmed-live
+  observation plus one lease, and a startup stop logs `injection lease renewal
+  stopped at startup`. If that read fails, startup fails with the storage
+  error before any renewal, like the other startup checks; this is not a new
+  startup refusal.
 - **Sign-in failures show readable messages instead of raw JSON.** `401` and
   the `400 validation_failed` the controller returns for a malformed username or
   an empty or over-long password show "Invalid username or password"; a `401`

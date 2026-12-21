@@ -151,16 +151,22 @@ renewal at once: nothing stored is leased, so leftover speaker routes are not
 renewed until a later read or leased write confirms active intent. A standby
 seeds the same way.
 
-The startup read is required evidence for an enforced controller, standby
-included. If it fails, startup fails before any renewal task exists, with a
-clear error naming only a redacted cause class and not storage connection
-details; production never falls back to a process-start bound. After startup,
-reads and writes keep the stored-margin rule above: a runtime read of an
-already-past expiry still bounds renewal to expiry plus the margin, and a read
-or leased write with active intent raises the bound and resumes renewal at
-once. An empty runtime read does not clear a startup stop until active intent
-is confirmed. A restart loop therefore cannot extend leased rules and routes
-past the latest stored leased `expires_at` plus the margin and one lease.
+The seed uses the active rows that the startup lease check already reads, so
+it adds no query. If that read fails, startup fails with the storage error
+before any renewal, like the other startup checks; production never falls back
+to a process-start bound. After startup, reads and writes keep the
+stored-margin rule above: a runtime read of an already-past expiry still bounds
+renewal to expiry plus the margin, and a read or leased write with active
+intent raises the bound and resumes renewal at once. An empty runtime read
+does not clear a startup stop until active intent is confirmed. A restart loop
+therefore cannot extend leased rules and routes past the latest stored leased
+`expires_at` plus the margin and one lease.
+
+One residual fails toward lapse: a standby that adopted a live lease
+generation while the store held no active leased rows stops renewing after an
+empty read, so if the active controller then admits under that generation and
+dies before the standby's next intent read, the new rows can lapse before
+failover, and the promoted controller re-adds them.
 
 ## Consequences
 

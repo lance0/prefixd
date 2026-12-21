@@ -2251,6 +2251,121 @@ mod tests {
         );
     }
 
+    /// main.rs order: the guardrail snapshot, then renewal seeded from it.
+    async fn start_like_main(
+        settings: &Settings,
+        speaker: &std::sync::Arc<FaultyBlackholes>,
+        repo: &MockRepository,
+        keeper: &std::sync::Arc<LeaseKeeper>,
+    ) -> Result<()> {
+        let rows = check_lease_startup_snapshot(settings, speaker.as_ref(), repo, OWNER).await?;
+        crate::domain::start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &rows);
+        Ok(())
+    }
+
+    /// Yield until the spawned renewal task has run its first tick.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A recovered live lease whose stored leased row is in the startup
+    /// snapshot renews at once; a snapshot with no active leased rows, here
+    /// only a terminal row's leftover route, sends no renewal.
+    #[tokio::test(start_paused = true)]
+    async fn startup_snapshot_seeds_renewal() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut config = enforced().blackhole;
+        config.leased = true;
+        let settings = lease_settings(&config);
+        for matching in [true, false] {
+            let repo = MockRepository::new();
+            let speaker = std::sync::Arc::new(FaultyBlackholes::default());
+            let previous = LeaseKeeper::new(OWNER.into(), 60);
+            let admitted = admit_leased(&repo, &speaker, Some(&previous), "203.0.113.10/32")
+                .await
+                .unwrap()
+                .mitigation;
+            if !matching {
+                let request = crate::domain::request_withdrawal(
+                    &repo,
+                    &admitted,
+                    false,
+                    "system",
+                    "test",
+                    "local only".into(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+                crate::domain::complete_local_withdrawal(&repo, &request, None, None)
+                    .await
+                    .unwrap();
+            }
+            let keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60));
+            keeper.recover(speaker.as_ref()).await.unwrap();
+            assert!(keeper.generation().is_some(), "matching={matching}");
+            let before = speaker.renewals.load(SeqCst);
+            let started = tokio::time::Instant::now();
+            start_like_main(&settings, &speaker, &repo, &keeper)
+                .await
+                .unwrap();
+            settle().await;
+            assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+            if matching {
+                assert_eq!(speaker.renewals.load(SeqCst), before + 1, "renews at once");
+                assert_eq!(keeper.health().renew_until, Some(admitted.expires_at));
+                assert_eq!(keeper.health().renewal_stopped, None);
+            } else {
+                assert_eq!(speaker.renewals.load(SeqCst), before, "nothing to renew");
+                assert_eq!(keeper.health().has_leased_intent, Some(false));
+                assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+                settle().await;
+                assert_eq!(speaker.renewals.load(SeqCst), before);
+            }
+        }
+    }
+
+    /// A failed startup snapshot read fails startup with the storage error,
+    /// like the other startup checks, before anything is seeded or spawned.
+    #[tokio::test(start_paused = true)]
+    async fn failed_startup_snapshot_seeds_and_spawns_nothing() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut config = enforced().blackhole;
+        config.leased = true;
+        let repo = MockRepository::new();
+        let speaker = std::sync::Arc::new(FaultyBlackholes::default());
+        let previous = LeaseKeeper::new(OWNER.into(), 60);
+        admit_leased(&repo, &speaker, Some(&previous), "203.0.113.10/32")
+            .await
+            .unwrap();
+        let keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60));
+        keeper.recover(speaker.as_ref()).await.unwrap();
+        assert!(keeper.generation().is_some());
+        repo.fail_active_reads.store(true, SeqCst);
+        let before = speaker.renewals.load(SeqCst);
+        let error = start_like_main(&lease_settings(&config), &speaker, &repo, &keeper)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("mitigation inventory unavailable"),
+            "{error}"
+        );
+        assert_eq!(keeper.health().renew_until, None, "nothing seeded");
+        settle().await;
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        settle().await;
+        assert_eq!(speaker.renewals.load(SeqCst), before, "nothing spawned");
+    }
+
     /// Leased FlowSpec: refused without the speaker's lease, refused when
     /// disabled under outstanding leased rules, and refused for an owned rule
     /// the ledger cannot explain.
