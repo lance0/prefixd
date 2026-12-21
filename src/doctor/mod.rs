@@ -69,6 +69,10 @@ pub struct DoctorCheck {
     pub observed_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    /// Speaker administrative state on individual peer checks only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<crate::bgp::PeerAdminState>)]
+    pub admin_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +100,7 @@ impl DoctorCheck {
             reason: reason.into(),
             observed_at,
             peer: None,
+            admin_state: None,
             family: None,
             mitigation_id: None,
             version: None,

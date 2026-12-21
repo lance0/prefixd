@@ -5929,6 +5929,20 @@ mod tests {
                     PeerAdminState::PrefixCountLimit,
                     None,
                 ),
+                peer(
+                    "192.0.2.16",
+                    "operator",
+                    SessionState::Idle,
+                    PeerAdminState::OperatorDisabled,
+                    None,
+                ),
+                peer(
+                    "192.0.2.17",
+                    "config",
+                    SessionState::Idle,
+                    PeerAdminState::ConfigAdminDown,
+                    None,
+                ),
             ]));
             let state = state(
                 OperationMode::Enforced,
@@ -5942,8 +5956,17 @@ mod tests {
             assert_eq!(health["reasons"], json!([]));
             let sessions = &health["router_sessions"];
             assert_eq!(sessions["status"], "observed");
-            assert_eq!(sessions["configured"], 6);
-            assert_eq!(sessions["disabled"], 1);
+            assert_eq!(sessions["configured"], 8);
+            assert_eq!(sessions["disabled"], 3);
+            assert_eq!(
+                sessions["admin_state"],
+                json!({
+                    "192.0.2.10":"enabled", "192.0.2.11":"enabled",
+                    "192.0.2.12":"admin_disabled", "192.0.2.13":"max_prefix_latched",
+                    "192.0.2.14":"session_crash_latched", "192.0.2.15":"pfx_ct",
+                    "192.0.2.16":"operator_disabled", "192.0.2.17":"config_admin_down"
+                })
+            );
             assert_eq!(sessions["established"], 1);
             assert_eq!(
                 sessions["down"],
@@ -6014,6 +6037,7 @@ mod tests {
                 health["router_sessions"],
                 json!({
                     "status": "no_peers",
+                    "admin_state": {},
                     "configured": 0,
                     "disabled": 0,
                     "established": 0,
@@ -6076,6 +6100,7 @@ mod tests {
                     "status": "observed",
                     "configured": 1,
                     "disabled": 1,
+                    "admin_state": {"192.0.2.1":"admin_disabled"},
                     "established": 0,
                     "down": []
                 })
@@ -6100,6 +6125,7 @@ mod tests {
             assert_eq!(health["status"], "degraded", "{health}");
             let sessions = &health["router_sessions"];
             assert_eq!(sessions["configured"], 34);
+            assert_eq!(sessions["admin_state"]["peer-34"], "enabled");
             assert_eq!(sessions["disabled"], 0);
             assert_eq!(sessions["established"], 0);
             let down = sessions["down"].as_array().unwrap();

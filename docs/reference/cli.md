@@ -179,9 +179,11 @@ prefixdctl status
 #   Automatic mitigations: active
 #
 # BGP Sessions:
-#   Router sessions: 2/2 established (0 disabled)
-#   ● 192.0.2.1 - established
-#   ● 192.0.2.2 - established
+#   Router sessions: 1/2 established (1 disabled)
+#   ○ Router 192.0.2.1 is not connected (max_prefix_latched)
+#   ○ 192.0.2.1 - idle (admin_state: max_prefix_latched)
+#   ● 192.0.2.2 - established (admin_state: enabled)
+#   ○ 192.0.2.3 - active (admin_state: operator_disabled)
 ```
 
 `Mode` is the running operation mode, `enforced` or `dry-run`, read from
@@ -225,6 +227,18 @@ lines. The `-f json` output includes the additive `reasons` and
 `router_sessions` fields. A successful health read still exits 0 when status is
 `degraded`; exit codes describe request success, not health.
 
+`router_sessions.admin_state` maps each peer name exactly as `bgp_sessions` to
+its administrative or latch state: `unspecified`, `enabled`,
+`operator_disabled`, `config_admin_down`, `max_prefix_latched`,
+`session_crash_latched` or `unknown` for a value this controller does not know
+(rustbgpd); GoBGP reports `admin_disabled`, `pfx_ct`, `enabled`, `unspecified`
+or `unknown`. The map is omitted when observation is unsupported or failed,
+and by controllers that predate it; a successful read with no peers reports
+`{}`. When the map is present, status appends `(admin_state: <value>)` to each
+BGP session row and shows `unknown` for a peer missing from the map; an older
+controller keeps the previous rows. Status JSON includes the map unchanged
+under `router_sessions`, while `bgp_sessions` stays the raw FSM state map.
+
 ### Doctor
 
 ```bash
@@ -234,9 +248,14 @@ prefixdctl -f json doctor --expect-peer 192.0.2.1=ipv4_flowspec \
 ```
 
 Check [FlowSpec bring-up](api.md#flowspec-bring-up-authenticated) on the
-connected controller. The table shows state, check, subject and reason.
-JSON prints the versioned report on stdout. The CLI waits up to ten seconds
-for the request and body. It never falls back to a weaker check.
+connected controller. The table shows state, check, subject and reason. A
+`peer` row adds `admin_state=<value>` when the controller reports the peer's
+administrative or latch state; controllers that predate the field omit it, so
+older rows and exit codes are unchanged. The table escapes control characters
+in displayed report fields. JSON prints the versioned report on stdout,
+including the additive `admin_state` on peer checks when present. The CLI
+waits up to ten seconds for the request and body. It never falls back to a
+weaker check.
 
 Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
 locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
@@ -437,11 +456,19 @@ and check the [exit code](#exit-codes).
 prefixdctl peers
 
 # Illustrative output:
-# PEER                            STATE
-# --------------------------------------------------
-# 192.0.2.1                       established
-# 192.0.2.2                       established
+# PEER                            STATE            ADMIN STATE
+# ----------------------------------------------------------------------
+# 192.0.2.1                       established      enabled
+# 192.0.2.2                       idle             operator_disabled
 ```
+
+When the controller reports `router_sessions.admin_state`, `peers` adds an
+`ADMIN STATE` column with the values described under [Status](#status),
+showing `unknown` for a peer missing from the map. A controller that omits the
+map keeps the two-column table. The `-f json` output remains the peer-name to
+FSM-state map and does not add the administrative state. Unsupported, failed
+or empty observations behave as before: failure exits nonzero, and an
+observed empty roster prints `No BGP peers configured.`
 
 Peer identifiers retain link-local scope (`fe80::1%eth0`). An interface-only
 neighbor has the stable name `interface:eth0`, including before discovery;

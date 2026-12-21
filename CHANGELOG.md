@@ -170,6 +170,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See why a router peer is disabled or held down.** Health detail, doctor,
+  `prefixdctl status`, `prefixdctl peers` and the dashboard distinguish a
+  rustbgpd operator disable from a configuration disable and identify prefix
+  and crash latches. [Administrative state](docs/reference/api.md#health-detail-authenticated)
+  is separate from the BGP session state. Doctor exit codes are unchanged.
 - **Check FlowSpec bring-up without announcing a route.** `prefixdctl doctor`
   and `GET /v1/doctor` report controller ownership, lease health, peer sessions,
   family negotiation and export evidence. Use `--expect-peer` to catch missing
@@ -450,6 +455,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A controller restart loop no longer keeps leased rules past their TTL.**
+  Before its first renewal, an enforced controller seeds the renewal bound from
+  the POP's stored active leased rows that the startup lease check already
+  reads, so failed restarts cannot reset the bound to a fresh margin. An
+  already-past latest expiry or an empty stored set stops renewal at once until
+  a read or leased write confirms active intent. Runtime reads keep the margin,
+  and health estimates a stopped lease's lapse from the last confirmed-live
+  observation plus one lease, and a startup stop logs `injection lease renewal
+  stopped at startup`. If that read fails, startup fails with the storage
+  error before any renewal, like the other startup checks; this is not a new
+  startup refusal.
 - **Doctor keeps a current-tenure export inventory failure as a failed check.**
   After a fence regain it no longer reports the failure as historical while
   retaining routes from the earlier tenure; an earlier tenure's failure stays
