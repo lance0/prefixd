@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Handle `503` during sign-in and session restoration.** Keep the session
   cookie and check PostgreSQL before asking the operator to sign in again.
   See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
+- **Expect logout errors when the session is not deleted.**
+  `POST /v1/auth/logout` now answers `503` when deleting the session fails
+  because the session store is unavailable (it was a generic `500`), and
+  `500` when the delete fails for another reason. In both cases the session
+  stays valid; treat it as still signed in and retry. A store failure while
+  loading the session or its user, before logout runs, is now also `503`,
+  with no cookie change. See [Logout](docs/reference/api.md#logout).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -165,6 +172,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`prefixdctl update verify` compares running mounts and network mode.**
+  Running containers must match the rendered Compose volume and bind sources,
+  targets, read-only mode and network mode, and a bind that shadows
+  `/usr/local/bin/prefixd` is reported as drift. Bind sources are compared by
+  their physical host path, so a symlinked checkout is not drift. A test pins
+  the exact release-claim flags the verifier passes to `cosign verify-blob`.
+- **One evidence ladder for each mitigation.** The dashboard Overview, mitigation
+  list and detail page now show stored intent, sent-to-speaker, speaker
+  observation, export and router-enforcement evidence separately; unsupported
+  observations read `Not reported` and failed observations read `Unknown`, and
+  router enforcement reads `Not confirmed by the router`. An active row is
+  stored intent: it is stored before the announcement and stays active when
+  the announcement fails. So `Sent to speaker` reads `Not reported` for live
+  enforced rows. `Seen in speaker RIB` reports a rule with the same match and
+  action in the speaker's local inventory (the owner is not checked); it is
+  compared only with live enforced rows on this controller's POP, and reads
+  `Not yet` until a speaker read sent after the row's current version arrives. Export `committed` reads `Committed
+  to peer (Adj-RIB-Out)`; the peer can be a route reflector. The dashboard and
+  `prefixdctl status`, `mitigations list` and `mitigations get` label live rows
+  `active intent; not confirmed by the router`, or `dry run; nothing sent`;
+  `-f json` is unchanged. See
+  [export evidence](docs/reference/api.md#get-mitigation).
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks for lost withdrawals, detector event IDs,
   token revocations and automation pauses when restoring a backup.
@@ -256,6 +285,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locks.** PostgreSQL now limits session, operator, directory grant and API
   token lookups even after a client disconnects. `GET /v1/scrubbers` returns
   `503` if it cannot read the profile snapshot within three seconds.
+- **A failed sign-out keeps you signed in on screen.** The dashboard used to
+  clear the operator and go to the sign-in page even when the server failed to
+  end the session, so the session cookie could still work. Now only a
+  successful sign-out signs you out; a `401` is treated as already signed out.
+  Any other error, or a network failure, shows "Sign-out did not finish" with
+  Retry and Dismiss buttons.
 - **A slow database no longer delays listener shutdown.** The controller now
   counts active mitigations within the drain period. If a count fails or
   times out, the shutdown log warns and omits `active_mitigations` instead

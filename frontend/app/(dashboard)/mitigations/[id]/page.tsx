@@ -32,6 +32,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { formatConfidence } from "@/lib/confidence"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { ExportEvidenceCard } from "@/components/dashboard/export-evidence"
+import { EvidenceLadder, mitigationRouterNote, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { MitigationTimeline } from "@/components/dashboard/mitigation-timeline"
 
 function protocolName(proto: number | null): string {
@@ -97,6 +98,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
   const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
   const { mutate: mutateCache } = useSWRConfig()
   const { data: inventory } = useConfigInventory()
+  const { speaker: speakerEvidence, controllerPop } = useLadderSpeakerEvidence(mitigation ? [mitigation] : undefined)
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
   const { data: victimMitigations, error: victimMitigationsError } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)
@@ -221,6 +223,9 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           meta={
             <>
               <StatusBadge status={mitigation.status} />
+              {mitigationRouterNote(mitigation) && (
+                <span className="text-xs text-muted-foreground">{mitigationRouterNote(mitigation)}</span>
+              )}
               <WithdrawalPendingPill pending={mitigation.withdrawal_pending} now={now} />
               <OriginTag origin={mitigation.origin_mode} showUnknown />
               <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} showUnknown />
@@ -268,6 +273,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
             {mitigation.export_evidence && <ExportEvidenceCard evidence={mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} />}
+            <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} controllerPop={controllerPop} refreshFailed={Boolean(mitigationError)} />
             {mitigation.action_type === "blackhole" ? <BlackholeRouteCard mitigation={mitigation} /> : (
             <Card>
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">
