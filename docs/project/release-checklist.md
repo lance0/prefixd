@@ -106,7 +106,9 @@ release. If a tag can't release, fix forward with the next patch version.
    - `binaries` builds on Debian 12 (glibc 2.36) and produces each
      architecture's tarball and checksums, and the SBOM.
    - `images` builds each image for each architecture, smoke-tests it, then
-     pushes it by digest with no image tag.
+     pushes it by digest with no image tag. The build stamps the release tag,
+     so these images are a separate compile from ci.yml's `main` images of the
+     same commit.
    - `index` joins each image's two digests into one index of exactly
      linux/amd64 and linux/arm64 under a `staging-<commit>` tag, because Buildx
      can't push an index without a tag, and records the index digest. The

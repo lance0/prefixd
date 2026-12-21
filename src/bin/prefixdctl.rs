@@ -580,12 +580,25 @@ struct HealthResponse {
     /// Absent from controllers that predate the pause (ADR 039).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation: Option<AutomationHealth>,
-    /// Controller (prefixd) version; absent from older controllers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Controller (prefixd) version, shown as sent; an unreadable one reads as absent.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
     version: Option<String>,
-    /// Self-reported controller build identity; older controllers lack it.
+    /// Self-reported controller build identity; missing or unreadable parts read as unknown.
     #[serde(default)]
     build: prefixd::BuildIdentity,
+}
+
+/// An unreadable additive field reads as absent instead of hiding the health that loaded.
+fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1780,7 +1793,6 @@ fn cmd_version(format: OutputFormat) -> Result<(), CliError> {
 
 async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let mut health: HealthResponse = client.get("/v1/health/detail").await?;
-    health.version = health.version.filter(|v| update::version(v).is_some());
     // The mode is extra context: an unreadable one never hides the health
     // that did load, nor changes the exit code.
     // Bounded, body included, so a stalled settings route cannot hold back
@@ -1816,7 +1828,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
             println!(
                 "Controller version: {}",
-                health.version.as_deref().unwrap_or("unavailable")
+                health
+                    .version
+                    .as_deref()
+                    .map_or("unavailable".into(), human_text)
             );
             println!("Controller build: {}", health.build);
             match health.active_mitigations {
@@ -3083,6 +3098,52 @@ mod tests {
         .unwrap();
         assert_eq!(current.version.as_deref(), Some("0.30.0"));
         assert_eq!(current.build.to_string(), "main 0123456789ab clean");
+    }
+
+    #[test]
+    fn status_keeps_loaded_health_when_version_or_build_is_unreadable() {
+        let read = |version: serde_json::Value, build: serde_json::Value| -> HealthResponse {
+            serde_json::from_value(serde_json::json!({
+                "status": "degraded", "bgp_sessions": {"192.0.2.1": "established"},
+                "active_mitigations": 3, "database": "connected",
+                "gobgp": { "status": "connected" },
+                "version": version, "build": build
+            }))
+            .unwrap()
+        };
+        for (build, shown) in [
+            (
+                serde_json::json!({"channel": "main", "commit": "0123456789ab", "dirty": "false"}),
+                "main 0123456789ab dirty unknown",
+            ),
+            (
+                serde_json::json!({"channel": 5, "commit": "0123456789ab", "dirty": false}),
+                "unknown 0123456789ab clean",
+            ),
+            (
+                serde_json::json!({"channel": "release", "dirty": true}),
+                "release unknown dirty",
+            ),
+            (
+                serde_json::json!({"channel": "main", "commit": "refs/heads/\u{1b}[2J", "dirty": false}),
+                "main unknown clean",
+            ),
+            (serde_json::json!("main"), "unknown"),
+            (serde_json::json!(null), "unknown"),
+        ] {
+            let health = read(serde_json::json!("0.30.0"), build.clone());
+            assert_eq!(health.status, "degraded", "{build}");
+            assert_eq!(health.active_mitigations, Some(3), "{build}");
+            assert_eq!(health.bgp_sessions.len(), 1, "{build}");
+            assert_eq!(health.build.to_string(), shown, "{build}");
+        }
+
+        // A version is shown as sent, even when it is not plain semver.
+        let rc = read(serde_json::json!("0.30.0-rc.1"), serde_json::json!(null));
+        assert_eq!(rc.version.as_deref(), Some("0.30.0-rc.1"));
+        let odd = read(serde_json::json!(30), serde_json::json!(null));
+        assert_eq!(odd.version, None);
+        assert_eq!(odd.status, "degraded");
     }
 
     #[test]

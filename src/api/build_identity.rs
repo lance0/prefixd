@@ -1,24 +1,23 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use utoipa::ToSchema;
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 enum BuildChannel {
     Release,
     Main,
     Dev,
     #[default]
-    #[serde(other)]
     Unknown,
 }
 
 /// Self-reported provenance, not evidence of a signature or permission to install.
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, ToSchema)]
 pub struct BuildIdentity {
     channel: BuildChannel,
     /// First twelve hex digits of the source commit, or null if unavailable.
     #[schema(required = true)]
-    #[serde(deserialize_with = "read_commit")]
     commit: Option<String>,
     /// Whether the source tree had local changes. Null means unknown.
     #[schema(required = true)]
@@ -32,9 +31,30 @@ fn valid_commit(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-// The CLI also reads this type from a remote controller. Never print an arbitrary ref.
-fn read_commit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|s| valid_commit(s, 12)))
+// The CLI reads this from a remote controller. Each unreadable part reads as
+// unknown, so a malformed build never hides the health around it, and an
+// arbitrary ref is never printed.
+impl<'de> Deserialize<'de> for BuildIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let channel = match value.get("channel").and_then(Value::as_str) {
+            Some("release") => BuildChannel::Release,
+            Some("main") => BuildChannel::Main,
+            Some("dev") => BuildChannel::Dev,
+            _ => BuildChannel::Unknown,
+        };
+        let commit = value
+            .get("commit")
+            .and_then(Value::as_str)
+            .filter(|s| valid_commit(s, 12))
+            .map(str::to_owned);
+        let dirty = value.get("dirty").and_then(Value::as_bool);
+        Ok(Self {
+            channel,
+            commit,
+            dirty,
+        })
+    }
 }
 
 impl BuildIdentity {

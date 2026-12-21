@@ -45,8 +45,8 @@ async function adminBuildRow() {
 
 describe("Administration controller build identity", () => {
   it.each([
-    ["release", "a1b2c3d4e5f6", false, "release · a1b2c3d4e5f6 · clean"],
-    ["main", "f6e5d4c3b2a1", true, "main · f6e5d4c3b2a1 · dirty"],
+    ["release", "a1b2c3d4e5f6", false, "release a1b2c3d4e5f6 clean"],
+    ["main", "f6e5d4c3b2a1", true, "main f6e5d4c3b2a1 dirty"],
   ] as const)("distinguishes %s at the same version 0.29.0", async (channel, commit, dirty, expected) => {
     served = health({ channel, commit, dirty }, "0.29.0")
 
@@ -80,7 +80,7 @@ describe("Administration controller build identity", () => {
 
     row = await adminBuildRow()
 
-    expect(row).toHaveTextContent("main · commit unknown · dirty state unknown")
+    expect(row).toHaveTextContent("main unknown dirty unknown")
     expect(row).not.toHaveTextContent(/abc123|private|clean/)
     cleanup()
 
@@ -88,7 +88,7 @@ describe("Administration controller build identity", () => {
 
     row = await adminBuildRow()
 
-    expect(row).toHaveTextContent("release · 0123456789ab · dirty state unknown")
+    expect(row).toHaveTextContent("release 0123456789ab dirty unknown")
     expect(row).not.toHaveTextContent("clean")
   })
 })
@@ -103,11 +103,11 @@ describe("session strip compact controller build", () => {
 
     await waitFor(() => {
       expect(screen.getByLabelText("Speaker and controller health"))
-        .toHaveTextContent(`Controller v0.29.0 · ${channel}@${commit} ${dirty ? "dirty" : "clean"} · up 10s`)
+        .toHaveTextContent(`Controller v0.29.0 · ${channel} ${commit} ${dirty ? "dirty" : "clean"} · up 10s`)
     })
   })
 
-  it("adds nothing for an older controller and hides malformed build text", async () => {
+  it("adds nothing for an older controller and keeps a known commit when the channel is unreadable", async () => {
     served = health()
     renderApp(<BgpSessionStatus />, { url: "/admin" })
 
@@ -123,8 +123,9 @@ describe("session strip compact controller build", () => {
     renderApp(<BgpSessionStatus />, { url: "/admin" })
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("Controller v0.29.0 · up 10s")
+      expect(screen.getByLabelText("Speaker and controller health"))
+        .toHaveTextContent("Controller v0.29.0 · unknown 0123456789ab clean · up 10s")
     })
-    expect(screen.getByLabelText("Speaker and controller health")).not.toHaveTextContent(/nightly|script|0123456789ab/)
+    expect(screen.getByLabelText("Speaker and controller health")).not.toHaveTextContent(/nightly|script/)
   })
 })

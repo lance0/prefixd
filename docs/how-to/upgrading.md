@@ -5,8 +5,8 @@
 ### Identify the running build
 
 For support, include **Controller version** and **Controller build** from
-`prefixdctl status` or **Administration → Status**, plus `prefixdctl version`
-for the local CLI. Include the channel, short commit and dirty state, even
+`prefixdctl status`, or the **Version** and **Build** rows in
+**Administration → Status**, plus `prefixdctl version` for the local CLI. Include the channel, short commit and dirty state, even
 when unknown. Do not send environment dumps, paths, tokens or credentials.
 The build is self-reported. Verify the signed release and artifact digests
 before installing or rolling back; `update check` compares versions only.

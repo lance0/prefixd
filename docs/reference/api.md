@@ -3856,7 +3856,7 @@ omit the object.
 
 | Field | Meaning |
 |-------|---------|
-| `build.channel` | `release` for a clean build stamped with the matching release tag and commit, `main` for a main build, `dev` for other development builds, or `unknown` without a recognized ref |
+| `build.channel` | `release` for a clean build stamped with the matching release tag and a commit, `main` for a main build, `dev` for other development builds, or `unknown` without a recognized ref |
 | `build.commit` | First 12 lowercase hexadecimal digits of the source commit, or `null` if unavailable |
 | `build.dirty` | `true` for local changes, `false` for a clean tree, `null` if unknown |
 

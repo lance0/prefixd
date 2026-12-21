@@ -1,16 +1,19 @@
 import type { ControllerBuildIdentity } from "@/lib/api"
 
-export function dirtyLabel(dirty: boolean | null): string {
-  if (dirty === true) return "dirty"
-
-  if (dirty === false) return "clean"
-
-  return "dirty state unknown"
+function nothingKnown(build: ControllerBuildIdentity): boolean {
+  return build.channel === "unknown" && build.commit === null && build.dirty === null
 }
 
-/** Compact summary for the session strip; older controllers without build data add nothing. */
-export function compactControllerBuild(build?: ControllerBuildIdentity): string | null {
-  if (!build || build.channel === "unknown") return null
+/** Same format as `prefixdctl status`, for example `main faa8f701847f clean`. */
+export function formatControllerBuild(build?: ControllerBuildIdentity): string {
+  if (!build || nothingKnown(build)) return "unknown"
 
-  return `${build.channel}${build.commit ? `@${build.commit}` : ""} ${dirtyLabel(build.dirty)}`
+  const dirty = build.dirty === true ? "dirty" : build.dirty === false ? "clean" : "dirty unknown"
+
+  return `${build.channel} ${build.commit ?? "unknown"} ${dirty}`
+}
+
+/** The session strip adds nothing when nothing about the build is known. */
+export function compactControllerBuild(build?: ControllerBuildIdentity): string | null {
+  return !build || nothingKnown(build) ? null : formatControllerBuild(build)
 }

@@ -171,7 +171,8 @@ Use `prefixdctl status` for the **running controller**. The same package
 version can describe a different build, as in the example below. JSON status
 includes the controller's `version` and `build` from authenticated health
 detail. An older controller without build metadata shows `unknown`, with a
-null commit and dirty flag in JSON. Neither command verifies a release.
+null commit and dirty flag in JSON. An unreadable build part also reads as
+unknown and never hides the rest of the status. Neither command verifies a release.
 
 ### Status
 

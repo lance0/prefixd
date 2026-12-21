@@ -32,6 +32,10 @@ name: Release
 # digests, and `release` publish the GitHub Release as github-actions[bot] with
 # the CHANGELOG section as its body and the manifest as an asset. An existing
 # release is never overwritten. See docs/project/release-checklist.md.
+#
+# Binaries and images are stamped `release <sha>` before `tag` confirms the
+# tag. If `tag` refuses, the staging-<sha> index still reports release for an
+# untagged commit; it never receives a version tag.
 on:
   workflow_run:
     workflows: [CI]

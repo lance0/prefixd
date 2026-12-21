@@ -55,8 +55,7 @@ import { SsoAccountsPanel } from "@/components/dashboard/sso-accounts"
 import { UpdateCheck } from "@/components/dashboard/update-check"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { MISSING, formatRelative } from "@/lib/format"
-import type { ControllerBuildIdentity } from "@/lib/api"
-import { dirtyLabel } from "@/lib/controller-build"
+import { formatControllerBuild } from "@/lib/controller-build"
 import { useTimeFormat } from "@/components/time-zone-provider"
 
 function formatUptime(seconds: number): string {
@@ -103,18 +102,6 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       <dt className="text-muted-foreground">{label}</dt>
       <dd>{children}</dd>
     </div>
-  )
-}
-
-function BuildRow({ build }: { build?: ControllerBuildIdentity }) {
-  if (!build || (build.channel === "unknown" && build.commit === null && build.dirty === null)) {
-    return <Row label="Build">unknown</Row>
-  }
-
-  return (
-    <Row label="Build">
-      {build.channel} · <span className="font-mono">{build.commit ?? "commit unknown"}</span> · {dirtyLabel(build.dirty)}
-    </Row>
   )
 }
 
@@ -370,7 +357,7 @@ export default function AdminPage() {
                     <dl className="space-y-2">
                       <Row label="Status"><StatusPill tone={healthTone(health.status)}>{health.status}</StatusPill></Row>
                       <Row label="Version"><span className="font-mono">{health.version || MISSING}</span></Row>
-                      <BuildRow build={health.build} />
+                      <Row label="Build"><span className="font-mono">{formatControllerBuild(health.build)}</span></Row>
                       <Row label="POP"><span className="font-mono">{health.pop}</span></Row>
                       <Row label="Uptime"><span className="tabular-nums">{formatUptime(health.uptime_seconds)}</span></Row>
                     </dl>
