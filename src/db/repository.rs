@@ -769,7 +769,7 @@ impl Repository {
             biased;
             _ = stopped => Err(PrefixdError::ShuttingDown),
             result = tokio::time::timeout_at(deadline, step) => {
-                result.map_err(|_| sqlx::Error::PoolTimedOut)?.map_err(Into::into)
+                result.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?.map_err(Into::into)
             }
         }
     }
@@ -1185,7 +1185,7 @@ impl Repository {
         statement: i32,
     ) -> Result<()> {
         let budget = match self.read_deadline {
-            Some(deadline) => Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?,
+            Some(deadline) => Self::statement_budget(deadline)?,
             None => i32::MAX,
         };
         let statement = statement.min(budget);
@@ -1206,12 +1206,14 @@ impl Repository {
     /// Milliseconds a statement may run before `deadline`. The server limit ends
     /// before the request deadline, so a cancelled statement has finished by the
     /// time the pool's release ping waits on it.
-    fn statement_budget(deadline: Instant) -> Option<i32> {
+    fn statement_budget(deadline: Instant) -> Result<i32> {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
-            .checked_sub(Duration::from_millis(500))?;
+            .saturating_sub(Duration::from_millis(500));
         let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-        (milliseconds > 0).then_some(milliseconds)
+        (milliseconds > 0)
+            .then_some(milliseconds)
+            .ok_or(PrefixdError::DatabaseBudgetExceeded)
     }
 
     /// Unlike a lifecycle turn, each auth write stands alone. The caller's
@@ -1223,7 +1225,7 @@ impl Repository {
     ) -> Result<T> {
         let mut connection = tokio::time::timeout_at(deadline, pool.acquire())
             .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)??;
         Self::credential_write_on(&mut connection, deadline, write).await
     }
 
@@ -1263,9 +1265,9 @@ impl Repository {
     ) -> Result<T> {
         tokio::time::timeout_at(deadline, async {
             let mut tx = connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-            let budget = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+            let budget = Self::statement_budget(deadline)?;
             let idle = Self::idle_limit(&mut tx, budget).await?;
-            let statement = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+            let statement = Self::statement_budget(deadline)?;
             // pg_settings reports these timeouts in ms. Zero disables a
             // timeout; never raise a stricter nonzero server setting.
             sqlx::query(
@@ -1285,7 +1287,7 @@ impl Repository {
             Ok(result)
         })
         .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     /// Credential reads wait, within their deadline, for one of `max - 1`
@@ -1331,7 +1333,7 @@ impl Repository {
             }
             let result = async {
                 let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
-                let budget = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+                let budget = Self::statement_budget(deadline)?;
                 Self::limit_read_statement(&mut tx, budget).await?;
                 Ok(read(&mut tx).await?)
             }
@@ -1344,7 +1346,7 @@ impl Repository {
             result
         })
         .await
-        .map_err(|_| PrefixdError::CredentialStoreUnavailable)?
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
@@ -1356,13 +1358,12 @@ impl Repository {
         };
         // Do not queue for a connection if the release reserve already consumes
         // the budget. Recompute after checkout; a pool error is a different cause.
-        Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+        Self::statement_budget(deadline)?;
         // The deadline covers the pool, BEGIN and its setup. Cancelling any of
         // them rolls back, as in `write_transaction`.
         tokio::time::timeout_at(deadline, async {
             let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
-            let budget =
-                Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+            let budget = Self::statement_budget(deadline)?;
             let limit = Self::limit_read_statement(&mut transaction, budget).await?;
             Ok(ReadConnection::ReadOnly(transaction, limit))
         })
@@ -2258,7 +2259,7 @@ impl RepositoryTrait for Repository {
         }
         tokio::time::timeout(Duration::from_secs(5), lookup(self))
             .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)?
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     async fn begin_ban_admission(
@@ -3688,7 +3689,7 @@ impl RepositoryTrait for Repository {
                     && let Some(deadline) = db.read_deadline {
                     // Spend only what is left: a slow version read must not
                     // push the count past the request deadline.
-                    let budget = Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+                    let budget = Self::statement_budget(deadline)?;
                     // If the setting didn't change, retain its original source.
                     if let Some(shorter) = Self::limit_read_statement(tx, budget).await? {
                         *limit = Some(shorter);

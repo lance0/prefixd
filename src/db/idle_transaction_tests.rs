@@ -11,6 +11,142 @@ async fn single(pool: &PgPool) -> Repository {
     )
 }
 
+// Hold the only slot before pausing time. SQLx has one second to acquire it;
+// a shorter client timer must not be mistaken for that pool timeout.
+async fn queued_pool(pool: &PgPool) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn deadline_cause_incident_preparation() {
+    let (_container, pool) = postgres().await;
+    let pool = queued_pool(&pool).await;
+    let _held = pool.acquire().await.unwrap();
+    tokio::time::pause();
+    let prepare = |seconds| {
+        Repository::incident_prepare(
+            Instant::now() + Duration::from_secs(seconds),
+            None,
+            pool.acquire(),
+        )
+    };
+    assert!(matches!(
+        prepare(0).await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    assert!(matches!(
+        prepare(3).await,
+        Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+    ));
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn deadline_cause_write_setup_and_duplicate_lookup() {
+    let (_container, pool) = postgres().await;
+    let pool = queued_pool(&pool).await;
+    let repo = Repository::new(pool.clone());
+    // No acquisition timer fired: the release reserve consumes the allowance.
+    let setup = repo.at_deadline(Instant::now() + Duration::from_millis(500));
+    assert!(matches!(
+        setup.write_transaction(5000, 5000).await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    let _held = pool.acquire().await.unwrap();
+    tokio::time::pause();
+    assert!(matches!(
+        repo.find_ban_event_by_external_id("test", "held").await,
+        Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+    ));
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn deadline_cause_credential_checkout() {
+    let (_container, pool) = postgres().await;
+    let pool = queued_pool(&pool).await;
+    let repo = Repository::new(pool.clone());
+    let _held = pool.acquire().await.unwrap();
+    tokio::time::pause();
+    let short = repo.at_deadline(Instant::now() + Duration::from_millis(100));
+    assert!(matches!(
+        short.session_data("test").await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    assert!(matches!(
+        repo.session_data("test").await,
+        Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+    ));
+    let write = |seconds| {
+        Repository::credential_write(
+            &pool,
+            Instant::now() + Duration::from_secs(seconds),
+            async |_| Ok(()),
+        )
+    };
+    assert!(matches!(
+        write(0).await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    assert!(matches!(
+        write(3).await,
+        Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+    ));
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn deadline_cause_credential_statement_reserve() {
+    let (_container, pool) = postgres().await;
+    let repo = single(&pool).await;
+    let reserve = || Instant::now() + Duration::from_millis(500);
+    let read = repo
+        .at_deadline(reserve())
+        .credential_read(async |_| -> sqlx::Result<()> {
+            panic!("credential read ran inside the release reserve")
+        })
+        .await;
+    assert!(matches!(read, Err(PrefixdError::DatabaseBudgetExceeded)));
+    let write =
+        Repository::credential_write(&repo.pool, reserve(), async |_| -> sqlx::Result<()> {
+            panic!("credential write ran inside the release reserve")
+        })
+        .await;
+    assert!(matches!(write, Err(PrefixdError::DatabaseBudgetExceeded)));
+}
+
+#[tokio::test]
+async fn deadline_cause_credential_write_after_setup() {
+    let (_container, pool) = postgres().await;
+    let mut connection = pool.acquire().await.unwrap();
+    let entered = tokio::sync::Notify::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut call = std::pin::pin!(Repository::credential_write_on(
+        &mut connection,
+        deadline,
+        async |_| {
+            entered.notify_one();
+            std::future::pending::<sqlx::Result<()>>().await
+        }
+    ));
+    tokio::select! {
+        _ = entered.notified() => {}
+        result = &mut call => panic!("write did not reach its statement: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(matches!(
+        call.await,
+        Err(PrefixdError::DatabaseBudgetExceeded)
+    ));
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn idle_limit_respects_the_phase_and_a_stricter_server_without_canceling_active_work() {
     let (_container, pool) = postgres().await;

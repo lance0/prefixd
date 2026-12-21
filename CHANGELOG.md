@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Update log alerts that match the old messages. See
   [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
   [summary fields](docs/reference/speaker-backends.md#export-evidence).
+- [Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts)
+  if they filter on `cause=pool_timeout`.
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize
   recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
@@ -325,9 +327,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retries `rate_limited` with a wait capped at 15 seconds by default and stops
   on HTTP errors without a recognized retry code.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
-  timeouts.** When the lifecycle deadline expires during connection checkout,
-  the log now reports `cause=client_deadline`. A timeout from the pool still
-  reports `cause=pool_timeout`.
+  timeouts.** When the client runs out of time during checkout or while
+  setting up read, write or idle limits, the log reports `cause=client_deadline`.
+  A timeout from the pool still reports `cause=pool_timeout`.
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
   category instead.

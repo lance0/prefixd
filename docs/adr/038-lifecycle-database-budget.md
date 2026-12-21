@@ -232,6 +232,16 @@ including lock waits, speaker calls and commits. Cap database phases at
 that same deadline. An incomplete pass latches the profiles even if a
 canceled commit later lands.
 
+### 2026-12-21 amendment: distinguish the two checkout timers
+
+Classify a client timer or exhausted statement allowance as
+`DatabaseBudgetExceeded`. Preserve `PoolTimedOut` from SQLx and from the
+immediate refusal to take a reserved pool slot. A lifecycle phase records
+the cause before returning the common budget error. Credential lookups treat
+both timers as storage outages. This changes neither the deadlines nor the
+commit boundary. In particular, a session write deadline includes commit and
+does not establish rollback.
+
 ## Consequences
 
 A blocked query can now fail before the pool or server would have given up.
