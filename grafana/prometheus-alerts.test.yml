@@ -2056,3 +2056,459 @@ tests:
             exp_annotations:
               summary: "Automatic mitigations are still paused"
               description: "Automatic mitigations at POP a have been paused for 30 minutes or more. Detector bans are recorded and not acted on, and a pause has no end time. Read GET /v1/automation/review, then resume or create the missing mitigations by hand."
+
+  # Delivery failures and drops: zero, constant and absent series stay quiet;
+  # the first error and first drop fire with their destination; a standby with
+  # no new delivery stays quiet; the 5-minute window clears.
+  - name: delivery failure and drop alerts
+    interval: 15s
+    input_series:
+      - series: 'prefixd_alerts_sent_total{job="prefixd",destination="slack",status="error"}'
+        values: '0x2 1x60'
+      - series: 'prefixd_alerts_sent_total{job="prefixd",destination="teams",status="error"}'
+        values: '0x60'
+      - series: 'prefixd_alerts_dropped_total{job="prefixd",destination="discord"}'
+        values: '0x5 1x60'
+      - series: 'prefixd_alerts_dropped_total{job="prefixd",destination="generic"}'
+        values: '0x60'
+      - series: 'prefixd_alerts_dropped_total{job="prefixd",destination="opsgenie"}'
+        values: '0x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="standby",fence_domain="pop-a"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: PrefixdAlertDeliveryFailed
+        exp_alerts: []
+      - eval_time: 15s
+        alertname: PrefixdAlertDeliveryDropped
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: PrefixdAlertDeliveryFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, destination: slack, status: error}
+            exp_annotations:
+              summary: "prefixd alert delivery failed"
+              description: "prefixd failed an alert delivery in the last 5 minutes. Check the destination configuration, network and provider response; a failing destination does not delay other destinations or mitigation handling."
+      - eval_time: 2m
+        alertname: PrefixdAlertDeliveryFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, destination: slack, status: error}
+            exp_annotations:
+              summary: "prefixd alert delivery failed"
+              description: "prefixd failed an alert delivery in the last 5 minutes. Check the destination configuration, network and provider response; a failing destination does not delay other destinations or mitigation handling."
+      - eval_time: 2m
+        alertname: PrefixdAlertDeliveryDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, destination: discord}
+            exp_annotations:
+              summary: "prefixd alert delivery dropped"
+              description: "prefixd dropped an alert delivery because that destination's queue was full in the last 5 minutes. Check delivery latency and the destination; a full destination does not delay other destinations or mitigation handling."
+      - eval_time: 6m
+        alertname: PrefixdAlertDeliveryFailed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: PrefixdAlertDeliveryDropped
+        exp_alerts: []
+
+  # BGP session down: active enforced controller, supported fresh observation
+  # with zero failures. A down session fires with zero active mitigations; each
+  # missing gate stays quiet; only the down peer fires.
+  - name: bgp session down alerts
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="a",fence_domain="pop-a",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="b",fence_domain="pop-b",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="c",fence_domain="pop-c",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="d",fence_domain="pop-d",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '2x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="e",fence_domain="pop-e",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '-1000x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="f",fence_domain="pop-f",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '0+15x60'
+      - series: 'up{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="h",fence_domain="pop-h",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="h",fence_domain="pop-h",backend="rustbgpd",peer="192.0.2.2"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PrefixdBGPDown
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PrefixdBGPDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a, backend: rustbgpd, peer: 192.0.2.1}
+            exp_annotations:
+              summary: "BGP session down"
+              description: "An active enforced prefixd controller has a BGP session down with a fresh successful peer observation. This is a BGP session state, not proof of router forwarding failure; check the speaker session and routing configuration."
+          - exp_labels: {severity: critical, job: prefixd, instance: h, fence_domain: pop-h, backend: rustbgpd, peer: 192.0.2.1}
+            exp_annotations:
+              summary: "BGP session down"
+              description: "An active enforced prefixd controller has a BGP session down with a fresh successful peer observation. This is a BGP session state, not proof of router forwarding failure; check the speaker session and routing configuration."
+
+  # A down peer recovers: the alert fires after the 1-minute hold and clears
+  # once the session is up again. Zero active mitigations does not suppress it.
+  - name: bgp session down clears on recovery
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '1x60'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '120x60'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '1x60'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '0x60'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="r",fence_domain="pop-r"}'
+        values: '0+15x60'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="r",fence_domain="pop-r",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '0x10 1x50'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PrefixdBGPDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: r, fence_domain: pop-r, backend: rustbgpd, peer: 192.0.2.1}
+            exp_annotations:
+              summary: "BGP session down"
+              description: "An active enforced prefixd controller has a BGP session down with a fresh successful peer observation. This is a BGP session state, not proof of router forwarding failure; check the speaker session and routing configuration."
+      - eval_time: 4m
+        alertname: PrefixdBGPDown
+        exp_alerts: []
+
+  # Quota warning: exactly 75% fires after 2 minutes, below stays quiet; global
+  # and blackhole series repeat it; failed/stale/absent reads, standby, dry run
+  # and a zero limit stay quiet; dropping below 75% clears.
+  - name: quota near limit alerts
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="a",fence_domain="pop-a",quota_type="pop",pop="test"}'
+        values: '149x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="a",fence_domain="pop-a",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="a",fence_domain="pop-a",quota_type="global",pop=""}'
+        values: '150x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="a",fence_domain="pop-a",quota_type="global",pop=""}'
+        values: '200x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="a",fence_domain="pop-a",quota_type="blackhole_pop",pop="test"}'
+        values: '151x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="a",fence_domain="pop-a",quota_type="blackhole_pop",pop="test"}'
+        values: '200x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="a",fence_domain="pop-a",quota_type="blackhole_global",pop=""}'
+        values: '150x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="a",fence_domain="pop-a",quota_type="blackhole_global",pop=""}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="b",fence_domain="pop-b",quota_type="pop",pop="test"}'
+        values: '160x12 140x48'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="b",fence_domain="pop-b",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="c",fence_domain="pop-c",quota_type="pop",pop="test"}'
+        values: '160x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="c",fence_domain="pop-c",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="d",fence_domain="pop-d",quota_type="pop",pop="test"}'
+        values: '160x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="d",fence_domain="pop-d",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '0x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="e",fence_domain="pop-e",quota_type="pop",pop="test"}'
+        values: '160x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="e",fence_domain="pop-e",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '-1000x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="f",fence_domain="pop-f",quota_type="pop",pop="test"}'
+        values: '160x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="f",fence_domain="pop-f",quota_type="pop",pop="test"}'
+        values: '200x60'
+      - series: 'up{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_quota_read_ok{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '1x60'
+      - series: 'prefixd_quota_last_success_timestamp_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '0+15x60'
+      - series: 'prefixd_quota_usage{job="prefixd",instance="g",fence_domain="pop-g",quota_type="pop",pop="test"}'
+        values: '160x60'
+      - series: 'prefixd_quota_limit{job="prefixd",instance="g",fence_domain="pop-g",quota_type="pop",pop="test"}'
+        values: '0x60'
+      - series: 'up{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: PrefixdQuotaNearLimit
+        exp_alerts: []
+      - eval_time: 135s
+        alertname: PrefixdQuotaNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: global}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: blackhole_pop, pop: test}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: blackhole_global}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+          - exp_labels: {severity: warning, job: prefixd, instance: b, fence_domain: pop-b, quota_type: pop, pop: test}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+      - eval_time: 210s
+        alertname: PrefixdQuotaNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: global}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: blackhole_pop, pop: test}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a, quota_type: blackhole_global}
+            exp_annotations:
+              summary: "Active quota is near its limit"
+              description: "An active enforced prefixd controller has used at least 75% of an active quota for 2 minutes, based on a fresh successful database sample. Check active mitigations and the configured quota; more rules may be refused."
+
+  # Quota refusals: a counter increase fires with quota/match/action labels;
+  # absent or constant counters and standby/dry-run controllers stay quiet;
+  # the 5-minute window clears.
+  - name: quota refusal alerts
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x70'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x70'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x70'
+      - series: 'prefixd_event_rule_quota_rejections_total{job="prefixd",instance="a",fence_domain="pop-a",quota_type="pop",rule_kind="source_ports",action_type="discard"}'
+        values: '0x4 1x70'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x70'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x70'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x70'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x70'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x70'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x70'
+      - series: 'prefixd_event_rule_quota_rejections_total{job="prefixd",instance="c",fence_domain="pop-c",quota_type="pop",rule_kind="source_ports",action_type="discard"}'
+        values: '1x70'
+      - series: 'up{job="prefixd",instance="s",fence_domain="pop-s"}'
+        values: '1x70'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="s",fence_domain="pop-s"}'
+        values: '0x70'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="s",fence_domain="pop-s"}'
+        values: '1x70'
+      - series: 'prefixd_event_rule_quota_rejections_total{job="prefixd",instance="s",fence_domain="pop-s",quota_type="pop",rule_kind="source_ports",action_type="discard"}'
+        values: '0x4 1x70'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x70'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x70'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x70'
+      - series: 'prefixd_event_rule_quota_rejections_total{job="prefixd",instance="d",fence_domain="pop-d",quota_type="pop",rule_kind="source_ports",action_type="discard"}'
+        values: '0x4 1x70'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PrefixdQuotaRefused
+        exp_alerts: []
+      - eval_time: 75s
+        alertname: PrefixdQuotaRefused
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a, quota_type: pop, rule_kind: source_ports, action_type: discard}
+            exp_annotations:
+              summary: "Event rule refused by an active quota"
+              description: "An active enforced prefixd controller refused an event rule because an active quota was full in the last 5 minutes. Check the quota and refused rules in the event audit."
+      - eval_time: 370s
+        alertname: PrefixdQuotaRefused
+        exp_alerts: []

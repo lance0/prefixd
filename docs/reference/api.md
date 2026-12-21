@@ -4888,7 +4888,33 @@ deliveries at or below 64, or one per destination when more than 64 are
 configured. A full destination drops only that alert's delivery to it; other
 destinations still receive the alert. The log line and counter for a dropped
 delivery never include the destination's URL, token or configured name. A test
-alert reports a full destination as an error for that destination.
+alert reports a full destination as an error for that destination. The
+`status="error"` and dropped series are exported at `0` for every destination
+type from startup, so the first failure or drop is visible to `increase()`.
+
+### Self-observability and quota series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_build_info` | `version` | Running package version, value `1`. Present in enforced, dry-run and standby scrapes. |
+| `prefixd_quota_usage` | `quota_type`, `pop` | Active usage from the last successful quota read. `quota_type` is `pop`, `global`, and when blackholes are enabled `blackhole_pop` or `blackhole_global`; `pop` is the configured POP for per-POP types and empty for global types. |
+| `prefixd_quota_limit` | `quota_type`, `pop` | Configured limit for the same quota, read from the running configuration at scrape time. `0` refuses every admission for that quota; `PrefixdQuotaNearLimit` ignores zero limits. |
+| `prefixd_quota_read_ok` | none | `1` if the latest read succeeded, `0` if it failed or timed out. |
+| `prefixd_quota_last_success_timestamp_seconds` | none | Unix time of the last successful quota read. |
+
+The active controller samples all four quotas every 15 seconds in one bounded
+read-only database transaction, concurrently with its withdrawal and automation
+samples; it takes no lifecycle lock. Usage shares admission's predicates and
+return-leg weighting: FlowSpec usage counts active and escalated FlowSpec
+mitigations plus outstanding scrubber diversion rules (a return-leg pair counts
+two), while blackholes use their own active rows and never consume FlowSpec
+slots. Customer, detector-prefix and source-only quotas are not exported as
+gauges. `prefixd_quota_usage` and `prefixd_quota_limit` are absent on standby
+and before the first successful read. A failed read sets
+`prefixd_quota_read_ok` to `0` and retains the last successful usage and
+timestamp; it never exports a failed read as zero. The shipped
+[quota alerts](../how-to/grafana.md#operational-alerts) require fresh successful
+reads.
 
 ### Speaker series
 
