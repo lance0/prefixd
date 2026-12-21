@@ -78,7 +78,7 @@ export function NotificationPreferencesPanel() {
     }
   }, [mutedEvents, quietStart, quietEnd, mutate])
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return <LoadingRows label="Loading notification preferences" rows={3} />
   }
 

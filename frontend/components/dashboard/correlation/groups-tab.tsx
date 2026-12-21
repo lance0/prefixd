@@ -121,7 +121,7 @@ export function GroupsTab() {
         )}
       </div>
 
-      {isLoading ? (
+      {isLoading && !error ? (
         <LoadingRows label="Loading signal groups" rows={5} />
       ) : error ? (
         <ErrorState

@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
+import { SWRProvider } from "@/components/swr-provider"
 import { tokenExpiry, tokenSnippets } from "@/components/dashboard/api-tokens"
 import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
 import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type ApiToken } from "@/lib/api"
@@ -320,7 +321,10 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     vi.setSystemTime(now)
   })
 
-  afterEach(() => { vi.useRealTimers() })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
 
   async function renderTokens() {
     signIn(controller, "credentials", operatorResponse("admin"))
@@ -413,23 +417,31 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
   })
 
   it("keeps the last list and calls it stale after a failed refresh, then recovers on its own", async () => {
+    // Polling and the app's shared retry run on setTimeout, so this test fakes every timer.
+    vi.useRealTimers()
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    vi.spyOn(console, "error").mockImplementation(() => {})
     tokens = [token("fnm-pop1")]
-    await renderTokens()
+    signIn(controller, "credentials", operatorResponse("admin"))
+    renderApp(<SWRProvider><TimeZoneProvider><AdminPage /></TimeZoneProvider></SWRProvider>, { url: "/admin?tab=tokens" })
+    await advance(100)
     expect(row("fnm-pop1").getByText("Active")).toBeInTheDocument()
 
     controller.route("GET", "/v1/tokens", () => failure(500))
     await advance(minute)
-    await waitFor(() => expect(notice()).toHaveTextContent("stale"))
+    expect(notice()).toHaveTextContent("stale")
     expect(notice()).toHaveTextContent("This token list is stale. It could not be refreshed.Last received 21 Dec 12:00:00 UTC.")
     expect(notice()).toHaveTextContent("a missing warning does not mean all is well")
     expect(row("fnm-pop1").getByText("Active when last read")).toBeInTheDocument()
     expect(row("fnm-pop1").queryByText("Active")).not.toBeInTheDocument()
 
-    // Polling outlives the failure, without focus or a manual retry.
+    // The shared retry outlives the failure, without focus or a manual retry.
+    await advance(10 * minute)
     tokens = [token("fnm-pop1", { expires_at: at(day) })]
     controller.route("GET", "/v1/tokens", () => json({ tokens, count: 1 }))
-    await advance(minute)
-    await waitFor(() => expect(notice()).not.toHaveTextContent("stale"))
+    await advance(minute / 2)
+    expect(notice()).not.toHaveTextContent("stale")
     expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
   })
 
