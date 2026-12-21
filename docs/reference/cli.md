@@ -589,9 +589,15 @@ prefixdctl mitigations list --status active --customer acme
 # Limit results
 prefixdctl mitigations list --limit 50
 
+# Every active mitigation, however many there are
+prefixdctl mitigations list --status active --all
+
 # JSON output
 prefixdctl -f json mitigations list
 ```
+
+Without `--cursor` or `--all`, `list` prints one page and does not say whether
+more rows exist. See [read more than one page](#read-more-than-one-page).
 
 `--status` names the statuses this version writes: `active`, `expired` and
 `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
@@ -784,6 +790,169 @@ original immutable actor and reason.
 
 ---
 
+## History
+
+These commands read what the controller recorded. They change nothing. Times
+are UTC. A `-` in a table marks a field the row does not have. `-f json` prints
+each row with every field the [API](api.md) returned.
+
+### List Events
+
+```bash
+# Newest detector events
+prefixdctl events list
+
+# What one detector sent, and what was refused
+prefixdctl events list --source fastnetmon --outcome guardrail_rejected,safelisted
+
+# One address, over one day
+prefixdctl events list --search 203.0.113.10 \
+  --start 2026-12-21T00:00:00Z --end 2026-12-22T00:00:00Z
+```
+
+```bash
+prefixdctl events list --limit 2
+
+# Example output from a dry-run controller:
+# ID                                    INGESTED             SOURCE           VICTIM_IP           VECTOR              ACTION  OUTCOME                 REASON
+# ------------------------------------------------------------------------------------------------------------------------
+# e8427eaf-8917-40b8-9708-5b1bde8172ca  2026-12-21T23:26:12  detector_a       203.0.113.14        udp_flood           ban     dry_run                 -
+# 476bec29-5991-4bbf-87de-43996a27c47c  2026-12-21T23:26:12  detector_a       203.0.113.13        udp_flood           ban     dry_run                 -
+#
+# Count: 2
+# next_cursor: e1.MjAyNi0xMi0y...
+```
+
+`--source` and `--vector` match exactly. `--outcome` takes the comma-separated
+[event outcomes](api.md#list-events). `--search` finds part of an IP address or
+event ID.
+
+### List Audit Entries
+
+```bash
+# Newest audit entries; needs the operator role or above
+prefixdctl audit list
+
+# The history of one mitigation
+prefixdctl audit list --target-type mitigation \
+  --target-id 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+```
+
+```bash
+prefixdctl audit list --limit 2
+
+# Example output from a dry-run controller:
+# TIME                 ACTOR                 ACTION                    TARGET_TYPE   TARGET_ID                             REASON
+# ------------------------------------------------------------------------------------------------------------------------
+# 2026-12-21T23:26:12  anonymous             create                    mitigation    ece61959-06e3-41ec-bc94-e57d29e4e852  udp_flood to unknown service (playbook: udp_flood_test)
+# 2026-12-21T23:26:12  anonymous             create                    mitigation    9df3f31b-8f06-41d3-8fcb-dbe2dfba8c52  udp_flood to unknown service (playbook: udp_flood_test)
+#
+# Count: 2
+# next_cursor: a1.MjAyNi0xMi0y...
+```
+
+`REASON` is the reason in the entry's details, when it has one. Use `-f json`
+for the complete details.
+
+### Signal Groups
+
+```bash
+# Newest signal groups
+prefixdctl signal-groups list
+
+# Open groups for one vector
+prefixdctl signal-groups list --status open --vector udp_flood
+
+# One group and the events in it
+prefixdctl signal-groups show 550e8400-e29b-41d4-a716-446655440000
+```
+
+```bash
+prefixdctl signal-groups list --limit 2
+
+# Example output from a dry-run controller:
+# ID                                    CREATED              STATUS    VICTIM_IP           VECTOR              SOURCES  CONFIDENCE  CORROBORATED
+# ------------------------------------------------------------------------------------------------------------------------
+# aa3cc55a-9d6f-44c6-88dc-c4a837b38acb  2026-12-21T23:26:12  resolved  203.0.113.14        udp_flood           1        0.9         yes
+# 089678bd-d76f-4e21-a8df-fc7978152c3a  2026-12-21T23:26:12  resolved  203.0.113.13        udp_flood           1        0.9         yes
+#
+# Count: 2
+# next_cursor: s1.MjAyNi0xMi0y...
+```
+
+```bash
+prefixdctl signal-groups show aa3cc55a-9d6f-44c6-88dc-c4a837b38acb
+
+# Example output from a dry-run controller:
+# Signal group ID: aa3cc55a-9d6f-44c6-88dc-c4a837b38acb
+# Status:          resolved
+# Victim IP:       203.0.113.14
+# Vector:          udp_flood
+# Confidence:      0.9
+# Sources:         1
+# Corroborated:    yes
+# Playbook:        udp_flood_test
+# Mitigation ID:   ece61959-06e3-41ec-bc94-e57d29e4e852
+# Created:         2026-12-21T23:26:12.859726545Z
+# Window ends:     2026-12-21T23:31:12.859726545Z
+#
+# EVENT_ID                              INGESTED             SOURCE           ROLE           CONFIDENCE  WEIGHT
+# ------------------------------------------------------------------------------------------------------------------------
+# e8427eaf-8917-40b8-9708-5b1bde8172ca  2026-12-21T23:26:12  detector_a       primary        0.9         1.0
+```
+
+`--status` is `open`, `resolved` or `expired`. `SOURCES` counts distinct
+sources. `CORROBORATED` says whether the group met its corroboration
+requirements, not whether a mitigation exists; `show` prints the linked
+mitigation ID.
+
+### Read more than one page
+
+`events list`, `audit list`, `signal-groups list` and `mitigations list` share
+these options:
+
+| Option | Description |
+|--------|-------------|
+| `-l, --limit` | Most rows to print (default 50). With `--all`, rows per request (default 1000). The controller sends at most 1000 rows per page |
+| `--cursor` | Continue from a `next_cursor` value. An empty value starts at the first page |
+| `--all` | Read every page, starting at `--cursor` when given |
+
+`events`, `audit` and `signal-groups` also take `--start` (inclusive) and
+`--end` (exclusive), both RFC 3339 times.
+
+When more rows exist, a listing without `--all` prints a line such as
+`next_cursor: e1.MjAyNi0x...` on stderr, so stdout stays a table or a JSON
+array. No such line on a successful run means that was the last page.
+`mitigations list` prints it only when you pass `--cursor`; pass an empty one to
+start. Keep the same filters for every page. If stderr cannot take that line,
+the command exits 1, because the page would look like the last one.
+
+To save every row, use `--all` and keep the file only if the command succeeds:
+
+```bash
+prefixdctl -f json events list --all > events.partial &&
+  mv events.partial events.json
+```
+
+`--all` prints each page as it arrives, so a long history does not have to fit
+in memory. This is a live traversal, not a snapshot. Rows that become visible
+above a visited cursor need a fresh listing, and retention may remove rows
+during the walk. A status or outcome filter can also gain or lose rows as they
+change.
+
+If a later page fails, the command says `output is incomplete after N rows` on
+stderr, with the cursor to continue from, and exits with the code of the request
+that failed. A page with no complete answer within 120 seconds counts as a
+failed request, with exit code 3. The command checks each page before it prints
+any of it. A page that contradicts itself or repeats a cursor stops the listing
+the same way with exit code 1. The table then has no `Count:` line, and the JSON
+array is left unclosed so that a parser rejects it. `mitigations list` without
+`--cursor` or `--all` has the same deadline but skips the page checks.
+
+When the reader closes the pipe, as `head` does, the command stops and exits 0.
+
+---
+
 ## Operators
 
 ### Create Operator
@@ -919,7 +1088,7 @@ It issues a replacement under a new name with the same scope, source and POP.
 Install it on every client, reload each and verify authenticated delivery before
 revoking the old one. A last-use stamp does not prove every client switched.
 
-If a token leaked, revoke it first, then review `GET /v1/audit` for actor `token:<name>` to find what it did, including configuration changes such as alerting destinations, playbooks and correlation settings, and undo them.
+If a token leaked, revoke it first, then review `prefixdctl audit list --all` for actor `token:<name>` to find what it did, including configuration changes such as alerting destinations, playbooks and correlation settings, and undo them.
 
 ---
 
@@ -1279,7 +1448,9 @@ denial. Every 401 says what to do next, whether or not the response carries a
 message. Sent without a token or session cookie, where a blank one counts as
 none, it ends with the hint `set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API
 token, or --session-cookie`. Sent with one, it says `the API token was rejected`
-or `the session cookie was rejected`, without printing the credential.
+or `the session cookie was rejected`, without printing the credential. If the
+controller's message repeats the token or cookie, stderr shows `[redacted]`
+instead.
 
 ---
 
@@ -1313,16 +1484,44 @@ prefixdctl status
 
 ### Automation
 
-```bash
-# JSON output for scripting
-ACTIVE=$(prefixdctl -f json mitigations list --status active | jq length)
-echo "Active mitigations: $ACTIVE"
+To act on a list, save it and check it first. A command that reads the list
+from a pipe can act on part of it before the listing fails.
 
-# Bulk operations
-prefixdctl -f json mitigations list --status active | \
-  jq -r '.[].id' | \
-  xargs -I {} prefixdctl mitigations withdraw {} --reason "bulk cleanup"
+This counts the active mitigations and writes their IDs to a private directory.
+`$dir/ids` exists only when the listing succeeded and every row has a valid ID:
+
+```bash
+dir=$(mktemp -d) &&
+  prefixdctl -f json mitigations list --status active --all > "$dir/active.json" &&
+  jq -rs '.[0] | map(.mitigation_id | if test("^[0-9a-f-]{36}$") then . else error("bad ID") end) | .[]' \
+    "$dir/active.json" > "$dir/ids.partial" &&
+  mv "$dir/ids.partial" "$dir/ids" &&
+  ACTIVE=$(wc -l < "$dir/ids") &&
+  echo "Active mitigations: $ACTIVE, saved in $dir"
 ```
+
+Review `active.json` before you withdraw anything, and remove IDs you want to
+keep from `ids`. Mitigations can start, expire or change between the listing and
+the withdrawals. This withdraws the reviewed IDs one at a time:
+
+```bash
+if [ -f "$dir/ids" ]; then
+  failed=0
+  while IFS= read -r id; do
+    prefixdctl mitigations withdraw "$id" --reason "bulk cleanup" < /dev/null || {
+      echo "Not confirmed withdrawn: $id" >&2
+      failed=$((failed + 1))
+    }
+  done < "$dir/ids"
+  echo "Withdrawals not confirmed: $failed"
+  [ "$failed" -eq 0 ]
+else
+  echo "No checked list; nothing was withdrawn" >&2
+  false
+fi
+```
+
+Run `rm -r "$dir"` when you are done.
 
 ## Scrubber profiles and diversions
 

@@ -19359,6 +19359,69 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
     server.abort();
 }
 
+/// The controller's own cursors walk every listing to the same rows as one page.
+#[tokio::test]
+async fn prefixdctl_all_follows_the_controllers_cursors() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    for host in 10..15 {
+        let event = make_event_json("detector_a", &format!("203.0.113.{host}"), 0.9);
+        post_event(&app, &event).await;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cli = async |args: &[&str]| {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args(["--api", &api])
+            .args(args)
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .output()
+            .await
+            .unwrap();
+        println!(
+            "$ prefixdctl {}\n{}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.code(), output.stdout)
+    };
+
+    for listing in ["events", "audit", "signal-groups", "mitigations"] {
+        let json = ["-f", "json", listing, "list"];
+        let (code, whole) = cli(&[&json[..], &["--limit", "1000"]].concat()).await;
+        assert_eq!(code, Some(0));
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&whole).unwrap();
+        assert!(rows.len() >= 5, "{listing}: {} rows", rows.len());
+        for limit in ["1", "2", "5"] {
+            let paged = cli(&[&json[..], &["--all", "--limit", limit]].concat()).await;
+            assert_eq!(paged, (Some(0), whole.clone()), "{listing} {limit}");
+        }
+        assert_eq!(cli(&[listing, "list", "--limit", "2"]).await.0, Some(0));
+        let (code, stdout) = cli(&[listing, "list", "--cursor", "nope"]).await;
+        assert_eq!((code, stdout.is_empty()), (Some(6), true), "{listing}");
+        if listing == "signal-groups" {
+            let id = rows[0]["group_id"].as_str().unwrap();
+            let (code, shown) = cli(&["signal-groups", "show", id]).await;
+            assert_eq!(code, Some(0));
+            let shown = String::from_utf8(shown).unwrap();
+            assert!(shown.contains("detector_a"), "{shown}");
+        }
+    }
+    let (code, filtered) = cli(&["-f", "json", "events", "list", "--search", "113.12"]).await;
+    assert_eq!(code, Some(0));
+    let filtered: Vec<serde_json::Value> = serde_json::from_slice(&filtered).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["victim_ip"], "203.0.113.12");
+    assert_eq!(
+        cli(&["events", "list", "--outcome", "nope"]).await.0,
+        Some(6)
+    );
+    server.abort();
+}
+
 /// Against the real router, whose 401 carries a JSON error: `prefixdctl` without
 /// a credential exits 4 with the token hint, and an unknown token is reported as
 /// rejected without printing it.
