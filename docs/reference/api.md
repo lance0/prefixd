@@ -3649,7 +3649,7 @@ cookie. The response is
 
 | Status | HTTP | Meaning |
 |--------|------|---------|
-| `standby` | 503 | Another controller holds this POP's fence ([ADR 027](../adr/027-blackhole-mitigations.md)) |
+| `standby` | 503 | Another controller holds this POP's fence ([ADR 042](../adr/042-controller-fence.md)) |
 | `draining` | 503 | A shutdown signal arrived; the controller still holds the fence until it exits |
 | `ready` | 200 | This controller holds the fence and accepts mutations |
 
@@ -5323,7 +5323,8 @@ Standard `ErrorResponse` bodies follow this flat format:
 ```
 
 `code` is a required stable snake_case value from the [error codes](#error-codes)
-table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
+table and the OpenAPI `ApiErrorCode` enum; the contract is recorded in
+[ADR 040](../adr/040-api-error-codes.md). `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
 optional bounded context. The API strips control characters from
 `details.reason` and limits it to 200 characters. `details.field` is reserved
@@ -5552,7 +5553,7 @@ resend is safe only where the controller deduplicates it:
 ### Standby controller
 
 A controller that does not hold its POP's fence
-([ADR 027](../adr/027-blackhole-mitigations.md)) is in standby. Every `POST`,
+([ADR 042](../adr/042-controller-fence.md)) is in standby. Every `POST`,
 `PUT` and `DELETE` on the authenticated API routes, including event and signal
 ingestion, mitigation creation, withdrawal and acknowledgement, safelist,
 configuration and operator changes, returns `503` before authentication or

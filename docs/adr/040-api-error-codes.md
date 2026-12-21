@@ -9,6 +9,12 @@ guarded-call turn check. Slice 2 is complete: route-specific responses use
 the registry and the dashboard and CLI handle the new withdrawal codes.
 Full consumer migration is slice 3.
 
+Status note 2026-12-21: implemented and complete. PR #671 added the shared
+registry, `/v1` boundary conversion, `ErrorResponse` fields and OpenAPI schema;
+PR #678 moved route-specific responses to the registry; PR #694 moved the CLI,
+FastNetMon script and dashboard to typed codes and the withdrawal marker. No
+consumer migration remains.
+
 ## Context
 
 API errors are free text. `ErrorResponse` carries only an `error` string plus
@@ -113,6 +119,56 @@ routes keep their 303 redirects and stable `sso_error` values.
 `docs/reference/api.md` lists the code table and the versioning policy treats
 adding a code as additive. Error messages and details never carry secrets,
 database driver text, tokens, webhook URLs or untrusted speaker text.
+
+## Implementation note 2026-12-21: codes and withdrawal outcomes
+
+[src/error.rs](../../src/error.rs) defines the stable registry as
+`ApiErrorCode`, with snake_case variant names as the wire values and
+`ApiErrorCode::ALL` listing every code in declaration order. `status()` is the
+single code-to-HTTP-status table, `allows_status()` names the two fallback
+exceptions (`validation_failed` may carry any `4xx`; `internal_error` any `5xx`
+except `503`), and `PrefixdError::code()` and `status_code()` derive from that
+table. Typed causes (`ConflictCause`, `UnauthorizedCause`, `ForbiddenCause`,
+`GuardrailError`) map to codes by cause, never by message text. Tests pin the
+variant names, status table, cause mappings and OpenAPI enum. The complete
+stable list, fallback and reserved-code rules are in
+[docs/reference/api.md](../../docs/reference/api.md#error-codes); adding a code
+is additive, while renaming or removing one or changing the error envelope is
+breaking. Clients branch on `code`, not on `error` text.
+
+Withdrawal routes add a second field, `withdrawal`, because a code names the
+cause and not whether this attempt saved intent
+([src/api/handlers/withdrawal.rs](../../src/api/handlers/withdrawal.rs),
+[docs/reference/api.md](../../docs/reference/api.md#withdraw-mitigation)):
+
+- `pending` is the `202` answer from `PendingWithdrawalAnswer`: intent is saved,
+  but deletion completion is unconfirmed and may already have happened. Only a
+  `200` with the terminal mitigation is done. The response retains the original
+  `operation_id`, `requested_at`, actor and reason; a repeat while pending
+  returns the same values and sends no second speaker RPC from that request.
+- `not_saved` is `Failure::NotSaved` on `WithdrawalError`: this attempt saved
+  no withdrawal and sent no delete, though it does not promise the rule is
+  still installed or that no earlier request exists. It is valid only for a
+  code in `ApiErrorCode::WITHDRAWAL_NOT_SAVED` at a status where
+  `confirms_withdrawal_refusal(status)` is true. That predicate requires
+  membership in `WITHDRAWAL_NOT_SAVED`, `allows_status(status)`, and for
+  `internal_error` exactly `500` (stored-data decode failures keep `500`).
+  The controller sends any other refusal code as `unknown`; the dashboard
+  mirrors the list in `frontend/lib/withdrawal-not-saved.json`, and a test
+  keeps the two lists equal.
+- `unknown` is `Failure::Unknown` on `WithdrawalError`: the initial withdrawal
+  COMMIT reply was lost (`503` `withdrawal_unknown`) or a session-layer failure
+  may have replaced the handler's answer (`500` `mutation_outcome_unknown`).
+  Clients must check the mitigation detail's `withdrawal_pending`, terminal
+  status and audit before retrying and must never recreate the rule. A
+  `not_saved` answer whose code is absent from `WITHDRAWAL_NOT_SAVED` or does
+  not confirm its status is treated as unknown.
+
+Bulk withdrawal uses the same marker per item: item statuses are `withdrawn`,
+`pending`, `not_saved` and `unknown`, with `failed` counting only `not_saved`
+items and `unknown` counting uncertain items. Clients read `withdrawal`, or the
+bulk item status, before deciding to retry or recreate; HTTP status alone does
+not distinguish a saved withdrawal from an unsaved or uncertain one.
 
 ## Consequences
 
