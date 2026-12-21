@@ -110,12 +110,18 @@ function LoginForm() {
                   <a href="/api/prefixd/v1/auth/oidc/login">Sign in with SSO</a>
                 </Button>
               )}
-              {error && (
-                <div className="flex items-center gap-2 p-3 text-sm text-destructive bg-destructive/10 rounded-md">
-                  <AlertCircle className="h-4 w-4" />
-                  {error}
-                </div>
-              )}
+              {/* Mounted empty so screen readers announce the text when it arrives. */}
+              <div
+                role="alert"
+                className={error ? "flex items-center gap-2 p-3 text-sm text-destructive bg-destructive/10 rounded-md" : "sr-only"}
+              >
+                {error && (
+                  <>
+                    <AlertCircle className="h-4 w-4" />
+                    {error}
+                  </>
+                )}
+              </div>
               <div className="space-y-2">
                 <Label htmlFor="username">Username</Label>
                 <Input

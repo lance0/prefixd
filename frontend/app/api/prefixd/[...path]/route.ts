@@ -80,8 +80,9 @@ async function proxyRequest(request: NextRequest, path: string) {
       })
     }
 
+    // The proxy's own code, so clients can tell it from a controller-sent 502.
     return NextResponse.json(
-      { error: "Failed to connect to backend" },
+      { error: "Failed to connect to backend", code: "upstream_unreachable" },
       { status: 502 }
     )
   }

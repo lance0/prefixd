@@ -101,7 +101,9 @@ specific cause, and no fallback code duplicates a typed one. The auth guards
 remain an explicit fallback because their handlers return status codes; the
 mitigation lookup, login, logout, account management and notification
 preferences use typed errors. Codes not yet emitted are documented as reserved:
-`no_playbook_found` and `automation_paused`. Scrubber errors keep `error`;
+`no_playbook_found` and `automation_paused`. `upstream_unreachable` (`502`) is
+registered for the dashboard proxy, which sends it when it cannot reach the
+controller; the controller never emits it. Scrubber errors keep `error`;
 withdrawals keep `withdrawal` and the original operation metadata. Batch and
 adapter result envelopes carry `code` on failed items. Admission previews
 include `code` when refused or unavailable. Configuration validation puts

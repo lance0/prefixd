@@ -421,6 +421,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bounded reads cut by the client statement limit log `database request
   failed` with `sqlstate="57014"`.** The API status, code and public message are
   unchanged, and the log omits the wrapped driver error text.
+- **Sign-in failures show readable messages instead of raw JSON.** `401` and
+  the `400 validation_failed` the controller returns for a malformed username or
+  an empty or over-long password show "Invalid username or password"; a `401`
+  shows it without waiting for the response body. Rate limiting, an unavailable
+  sign-in store or session store, and an unreachable controller have fixed
+  messages; any
+  other failure shows the HTTP status and asks the operator to try again.
+  Server error text is never displayed. A connection that drops while the
+  response body is read counts as unreachable. When the dashboard proxy cannot
+  reach the controller, its `502` body now also carries
+  `"code": "upstream_unreachable"`, so clients can tell it from a `502` the
+  controller sent. The code is registered in `ApiErrorCode` and the OpenAPI
+  document; the controller never emits it.
 - **API errors no longer repeat rejected path or query values.** If a
   parameter cannot be decoded, `details.reason` names the parameter and
   the problem. The HTTP status and error code stay the same.
