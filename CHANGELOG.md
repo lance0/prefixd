@@ -137,6 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
+  for migrating releases. It checks for lost withdrawals, detector event IDs,
+  token revocations and automation pauses when restoring a backup.
 - **Unowned-address warnings no longer promise creation.** The manual preview
   warning now says only that the address belongs to no customer in the
   inventory, and a refused preview offers no `Create anyway` confirmation.
