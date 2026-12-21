@@ -10,6 +10,8 @@ use std::process::ExitCode;
 
 #[path = "prefixdctl/doctor.rs"]
 mod doctor;
+#[path = "prefixdctl/history.rs"]
+mod history;
 #[path = "prefixdctl/rollback.rs"]
 mod rollback;
 #[path = "prefixdctl/update.rs"]
@@ -84,6 +86,18 @@ enum Commands {
     /// Manage mitigations
     #[command(subcommand)]
     Mitigations(MitigationCommands),
+
+    /// List detector events
+    #[command(subcommand)]
+    Events(history::EventCommands),
+
+    /// List the audit log
+    #[command(subcommand)]
+    Audit(history::AuditCommands),
+
+    /// Inspect correlated signal groups
+    #[command(subcommand)]
+    SignalGroups(history::SignalGroupCommands),
 
     /// Manage safelist
     #[command(subcommand)]
@@ -335,9 +349,8 @@ enum MitigationCommands {
         #[arg(short, long)]
         customer: Option<String>,
 
-        /// Max results
-        #[arg(short, long, default_value = "50")]
-        limit: u32,
+        #[command(flatten)]
+        page: history::PageArgs,
     },
 
     /// Get mitigation details
@@ -1082,12 +1095,6 @@ struct BlackholeRoute {
     large_communities: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct MitigationsListResponse {
-    mitigations: Vec<MitigationResponse>,
-    count: usize,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 struct ExtendMitigationResponse {
     extended: bool,
@@ -1498,6 +1505,46 @@ fn read_token(reader: impl std::io::Read, label: &str) -> Result<String, String>
 /// The client variable the controller's shared token used to live in.
 const REMOVED_TOKEN_ENV: &str = "PREFIXD_API_TOKEN";
 
+/// The configured credentials, set once before any request.
+static SECRETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// What a server could echo: the token, the cookie header, and each cookie
+/// value long enough to be a credential. Longest first, so a value inside
+/// another does not leave part of it behind.
+fn secrets(token: Option<&str>, cookie: Option<&str>) -> Vec<String> {
+    let values = cookie
+        .into_iter()
+        .flat_map(|header| header.split(';'))
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(_, value)| value.trim())
+        .filter(|value| value.len() >= 8);
+    let mut secrets: Vec<String> = token
+        .into_iter()
+        .chain(cookie)
+        .map(str::trim)
+        .chain(values)
+        .map(str::to_owned)
+        .collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn redact(text: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(text.to_owned(), |text, secret| {
+        text.replace(secret, "[redacted]")
+    })
+}
+
+/// Print a line that may carry server text to stderr, without the configured
+/// credentials. Returns the write error, where `eprintln!` would panic.
+fn diagnostic(text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let text = redact(text, SECRETS.get().map_or(&[], Vec::as_slice));
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "{text}")?;
+    stderr.flush()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
@@ -1574,6 +1621,7 @@ async fn main() -> ExitCode {
         },
         None => cli.token,
     };
+    let _ = SECRETS.set(secrets(token.as_deref(), cli.session_cookie.as_deref()));
     let (command, format) = (cli.command, cli.format);
     // Only commands that call the API build the client.
     let verifying = matches!(command, Commands::Update(UpdateCommands::Verify(_)));
@@ -1603,6 +1651,11 @@ async fn main() -> ExitCode {
             Commands::Version => cmd_version(format),
             Commands::Update(UpdateCommands::Check) => update::check(&cli.api, format).await,
             Commands::Mitigations(cmd) => cmd_mitigations(&client(cli.api)?, cmd, format).await,
+            Commands::Events(cmd) => history::cmd_events(&client(cli.api)?, cmd, format).await,
+            Commands::Audit(cmd) => history::cmd_audit(&client(cli.api)?, cmd, format).await,
+            Commands::SignalGroups(cmd) => {
+                history::cmd_signal_groups(&client(cli.api)?, cmd, format).await
+            }
             Commands::Safelist(cmd) => cmd_safelist(&client(cli.api)?, cmd, format).await,
             Commands::Operators(cmd) => cmd_operators(cmd, format).await,
             Commands::Tokens(cmd) => cmd_tokens(cmd, format).await,
@@ -1652,10 +1705,11 @@ async fn main() -> ExitCode {
     }
     .await;
 
+    // The exit code reports the failure even when stderr cannot.
     match result {
         Ok(code) => code,
         Err(e) if e.category == ExitCategory::PartialSuccess => {
-            eprintln!("warning: {}", e);
+            let _ = diagnostic(&format!("warning: {e}"));
             e.exit_code()
         }
         Err(e)
@@ -1664,11 +1718,11 @@ async fn main() -> ExitCode {
                 ExitCategory::DoctorFail | ExitCategory::DoctorUnobserved
             ) =>
         {
-            eprintln!("{}", e);
+            let _ = diagnostic(&e.to_string());
             e.exit_code()
         }
         Err(e) => {
-            eprintln!("error: {}", e);
+            let _ = diagnostic(&format!("error: {e}"));
             e.exit_code()
         }
     }
@@ -2028,7 +2082,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
     health.mode = match settings {
         Ok(settings) => settings["settings"]["mode"].as_str().map(str::to_owned),
         Err(error) => {
-            eprintln!("warning: cannot read the operation mode: {error}");
+            let _ = diagnostic(&format!("warning: cannot read the operation mode: {error}"));
             None
         }
     };
@@ -2298,7 +2352,7 @@ async fn cmd_manual_mitigation(
     let value = if create {
         require_manual_preview(&rule, &preview)?;
         if let Some(warning) = manual_preview_warning(&preview) {
-            eprintln!("warning: {warning}");
+            let _ = diagnostic(&format!("warning: {warning}"));
         }
         client.post(path, &body).await?
     } else if preview["outcome"] == "admissible" {
@@ -2331,88 +2385,28 @@ async fn cmd_mitigations(
         MitigationCommands::List {
             status,
             customer,
-            limit,
+            page,
         } => {
-            let mut path = format!("/v1/mitigations?limit={}", limit);
-            if let Some(s) = status {
-                path.push_str(&format!("&status={}", s));
-            }
-            if let Some(c) = customer {
-                path.push_str(&format!("&customer_id={}", c));
-            }
-
-            let resp: MitigationsListResponse = client.get(&path).await?;
-
-            match format {
-                OutputFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&resp.mitigations).unwrap()
-                    );
-                }
-                OutputFormat::Table => {
-                    if resp.mitigations.is_empty() {
-                        println!("No mitigations found.");
-                        return Ok(());
-                    }
-
-                    println!(
-                        "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH",
-                        "ID", "STATUS", "VICTIM_IP", "VECTOR", "ACTION", "EXPIRES"
-                    );
-                    println!("{}", "-".repeat(120));
-
-                    for m in &resp.mitigations {
-                        let expires = &m.expires_at[..19]; // Trim to datetime
-                        println!(
-                            "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  {}",
-                            m.mitigation_id,
-                            format!(
-                                "{}{}",
-                                m.status,
-                                live_intent_marker(live_intent_note(
-                                    &m.status,
-                                    m.origin_mode.as_deref()
-                                ))
-                            ),
-                            m.destination_label(),
-                            m.vector,
-                            if m.action_type == "mark" {
-                                format!(
-                                    "mark DSCP {}",
-                                    m.dscp.map_or_else(
-                                        || "unavailable".into(),
-                                        |dscp| dscp.to_string()
-                                    )
-                                )
-                            } else {
-                                m.action_type.clone()
-                            },
-                            expires,
-                            m.match_summary()
-                        );
-                        if let Some(line) = m.pending_withdrawal_line() {
-                            println!("  {line}");
-                        }
-                    }
-
-                    let notes: std::collections::BTreeSet<_> = resp
-                        .mitigations
-                        .iter()
-                        .filter_map(|m| live_intent_note(&m.status, m.origin_mode.as_deref()))
-                        .collect();
-                    if !notes.is_empty() {
-                        println!();
-                    }
-                    for note in [INTENT_NOTE, DRY_RUN_NOTE] {
-                        if notes.contains(note) {
-                            println!("{} {note}", live_intent_marker(Some(note)));
-                        }
-                    }
-                    println!();
-                    println!("Count: {}", resp.count);
-                }
-            }
+            let listing = history::Listing {
+                path: "/v1/mitigations",
+                noun: "mitigations",
+                header: format!(
+                    "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH",
+                    "ID", "STATUS", "VICTIM_IP", "VECTOR", "ACTION", "EXPIRES"
+                ),
+                row: mitigation_row,
+                note: |m| live_intent_note(&m.status, m.origin_mode.as_deref()),
+                parse: if page.requested() {
+                    history::parse_mitigations
+                } else {
+                    history::parse_unpaged_mitigations
+                },
+                // Without --cursor or --all, the output stays as it was
+                // before either existed, and a zero limit is an empty list.
+                refuse_zero: page.requested(),
+            };
+            let filters = [("status", status), ("customer_id", customer)];
+            history::list(client, listing, &filters, page, format).await?;
         }
 
         MitigationCommands::Get { id } => {
@@ -2520,6 +2514,34 @@ async fn cmd_mitigations(
     }
 
     Ok(())
+}
+
+/// Table lines for one mitigation. Detector and operator text is escaped.
+fn mitigation_row(m: &MitigationResponse) -> String {
+    let marker = live_intent_marker(live_intent_note(&m.status, m.origin_mode.as_deref()));
+    let action = if m.action_type == "mark" {
+        let dscp = m
+            .dscp
+            .map_or_else(|| "unavailable".into(), |dscp| dscp.to_string());
+        format!("mark DSCP {dscp}")
+    } else {
+        human_text(&m.action_type)
+    };
+    let mut row = format!(
+        "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  {}",
+        human_text(&m.mitigation_id),
+        format!("{}{marker}", human_text(&m.status)),
+        human_text(m.destination_label()),
+        human_text(&m.vector),
+        action,
+        human_text(m.expires_at.get(..19).unwrap_or(&m.expires_at)),
+        human_text(&m.match_summary())
+    );
+    if let Some(line) = m.pending_withdrawal_line() {
+        row.push_str("\n  ");
+        row.push_str(&line);
+    }
+    row
 }
 
 fn same_mitigation_id(returned: &str, requested: &str) -> bool {

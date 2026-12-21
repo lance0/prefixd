@@ -252,6 +252,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that answers any size of attack, and about customers and services the
   inventory does not contain. Mitigate now skips playbooks that set these
   fields and prefills from the first general one.
+- **Read events, the audit log and signal groups from the CLI.**
+  `prefixdctl events list`, `audit list`, `signal-groups list` and
+  `signal-groups show` print tables or JSON with the filters the API has.
+  They and `mitigations list` accept `--cursor` to continue from a page and
+  `--all` to read every page. Each page is checked before it prints and must
+  arrive within 120 seconds, including for a plain `mitigations list`. If a
+  later page fails, `--all` exits nonzero and says the output is incomplete. See
+  [CLI history](docs/reference/cli.md#history).
 - **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
   warn 14 days before expiry and flag recently used ingest tokens that have
   expired. A separate warning covers missing or stale samples. The counts
@@ -615,6 +623,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`prefixdctl` errors never repeat your credential.** If a server's error
+  message echoes the API token or session cookie, stderr shows `[redacted]`.
+  An unwritable stderr no longer replaces the exit code with a panic.
+- **`prefixdctl mitigations list` escapes filters and table text.** A `&`, `#`
+  or space in `--customer` or `--status` now reaches the controller as part of
+  the value, so do not percent-encode it yourself. Control characters in
+  detector text print escaped, and closing the output pipe early, as `head`
+  does, no longer prints a panic.
 - **The dashboard recovers by itself after a long controller outage.** Panels
   stopped refreshing after about 30 seconds of errors, until you returned to
   the tab or retried, while the page said it was retrying. Failed reads now

@@ -633,7 +633,8 @@ Real-time visibility into mitigation state:
 
 The CLI reads status, peers, the speaker's local FlowSpec routes and a read-only
 FlowSpec bring-up report (`prefixdctl doctor`); previews, creates, lists,
-inspects, extends and withdraws mitigations, including manual VPN rules; manages
+inspects, extends and withdraws mitigations, including manual VPN rules; lists
+events, the audit log and signal groups, one page at a time or in full; manages
 the safelist; inspects and re-arms scrubber profiles and manages
 manual diversions; reloads configuration; lists applied migrations; and sends
 corroborating signals. JSON and table output are available. The operator and
