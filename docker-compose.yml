@@ -18,8 +18,8 @@ x-controller: &controller
     # prefixdctl in this container talks to the controller's own listener, not nginx.
     PREFIXD_API: http://127.0.0.1:8080
     DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}@postgres:5432/prefixd
-  # Above shutdown.drain_timeout_seconds (30) plus the listener's 30 seconds for
-  # open connections, so stop and restart let both finish.
+  # Allow 30 seconds for the drain (including shutdown counts), 30 for open
+  # connections and 5 to spare. Raise this if you increase drain_timeout_seconds.
   stop_grace_period: 65s
   # Readiness, not liveness: standby and draining answer 503. The runtime image
   # has bash but no curl, so probe /v1/ready over a loopback socket.
