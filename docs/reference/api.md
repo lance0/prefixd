@@ -3081,7 +3081,8 @@ A request with no session has nothing to delete and answers `200` in every mode.
 | `503` | `storage_unavailable`: deleting the session failed because the session store is unavailable. The session stays valid; retry. |
 | `500` | `internal_error`: the session could not be deleted for another reason. The session stays valid. |
 
-On an error the cookie is not cleared, and the response has no body.
+On an error the cookie is not cleared, and the response carries the standard
+JSON error body with its `code`.
 
 The session layer loads the session before logout runs. If the store fails
 during that load, the session layer answers, and that is currently a `500`.
@@ -5110,21 +5111,24 @@ The database's own error text stays in the controller log. Check current mitigat
 
 ### Error codes
 
-Every code below has one HTTP status from `ApiErrorCode::status()`. Codes are
-never reused; adding a code is additive. `standby` means no active controller
-holds the POP fence; `fence_lost` means a request's fence tenure ended during
-work and may be retried against the active controller. A status-only route that
-does not have a typed cause yet uses a generic code for its status:
-`validation_failed` (400), `authentication_required` (401), `forbidden` (403),
-`not_found` (404), `conflict` (409), `rate_limited` (429), `unavailable` (503)
-or `internal_error` (any other 5xx). The fallback never guesses a specific
-cause, and the response keeps its own status. Codes marked **reserved** are not
+Every code below has one HTTP status from `ApiErrorCode::status()`, except the
+two fallback codes: `validation_failed` may carry any `4xx` status that has no
+specific code, and `internal_error` any `5xx` status except `503`. A response
+keeps its status; it is never rewritten to fit a code. Codes are never reused;
+adding a code is additive. `standby` means this controller does not hold the
+POP fence; another controller may be active. `fence_lost` means a request's
+fence tenure ended during work and may be retried against the active
+controller. A status-only route that does not have a typed cause yet uses a
+generic code for its status: `validation_failed` (any other `4xx`),
+`authentication_required` (401), `forbidden` (403), `not_found` (404),
+`conflict` (409), `rate_limited` (429), `unavailable` (503) or `internal_error`
+(any other `5xx`). The fallback never guesses a specific cause. Codes marked **reserved** are not
 emitted in the standard `ErrorResponse` by this slice; the legacy withdrawal
 envelope keeps its own codes until slice 2.
 
 | Code | HTTP | Meaning |
 |------|------|---------|
-| `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value |
+| `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value; also the fallback for a status-only `4xx` route with no specific code, which keeps its own status |
 | `invalid_reason` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps this legacy string in its own shape until slice 2. Reason is blank, contains NUL or exceeds 1,024 bytes |
 | `mitigation_not_active` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps its legacy `not_active` string until slice 2. Withdrawal targeted a mitigation that is not active |
 | `malformed_json` | 400 | Request body is not valid JSON |
@@ -5180,12 +5184,12 @@ envelope keeps its own codes until slice 2.
 | `login_disabled` | 403 | Password login is disabled in auth mode `none` |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
-| `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only 5xx route |
+| `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | **reserved** in standard `ErrorResponse` until slice 2; mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
-| `standby` | 503 | Controller is standby; another controller holds the fence |
+| `standby` | 503 | This controller does not hold the POP fence; another controller may be active |
 | `fence_lost` | 503 | Request's fence tenure ended during work |
 | `shutting_down` | 503 | Controller is shutting down |
 | `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
@@ -5194,7 +5198,7 @@ envelope keeps its own codes until slice 2.
 | `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
-| `conflict` | 409 | Status-derived fallback for a status-only 409 route |
+| `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
 | `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |
 | `conflict_pending_withdrawal` | 409 | Pending withdrawal blocks the route |
 | `automation_paused` | 409 | **reserved**; a paused ban is answered as a recorded event outcome, not an error. Automatic mitigations are paused at this POP |
@@ -5214,7 +5218,6 @@ envelope keeps its own codes until slice 2.
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
-| `conflict_operations_incident` | 409 | **reserved**; the operations scheduler lost a race for an incident episode. No API route returns it |
 
 OIDC browser routes return `303` redirects with `sso_error` values rather than
 a JSON error body. Batch, adapter and withdrawal result envelopes keep their

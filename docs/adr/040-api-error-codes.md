@@ -47,7 +47,12 @@ where consumers rely on them: `retry_after_seconds`, `event_outcome` and
 their route is migrated.
 
 `ApiErrorCode::status()` is the single HTTP-status table; `PrefixdError::status_code`
-derives from it. Codes are stable and never reused. A code has one HTTP status.
+derives from it. Codes are stable and never reused. A code has one HTTP status,
+except the two fallback codes: `validation_failed` may carry any `4xx` status
+that has no specific code, and `internal_error` any `5xx` status except `503`.
+The boundary never rewrites a status to fit a code; `allows_status` states which
+statuses a code may carry, and a test pins that only these two carry more than
+one.
 New conditions receive a new code rather than overloading an existing one;
 renaming or removing a code or changing the envelope is a breaking change.
 Clients branch on `code`, not on `error` text.
@@ -61,8 +66,8 @@ deletion or a blackhole-capable speaker. Identity management maps a signed-in
 session requirement to `session_required` and an insufficient role to
 `forbidden`. Table tests pin every cause to its code.
 
-`standby` and `fence_lost` are distinct. `standby` means no active controller
-holds the POP fence; `fence_lost` means a request's fence tenure ended during
+`standby` and `fence_lost` are distinct. `standby` means this controller does
+not hold the POP fence, while another controller may be active; `fence_lost` means a request's fence tenure ended during
 work, even if the controller has since regained the fence. Both retain `503`.
 Guarded window issuance and guarded deletion check the request's turn before
 the speaker call, so a turn that ended earlier in the request returns
@@ -79,13 +84,16 @@ assets and route-specific JSON shapes untouched. A typed cause supplies the
 code where one exists; remaining status-only routes fall back to the generic
 code for their status: `validation_failed`, `authentication_required`,
 `forbidden`, `not_found`, `conflict`, `rate_limited`, `unavailable`, or
-`internal_error` for any other server error. The fallback never guesses a
+`internal_error` for any other server error. `validation_failed` and
+`internal_error` keep the response's own status. No route emits a bare `409`
+today, so `conflict` is a fallback only; the operations scheduler's internal
+incident race also uses it, and no route returns that. The fallback never guesses a
 specific cause, and no fallback code duplicates a typed one. The auth guards
 remain an explicit fallback because their handlers return status codes; the
 mitigation lookup, login, logout, account management and notification
 preferences use typed errors. Codes not yet emitted are documented as reserved:
 `invalid_reason`, `mitigation_not_active`, `mutation_outcome_unknown`,
-`no_playbook_found`, `automation_paused` and `conflict_operations_incident`. Scrubber API error
+`no_playbook_found` and `automation_paused`. Scrubber API error
 envelopes keep their `error` field and gain the standard `code`. Withdrawal
 routes keep their legacy `code` values (`not_active`, `wrong_pop`, `conflict`,
 `unavailable`, `standby`) until slice 2. Batch and adapter result envelopes will

@@ -35,8 +35,8 @@ fn bounded_reason(text: &str) -> Option<String> {
 
 /// The generic code for a status-only response. It never guesses a specific
 /// cause: a typed error supplies that. Any other 5xx falls back to
-/// `internal_error` and any other 4xx to `validation_failed`, keeping the
-/// response's own status.
+/// `internal_error` and any other 4xx to `validation_failed`; the response
+/// keeps its own status, which those two fallback codes may carry.
 fn status_fallback(status: StatusCode) -> (ApiErrorCode, &'static str) {
     match status {
         StatusCode::BAD_REQUEST => (ApiErrorCode::ValidationFailed, "invalid request"),
@@ -296,6 +296,11 @@ mod tests {
             (StatusCode::SERVICE_UNAVAILABLE, ApiErrorCode::Unavailable),
         ] {
             assert_eq!(status_fallback(status).0, code, "{status}");
+        }
+        // The status is never rewritten, so every fallback code must allow it.
+        for status in (400..=599).filter_map(|code| StatusCode::from_u16(code).ok()) {
+            let (code, _) = status_fallback(status);
+            assert!(code.allows_status(status), "{status} -> {code:?}");
         }
     }
 

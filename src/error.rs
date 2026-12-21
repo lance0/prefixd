@@ -35,8 +35,13 @@ impl std::fmt::Display for InjectionRefusalReason {
     }
 }
 
-/// Stable machine-readable API error codes. The wire name is the snake_case
-/// variant name; adding a variant requires a status in [`Self::status`].
+/// Stable machine-readable API error codes. Every code has one HTTP status,
+/// except the two fallback codes: `validation_failed` may carry any 4xx status
+/// that has no specific code, and `internal_error` any 5xx status except 503.
+/// A response keeps its status; it is never rewritten to fit the code.
+///
+/// The wire name is the snake_case variant name; adding a variant requires a
+/// status in [`Self::status`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
 )]
@@ -104,7 +109,6 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictLastAdmin,
-    ConflictOperationsIncident,
     ConfigInvalid,
     InvalidAction,
     TtlRequired,
@@ -200,7 +204,6 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictLastAdmin,
-        Self::ConflictOperationsIncident,
         Self::ConfigInvalid,
         Self::InvalidAction,
         Self::TtlRequired,
@@ -231,7 +234,20 @@ impl ApiErrorCode {
         Self::NoPlaybookFound,
     ];
 
-    /// The one HTTP status for every code.
+    /// Whether a response with `status` may carry this code: only the code's
+    /// own status, except for the two fallback codes, which cover a class.
+    pub fn allows_status(self, status: axum::http::StatusCode) -> bool {
+        match self {
+            Self::ValidationFailed => status.is_client_error(),
+            Self::InternalError => {
+                status.is_server_error() && status != axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+            _ => status == self.status(),
+        }
+    }
+
+    /// The status of every code. For the two fallback codes this is their
+    /// usual status; [`Self::allows_status`] lists the others they may carry.
     pub const fn status(self) -> axum::http::StatusCode {
         use axum::http::StatusCode;
         match self {
@@ -322,8 +338,7 @@ impl ApiErrorCode {
             | Self::ConflictPairOverlap
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
-            | Self::ConflictLastAdmin
-            | Self::ConflictOperationsIncident => StatusCode::CONFLICT,
+            | Self::ConflictLastAdmin => StatusCode::CONFLICT,
         }
     }
 }
@@ -394,7 +409,8 @@ impl ConflictCause {
             Self::ScrubberState => ApiErrorCode::ConflictScrubberState,
             Self::ResourceExists => ApiErrorCode::ConflictResourceExists,
             Self::LastAdmin => ApiErrorCode::ConflictLastAdmin,
-            Self::OperationsIncident => ApiErrorCode::ConflictOperationsIncident,
+            // Only the operations scheduler sees it; no route returns it.
+            Self::OperationsIncident => ApiErrorCode::Conflict,
         }
     }
 }
@@ -1054,9 +1070,6 @@ mod tests {
                     ("conflict_resource_exists", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
-                ApiErrorCode::ConflictOperationsIncident => {
-                    ("conflict_operations_incident", StatusCode::CONFLICT)
-                }
                 ApiErrorCode::ConfigInvalid => ("config_invalid", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::InvalidAction => ("invalid_action", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::TtlRequired => ("ttl_required", StatusCode::UNPROCESSABLE_ENTITY),
@@ -1143,6 +1156,38 @@ mod tests {
         assert_eq!(names.len(), ApiErrorCode::ALL.len());
     }
 
+    /// One status per code. The only exceptions are the two fallback codes,
+    /// which cover a status class.
+    #[test]
+    fn only_the_two_fallback_codes_carry_more_than_one_status() {
+        let statuses: Vec<StatusCode> = (400..=599)
+            .filter_map(|code| StatusCode::from_u16(code).ok())
+            .collect();
+        for &code in ApiErrorCode::ALL {
+            let allowed: Vec<StatusCode> = statuses
+                .iter()
+                .copied()
+                .filter(|&status| code.allows_status(status))
+                .collect();
+            assert!(allowed.contains(&code.status()), "{code:?}");
+            match code {
+                ApiErrorCode::ValidationFailed => assert!(
+                    allowed.iter().all(StatusCode::is_client_error)
+                        && allowed.len() == statuses.iter().filter(|s| s.is_client_error()).count(),
+                    "{allowed:?}"
+                ),
+                ApiErrorCode::InternalError => assert!(
+                    allowed.iter().all(StatusCode::is_server_error)
+                        && !allowed.contains(&StatusCode::SERVICE_UNAVAILABLE)
+                        && allowed.len()
+                            == statuses.iter().filter(|s| s.is_server_error()).count() - 1,
+                    "{allowed:?}"
+                ),
+                _ => assert_eq!(allowed, vec![code.status()], "{code:?}"),
+            }
+        }
+    }
+
     #[test]
     fn standby_and_fence_loss_have_distinct_codes_and_statuses() {
         assert_eq!(PrefixdError::Standby.code(), ApiErrorCode::Standby);
@@ -1188,7 +1233,7 @@ mod tests {
                 ConflictCause::ScrubberState => ApiErrorCode::ConflictScrubberState,
                 ConflictCause::ResourceExists => ApiErrorCode::ConflictResourceExists,
                 ConflictCause::LastAdmin => ApiErrorCode::ConflictLastAdmin,
-                ConflictCause::OperationsIncident => ApiErrorCode::ConflictOperationsIncident,
+                ConflictCause::OperationsIncident => ApiErrorCode::Conflict,
             };
             assert_eq!(cause.code(), expected, "{cause:?}");
             assert_eq!(error.code(), expected, "{cause:?}");
