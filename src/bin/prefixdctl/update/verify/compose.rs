@@ -495,17 +495,25 @@ fn observed(
     let mut containers = std::collections::BTreeMap::new();
     let mut running = std::collections::BTreeMap::new();
     let mut count = 0;
+    // A container line this reader cannot parse is unknown, not a missing
+    // service. Read every other line first so it cannot hide their drift.
+    let mut unreadable = 0;
     for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-        let (service, image, container, id, is_running, user, network_mode, mounts): (
-            String,
-            String,
-            String,
-            String,
-            bool,
-            String,
-            Option<String>,
-            Value,
-        ) = serde_json::from_slice(line).map_err(|_| UNKNOWN)?;
+        let Ok((service, image, container, id, is_running, user, network_mode, mounts)) =
+            serde_json::from_slice::<(
+                String,
+                String,
+                String,
+                String,
+                bool,
+                String,
+                Option<String>,
+                Value,
+            )>(line)
+        else {
+            unreadable += 1;
+            continue;
+        };
         let Some(wanted) = config["services"].get(&service) else {
             return Err(RUNNING);
         };
@@ -529,19 +537,28 @@ fn observed(
         );
         count += 1;
     }
-    if count != expected || !images.contains_key(p.profile) || !images.contains_key("postgres") {
+    if count + unreadable != expected {
         return Err(RUNNING);
     }
-    // Check every service before reporting: drift anywhere wins over a shape
-    // this reader cannot interpret, so an unknown mount cannot hide drift.
-    let mut unknown = None;
+    // Check every readable service before reporting: drift anywhere wins over
+    // a shape this reader cannot interpret, so unknown cannot hide drift.
+    let mut unknown = (unreadable > 0).then_some(UNKNOWN);
+    if unknown.is_none() && (!images.contains_key(p.profile) || !images.contains_key("postgres")) {
+        return Err(RUNNING);
+    }
     for (service, observed) in &running {
         let wanted = &config["services"][service];
-        let mounts = expected_mounts(config, wanted).and_then(|expected| {
-            (expected == observed_mounts(&observed.mounts)?)
-                .then_some(())
-                .ok_or(RUNNING)
-        });
+        // Read both sides: an unsupported rendered mount must not skip the
+        // running-side shadow scan.
+        let mounts = match (
+            expected_mounts(config, wanted),
+            observed_mounts(&observed.mounts),
+        ) {
+            (Ok(expected), Ok(observed)) if expected == observed => Ok(()),
+            (Ok(_), Ok(_)) => Err(RUNNING),
+            (Err(RUNNING), _) | (_, Err(RUNNING)) => Err(RUNNING),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        };
         let network = observed
             .network_mode
             .as_deref()
@@ -896,6 +913,78 @@ mod tests {
                 );
             assert_eq!(observed(&config, &p, lines.as_bytes(), 4), Err(RUNNING));
         }
+    }
+
+    #[test]
+    fn an_unreadable_container_does_not_hide_drift_on_a_later_line() {
+        let p = Project {
+            profile: "rustbgpd",
+            inventory: false,
+        };
+        let config = test_config();
+        let with = |wrong_volume: bool| {
+            let lines = running_lines(&config, "rustbgpd", "999:999", |service, mounts, _| {
+                if wrong_volume && service == "prefixd-rustbgpd" {
+                    mounts[0]["Name"] = "prefixd_prefixd-data".into();
+                }
+            });
+            let mut lines: Vec<Value> = lines
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            // The dashboard's network mode is not a string; read it first.
+            let mut unreadable = lines.pop().unwrap();
+            unreadable[6] = 5.into();
+            lines.insert(0, unreadable);
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            observed(&config, &p, with(true).as_bytes(), 4),
+            Err(RUNNING)
+        );
+        // Unreadable alone is unknown, not a missing dashboard.
+        assert_eq!(
+            observed(&config, &p, with(false).as_bytes(), 4),
+            Err(UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn an_unsupported_rendered_mount_does_not_hide_running_shadowing() {
+        let p = Project {
+            profile: "rustbgpd",
+            inventory: false,
+        };
+        let mut config = test_config();
+        config["services"]["prefixd-rustbgpd"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "tmpfs", "target": "/tmp"}));
+        let with = |shadow: bool| {
+            running_lines(&config, "rustbgpd", "999:999", |service, mounts, _| {
+                if service == "prefixd-rustbgpd" {
+                    mounts[2] =
+                        serde_json::json!({"Type": "tmpfs", "Destination": "/tmp", "RW": true});
+                    if shadow {
+                        mounts.push(serde_json::json!({
+                            "Type": "bind", "Source": "/tmp/x",
+                            "Destination": "/usr/local/bin/prefixd", "RW": false
+                        }));
+                    }
+                }
+            })
+        };
+        assert_eq!(
+            observed(&config, &p, with(true).as_bytes(), 4),
+            Err(RUNNING)
+        );
+        assert_eq!(
+            observed(&config, &p, with(false).as_bytes(), 4),
+            Err(UNKNOWN)
+        );
     }
 
     #[test]
