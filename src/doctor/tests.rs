@@ -801,8 +801,9 @@ async fn committed_fixture() -> (
 #[tokio::test]
 async fn inventory_failure_does_not_follow_evidence_into_a_new_epoch() {
     let (s, _, _) = committed_fixture().await;
+    let epoch = s.fence.epoch().expect("initial epoch");
     s.flowspec_export_evidence
-        .inventory_failed("seeded_failure".into());
+        .inventory_failed(epoch, "seeded_failure".into());
     for expected in [(Fail, "read_failed"), (Unobserved, "historical")] {
         let report = observe(
             &s,
@@ -812,9 +813,26 @@ async fn inventory_failure_does_not_follow_evidence_into_a_new_epoch() {
         .await;
         let row = find(&report.checks, "export");
         assert_eq!((row.state, row.reason.as_str()), expected);
+        assert_ne!(row.state, Pass);
         s.fence.set(false);
         s.fence.set(true);
     }
+}
+
+#[tokio::test]
+async fn current_tenure_inventory_failure_after_regain_is_a_failure() {
+    let (s, _, _) = committed_fixture().await;
+    let previous = s.fence.epoch().expect("initial epoch");
+    s.fence.set(false);
+    s.fence.set(true);
+    let current = s.fence.epoch().expect("regained epoch");
+    assert_ne!(current, previous);
+    s.flowspec_export_evidence
+        .inventory_failed(current, "seeded_failure".into());
+    let report = observe(&s, Some(current), Instant::now() + Duration::from_secs(5)).await;
+    let row = find(&report.checks, "export");
+    assert_eq!((row.state, row.reason.as_str()), (Fail, "read_failed"));
+    assert_ne!(row.state, Pass);
 }
 
 #[tokio::test(start_paused = true)]

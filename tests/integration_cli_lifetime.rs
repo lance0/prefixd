@@ -520,7 +520,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
                 .unwrap();
             (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "unauthorized: authentication required" })),
+                Json(serde_json::json!({ "code": "authentication_required", "error": "unauthorized: authentication required" })),
             )
         }
     });

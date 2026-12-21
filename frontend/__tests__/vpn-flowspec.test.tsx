@@ -66,7 +66,7 @@ describe("VPN admission boundary", () => {
   })
 
   it("never sends a global request when an older controller lacks scoped admission", async () => {
-    controller.route("POST", "/v1/vpn/mitigations/preview", () => json({ error: "not found" }, 404))
+    controller.route("POST", "/v1/vpn/mitigations/preview", () => json({ code: "route_not_found", error: "not found" }, 404))
     await expect(createVpnFlowSpec("TRANSIT", rule)).rejects.toThrow("no global request was sent")
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
     expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
@@ -135,7 +135,7 @@ describe("VPN admission boundary", () => {
   it("shows a refused VPN admission reason and sends no create", async () => {
     controller.route("POST", "/v1/vpn/mitigations/preview", () => json({
       outcome: "refused", checked_at: "2026-11-08T12:00:00Z", mode: "enforced", speaker_state: "unobserved",
-      candidate: null, failed_check: "guardrails", reason: "VPN admission refused: scope is not permitted",
+      candidate: null, failed_check: "guardrails", reason: "VPN admission refused: scope is not permitted", code: "validation_failed",
     }, 422))
     await openVpnRule()
     fireEvent.click(screen.getByRole("button", { name: "Create rule" }))

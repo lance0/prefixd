@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useAuditLog } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import type { AuditEntry } from "@/lib/api"
+import { apiErrorMessage, type AuditEntry } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
 
@@ -294,7 +294,7 @@ export function AuditLogContentLive() {
       {error ? (
         <ErrorState
           title="Unable to load the audit log"
-          detail={`${error.message}. Recorded entries are not lost; this view could not be refreshed.`}
+          detail={apiErrorMessage(error, "Recorded entries are not lost; this view could not be refreshed.")}
           onRetry={() => { void mutate() }}
           retryLabel="Retry audit log"
         />

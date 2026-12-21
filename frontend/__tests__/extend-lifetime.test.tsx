@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
-import type { Mitigation } from "@/lib/api"
+import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -129,7 +129,7 @@ describe("operator lifetime extension", () => {
   })
 
   it("retains a precise safety refusal without suggesting a committed update", async () => {
-    controller.route("POST", "/v1/mitigations/rule-1/extend", () => failure(422, "source prefix matching is disabled"))
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => json({ code: "src_prefix_not_allowed", error: "source prefix matching is disabled" }, 422))
     setup()
     await open()
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
@@ -151,7 +151,7 @@ describe("operator lifetime extension", () => {
     expect(screen.getByRole("dialog")).toBeVisible()
     expect(screen.getByRole("status")).toHaveTextContent("no longer eligible")
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
-    response.resolve(failure(409, "mitigation has expired"))
+    response.resolve(json({ code: "conflict_lifetime_state", error: "mitigation has expired" }, 409))
     expect(await screen.findByRole("alert")).toHaveTextContent("mitigation has expired")
     expect(screen.getByRole("dialog")).toBeVisible()
     const confirm = screen.getByRole("button", { name: "Confirm extension" })
@@ -191,6 +191,53 @@ describe("operator lifetime extension", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["standby", 503, STANDBY_MESSAGE],
+    ["fence_lost", 503, FENCE_LOST_MESSAGE],
+    ["rate_limited", 429, "Too many requests. Retry after 7 seconds."],
+    ["quota_exceeded", 422, "quota exceeded: active (8/8)"],
+  ] as const)("shows the coded %s failure without suggesting an uncertain save", async (code, status, text) => {
+    const body = code === "rate_limited"
+      ? { code, error: "rate_limited", retry_after_seconds: 7 }
+      : { code, error: text }
+
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => json(body, status))
+    setup()
+    await open()
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent(text)
+    expect(alert).not.toHaveTextContent("may have been saved")
+  })
+
+  it.each([
+    ["missing code", { error: "quota exceeded: active (8/8)" }, 422],
+    ["wrong refusal code", { code: "internal_error", error: "quota exceeded: active (8/8)" }, 422],
+    ["missing standby code", { error: STANDBY_MESSAGE }, 503],
+    ["wrong standby code", { code: "storage_unavailable", error: STANDBY_MESSAGE }, 503],
+  ] as const)("treats a response with %s as an uncertain update", async (_label, body, status) => {
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => json(body, status))
+    setup()
+    await open()
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("may have been saved")
+  })
+
+  it.each([
+    ["mutation_outcome_unknown", 500, "outcome is unknown"],
+    ["internal_error", 500, "may have been saved"],
+    ["no code", 500, "may have been saved"],
+  ] as const)("classifies %s as %s", async (code, status, text) => {
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => json(code === "no code" ? { error: "lost" } : { code, error: "lost" }, status))
+    setup()
+    await open()
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent(text)
   })
 
   it("offers positive remaining lifetime when the general policy minimum is zero", async () => {

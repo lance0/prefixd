@@ -4722,8 +4722,25 @@ pub async fn require_active_controller(
 /// an answer. The display text stays in the log for diagnosis. A budget timeout
 /// was already logged with its operation, phase and cause.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
-    if matches!(error, PrefixdError::Database(_)) {
-        tracing::error!(error = %error, %context, "database request failed");
+    match error {
+        PrefixdError::Database(_) => {
+            tracing::error!(
+                error = %error,
+                sqlstate = error.sqlstate().as_deref(),
+                %context,
+                "database request failed"
+            );
+        }
+        PrefixdError::ReadStatementLimit(_) => {
+            // The wrapped driver error can carry row detail; sqlstate and
+            // context identify the client statement limit without it.
+            tracing::error!(
+                sqlstate = error.sqlstate().as_deref(),
+                %context,
+                "database request failed"
+            );
+        }
+        _ => {}
     }
 }
 
@@ -4732,7 +4749,9 @@ pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
 pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
     match error {
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
-        PrefixdError::Database(_) => log_database_error(error, context),
+        PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_) => {
+            log_database_error(error, context)
+        }
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
 }
@@ -4830,6 +4849,116 @@ mod error_response_tests {
                 assert!(!text.contains(fragment), "{fragment} leaked in {text}");
             }
         }
+    }
+
+    #[derive(Debug)]
+    struct SeededStatementLimitError(String);
+
+    impl std::fmt::Display for SeededStatementLimitError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for SeededStatementLimitError {}
+
+    impl sqlx::error::DatabaseError for SeededStatementLimitError {
+        fn message(&self) -> &str {
+            &self.0
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("57014".into())
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn seeded_statement_limit_error(secret: &str) -> PrefixdError {
+        PrefixdError::ReadStatementLimit(sqlx::Error::Database(Box::new(
+            SeededStatementLimitError(secret.into()),
+        )))
+    }
+
+    #[tokio::test]
+    async fn read_statement_limit_logs_database_request_with_sqlstate_and_no_secret() {
+        let secret = "postgres://seed-user:seed-password@db.example/prefixd?password=seed-canary";
+        let error = seeded_statement_limit_error(secret);
+        assert_eq!(error.sqlstate().as_deref(), Some("57014"));
+        assert_eq!(
+            error.to_string(),
+            "database read canceled at the client statement limit"
+        );
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = AppError(error).into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "internal_error", "{text}");
+        assert_eq!(
+            body["error"],
+            "The database could not complete the request; check the current state before retrying."
+        );
+        assert!(body.get("details").is_none(), "{text}");
+        for fragment in ["seed-user", "seed-password", "seed-canary", "postgres://"] {
+            assert!(!text.contains(fragment), "{fragment} leaked in {text}");
+        }
+        let captured = logs.text();
+        let lines: Vec<_> = captured
+            .lines()
+            .filter(|line| line.contains("database request failed"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{captured}");
+        assert!(lines[0].contains("sqlstate=\"57014\""), "{captured}");
+        for fragment in ["seed-user", "seed-password", "seed-canary", "postgres://"] {
+            assert!(
+                !captured.contains(fragment),
+                "{fragment} leaked in {captured}"
+            );
+        }
+
+        logs.clear();
+        assert_eq!(
+            super::internal_error(seeded_statement_limit_error(secret)),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let captured = logs.text();
+        let lines: Vec<_> = captured
+            .lines()
+            .filter(|line| line.contains("database request failed"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{captured}");
+        assert!(lines[0].contains("sqlstate=\"57014\""), "{captured}");
+        assert!(
+            !captured.contains("seed-") && !captured.contains("postgres://"),
+            "{captured}"
+        );
     }
 
     #[test]

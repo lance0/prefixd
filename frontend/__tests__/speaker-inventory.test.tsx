@@ -82,11 +82,11 @@ describe("local FlowSpec inventory", () => {
   })
 
   it.each([
-    [501, "Local FlowSpec observation unsupported"],
-    [502, "Unable to observe local FlowSpec routes"],
-  ])("keeps HTTP %s distinct from an empty inventory and retries", async (status, title) => {
+    [501, "speaker_observation_unsupported", "Local FlowSpec observation unsupported"],
+    [502, "speaker_observation_failed", "Unable to observe local FlowSpec routes"],
+  ])("keeps HTTP %s (%s) distinct from an empty inventory and retries", async (status, code, title) => {
     let recovered = false
-    controller.route("GET", "/v1/speaker/routes", () => recovered ? json(inventory()) : failure(status))
+    controller.route("GET", "/v1/speaker/routes", () => recovered ? json(inventory()) : json({ code, error: "observation failed" }, status))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     expect(await screen.findByRole("alert")).toHaveTextContent(title)
     expect(screen.getByRole("alert")).toHaveTextContent("Route state is unknown")
@@ -98,6 +98,17 @@ describe("local FlowSpec inventory", () => {
     expect(await screen.findByRole("table")).toBeInTheDocument()
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2)
+  })
+
+  it.each([
+    ["missing code", { error: "unsupported" }],
+    ["wrong code", { code: "speaker_observation_failed", error: "unsupported" }],
+  ])("does not show unsupported for a 501 with %s", async (_label, body) => {
+    controller.route("GET", "/v1/speaker/routes", () => json(body, 501))
+    renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("Unable to observe local FlowSpec routes")
+    expect(alert).not.toHaveTextContent("Local FlowSpec observation unsupported")
   })
 
   it("hides a previous successful snapshot when its refresh fails and recovers on retry", async () => {

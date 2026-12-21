@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import type { AuditEntry, Event, Mitigation } from "@/lib/api"
 import { formatTimestamp } from "@/lib/format"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
@@ -156,6 +156,30 @@ describe("list states", () => {
     renderApp(<EventsContentLive />, { withoutAuth: true })
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load events")
     expect(screen.queryByText("No events yet")).not.toBeInTheDocument()
+  })
+
+  it("shows the audit log's readable coded error and never the raw body or extra fields", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/audit", () => json({
+      code: "storage_unavailable",
+      error: "The database could not complete the request; check the current state before retrying.",
+      details: { reason: "submitted value 203.0.113.10" },
+      echo: "submitted value 203.0.113.10",
+    }, 503))
+    renderApp(<AuditLogContentLive />)
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The database could not complete the request")
+    expect(alert).toHaveTextContent("before retrying. Recorded entries")
+    expect(alert).not.toHaveTextContent("submitted value")
+    expect(alert).not.toHaveTextContent('"code"')
+
+    cleanup()
+
+    controller.route("GET", "/v1/audit", () => new Response("submitted value 203.0.113.10", { status: 503 }))
+    renderApp(<AuditLogContentLive />)
+    const uncoded = await screen.findByRole("alert")
+    expect(uncoded).toHaveTextContent("API error 503")
+    expect(uncoded).not.toHaveTextContent("submitted value")
   })
 
   it("reports events as loading until a successful empty response arrives", async () => {

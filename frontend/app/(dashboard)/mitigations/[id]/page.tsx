@@ -24,7 +24,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { FlowSpecPreview, describeMatch, formatFlowSpecRule, tcpFlagsLabel } from "@/components/dashboard/flowspec-preview"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
-import { formatRoutingScope, liveMitigationStatus, getIncidentReport, isNotFound, type Mitigation } from "@/lib/api"
+import { apiErrorMessage, formatRoutingScope, liveMitigationStatus, getIncidentReport, isNotFound, type Mitigation } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { toast } from "sonner"
 import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
@@ -181,7 +181,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
         <div className="rounded-md border bg-card">
           <ErrorState
             title="Unable to load this mitigation"
-            detail={`${mitigationError.message}. The rule may still be active; retry, or check that the controller is reachable.`}
+            detail={apiErrorMessage(mitigationError, "The rule may still be active; retry, or check that the controller is reachable.")}
             onRetry={() => { void mutate() }}
           />
         </div>

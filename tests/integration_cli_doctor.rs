@@ -1,8 +1,13 @@
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 async fn run(app: Router, args: &[&str], exit: i32) -> String {
+    output(app, args, exit).await.0
+}
+
+/// Stdout and stderr. Fails on the wrong exit code or any seeded text.
+async fn output(app: Router, args: &[&str], exit: i32) -> (String, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -25,7 +30,7 @@ async fn run(app: Router, args: &[&str], exit: i32) -> String {
     assert_eq!(output.status.code(), Some(exit), "{err}");
     assert_eq!(err.is_empty(), exit == 0);
     assert!(!err.contains("seeded_"));
-    String::from_utf8(output.stdout).unwrap()
+    (String::from_utf8(output.stdout).unwrap(), err)
 }
 
 fn report(result: &str, rows: Value) -> Router {
@@ -290,4 +295,61 @@ async fn doctor_no_report_preserves_cli_errors() {
         }),
     );
     assert!(run(app, &["doctor"], 3).await.is_empty());
+}
+
+/// Only a bare response or a matching auth code earns the credential hint.
+/// Doctor never prints the body, coded or not.
+#[tokio::test]
+async fn doctor_auth_hint_follows_the_error_code() {
+    let hint = "no API token or session cookie was sent";
+    let denied = "permission denied";
+    for (status, body, shown, hidden) in [
+        (401, None, hint, ""),
+        (
+            401,
+            Some(json!({"code": "invalid_token", "error": "seeded_text"})),
+            hint,
+            "",
+        ),
+        (
+            401,
+            Some(json!({"code": "conflict", "error": "seeded_text"})),
+            "401 Unauthorized: unknown error",
+            hint,
+        ),
+        (
+            401,
+            Some(json!({"error": "seeded_text"})),
+            "401 Unauthorized: unknown error",
+            hint,
+        ),
+        (403, None, denied, ""),
+        (
+            403,
+            Some(json!({"code": "forbidden", "error": "seeded_text"})),
+            denied,
+            "",
+        ),
+        (
+            403,
+            Some(json!({"code": "not_found", "error": "seeded_text"})),
+            "403 Forbidden: unknown error",
+            denied,
+        ),
+    ] {
+        let app = Router::new().route(
+            "/v1/doctor",
+            get(move || async move {
+                let status = StatusCode::from_u16(status).unwrap();
+                match body {
+                    Some(body) => (status, Json(body)).into_response(),
+                    None => (status, "seeded_body").into_response(),
+                }
+            }),
+        );
+        let (out, err) = output(app, &["doctor"], 4).await;
+        assert!(out.is_empty());
+        assert!(err.contains(shown), "{status} {err}");
+        assert!(hidden.is_empty() || !err.contains(hidden), "{status} {err}");
+    }
 }

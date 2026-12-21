@@ -2910,7 +2910,7 @@ mod tests {
     }
 
     #[test]
-    fn v081_readback_rejects_unrepresented_attributes_and_guarded_admissions() {
+    fn readback_rejects_unrepresented_attributes_and_guarded_admissions() {
         for prefix in ["192.0.2.1/32", "2001:db8::1/128"] {
             let rule = FlowSpecRule::new(
                 FlowSpecNlri {
@@ -3532,5 +3532,5 @@ pub(crate) use rpc_tests::leased_repair_speaker;
 mod turn_tests;
 
 #[cfg(test)]
-#[path = "rustbgpd_v080_tests.rs"]
-mod v080_tests;
+#[path = "rustbgpd_peer_identity_tests.rs"]
+mod peer_identity_tests;

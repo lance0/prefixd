@@ -105,9 +105,11 @@ treat it as a second credential, so `PREFIXD_TOKEN=` beside a valid
 `PREFIXD_TOKEN_FILE` uses the file. A token file that is empty or holds only
 whitespace is still a usage error (exit 2).
 
-A 401 ends with the hint to set a credential only when none is left after blank
-values are dropped. When prefixdctl sent a token or session cookie, including
-one read from a token file, a 401 says that credential was rejected instead.
+For a `401` with an authentication code, prefixdctl suggests setting a
+credential only when none is left after blank values are dropped. If it sent
+a token or session cookie, including one read from a token file, it says that
+credential was rejected instead. A bare HTTP `401` gets the same guidance.
+A JSON error with a missing or incompatible code keeps exit 4 without that hint.
 
 `PREFIXD_API_TOKEN` is no longer read. When it is set and no token or token file
 is, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
@@ -631,7 +633,8 @@ prefixdctl mitigations create 203.0.113.10 --protocol udp --dst-ports 53 \
 creation only after the preview reports `admissible`. For global, VPN
 destination and source-only requests, `preview` and `create` print the
 controller's `failed_check` and public `reason` on a refused or unavailable
-preview; `create` does not send the creation request after that refusal. The
+preview when the error code matches the outcome. `create` sends no creation
+request after a refusal or an `admissible` answer carrying an error code. The
 exit code follows the preview response's HTTP status (see
 [Exit Codes](#exit-codes)); a `200` preview body that is not `admissible` also
 exits 1. Creation after a passed preview still repeats all admission checks on
@@ -690,9 +693,10 @@ stderr. Failures keep their diagnostic on stderr and print nothing on stdout. A
 `503` with `withdrawal: "unknown"` exits 1 with text saying the outcome is
 unknown; check the mitigation and audit before retrying. Other errors follow
 the [Exit Codes](#exit-codes) mapping for their response status (for example
-`400` and `422` use 6, `401` and `403` use 4, and `404` uses 5), a `not_saved`
-error says this attempt saved nothing and sent no delete, and a transport
-failure or unreadable required body stays exit 3. See the
+`400` and `422` use 6, `401` and `403` use 4, and `404` uses 5). Only a
+`not_saved` answer with a compatible refusal code says this attempt saved
+nothing and sent no delete. A missing or contradictory code leaves the outcome
+unknown. A transport failure or unreadable required body stays exit 3. See the
 [withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
 original immutable actor and reason.
 

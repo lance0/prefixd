@@ -12,7 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
+import { apiErrorMessage, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -416,9 +416,9 @@ export function AlertingConfigPanel() {
       discardDraft()
       toast.success("Alerting config saved and reloaded")
     } catch (e) {
-      const message = e instanceof Error ? e.message : "Failed to save alerting config"
+      const error = e instanceof Error ? e : new Error("Failed to save alerting config")
 
-      toast.error(serverErrors(message).join("; "))
+      toast.error(serverErrors(error).join("; "))
     } finally {
       setSaving(false)
     }
@@ -435,7 +435,7 @@ export function AlertingConfigPanel() {
 
       if (generation === testGeneration.current) setTestResults(response.results)
     } catch (e) {
-      if (generation === testGeneration.current) setTestError(e instanceof Error ? e.message : "Test failed")
+      if (generation === testGeneration.current) setTestError(e instanceof Error ? apiErrorMessage(e) : "Test failed")
     } finally {
       setTesting(false)
     }
@@ -500,7 +500,7 @@ export function AlertingConfigPanel() {
         </CardHeader>
         <ErrorState
           title="Unable to load alerting configuration"
-          detail={`${error.message}. Alerts keep using the running configuration; retry, or check that the controller is reachable.`}
+          detail={apiErrorMessage(error, "Alerts keep using the running configuration; retry, or check that the controller is reachable.")}
           onRetry={() => { void mutateAlerting() }}
         />
       </Card>
