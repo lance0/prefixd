@@ -873,6 +873,133 @@ async fn mock_return_leg_pairs_count_twice_and_refuse_victim_sources() {
     .await;
 }
 
+/// The quota gauges' one-statement read agrees with admission's FlowSpec and
+/// blackhole counts on real stored rows: two POPs, customer and customer-less
+/// mitigations, every status, and diversions with and without a return leg.
+#[tokio::test]
+async fn postgres_active_quota_usage_matches_admission_counts() {
+    let context = common::TestContext::new().await;
+    let settings = &context.state.settings;
+    let repo = &context.repo;
+    let pop_a = settings.pop.as_str();
+    let pop_b = "quota-pop-b";
+    let mut bgp_b = settings.bgp.clone();
+    bgp_b.mode = prefixd::config::BgpMode::Gobgp;
+    bgp_b.gobgp_grpc = "http://quota-b.example:50051".into();
+    for (pop, bgp) in [(pop_a, &settings.bgp), (pop_b, &bgp_b)] {
+        repo.register_speaker_target(pop, &SpeakerTarget::from_config(bgp).unwrap(), false)
+            .await
+            .unwrap();
+    }
+
+    let mut quotas = settings.quotas.clone();
+    quotas.max_active_per_pop = 100;
+    quotas.max_active_global = 100;
+    quotas.max_active_per_customer = 100;
+    let mut paired = profile();
+    paired.return_leg = Some(ReturnLeg {
+        router_peers: vec!["192.0.2.3".into()],
+        policy_binding: "client-side-v1".into(),
+        export_community: "64496:100".into(),
+        tcp_flags: Some(ReturnTcpFlags::SynAck),
+    });
+    // (POP, host, return leg, final status): live pairs weigh two rules.
+    let diversions = [
+        (pop_a, 10, false, "pending"),
+        (pop_a, 11, true, "active"),
+        (pop_a, 12, true, "withdrawing"),
+        (pop_a, 13, true, "withdrawn"),
+        (pop_a, 14, false, "simulated"),
+        (pop_b, 20, false, "active"),
+        (pop_b, 21, true, "pending"),
+        (pop_b, 22, false, "withdrawn"),
+    ];
+    for (pop, host, pair, status) in diversions {
+        let mut row = diversion(pop, host);
+        let chosen = if pair { paired.clone() } else { profile() };
+        row.profile = chosen.snapshot();
+        row.return_rule = derive_return(&row.rule, chosen.return_leg.as_ref()).unwrap();
+        assert_eq!(row.return_rule.is_some(), pair);
+        let row = repo
+            .admit_diversion(&row, &chosen, &quotas, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE scrubber_diversions SET status = $2 WHERE id = $1")
+            .bind(row.id)
+            .bind(status)
+            .execute(&context.pool)
+            .await
+            .unwrap();
+    }
+
+    use MitigationStatus::*;
+    // (POP, host, customer, action, status): only active and escalated count.
+    let mitigations = [
+        (pop_a, 1, Some("cust_a"), ActionType::Discard, Active),
+        (pop_a, 2, Some("cust_b"), ActionType::Police, Active),
+        (pop_a, 3, None, ActionType::Discard, Active),
+        (pop_a, 4, Some("cust_a"), ActionType::Discard, Escalated),
+        (pop_a, 5, Some("cust_a"), ActionType::Discard, Pending),
+        (pop_a, 6, Some("cust_b"), ActionType::Discard, Withdrawn),
+        (pop_a, 7, None, ActionType::Discard, Expired),
+        (pop_a, 8, Some("cust_a"), ActionType::Blackhole, Active),
+        (pop_a, 9, None, ActionType::Blackhole, Escalated),
+        (pop_a, 10, Some("cust_a"), ActionType::Blackhole, Withdrawn),
+        (pop_a, 11, Some("cust_b"), ActionType::Blackhole, Expired),
+        (pop_a, 12, Some("cust_b"), ActionType::Blackhole, Pending),
+        (pop_b, 20, Some("cust_c"), ActionType::Discard, Active),
+        (pop_b, 21, Some("cust_c"), ActionType::Blackhole, Active),
+        (pop_b, 22, None, ActionType::Police, Withdrawn),
+    ];
+    for (pop, host, customer, action, status) in mitigations {
+        let mut row = ordinary(pop, &format!("198.51.100.{host}/32"));
+        row.customer_id = customer.map(Into::into);
+        row.action_type = action;
+        row.status = status;
+        repo.insert_mitigation(&row).await.unwrap();
+    }
+
+    let reads = repo
+        .clone()
+        .for_bounded_reads(tokio::time::Instant::now() + std::time::Duration::from_secs(10))
+        .unwrap();
+    let blackholes = |pop: Option<&str>| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' \
+             AND status IN ('active', 'escalated') AND ($1::text IS NULL OR pop = $1)",
+        )
+        .bind(pop.map(str::to_owned))
+        .fetch_one(&context.pool)
+    };
+    let flowspec_global = repo.count_active_flowspec_global().await.unwrap();
+    let blackhole_global = blackholes(None).await.unwrap() as u32;
+    // POP A: four mitigations plus 1 + 2 + 2 diversion rules; POP B: one
+    // mitigation plus 1 + 2. A POP with no rows reads zero but the same globals.
+    for (pop, flowspec, blackhole) in [(pop_a, 9, 2), (pop_b, 4, 1), ("quota-pop-empty", 0, 0)] {
+        let usage = reads.active_quota_usage(pop).await.unwrap();
+        assert_eq!(
+            usage,
+            prefixd::db::QuotaUsage {
+                flowspec_pop: flowspec,
+                flowspec_global: 13,
+                blackhole_pop: blackhole,
+                blackhole_global: 3,
+            },
+            "{pop}"
+        );
+        assert_eq!(
+            usage.flowspec_pop,
+            repo.count_active_flowspec_by_pop(pop).await.unwrap()
+        );
+        assert_eq!(usage.flowspec_global, flowspec_global);
+        assert_eq!(
+            usage.blackhole_pop,
+            blackholes(Some(pop)).await.unwrap() as u32
+        );
+        assert_eq!(usage.blackhole_global, blackhole_global);
+    }
+}
+
 #[tokio::test]
 async fn postgres_source_only_diversion_exclusion_is_family_correct() {
     let context = common::TestContext::new().await;
