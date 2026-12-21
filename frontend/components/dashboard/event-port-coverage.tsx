@@ -6,12 +6,14 @@ export function EventPortCoverage({ event, detail = false }: { event: Event; det
 
   if (!coverage) return null
 
-  const { omitted, refused, unconfirmed } = coverage
+  const { omitted, refused, failed } = coverage
 
-  if (!omitted.length && !refused.length && !unconfirmed.length) return null
+  if (!omitted.length && !refused.length && !failed.length) return null
 
   if (!detail) {
     const partial = event.outcome === "mitigated" || event.outcome === "extended" || event.outcome === "dry_run"
+
+    if (!partial && !failed.length) return null
 
     return (
       <span className="mt-1 block">
@@ -25,7 +27,7 @@ export function EventPortCoverage({ event, detail = false }: { event: Event; det
       <span className="block">Destination ports</span>
       {omitted.length > 0 && <span className="block">Omitted by policy: {omitted.join(", ")}</span>}
       {refused.length > 0 && <span className="block">Refused: {refused.join(", ")}</span>}
-      {unconfirmed.length > 0 && <span className="block">Unconfirmed: {unconfirmed.join(", ")}</span>}
+      {failed.length > 0 && <span className="block">Failed: {failed.join(", ")}</span>}
     </span>
   )
 }

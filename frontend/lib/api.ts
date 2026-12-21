@@ -496,7 +496,7 @@ export interface Event {
   outcome_reason?: string | null
   outcome_mitigation_ids?: string[]
   /** Destination admission gaps. Null or absent means not recorded. */
-  port_coverage?: { omitted: number[]; refused: number[]; unconfirmed: number[] } | null
+  port_coverage?: { omitted: number[]; refused: number[]; failed: number[] } | null
 }
 
 export const EVENT_OUTCOMES = [
@@ -2063,6 +2063,7 @@ export interface IpHistoryEvent {
   bps: number | null
   pps: number | null
   confidence: number | null
+  port_coverage?: Event["port_coverage"]
 }
 
 // Alerting

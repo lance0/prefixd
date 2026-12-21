@@ -290,8 +290,8 @@ pub struct PortCoverage {
     pub omitted: Vec<u16>,
     /// Ports in refused chunks, in admission order.
     pub refused: Vec<u16>,
-    /// Ports in chunks with a server error. The rule may still exist.
-    pub unconfirmed: Vec<u16>,
+    /// Ports with an admission server error. A write may still have committed.
+    pub failed: Vec<u16>,
 }
 
 /// The persisted outcome of an event. Final outcomes are write-once; a failed

@@ -1942,7 +1942,8 @@ fn destination_coverage(
             RuleOutcome::Rejected => {
                 let error = refusals.next().expect("one error per rejected rule");
                 if error.status_code().is_server_error() {
-                    gaps.unconfirmed.extend_from_slice(ports);
+                    gaps.failed.extend_from_slice(ports);
+                    // Preserve the detector warning and stored reason text.
                     "unconfirmed"
                 } else {
                     gaps.refused.extend_from_slice(ports);

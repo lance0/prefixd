@@ -532,7 +532,7 @@ mod tests {
             field.to_string().contains("PortCoverage") && field.to_string().contains("null"),
             "{field}"
         );
-        for group in ["omitted", "refused", "unconfirmed"] {
+        for group in ["omitted", "refused", "failed"] {
             assert_eq!(
                 schemas["PortCoverage"]["properties"][group]["type"],
                 "array"
