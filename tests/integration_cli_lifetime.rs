@@ -706,7 +706,11 @@ async fn cli_status_survives_an_unreadable_mode() {
         "schema": {"applied": null, "expected": 28},
         "database": "error: unavailable", "gobgp": { "status": "connected" },
         "speaker": { "backend": "rustbgpd", "scrubbers_unavailable": true,
-                     "capabilities": { "rule_reader": true, "peer_observer": true } }
+                     "capabilities": { "rule_reader": true, "peer_observer": true } },
+        "reasons": [{
+            "code": "database_unavailable",
+            "message": "Active mitigation count could not be read; see database and the controller log."
+        }]
     });
     for (health_status, settings_status, expected) in [
         (StatusCode::OK, StatusCode::FORBIDDEN, 0),
@@ -778,9 +782,16 @@ async fn cli_status_survives_an_unreadable_mode() {
                     json.get("active_mitigations"),
                     Some(&serde_json::Value::Null)
                 );
+                assert_eq!(json["reasons"][0]["code"], "database_unavailable");
                 assert!(json.get("mode").is_none(), "{case}: {stdout}");
             } else {
                 assert!(stdout.contains("Status: degraded"), "{case}: {stdout}");
+                assert!(
+                    stdout.contains(
+                        "Reason: database_unavailable: Active mitigation count could not be read; see database and the controller log."
+                    ),
+                    "{case}: {stdout}"
+                );
                 assert!(
                     stdout.contains("Schema: applied unknown, expected 28"),
                     "{stdout}"
