@@ -26,9 +26,11 @@ registered target. No caller-supplied endpoint, cross-POP query or fan-out.
 Return `200` for a completed report, including on standby. Bound the request
 including auth to five seconds; auth that exhausts the bound returns `503` and
 no report. Run independent reads concurrently, each bounded by min(3 s, time
-remaining), or min(2 s, time remaining) for daemon health. When the bound fires,
-return the complete report with every timed-out read and its dependent facts
-marked `unobserved` (`deadline_exceeded`), never an empty report or a pass. No
+remaining), or min(2 s, time remaining) for daemon health. A read that
+exhausts its own 3 s (or 2 s) bound fails. A read cut short because the
+five-second request bound fired is `unobserved` (`deadline_exceeded`), with its
+dependent facts; the response is still the complete report, never an empty
+report or a pass. No
 lifecycle lock, reconciliation, lease renewal or routing write. Reuse the
 [health observations](../../src/api/handlers/health.rs), not HTTP loopback.
 These are timestamped observations, not an atomic snapshot.
@@ -36,8 +38,9 @@ These are timestamped observations, not an atomic snapshot.
 ## Evidence and verdicts
 
 `fail` means a negative finding or a failed supported read. `unobserved` means
-no usable evidence. On timeout, stale peer rows, decode error or partial walk,
-fail the read and mark dependent facts unobserved. Never synthesize zero rows.
+no usable evidence. On a read's own timeout, stale peer rows, decode error or
+partial walk, fail the read and mark dependent facts unobserved; a read cut by
+the request bound is `unobserved` as above. Never synthesize zero rows.
 
 **Peer scope.** An *intended FlowSpec peer* for a family is an enabled peer
 whose speaker-configured families (`NeighborConfig.families`) include that
@@ -72,7 +75,9 @@ negotiation. Qualify that the reported configuration is effective, including
 peer-group inheritance and the empty-list `ipv4_unicast` default; until it is,
 scope is unobserved. For negotiation require a fresh Established row, explicit
 availability and present payload. Show global IPv4/IPv6 (AFI 1/2, SAFI 133) and
-VPN (134) separately. Fail a deployment with no intended FlowSpec peer, or no
+VPN (134) separately. Match scope by rustbgpd's canonical family labels, not by
+AFI/SAFI: `ipv4_flowspec` and `ipv6_flowspec`, and for VPN
+`l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec` (rustbgpd 0.88.0). Fail a deployment with no intended FlowSpec peer, or no
 negotiated path for a configured VPN family, when scope is complete.
 `speaker.vpn_families` is a health-detail field derived from config
 `bgp.vpn_scopes`; it describes adapter registration, not negotiation. GoBGP
@@ -144,11 +149,12 @@ deadline above the server bound; expiry is a transport timeout and exits 3.
 Never retry a missing endpoint with weaker checks. The implementation slice
 adds codes 10 and 11 and the doctor exception to the CLI reference.
 
-**Expected peers.** `--expect-peer <addr>=<family>`, repeatable, is compared
-by the CLI against the report. It adds no persisted configuration; the server
-stays roster-based. An expected peer missing from the report, or not an
-intended FlowSpec peer for that family, fails; one whose scope is unread is
-unobserved.
+**Expected peers.** The report carries one `scope` row per peer and family
+(peer, family and state). `--expect-peer <addr>=<family>`, repeatable, is
+compared by the CLI against those rows. It adds no persisted configuration;
+the server stays roster-based. An expected peer missing from the report, or not
+an intended FlowSpec peer for that family, fails; one whose scope is unread is
+unobserved. Expected-peer results count toward exit codes 10 and 11.
 
 ## Consequences and rollout
 
@@ -170,8 +176,8 @@ unobserved.
    can outlive one rule. The candidate is a dedicated, never-renewed rustbgpd
    lease owner per canary run (owner-scoped leases in the wire API), which
    gives speaker-enforced expiry without a new contract. Its limits: the
-   deadline runs from when the last leased add lands; a retried add extends it
-   by at most one lease; it does not cover a daemon restart; at most 64 live
+   deadline runs from when the last leased add lands; each retried add
+   extends the deadline to now plus one lease; it does not cover a daemon restart; at most 64 live
    owners exist; and reconciliation must recognize the owner and never adopt
    it. The canary stays deferred until that owner is qualified. No canary is
    ever offered on GoBGP, which has no lease.
