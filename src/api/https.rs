@@ -83,6 +83,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::api::listener::tests::hold_auto_advance;
     use crate::fixture_tls;
     use crate::test_support::{CapturedLogs, capture as capture_with};
 
@@ -414,10 +415,12 @@ mod tests {
             assert_eq!(listener.handle.connection_count(), 1);
             let accepted = tokio::time::Instant::now();
             tokio::time::sleep(handshake_delay).await;
-            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect("127.0.0.1".try_into().unwrap(), socket)
-                .await
-                .unwrap();
+            let mut tls = hold_auto_advance(
+                tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect("127.0.0.1".try_into().unwrap(), socket),
+            )
+            .await
+            .unwrap();
             let closed = crate::api::listener::tests::closed_after(&mut tls).await;
             assert_eq!(
                 closed.as_secs(),
