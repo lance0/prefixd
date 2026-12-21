@@ -210,8 +210,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Safelist additions show when covered rules may remain in place.** The
   dashboard and `prefixdctl safelist add` now surface `withdrawal_error` as a
   warning instead of unqualified success, list withdrawn mitigation IDs, link
-  to active mitigations, and note that covered host FlowSpec rules are not
-  withdrawn. `prefixdctl` exits 9 on partial success and still accepts the
+  to mitigations of every status, and note that covered host FlowSpec rules are
+  not withdrawn. `prefixdctl` exits 9 on partial success and still accepts the
   empty add body that older controllers send. See
   [Add to Safelist](docs/reference/cli.md#add-to-safelist).
 - **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**

@@ -161,7 +161,7 @@ export default function AdminPage() {
     
     try {
       const result = await addSafelist(prefix, newReason.trim())
-      await mutateSafelist()
+      // Show the answer before the list refresh, which can stall.
       setNewPrefix("")
       setNewReason("")
       setSafelistNotice({
@@ -169,6 +169,7 @@ export default function AdminPage() {
         withdrawn: result.withdrawn_mitigation_ids,
         warning: result.withdrawal_error,
       })
+      await mutateSafelist()
     } catch (err) {
       setSafelistError2(err instanceof Error ? err.message : "Failed to add prefix")
     } finally {
@@ -492,9 +493,10 @@ export default function AdminPage() {
                       <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
                     )}
                     <p>Covered host FlowSpec rules are not withdrawn.</p>
-                    {/* No ip filter: it is a substring match on victim_ip and hides covering rules. */}
-                    <Link href="/mitigations" className="inline-flex font-medium underline underline-offset-2">
-                      Review active mitigations
+                    {/* No ip filter: it is a substring match on victim_ip and hides covering rules.
+                        All statuses: withdrawal also covers legacy escalated rows, which the active filter hides. */}
+                    <Link href="/mitigations?status=all" className="inline-flex font-medium underline underline-offset-2">
+                      Review all mitigations
                     </Link>
                   </div>
                 ) : (

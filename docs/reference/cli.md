@@ -665,8 +665,10 @@ mitigations before treating the address as clear. `-f json` prints the whole
 response body on stdout and uses the same exit code. A response without
 `withdrawal_error` is a complete add. Controllers v0.20 and older answer with
 an empty body; that is also a complete add with no withdrawal details, and
-`-f json` prints nothing on stdout. A malformed non-empty body exits 1, and the
-entry may still be saved; check `prefixdctl safelist list`.
+`-f json` prints `{}` on stdout. A malformed non-empty body exits 1, and the
+entry may still be saved; check `prefixdctl safelist list`. A transport failure
+while reading the success body, such as a cut-off response, exits 3 with the
+same hint.
 
 ### Remove from Safelist
 

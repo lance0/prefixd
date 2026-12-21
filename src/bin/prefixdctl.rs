@@ -2159,19 +2159,22 @@ async fn cmd_safelist(
             if !resp.status().is_success() {
                 return Err(response_error(resp, client.credential()).await);
             }
-            let bytes = response_body(resp).await?;
+            const MAY_BE_SAVED: &str =
+                "The safelist entry may be saved; check `prefixdctl safelist list`.";
+            // A body cut off after the 2xx keeps exit 3, but the entry may be saved.
+            let bytes = response_body(resp).await.map_err(|error| {
+                CliError::new(error.category, format!("{error}. {MAY_BE_SAVED}"))
+            })?;
             // Controllers v0.20 and older answer an add with an empty body.
             let (value, response) = if bytes.trim_ascii().is_empty() {
-                (None, AddSafelistResponse::default())
+                (serde_json::json!({}), AddSafelistResponse::default())
             } else {
                 let saved = |error: serde_json::Error| {
-                    CliError::failure(format!(
-                        "parse error: {error}. The safelist entry may be saved; check `prefixdctl safelist list`."
-                    ))
+                    CliError::failure(format!("parse error: {error}. {MAY_BE_SAVED}"))
                 };
                 let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(saved)?;
                 let response = serde_json::from_value(value.clone()).map_err(saved)?;
-                (Some(value), response)
+                (value, response)
             };
             let partial = |warning: String| {
                 CliError::new(
@@ -2182,9 +2185,7 @@ async fn cmd_safelist(
 
             match format {
                 OutputFormat::Json => {
-                    if let Some(value) = value {
-                        println!("{}", serde_json::to_string_pretty(&value).unwrap());
-                    }
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
                     if let Some(warning) = response.withdrawal_error {
                         return Err(partial(warning));
                     }

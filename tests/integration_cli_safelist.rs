@@ -191,7 +191,7 @@ async fn cli_safelist_add_treats_an_empty_body_as_complete() {
 
         let (code, stdout, stderr) = run(&api, "json", prefix).await;
         assert_eq!(code, Some(0), "{prefix}: {stderr}");
-        assert!(stdout.is_empty(), "{prefix}: {stdout}");
+        assert_eq!(stdout, "{}\n", "{prefix}");
         assert!(stderr.contains(HOST_NOTE), "{prefix}: {stderr}");
     }
 
@@ -225,4 +225,61 @@ async fn cli_safelist_add_says_a_malformed_body_may_follow_a_saved_entry() {
 
     server.abort();
     let _ = server.await;
+}
+
+/// Answers one request with a 201 whose body is shorter than its Content-Length,
+/// then closes the connection.
+async fn truncated_created_server() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        // Read the whole request so closing the socket does not reset it.
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed before sending its request");
+            request.extend_from_slice(&buffer[..read]);
+            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = String::from_utf8_lossy(&request[..end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"withdrawn",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+    (api, server)
+}
+
+#[tokio::test]
+async fn cli_safelist_add_says_a_cut_off_body_may_follow_a_saved_entry() {
+    for format in ["table", "json"] {
+        let (api, server) = truncated_created_server().await;
+        let (code, stdout, stderr) = run(&api, format, "203.0.113.60/32").await;
+        server.await.unwrap();
+        assert_eq!(code, Some(3), "{format}: {stderr}");
+        assert!(stdout.is_empty(), "{format}: {stdout}");
+        assert!(stderr.contains("request failed"), "{format}: {stderr}");
+        assert!(
+            stderr.contains("The safelist entry may be saved; check `prefixdctl safelist list`."),
+            "{format}: {stderr}"
+        );
+    }
 }

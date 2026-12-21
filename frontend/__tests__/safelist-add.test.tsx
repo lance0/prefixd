@@ -62,10 +62,23 @@ describe("safelist additions", () => {
     expect(alert).toHaveTextContent(`Withdrawn mitigations: ${id}`)
     expect(alert).toHaveTextContent("Covered host FlowSpec rules are not withdrawn.")
     // An ip filter would hide covering rules such as 203.0.113.0/24.
-    const review = within(alert).getByRole("link", { name: "Review active mitigations" })
-    expect(review).toHaveAttribute("href", "/mitigations")
+    // All statuses: withdrawal also covers legacy escalated rows, which the active filter hides.
+    const review = within(alert).getByRole("link", { name: "Review all mitigations" })
+    expect(review).toHaveAttribute("href", "/mitigations?status=all")
     expect(review.getAttribute("href")).not.toMatch(/[?&](ip|q)=/)
     expect(screen.queryByText("Added 203.0.113.10/32 to safelist.")).not.toBeInTheDocument()
+  })
+
+  it("shows the warning while the list refresh never answers", async () => {
+    const error = "an overlapping mitigation was not confirmed withdrawn; reconciliation retries it"
+    let reads = 0
+    controller.route("GET", "/v1/safelist", () => (reads++ === 0 ? json([]) : new Promise<Response>(() => {})))
+    controller.route("POST", "/v1/safelist", () => json({ withdrawn_mitigation_ids: [], withdrawal_error: error }, 201))
+    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
+    await addSafelist("203.0.113.20/32")
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent(error)
+    expect(reads).toBe(2)
   })
 
   it("treats a response without withdrawal_error as a complete add", async () => {
