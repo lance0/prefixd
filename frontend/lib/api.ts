@@ -694,6 +694,12 @@ export interface RouterSessionsHealth {
   disabled?: number
   established?: number
   down?: RouterDownPeer[]
+  /**
+   * Per-peer administrative state, keyed exactly like `bgp_sessions`.
+   * Absent when observation is unsupported, failed or from an older
+   * controller; `{}` means a successful read with no peers.
+   */
+  admin_state?: Record<string, string>
 }
 
 export interface HealthResponse {
