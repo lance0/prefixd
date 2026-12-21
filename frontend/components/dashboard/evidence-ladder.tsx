@@ -599,26 +599,41 @@ export function EvidenceLadder({
   const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop, refreshFailed })
 
   if (compact) {
+    const name = `Evidence for ${mitigation.victim_ip}: ${rungs.map((rung) => `${rung.shortLabel} ${displayState(rung)}`).join(", ")}`
+
+    // One tab stop per ladder. The list row navigates on click, so the trigger keeps
+    // its own clicks and activation keys from reaching the row.
     return (
-      <ol aria-label={`Evidence ladder for ${mitigation.victim_ip}`} className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs">
-        {rungs.map((rung) => (
-          <li key={rung.id} data-rung={rung.id} data-state={rung.state}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
-                >
+      <div className="text-xs">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label={name}
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") event.stopPropagation()
+              }}
+              className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
+            >
+              {rungs.map((rung) => (
+                <span key={rung.id} data-rung={rung.id} data-state={rung.state} className="inline-flex items-center gap-1">
                   <span className="text-muted-foreground">{rung.shortLabel}:</span>
                   <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
-                </button>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs text-pretty">{`${rung.label}: ${rung.detail}`}</TooltipContent>
-            </Tooltip>
-            <span className="sr-only">{`${rung.label}: ${rung.detail}`}</span>
-          </li>
-        ))}
-      </ol>
+                </span>
+              ))}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-sm text-left">
+            <ul className="space-y-1">
+              {rungs.map((rung) => <li key={rung.id} className="text-pretty">{`${rung.label}: ${rung.detail}`}</li>)}
+            </ul>
+          </TooltipContent>
+        </Tooltip>
+        <ul className="sr-only">
+          {rungs.map((rung) => <li key={rung.id}>{`${rung.label}: ${rung.detail}`}</li>)}
+        </ul>
+      </div>
     )
   }
 

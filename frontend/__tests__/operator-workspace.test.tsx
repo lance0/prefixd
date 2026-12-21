@@ -70,7 +70,7 @@ describe("active mitigation worklist", () => {
     expect(screen.getByText("DNS flood detected")).toBeInTheDocument()
     expect(screen.getByText(/2 sources · Confidence: 88%/)).toBeInTheDocument()
     expect(screen.getByText("discard")).toBeInTheDocument()
-    expect(screen.getByRole("list", { name: "Evidence ladder for 203.0.113.10" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /^Evidence for 203\.0\.113\.10: Intent Confirmed/ })).toBeInTheDocument()
     expect(screen.queryByText("Sent to the router")).not.toBeInTheDocument()
     expect(screen.getByText("Not confirmed by the router")).toBeInTheDocument()
     expect(screen.queryByText("Unobserved")).not.toBeInTheDocument()

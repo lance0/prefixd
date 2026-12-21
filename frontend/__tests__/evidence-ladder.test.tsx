@@ -1,6 +1,6 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
-import { EvidenceLadder, mitigationRouterNote, routeTargetKey, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
+import { buildEvidenceLadder, EvidenceLadder, mitigationRouterNote, routeTargetKey, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
 import type { BlackholeExportEvidence, LocalFlowSpecRule, Mitigation, SpeakerRoutesResponse } from "@/lib/api"
 
 const base: Mitigation = {
@@ -385,27 +385,49 @@ describe("evidence ladder rungs", () => {
 
   it("compact form shows every rung with a state label and a screen-reader detail", () => {
     render(<EvidenceLadder mitigation={base} compact />)
-    const ladder = screen.getByRole("list", { name: "Evidence ladder for 203.0.113.10" })
-    expect(within(ladder).getAllByRole("listitem")).toHaveLength(5)
-    expect(within(ladder).queryByText("Sent to the router")).not.toBeInTheDocument()
-    expect(within(ladder).getByText("Not confirmed by the router")).toBeInTheDocument()
-    expect(within(ladder).getByText("Sent to speaker (RPC accepted): Active intent; RPC acceptance is not recorded.")).toHaveClass("sr-only")
+    const trigger = screen.getByRole("button", { name: /^Evidence for 203\.0\.113\.10: Intent Confirmed, Sent Not reported, Seen Not reported, Exported Not reported, Router Not confirmed by the router$/ })
+    expect(trigger.querySelectorAll("[data-rung]")).toHaveLength(5)
+    expect(screen.queryByText("Sent to the router")).not.toBeInTheDocument()
+    expect(within(trigger).getByText("Not confirmed by the router")).toBeInTheDocument()
+    expect(screen.getByText("Sent to speaker (RPC accepted): Active intent; RPC acceptance is not recorded.").closest("ul")).toHaveClass("sr-only")
   })
 
-  it("compact rungs expose their explanation to keyboard users through a focusable trigger", async () => {
+  it("gives each compact ladder one tab stop whose tooltip explains every rung, and keeps the row from navigating", async () => {
     // Radix positions the tooltip with ResizeObserver, which jsdom lacks.
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     onTestFinished(() => { vi.unstubAllGlobals() })
-    render(<EvidenceLadder mitigation={base} speaker={{ state: "error" }} controllerPop="iad1" compact />)
-    const seen = document.querySelector<HTMLElement>('[data-rung="observed"]')!
-    const trigger = within(seen).getByRole("button", { name: /Seen:\s*Unknown/ })
-    expect(trigger).not.toHaveAttribute("tabindex", "-1")
+    const rowClick = vi.fn()
+    const rowKey = vi.fn()
+    render(
+      <table><tbody><tr onClick={rowClick} onKeyDown={rowKey}><td>
+        <EvidenceLadder mitigation={base} speaker={{ state: "error" }} controllerPop="iad1" compact />
+      </td></tr></tbody></table>,
+    )
+    const row = screen.getByRole("row")
+    const tabStops = row.querySelectorAll('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
+    expect(tabStops).toHaveLength(1)
+    const trigger = within(row).getByRole("button", { name: /^Evidence for 203\.0\.113\.10: .*Seen Unknown/ })
+    expect(tabStops[0]).toBe(trigger)
     expect(trigger).toHaveClass("focus-visible:ring-2")
 
     await act(async () => { trigger.focus() })
     expect(trigger).toHaveFocus()
-    expect(screen.getByRole("tooltip")).toHaveTextContent("Seen in speaker RIB: Local speaker inventory read failed; route state is unknown.")
-    expect(trigger).toHaveAccessibleDescription("Seen in speaker RIB: Local speaker inventory read failed; route state is unknown.")
+    const tooltip = screen.getByRole("tooltip")
+
+    for (const rung of buildEvidenceLadder(base, { speaker: { state: "error" }, controllerPop: "iad1" })) {
+      expect(tooltip).toHaveTextContent(`${rung.label}: ${rung.detail}`)
+    }
+
+    expect(tooltip).toHaveTextContent("Seen in speaker RIB: Local speaker inventory read failed; route state is unknown.")
+
+    // A browser activates a focused button with Enter (keydown) or Space (keyup) by firing a click.
+    fireEvent.keyDown(trigger, { key: "Enter" })
+    fireEvent.click(trigger)
+    fireEvent.keyDown(trigger, { key: " " })
+    fireEvent.keyUp(trigger, { key: " " })
+    fireEvent.click(trigger)
+    expect(rowClick).not.toHaveBeenCalled()
+    expect(rowKey).not.toHaveBeenCalled()
   })
 
   it("marks a retained pending export Unknown after a failed refresh, but keeps a dry run Not yet", () => {
