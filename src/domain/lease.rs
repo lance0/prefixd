@@ -677,6 +677,12 @@ impl LeaseKeeper {
         }
     }
 
+    /// Publish the derived state at scrape time, so a stalled renewal task
+    /// cannot leave the gauge behind health detail.
+    pub(crate) fn publish_state(&self) {
+        self.publish(self.state());
+    }
+
     fn publish(&self, current: LeaseState) {
         for state in LeaseState::ALL {
             crate::observability::metrics::INJECTION_LEASE_STATE
@@ -685,8 +691,8 @@ impl LeaseKeeper {
         }
     }
 
-    /// The lease-state gauge is published where state changes and on every
-    /// renewal tick, not here.
+    /// The lease-state gauge is published at state changes, renewal ticks and
+    /// metrics scrapes, not here.
     pub fn health(&self) -> LeaseHealth {
         let held = self.held.lock().unwrap();
         let state = self.state_with_held(&held);
@@ -907,6 +913,44 @@ mod tests {
         assert!(keeper.renewal_overdue());
         update_lease_metrics(None);
         assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 0.0);
+    }
+
+    /// A stalled renewal task publishes nothing, so the scrape derives the
+    /// state gauge the same way health does.
+    #[tokio::test(start_paused = true)]
+    async fn scrape_publishes_expired_state_for_a_stalled_renewal_task() {
+        use crate::observability::metrics::{
+            INJECTION_LEASE_RENEWAL_OVERDUE, INJECTION_LEASE_STATE, METRICS_TEST_LOCK,
+            update_lease_metrics,
+        };
+        let _metrics = METRICS_TEST_LOCK.lock().await;
+        let one_hot = |current: LeaseState| {
+            for state in LeaseState::ALL {
+                let value = INJECTION_LEASE_STATE
+                    .with_label_values(&[state.as_str()])
+                    .get();
+                assert_eq!(value, f64::from(u8::from(state == current)), "{state:?}");
+            }
+        };
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.observe_add(LeaseGeneration {
+            incarnation: 1,
+            sequence: 1,
+        });
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(3)));
+        update_lease_metrics(Some(&keeper));
+        one_hot(LeaseState::Live);
+        assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 0.0);
+
+        // No renewal tick runs and renewal is not stopped at the bound.
+        tokio::time::advance(keeper.lease_duration()).await;
+        let health = keeper.health();
+        assert_eq!(health.state, LeaseState::Expired);
+        assert_eq!(health.renewal_stopped, None);
+        assert!(!health.renewal_overdue);
+        update_lease_metrics(Some(&keeper));
+        one_hot(LeaseState::Expired);
+        assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 1.0, "independent");
     }
 
     #[derive(Default)]

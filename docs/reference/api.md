@@ -4160,8 +4160,9 @@ estimate. It proves neither route installation nor router forwarding.
 renewal intervals have passed since the last live observation, or renewal
 stopped at the TTL bound. It is sampled when health is read, so a stalled
 renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not change the lease state or prove remote expiry. A
-successful renewal or leased add refreshes the observation.
+This warning does not prove remote expiry. Once one lease has passed since
+the last live observation, the state becomes `expired` and `renewal_overdue`
+reads `false`. A successful renewal or leased add refreshes the observation.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a
 successful inventory containing owned leased intent, and false after a
@@ -5191,7 +5192,8 @@ is `1` for the
 current state (`none`, `live`, `renewal_failing`, `expired`, `not_renewing`
 or `standby`) and `0` for
 the others, matching health detail's `speaker.lease.state` after each
-renewal tick and state change. Both series exist with zero values in every deployment.
+renewal tick, state change and metrics scrape, so a stalled renewal task
+cannot leave it at `live`. Both series exist with zero values in every deployment.
 
 `prefixd_leased_mitigations_active{pop}` counts active enforced FlowSpec and
 blackhole intent recorded under this controller's injection owner in the last
