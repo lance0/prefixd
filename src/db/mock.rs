@@ -370,6 +370,15 @@ impl MockRepository {
         tokio::time::sleep(delay).await;
     }
 
+    /// Delete a safelist entry with no fence and no audit, for test setup.
+    /// The repository trait has only the fenced, audited delete.
+    pub async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
+        let mut safelist = self.safelist.lock().unwrap();
+        let len_before = safelist.len();
+        safelist.retain(|e| e.prefix != prefix);
+        Ok(safelist.len() < len_before)
+    }
+
     /// [`MockRepository::insert_token`] with a fresh secret, which it returns.
     pub fn mint_token_for_test(
         &self,
@@ -2735,14 +2744,29 @@ impl RepositoryTrait for MockRepository {
         fence: crate::fence::HeldEpoch<'_>,
     ) -> Result<()> {
         fence.0.ensure_epoch(fence.1)?;
-        self.insert_safelist(prefix, added_by, reason).await
+        self.insert_safelist(prefix, added_by, reason).await?;
+        self.audit
+            .lock()
+            .unwrap()
+            .push(AuditEntry::safelist_added(prefix, added_by, reason));
+        Ok(())
     }
 
-    async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
-        let mut safelist = self.safelist.lock().unwrap();
-        let len_before = safelist.len();
-        safelist.retain(|e| e.prefix != prefix);
-        Ok(safelist.len() < len_before)
+    async fn remove_safelist_fenced(
+        &self,
+        prefix: &str,
+        operator_id: &str,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<bool> {
+        fence.0.ensure_epoch(fence.1)?;
+        let removed = self.remove_safelist(prefix).await?;
+        if removed {
+            self.audit
+                .lock()
+                .unwrap()
+                .push(AuditEntry::safelist_removed(prefix, operator_id, None));
+        }
+        Ok(removed)
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
