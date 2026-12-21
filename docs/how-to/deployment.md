@@ -243,8 +243,16 @@ http:
 | Mode | Dashboard | API/CLI |
 |------|-----------|---------|
 | `credentials` | Session login | API tokens or a session cookie |
-| `mtls` | Client-certificate trusted browser/API access | Client certificate |
+| `mtls` | Trusted client certificate, no session | Client certificate |
 | `none` | No login | No auth |
+
+In `mtls` mode a browser presenting a certificate trusted by `http.tls.ca_path`
+opens the dashboard without a session. If no accepted certificate reaches the
+login page, it explains that a client certificate is required and shows no
+password form. Because password changes, API tokens, notification preferences
+and sign-out need a signed-in session, the dashboard hides them and the
+controller refuses them; use `prefixdctl` on the controller host instead. Every
+verified certificate is Admin today, until certificate-to-role mapping lands.
 
 ---
 
@@ -1195,7 +1203,12 @@ http:
 All three paths must be nonempty. Missing native TLS or missing/blank certificate,
 key or client-CA paths stop startup before database or speaker connections. The
 TLS listener requires a client certificate trusted by this CA; trusted clients
-retain administrator access.
+reach the API, dashboard and WebSocket feed without a session and retain
+administrator access. Every verified certificate is Admin today, until
+certificate-to-role mapping lands. Identity management and notification
+preferences need a session, so the dashboard hides password changes, API tokens,
+notification preferences and sign-out; manage accounts and tokens with
+`prefixdctl`.
 
 Do not select `mtls` when nginx terminates client TLS and forwards plaintext to
 prefixd: proxy identity headers are not authentication. Use credentials

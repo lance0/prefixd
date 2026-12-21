@@ -314,6 +314,28 @@ async fn valid_native_mtls_requires_a_client_certificate_and_retains_admin_acces
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let me = trusted
+        .get(format!("{endpoint}/v1/auth/me"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), reqwest::StatusCode::OK);
+    assert!(me.headers().get("set-cookie").is_none());
+    let body: serde_json::Value = me.json().await.unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "operator_id": "00000000-0000-0000-0000-000000000000",
+            "username": "mtls-client",
+            "role": "admin"
+        })
+    );
+    let preferences = trusted
+        .get(format!("{endpoint}/v1/preferences"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preferences.status(), reqwest::StatusCode::FORBIDDEN);
     child.kill().await.unwrap();
     child.wait().await.unwrap();
 }

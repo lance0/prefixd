@@ -268,7 +268,9 @@ Authentication is selected by deployment mode:
   is authenticated by its token alone, never by a session
   ([ADR 034](../adr/034-source-bound-api-tokens.md)).
 - `mtls`: startup requires native TLS with client verification; accepted clients
-  receive the current administrative trust level, not per-certificate roles.
+  reach the API, dashboard and WebSocket feed without a session and receive the
+  current administrative trust level, not per-certificate roles. Identity
+  management and notification preferences still require a session.
 - `none`: bypasses authentication and role checks for development/test use.
 
 The WebSocket feed requires a browser session unless auth is disabled; an API

@@ -30,10 +30,12 @@ function LoginForm() {
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
-  const { login, isAuthenticated, isLoading: authLoading } = useAuth()
+  const { login, isAuthenticated, isLoading: authLoading, isRetrying: authRetrying } = useAuth()
   const { data: health, isLoading: healthLoading } = useHealth()
   const settled = !authLoading && !healthLoading && !!health
   const authDisabled = health?.auth_mode === "none"
+  const certificateMode = health?.auth_mode === "mtls"
+  const certificateRequired = certificateMode && !isAuthenticated
   const router = useRouter()
   const ssoCode = useSearchParams().get("sso_error")
   const ssoError = ssoCode === null ? null : SSO_ERRORS.get(ssoCode) ?? UNKNOWN_SSO_ERROR
@@ -75,10 +77,14 @@ function LoginForm() {
             <span className="font-semibold">prefixd</span>
           </div>
           <CardTitle>
-            <h1 className="text-xl font-semibold">Sign in</h1>
+            <h1 className="text-xl font-semibold">
+              {certificateRequired ? "Client certificate required" : "Sign in"}
+            </h1>
           </CardTitle>
           <CardDescription>
-            Use your operator account to manage mitigations.
+            {certificateRequired
+              ? "This controller authenticates browsers with client certificates."
+              : "Use your operator account to manage mitigations."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -103,6 +109,20 @@ function LoginForm() {
                   ? "Unable to determine authentication mode. Reload to try again."
                   : "Opening dashboard…"}
             </p>
+          ) : certificateMode ? (
+            authRetrying ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                Unable to verify your client certificate. Retrying…
+              </p>
+            ) : (
+              <div role="alert" className="flex items-start gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+                <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>
+                  Present a client certificate trusted by this controller&apos;s CA, then reload this page.
+                  Password sign-in is not available in mTLS mode.
+                </span>
+              </div>
+            )
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {health?.oidc_enabled && (

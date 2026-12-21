@@ -47,7 +47,9 @@ export function UserMenu() {
     toast.dismiss(LOGOUT_FAILED_TOAST)
   }, [operatorId])
 
-  const namedOperator = !authLoading && !healthLoading && health && health.auth_mode !== "none" ? operator : null
+  // Account menus, notification preferences and sign-out need a signed-in
+  // session. mTLS certificate clients and none mode have browser preferences only.
+  const namedOperator = !authLoading && !healthLoading && health && health.auth_mode === "credentials" ? operator : null
 
   const handleLogout = async () => {
     if (loggingOut.current) return

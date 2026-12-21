@@ -83,7 +83,7 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     ["credentials", "operator"],
     ["credentials", "viewer"],
     ["none", null],
-    ["mtls", null],
+    ["mtls", "admin"],
   ] as const)("is absent in %s mode for %s, and the list is never requested", async (mode, role) => {
     await renderAdmin(mode, role)
     expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
@@ -275,8 +275,8 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
 })
 
 describe("operator accounts without a session", () => {
-  it.each(["none", "mtls"])("lists accounts in %s mode but offers no identity changes", async (mode) => {
-    await renderAdmin(mode, null, "/admin?tab=users")
+  it("lists accounts in none mode but offers no identity changes", async () => {
+    await renderAdmin("none", null, "/admin?tab=users")
     expect(await screen.findByText("alice")).toBeInTheDocument()
     expect(screen.getByText(/need a signed-in Admin session/)).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Add user" })).not.toBeInTheDocument()
@@ -285,11 +285,13 @@ describe("operator accounts without a session", () => {
     expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
   })
 
-  it("lists accounts read-only in mtls mode for a signed-in Admin too", async () => {
+  it("lists accounts read-only in mtls mode for the Admin certificate principal", async () => {
     await renderAdmin("mtls", "admin", "/admin?tab=users")
     expect(await screen.findByText("alice")).toBeInTheDocument()
+    expect(screen.getByText(/need a signed-in Admin session/)).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Add user" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Change password/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
   })
 
   it("offers identity changes to an Admin session", async () => {

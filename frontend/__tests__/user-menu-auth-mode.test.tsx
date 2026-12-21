@@ -367,4 +367,18 @@ describe("operator menu authentication mode", () => {
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Preferences" }), { key: "Escape" })
     await waitFor(() => expect(trigger).toHaveFocus())
   })
+
+  it("hides account preferences and sign-out for an mTLS certificate principal", async () => {
+    session({ mode: "mtls", operator: true })
+    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1))
+    const trigger = await screen.findByRole("button", { name: "Preferences" })
+    expect(screen.queryByRole("button", { name: /Operator menu for/ })).not.toBeInTheDocument()
+    fireEvent.click(trigger)
+    expect(await screen.findByRole("dialog", { name: "Preferences" })).toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "Display timezone" })).toBeInTheDocument()
+    expect(screen.queryByText("Quiet hours (UTC)")).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/preferences")).toHaveLength(0)
+    expect(screen.queryByText("Sign out")).not.toBeInTheDocument()
+  })
 })

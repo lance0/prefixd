@@ -14512,6 +14512,15 @@ mod anonymous_auth {
     ) -> Router {
         let mut settings = test_settings();
         settings.http.auth.mode = mode;
+        if mode == AuthMode::Mtls {
+            // Router-level requests stand for requests after native TLS verified
+            // the client certificate; the paths are never opened here.
+            settings.http.tls = Some(prefixd::config::TlsConfig {
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+                ca_path: Some("ca.pem".into()),
+            });
+        }
         // Sessions and an operator token share credentials mode.
         if mode == AuthMode::Credentials {
             repo.insert_token(SESSION_TOKEN, "session-control", TokenScope::Operator, None);
@@ -16100,6 +16109,58 @@ mod anonymous_auth {
         assert!(traces.contains("\"username\":\"anonymous\""));
         assert!(!traces.contains(&operator.username));
         assert!(!traces.contains(&operator.operator_id.to_string()));
+    }
+
+    #[tokio::test]
+    async fn mtls_auth_me_reports_certificate_principal_and_ignores_leftover_session() {
+        let repo = Arc::new(MockRepository::new());
+        let leftover = viewer(&repo, "mtls-leftover-viewer").await;
+        let deleted = viewer(&repo, "mtls-deleted-viewer").await;
+        let store = MemoryStore::default();
+        let credentials = router(AuthMode::Credentials, repo.clone(), store.clone());
+        let cookie = login(&credentials, &leftover.username).await;
+        let deleted_cookie = login(&credentials, &deleted.username).await;
+        assert!(
+            repo.delete_operator(deleted.operator_id, "admin")
+                .await
+                .unwrap()
+        );
+        let mtls = router(AuthMode::Mtls, repo, store);
+        for session in [None, Some(cookie.as_str()), Some(deleted_cookie.as_str())] {
+            let response = request(&mtls, "GET", "/v1/auth/me", session, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!response.headers().contains_key("set-cookie"));
+            let body = axum::body::to_bytes(response.into_body(), 16_384)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "operator_id": uuid::Uuid::nil().to_string(),
+                    "username": "mtls-client",
+                    "role": "admin"
+                })
+            );
+        }
+        for path in ["/v1/preferences", "/v1/tokens"] {
+            assert_eq!(
+                request(&mtls, "GET", path, None, None).await.status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mtls_websocket_uses_certificate_identity_without_a_session() {
+        let repo = Arc::new(MockRepository::new());
+        let output = TraceOutput::default();
+        let dispatch = output.subscriber();
+        let app = router(AuthMode::Mtls, repo, MemoryStore::default());
+        let response = websocket_status(app, None, dispatch).await;
+        assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+        assert!(output.text().contains("WebSocket connection established"));
+        assert!(output.text().contains("mtls-client"));
     }
 
     #[tokio::test]

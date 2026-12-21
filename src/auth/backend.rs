@@ -255,9 +255,9 @@ impl AuthnBackend for AuthBackend {
         // No user refuses the session but keeps it. A different auth hash would
         // delete it, which would let one controller end a session that only
         // another controller's configuration accepts.
-        // mTLS authenticates by certificate. A leftover session still names
-        // its user for `/v1/auth/me`, but failing to read that user must not
-        // refuse a verified client.
+        // mTLS authenticates by certificate. A leftover session still loads
+        // its user for logout and session bookkeeping, but failing to read
+        // that user must not refuse a verified client.
         if matches!(self.mode, AuthMode::Mtls) {
             return Ok(user.unwrap_or_default());
         }

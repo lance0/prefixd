@@ -19,12 +19,25 @@ async function settledPermissions() {
 }
 
 describe("usePermissions", () => {
-  it.each([null, "admin"] as const)("lets mTLS list operators but never manage identities (session %s)", async (role) => {
-    session("mtls", role)
+  it("lets an mTLS Admin certificate principal list operators but never manage identities", async () => {
+    session("mtls", "admin")
 
     const perms = await settledPermissions()
 
+    expect(perms.isAdmin).toBe(true)
     expect(perms.canListOperators).toBe(true)
+    expect(perms.canManageIdentity).toBe(false)
+  })
+
+  it("denies mTLS permissions when the server reports no caller identity", async () => {
+    session("mtls", null)
+
+    const perms = await settledPermissions()
+
+    expect(perms.isAdmin).toBe(false)
+    expect(perms.isViewer).toBe(false)
+    expect(perms.canWithdraw).toBe(false)
+    expect(perms.canListOperators).toBe(false)
     expect(perms.canManageIdentity).toBe(false)
   })
 

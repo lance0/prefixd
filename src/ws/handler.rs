@@ -16,29 +16,41 @@ use crate::auth::AuthSession;
 use crate::config::AuthMode;
 
 /// WebSocket endpoint handler
-/// Requires authenticated session (cookie-based) unless auth_mode is none
+/// Requires an authenticated session (cookie-based) unless auth_mode is none
+/// or mtls, where the verified client certificate is the identity.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth_session: AuthSession,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let auth_disabled = matches!(state.settings.http.auth.mode, AuthMode::None);
+    let mode = state.settings.http.auth.mode;
+    let auth_disabled = matches!(mode, AuthMode::None);
+    let certificate = matches!(mode, AuthMode::Mtls);
 
     // One snapshot, so the check, the username and the deadline agree.
-    let user = auth_session.user().await;
-    if !auth_disabled && user.is_none() {
+    let user = if certificate {
+        None
+    } else {
+        auth_session.user().await
+    };
+    if !auth_disabled && !certificate && user.is_none() {
         tracing::debug!("WebSocket connection rejected: no authenticated session");
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let username = user
-        .as_ref()
-        .map(|user| user.operator.username.clone())
-        .unwrap_or_else(|| "anonymous".to_string());
+    let (username, deadline) = if certificate {
+        (crate::api::auth::mtls_operator().username, None)
+    } else {
+        (
+            user.as_ref()
+                .map(|user| user.operator.username.clone())
+                .unwrap_or_else(|| "anonymous".to_string()),
+            user.and_then(|user| user.deadline),
+        )
+    };
 
     tracing::info!(username = %username, "WebSocket connection established");
 
-    let deadline = user.and_then(|user| user.deadline);
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username, deadline)))
 }
 

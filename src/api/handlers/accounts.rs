@@ -274,14 +274,28 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> Result<StatusCode
     path = "/v1/auth/me",
     tag = "auth",
     responses(
-        (status = 200, description = "Current operator", body = LoginResponse),
-        (status = 401, description = "Not authenticated. In mtls mode, also a leftover session whose user could not be read"),
+        (status = 200, description = "Current operator. In mtls mode, the certificate principal without a session", body = LoginResponse),
+        (status = 401, description = "Not authenticated, or authentication mode is none. In mtls mode, requests without a verified client certificate stop at TLS before reaching a handler"),
         (status = 503, description = "Session lookup unavailable")
     )
 )]
 pub async fn get_me(
+    State(state): State<Arc<AppState>>,
     auth_session: crate::auth::AuthSession,
 ) -> Result<Json<LoginResponse>, AppError> {
+    if matches!(state.settings.http.auth.mode, crate::config::AuthMode::Mtls) {
+        // Native TLS verified the client certificate before this handler.
+        // Report the same certificate principal every other API route uses,
+        // not a leftover session from an earlier credentials deployment.
+        let operator = crate::api::auth::mtls_operator();
+        return Ok(Json(LoginResponse {
+            operator_id: operator.operator_id,
+            username: operator.username,
+            role: operator.role.to_string(),
+            display_name: None,
+        }));
+    }
+
     let user = auth_session.user().await.ok_or_else(|| {
         AppError(PrefixdError::unauthorized(
             UnauthorizedCause::AuthenticationRequired,
