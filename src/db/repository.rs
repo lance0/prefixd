@@ -1076,6 +1076,53 @@ impl Repository {
         Ok(milliseconds)
     }
 
+    /// Unlike a lifecycle turn, each auth write stands alone. The caller's
+    /// deadline covers checkout through COMMIT; a lost reply is not success.
+    pub(crate) async fn credential_write<T>(
+        pool: &PgPool,
+        deadline: Instant,
+        write: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let mut connection = tokio::time::timeout_at(deadline, pool.acquire())
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+        Self::credential_write_on(&mut connection, deadline, write).await
+    }
+
+    /// Token stamps supply a spare connection instead of queueing for one.
+    /// A client timeout alone would leave PostgreSQL running the statement
+    /// while the pool waits to roll back the transaction.
+    async fn credential_write_on<T>(
+        connection: &mut PgConnection,
+        deadline: Instant,
+        write: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        tokio::time::timeout_at(deadline, async {
+            let mut tx = connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+            let idle = Self::idle_limit(&mut tx, Self::statement_budget(deadline)?).await?;
+            let statement = Self::statement_budget(deadline)?;
+            // pg_settings reports these timeouts in ms. Zero disables a
+            // timeout; never raise a stricter nonzero server setting.
+            sqlx::query(
+                "SELECT pg_catalog.set_config(name,
+                    CASE name WHEN 'idle_in_transaction_session_timeout' THEN $2
+                              WHEN 'lock_timeout' THEN least(nullif(setting::int, 0), 1000, $1::int)::text
+                              ELSE least(nullif(setting::int, 0), $1::int)::text END, true)
+                 FROM pg_catalog.pg_settings
+                 WHERE name IN ('lock_timeout', 'statement_timeout', 'idle_in_transaction_session_timeout')",
+            )
+            .bind(statement)
+            .bind(idle.to_string())
+            .execute(&mut *tx)
+            .await?;
+            let result = write(&mut tx).await?;
+            tx.commit().await?;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+
     /// Credential reads wait, within their deadline, for one of `max - 1`
     /// shared permits, so at most `max - 1` of them hold or wait for a
     /// connection at once. A read with a permit then waits in the pool's queue
@@ -3959,11 +4006,15 @@ impl RepositoryTrait for Repository {
     }
 
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE operators SET last_login_at = NOW() WHERE operator_id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(1);
+        Self::credential_write(&self.pool, deadline, async |conn| {
+            sqlx::query("UPDATE operators SET last_login_at = NOW() WHERE operator_id = $1")
+                .bind(id)
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     async fn update_operator_password(
@@ -4259,8 +4310,10 @@ impl RepositoryTrait for Repository {
         // An UPDATE never inserts: a session that logout, a sign-in or cleanup
         // deleted stays deleted, and one past its expiry is not revived. It
         // uses the database clock, as session cleanup does.
-        let left = sqlx::query_scalar(
-            r#"
+        let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+        Self::credential_write(&self.pool, deadline, async |conn| {
+            sqlx::query_scalar(
+                r#"
             WITH target AS (
                 SELECT LEAST(NOW() + make_interval(secs => $2), $4) AS expiry_date
             )
@@ -4272,14 +4325,15 @@ impl RepositoryTrait for Repository {
               AND s.expiry_date < target.expiry_date - make_interval(secs => $3)
             RETURNING FLOOR(EXTRACT(EPOCH FROM s.expiry_date - NOW()))::BIGINT
             "#,
-        )
-        .bind(session_id)
-        .bind(idle.as_secs_f64())
-        .bind(step.as_secs_f64())
-        .bind(cap)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(left)
+            )
+            .bind(session_id)
+            .bind(idle.as_secs_f64())
+            .bind(step.as_secs_f64())
+            .bind(cap)
+            .fetch_optional(conn)
+            .await
+        })
+        .await
     }
 
     async fn create_api_token(
@@ -4423,35 +4477,36 @@ impl RepositoryTrait for Repository {
         // for a busy pool, so it cannot take capacity that credential reads
         // and writers need. Otherwise it is skipped and the next due request
         // stamps.
+        let deadline = Instant::now() + Duration::from_secs(1);
         let Ok(mut connection) =
             super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500))
                 .await
         else {
             return Ok(());
         };
-        // One statement that never waits: a row another session holds locked
-        // (a revocation in flight, an operator's open transaction) is skipped,
-        // so stamps cannot queue on it and pin the pool. A revoked token is
-        // never stamped.
-        let result = sqlx::query(
-            "UPDATE api_tokens SET last_used_at = $2
+        // SKIP LOCKED avoids a row wait, not a table lock or a slow UPDATE.
+        let result = Self::credential_write_on(&mut connection, deadline, async |conn| {
+            sqlx::query(
+                "UPDATE api_tokens SET last_used_at = $2
              WHERE token_id = (
                  SELECT token_id FROM api_tokens
                  WHERE token_id = $1 AND revoked_at IS NULL
                    AND (last_used_at IS NULL OR last_used_at <= $3)
                  FOR UPDATE SKIP LOCKED
              )",
-        )
-        .bind(token_id)
-        .bind(now)
-        .bind(stale_before)
-        .execute(&mut *connection)
+            )
+            .bind(token_id)
+            .bind(now)
+            .bind(stale_before)
+            .execute(conn)
+            .await?;
+            Ok(())
+        })
         .await;
         // Return the connection before the caller drops the token's claim, so
         // the next stamp never overlaps this one's release.
         connection.return_to_pool().await;
-        result?;
-        Ok(())
+        result
     }
 
     async fn get_notification_preferences(

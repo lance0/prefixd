@@ -140,6 +140,11 @@ after its first lock. This clock runs only while
 PostgreSQL waits for the next command, never during a statement or `COMMIT`.
 It does not bound the whole transaction or change the migration or fence sessions.
 
+Session writes run outside the lifecycle turn with three seconds per write,
+including checkout and commit. Advisory last-login and token-use stamps get
+one second each; PostgreSQL limits lock waits and active statements even
+when the caller disconnects.
+
 ### Withdrawal and partial progress
 
 Record the immutable request before deleting anything. Read it back and

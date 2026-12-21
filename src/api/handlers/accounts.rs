@@ -140,7 +140,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
         (status = 401, description = "Invalid credentials"),
         (status = 403, description = "Login is disabled when authentication mode is none"),
         (status = 500, description = "The operator record is corrupt, such as an unknown role"),
-        (status = 503, description = "Session or operator lookup unavailable")
+        (status = 503, description = "Session or operator lookup unavailable, or session write unconfirmed. No new cookie.")
     )
 )]
 pub async fn login(
@@ -210,6 +210,7 @@ pub async fn login(
         }
     };
 
+    crate::auth::signing_in(username);
     crate::auth::establish_session(&auth_session, &session, &user)
         .await
         .map_err(|e| {
@@ -217,7 +218,7 @@ pub async fn login(
             AppError(PrefixdError::Internal("login failed".into()))
         })?;
 
-    clear_login_attempts(&username).await;
+    clear_login_attempts(&user.operator.username).await;
 
     Ok(Json(user.into()))
 }

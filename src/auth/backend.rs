@@ -212,16 +212,15 @@ impl AuthnBackend for AuthBackend {
             .verify_password(creds.password.expose_secret().as_bytes(), &parsed_hash)
             .is_ok()
         {
-            // Update last login time
-            if let Err(e) = self
+            // Advisory only. Session persistence still has to succeed.
+            if self
                 .repo
                 .update_operator_last_login(operator.operator_id)
                 .await
+                .is_err()
             {
-                tracing::warn!(error = %e, "failed to update last login time");
+                tracing::warn!("failed to update last login time");
             }
-
-            tracing::info!(username = %operator.username, "login successful");
             Ok(Some(operator.into()))
         } else {
             Ok(None)

@@ -32,8 +32,9 @@ route loads a session cookie in `none` or `mtls` mode. In `mtls` mode, a
 leftover session whose user cannot be read has no user; the client
 certificate still authenticates the request. `GET /v1/auth/me` and the
 WebSocket upgrade, which need a session user, then answer `401`. The directory sign-in
-browser routes still redirect on failure. A corrupt session record or a
-failure saving a session after a handler ran can still return `500`.
+browser routes still redirect on failure. A corrupt session record returns
+`500`. Outside password sign-in, a session save failure after a handler ran
+can still return `500`. Do not assume the handler made no changes.
 
 ### API tokens
 
@@ -3059,8 +3060,15 @@ an unknown username looks the same as a wrong password. See
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
 
-**Response (503 Service Unavailable):** The controller could not read the
-session or operator. Check PostgreSQL before retrying.
+**Response (503 Service Unavailable):** `lookup_unavailable` means the
+controller could not read the session or operator. `storage_unavailable`
+means it could not confirm session rotation or save. No new cookie is issued.
+The previous session may already have ended. Check PostgreSQL before retrying.
+
+Each session write has three seconds, including pool wait. If an idle refresh
+fails, the request keeps its original response without a renewed cookie.
+The last-login and token-use timestamps each get one second. They can lag
+without preventing sign-in or token use and do not prove a session was saved.
 
 ### Directory Sign-in
 

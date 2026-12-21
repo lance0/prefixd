@@ -336,6 +336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Blocked session writes release their database connections.** PostgreSQL
+  limits sign-in, refresh, logout and token-use writes even after the client
+  disconnects. Password sign-in returns `503 storage_unavailable` without a
+  new cookie if it cannot confirm session rotation or save. A delayed
+  last-login timestamp does not block a valid sign-in.
 - **A stalled controller no longer holds write locks indefinitely between
   statements.** PostgreSQL ends an idle repository write transaction after
   at most five seconds of inactivity, releasing its locks for the next

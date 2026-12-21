@@ -5,7 +5,7 @@ mod lookup_tests;
 pub mod oidc;
 mod sessions;
 pub use sessions::BoundedSessionStore;
-pub(crate) use sessions::with_lookup_status;
+pub(crate) use sessions::{signing_in, with_session_status};
 pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
@@ -217,9 +217,9 @@ pub async fn refresh_session(
     {
         Ok(Some(left)) => left,
         Ok(None) => return response,
-        Err(error) => {
-            // Never the session ID: it is the credential.
-            tracing::warn!(error = %error, "session refresh failed");
+        Err(_) => {
+            // A driver error can include the session ID, which is a credential.
+            tracing::warn!("session refresh failed");
             return response;
         }
     };
