@@ -436,8 +436,10 @@ Check these on the release candidate before opening the release PR:
       Require a stopped pre-upgrade backup, successful candidate migration
       and restart, a used detector event ID, a token revocation and an active
       pause on the upgraded database. The older controller must refuse that
-      schema and start cleanly on a separate restore. Verify that the ID can
-      be reused, the revoked token works again and the pause is gone. **A
+      schema and start cleanly on a separate restore. Require a mitigation
+      active at backup and withdrawn after upgrade to return Active under the
+      same ID. Verify that the revoked token works again, the pause is gone
+      and replaying both the used and paused event IDs creates rules. **A
       skipped pause does not qualify a release that introduces pause.**
       Keep the logs privately, including failures. Record the date, command,
       commits, schemas, backup digest and results in the release record.

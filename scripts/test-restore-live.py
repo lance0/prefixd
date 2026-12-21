@@ -32,6 +32,30 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def result_line(tree, pause):
+    if not pause:
+        require(
+            not any((tree / "migrations").glob("*automation_controls*")),
+            "candidate ships automation_controls but the pause check was skipped",
+        )
+    result = "verified" if pause else "SKIPPED (not evidence for a pause release)"
+    return f"PASS one-way database restore (dry-run, in-process speaker) pause={result}"
+
+
+def ban(victim):
+    return {
+        "event_id": str(uuid.uuid4()),
+        "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+        "source": "fastnetmon",
+        "action": "ban",
+        "victim_ip": victim,
+        "vector": "udp_flood",
+        "confidence": 0.95,
+        "pps": 50000,
+        "top_dst_ports": [53],
+    }
+
+
 def wait_for(description, predicate):
     deadline = time.monotonic() + 60
     while not predicate():
@@ -86,7 +110,7 @@ class Drill:
         return tree, version, versions[-1]
 
     def build(self, tree):
-        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target/restore-drill")).resolve()
         self.run(
             "cargo",
             "build",
@@ -157,13 +181,31 @@ class Drill:
             )
             yield
         finally:
+            self.cleanup(label)
+
+    def cleanup(self, label):
+        try:
             owned = self.run("docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}")
-            for container in owned.splitlines():
-                try:
-                    self.run("docker", "logs", container, capture=False)
-                finally:
-                    self.run("docker", "rm", "-fv", container)
-            self.note("PostgreSQL cleanup complete")
+        except subprocess.SubprocessError:
+            # If listing fails, verify ownership by name, then remove by immutable ID.
+            self.note("Docker listing failed; checking the drill label directly")
+            identity = self.run(
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                '{{.Id}} {{index .Config.Labels "prefixd.drill"}}',
+                self.name,
+            )
+            owned, owner = identity.split()
+            require(owner == self.name, "refusing to remove a container with a different label")
+        for container in owned.splitlines():
+            try:
+                self.run("docker", "logs", container, capture=False)
+            except subprocess.SubprocessError:
+                self.note(f"could not collect logs for {container}")
+            self.run("docker", "rm", "-fv", container)
+        self.note("PostgreSQL cleanup complete")
 
     def pg(self, *args):
         return self.run("docker", "exec", self.name, *args)
@@ -224,7 +266,7 @@ class Drill:
         with (
             path.open("w") as log,
             subprocess.Popen(
-                [tree / "prefixd", "--config", self.work / "config"],
+                [tree / "prefixd", "--config", self.work / f"{tree.name}-config"],
                 cwd=self.work,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -280,10 +322,10 @@ class Drill:
             == "t"
         )
 
-    def drill(self, old, new):
-        config = self.work / "config"
+    def configure(self, tree):
+        config = self.work / f"{tree.name}-config"
         config.mkdir()
-        lab = new[0] / "lab/interop/configs"
+        lab = tree / "lab/interop/configs"
         settings = (lab / "prefixd-gobgp.yaml").read_text()
         for key, value in {
             "mode: enforced": "mode: dry-run",
@@ -296,6 +338,26 @@ class Drill:
         for file in ("inventory.yaml", "playbooks.yaml"):
             shutil.copyfile(lab / file, config / file)
 
+    def active_rule(self, ingest, event, admin):
+        answer = self.api("/v1/events", ingest, event, 202)
+        rule = f"/v1/mitigations/{uuid.UUID(answer['mitigation_id'])}"
+        record = self.api(rule, admin)
+        require(
+            record["status"] == "active" and record["victim_ip"] == event["victim_ip"],
+            "expected an active dry-run mitigation for the detector event",
+        )
+        return rule
+
+    def event_outcomes(self, database, event):
+        return self.sql(
+            database,
+            "SELECT outcome FROM events WHERE source='fastnetmon' "
+            f"AND external_event_id='{event['event_id']}'",
+        )
+
+    def drill(self, old, new):
+        self.configure(old[0])
+        self.configure(new[0])
         with self.controller(old, "source", "baseline"):
             admin = self.token(old[0], "create", "--name", "admin", "--scope", "admin")
             probe = self.token(old[0], "create", "--name", "probe", "--scope", "operator")
@@ -313,27 +375,18 @@ class Drill:
             )
             self.health(probe)
             require(not self.paused("source"), "unexpected baseline pause")
+            rule = self.active_rule(ingest, ban("203.0.113.20"), admin)
+            self.note(f"before backup: {rule} active")
         dump = "/tmp/pre-upgrade.dump"
         self.pg("pg_dump", "-U", "postgres", "-Fc", "-f", dump, "source")
         digest = self.pg("sha256sum", dump).split()[0]
         self.note(f"stopped backup sha256={digest}")
-        event = {
-            "event_id": str(uuid.uuid4()),
-            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
-            "source": "fastnetmon",
-            "action": "ban",
-            "victim_ip": "203.0.113.10",
-            "vector": "udp_flood",
-            "confidence": 0.95,
-            "pps": 50000,
-            "top_dst_ports": [53],
-        }
-        count = (
-            "SELECT count(*) FROM events WHERE source='fastnetmon' "
-            f"AND external_event_id='{event['event_id']}'"
-        )
+        event = ban("203.0.113.10")
         with self.controller(new, "source", "upgrade"):
             self.health(probe)
+            self.api(f"{rule}/withdraw", admin, {"reason": "restore drill"})
+            require(self.api(rule, admin)["status"] == "withdrawn", "withdrawal not committed")
+            self.note(f"after upgrade: {rule} withdrawn")
             self.api("/v1/events", ingest, event, 202)
             self.api("/v1/events", ingest, event, 409)
             self.token(new[0], "revoke", "probe")
@@ -342,19 +395,27 @@ class Drill:
             if pause:
                 self.api("/v1/automation/pause", admin, {"reason": "restore drill"})
                 require(self.paused("source"), "pause did not persist")
+                held = ban("203.0.113.30")
+                response = self.api("/v1/events", ingest, held, 202)
+                require(
+                    response["status"] == "paused" and not response.get("mitigation_id"),
+                    "paused ban was not held",
+                )
             else:
                 self.note("SKIP pause: automation_controls absent on candidate")
         with self.controller(new, "source", "restart"):
             self.health(admin)
             self.api(DETAIL, probe, expected=401)
-            require(self.sql("source", count) == "1", "used event ID missing")
+            require(self.api(rule, admin)["status"] == "withdrawn", "restart lost withdrawal")
+            require(self.event_outcomes("source", event) == "dry_run", "used event ID missing")
             if pause:
                 require(
                     self.paused("source")
                     and self.api("/v1/automation", admin)["state"] == "paused",
                     "restart lost active pause",
                 )
-                self.note("active pause survived restart")
+                require(self.event_outcomes("source", held) == "paused", "paused ID missing")
+                self.note(f"active pause and paused event {held['event_id']} survived restart")
             self.note(f"event {event['event_id']} duplicate=409 persisted; revoked token=401")
         with self.controller(old, "source", "refusal", refuse=new[2]):
             self.schema("source", new[2])
@@ -363,17 +424,30 @@ class Drill:
         self.pg("createdb", "-U", "postgres", "restored")
         self.pg("pg_restore", "--exit-on-error", "-U", "postgres", "-d", "restored", dump)
         self.schema("restored", old[2])
-        require(self.sql("restored", count) == "0", "event survived restore")
+        require(not self.event_outcomes("restored", event), "event survived restore")
         require(not self.paused("restored"), "pause survived restore")
         with self.controller(old, "restored", "restored"):
             self.health(probe)
             require(not self.paused("restored"), "unexpected pause after startup")
-            self.api("/v1/events", ingest, event, 202)
-            require(self.sql("restored", count) == "1", "replayed ID not stored")
+            require(
+                self.api(rule, admin)["status"] == "active",
+                "withdrawn rule not active after restore",
+            )
+            self.note(f"restored: {rule} active again; post-backup withdrawal lost")
+            self.active_rule(ingest, event, admin)
+            require(self.event_outcomes("restored", event) == "dry_run", "replayed ID not stored")
+            if pause:
+                require(not self.event_outcomes("restored", held), "paused ID survived restore")
+                replay = self.active_rule(ingest, held, admin)
+                require(
+                    self.event_outcomes("restored", held) == "dry_run", "paused replay not stored"
+                )
+                self.note(f"restored: previously paused event {held['event_id']} created {replay}")
             self.note(
                 "restored: revoked token=200; same detector ID accepted=202"
                 + ("; active pause lost" if pause else "")
             )
+        return pause
 
 
 def main():
@@ -397,8 +471,8 @@ def main():
         drill.build(old[0])
         drill.build(new[0])
         with drill.postgres(new[0]):
-            drill.drill(old, new)
-        drill.note("PASS one-way database restore (dry-run, in-process speaker)")
+            pause = drill.drill(old, new)
+        drill.note(result_line(new[0], pause))
 
 
 if __name__ == "__main__":

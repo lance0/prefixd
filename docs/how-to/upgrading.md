@@ -2467,7 +2467,9 @@ receiving-peer state, and stop the controller before any supported downgrade.
 Keep history and immutable target references when changing backend or endpoint.
 
 A database restore does not undo speaker mutations. It can resurrect older
-Active rows or lose pending withdrawals. Treat database disaster recovery as a
+Active rows or lose pending withdrawals. The [restore drill](#one-way-restore-drill)
+shows a completed withdrawal lost when the same rule returns Active.
+Treat database disaster recovery as a
 separate coordinated restoration of controller and speaker state, with an
 explicitly reviewed version/state recovery plan; do not restore a backup as the
 routine undo step for a speaker switch.
@@ -2481,27 +2483,28 @@ release tag. The script builds that tag and the candidate commit, uses a
 private PostgreSQL container and runs controllers in dry-run mode with the
 in-process speaker. It prints the directory containing the logs.
 
-1. Start the older release on an empty database and create a working token.
-   Stop all writers. Take a complete backup before upgrading and record its
-   digest and schema.
-2. Start the candidate on that database. Check readiness and migration through
-   the candidate's last version. Submit a detector ban and confirm a retry
-   conflicts. Revoke the original token and verify rejection. Pause automation
-   and check the stored pause if the table exists. A pre-pause development
-   run reports this step as skipped; it is not evidence for a pause release.
+1. Start the older release with its own configuration on an empty database.
+   Create a working token and an active dry-run mitigation. Stop all writers.
+   Take a complete backup before upgrading and record its digest and schema.
+2. Start the candidate with its own configuration. Verify readiness and the
+   latest schema. Withdraw the original mitigation, submit a new detector ban
+   and confirm a retry conflicts. Revoke the original token and verify rejection.
+   Pause automation and submit another ban. Check that it was recorded as
+   `paused` without creating a rule. A missing pause table fails the drill
+   if the candidate ships the pause migration. Earlier development runs report
+   `pause=SKIPPED` and cannot qualify a pause release.
 3. Restart the candidate and check that the changes persist. Stop it.
    **Only in this disposable drill**, verify that the older binary refuses
    the upgraded database specifically because its schema is newer.
 4. Restore the backup into a fresh database with `pg_restore --exit-on-error`.
    Check the original schema and start the older release there. Verify
-   readiness and authenticated health. The revoked token works again, the
-   pause is absent and the same detector event ID can be accepted again.
+   readiness and authenticated health. Before replaying anything, verify that
+   the withdrawn mitigation is Active again under its original ID. The revoked
+   token works again, the pause is gone and replaying both post-backup event
+   IDs creates rules, including the ban previously held by the pause.
 
-In recovery, keep all inputs and management access isolated. Preserve the
-stopped upgraded database and audit history. Reapply revocations and block
-replays before reconnecting clients. If the older release cannot pause
-automation, keep detectors blocked externally. Review withdrawals and speaker
-ownership separately: restoring PostgreSQL does not restore the speaker.
+In recovery, keep detectors and management clients isolated and follow the
+release-specific recovery procedure. The drill does not authorize reconnection.
 
 ### Rollback 0.30.0 to 0.29.1
 
