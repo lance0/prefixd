@@ -1,5 +1,6 @@
 pub(crate) mod auth;
 mod body_deadline;
+pub(crate) mod build_identity;
 mod connection_close;
 pub(crate) mod error;
 pub mod handlers;
