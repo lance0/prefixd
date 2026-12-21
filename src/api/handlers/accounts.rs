@@ -1,6 +1,6 @@
-use crate::api::error::Json;
+use crate::api::error::{Json, Path};
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };

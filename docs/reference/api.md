@@ -5196,12 +5196,14 @@ Standard `ErrorResponse` bodies follow this flat format:
 `code` is a required stable snake_case value from the [error codes](#error-codes)
 table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
-optional bounded context. Boundary rejections include `details.reason`, a
-control-stripped, 200-character-bounded framework message for JSON, query, path
-and body rejections; `details.field` is reserved for a later slice. A request
-body that does not decode names the JSON path and decode category, such as
-`ttl_seconds: invalid type or value`, never the submitted value, and a syntax
-error keeps only its position. Detector events, single or per
+optional bounded context. The API strips control characters from
+`details.reason` and limits it to 200 characters. `details.field` is reserved
+for a later slice. If a path or query parameter cannot be decoded, JSON
+routes return `400` `validation_failed`. The reason names the parameter and
+category, for example `Invalid URL: id: invalid type or value`, without
+repeating the submitted value. A JSON body that does not decode likewise
+names the field and category, such as `ttl_seconds: invalid type or value`.
+A JSON syntax error keeps only its position. Detector events, single or per
 batch item, corroborator signals and the Alertmanager, FastNetMon and generic
 webhook payloads refuse a repeated object key at any depth with
 `duplicate field`, instead of reading the last one. That includes

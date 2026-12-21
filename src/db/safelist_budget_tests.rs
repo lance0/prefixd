@@ -1578,7 +1578,7 @@ async fn safelist_delete_refuses_standby_and_keeps_the_entry() {
             },
             crate::api::auth::Credential::Anonymous,
         ))),
-        axum::extract::Path("203.0.113.10/32".into()),
+        crate::api::error::Path("203.0.113.10/32".into()),
     )
     .await;
     match direct {

@@ -105,12 +105,8 @@ pub use speaker::{
     list_speaker_routes,
 };
 
-use crate::api::error::Json;
-use axum::{
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
-};
+use crate::api::error::{Json, Path, Query};
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

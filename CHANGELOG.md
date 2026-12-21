@@ -403,6 +403,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **API errors no longer repeat rejected path or query values.** If a
+  parameter cannot be decoded, `details.reason` names the parameter and
+  the problem. The HTTP status and error code stay the same.
 - **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
   If the speaker read began in the first eight seconds after the row was
   created, a miss stays Not yet until a new read. A later read that still
