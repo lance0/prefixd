@@ -877,9 +877,203 @@ async fn secure_transport_configuration_rejects_partial_identity_without_leaking
 }
 
 #[cfg(unix)]
+fn socket_facts(
+    is_directory: bool,
+    is_socket: bool,
+    is_symlink: bool,
+    uid: u32,
+    mode: u32,
+) -> SocketPathFacts {
+    SocketPathFacts {
+        is_directory,
+        is_socket,
+        is_symlink,
+        uid,
+        mode,
+    }
+}
+
+#[cfg(unix)]
+fn refusal_message(result: std::result::Result<(), SocketRefusal>) -> String {
+    result.unwrap_err().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_directory_mode() {
+    let directory = std::path::Path::new("/var/lib/rustbgpd");
+    assert_eq!(
+        refusal_message(check_socket_directory(
+            directory,
+            999,
+            socket_facts(true, false, false, 999, 0o755)
+        )),
+        "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 and owner uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_directory_owner() {
+    let directory = std::path::Path::new("/var/lib/rustbgpd");
+    assert_eq!(
+        refusal_message(check_socket_directory(
+            directory,
+            999,
+            socket_facts(true, false, false, 0, 0o700)
+        )),
+        "socket directory /var/lib/rustbgpd is owned by uid 0; prefixd requires 0700 and owner uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_directory_symlink_and_not_directory() {
+    let directory = std::path::Path::new("/var/lib/rustbgpd");
+    assert_eq!(
+        refusal_message(check_socket_directory(
+            directory,
+            999,
+            socket_facts(false, false, true, 999, 0o700)
+        )),
+        "socket directory /var/lib/rustbgpd is a symbolic link, not a directory; prefixd requires 0700 and owner uid 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_directory(
+            directory,
+            999,
+            socket_facts(false, false, false, 999, 0o700)
+        )),
+        "socket directory /var/lib/rustbgpd is not a directory; prefixd requires 0700 and owner uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_ancestor_owner_and_mode() {
+    let ancestor = std::path::Path::new("/var/lib");
+    assert_eq!(
+        refusal_message(check_socket_ancestor(
+            ancestor,
+            999,
+            socket_facts(true, false, false, 4242, 0o755)
+        )),
+        "socket ancestor /var/lib is owned by uid 4242; prefixd requires owner uid 0 or 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_ancestor(
+            ancestor,
+            999,
+            socket_facts(true, false, false, 0, 0o777)
+        )),
+        "socket ancestor /var/lib has mode 0777; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_ancestor_symlink_and_not_directory() {
+    let ancestor = std::path::Path::new("/var/lib");
+    assert_eq!(
+        refusal_message(check_socket_ancestor(
+            ancestor,
+            999,
+            socket_facts(false, false, true, 0, 0o755)
+        )),
+        "socket ancestor /var/lib is a symbolic link, not a directory; prefixd requires a directory owned by uid 0 or 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_ancestor(
+            ancestor,
+            999,
+            socket_facts(false, false, false, 0, 0o755)
+        )),
+        "socket ancestor /var/lib is not a directory; prefixd requires a directory owned by uid 0 or 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_socket_not_socket_and_symlink() {
+    let path = std::path::Path::new("/var/lib/rustbgpd/grpc.sock");
+    assert_eq!(
+        refusal_message(check_socket_file(
+            path,
+            999,
+            socket_facts(false, false, false, 999, 0o600)
+        )),
+        "socket /var/lib/rustbgpd/grpc.sock is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_file(
+            path,
+            999,
+            socket_facts(false, false, true, 999, 0o600)
+        )),
+        "socket /var/lib/rustbgpd/grpc.sock is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_socket_owner_and_mode() {
+    let path = std::path::Path::new("/var/lib/rustbgpd/grpc.sock");
+    assert_eq!(
+        refusal_message(check_socket_file(
+            path,
+            999,
+            socket_facts(false, true, false, 0, 0o600)
+        )),
+        "socket /var/lib/rustbgpd/grpc.sock is owned by uid 0; prefixd requires a socket with mode 0600 owned by uid 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_file(
+            path,
+            999,
+            socket_facts(false, true, false, 999, 0o660)
+        )),
+        "socket /var/lib/rustbgpd/grpc.sock has mode 0660; prefixd requires 0600 and owner uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusal_names_peer_uid_and_noncanonical_parent() {
+    let path = std::path::Path::new("/var/lib/rustbgpd/grpc.sock");
+    assert_eq!(
+        refusal_message(check_socket_peer(path, 999, 0)),
+        "socket /var/lib/rustbgpd/grpc.sock is served by peer uid 0; prefixd requires uid 999"
+    );
+    assert_eq!(
+        refusal_message(check_socket_parent(
+            std::path::Path::new("/var/lib/rustbgpd"),
+            std::path::Path::new("/mnt/rustbgpd"),
+            999
+        )),
+        "socket directory /var/lib/rustbgpd resolves to /mnt/rustbgpd; prefixd requires a real directory path with mode 0700 and owner uid 999"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn socket_refusal_names_missing_parent() {
+    let uid = rustix::process::geteuid().as_raw();
+    let error = connect_owner_socket(std::path::Path::new("/"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "socket path / has no parent directory; prefixd requires mode 0700 and owner uid {uid}"
+        )
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
     use std::os::unix::fs::PermissionsExt;
+    let uid = rustix::process::geteuid().as_raw();
     let directory = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -889,14 +1083,45 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(connect_owner_socket(&path).await.is_ok());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
-    assert!(connect_owner_socket(&path).await.is_err());
+    assert_eq!(
+        connect_owner_socket(&path).await.unwrap_err().to_string(),
+        format!(
+            "socket {} has mode 0660; prefixd requires 0600 and owner uid {uid}",
+            path.display()
+        )
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
-    assert!(connect_owner_socket(&path).await.is_err());
+    assert_eq!(
+        connect_owner_socket(&path).await.unwrap_err().to_string(),
+        format!(
+            "socket directory {} has mode 0750; prefixd requires 0700 and owner uid {uid}",
+            directory.path().display()
+        )
+    );
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let link = directory.path().join("link.sock");
     std::os::unix::fs::symlink(&path, &link).unwrap();
-    assert!(connect_owner_socket(&link).await.is_err());
+    assert_eq!(
+        connect_owner_socket(&link).await.unwrap_err().to_string(),
+        format!(
+            "socket {} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid {uid}",
+            link.display()
+        )
+    );
+    let regular = directory.path().join("regular.sock");
+    std::fs::write(&regular, b"not a socket").unwrap();
+    std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        connect_owner_socket(&regular)
+            .await
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "socket {} is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid {uid}",
+            regular.display()
+        )
+    );
     drop(listener);
 }
 
@@ -904,6 +1129,7 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
 #[tokio::test]
 async fn owner_socket_rejects_ancestors_that_allow_untrusted_directory_replacement() {
     use std::os::unix::fs::PermissionsExt;
+    let uid = rustix::process::geteuid().as_raw();
     let ancestor = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -915,9 +1141,12 @@ async fn owner_socket_rejects_ancestors_that_allow_untrusted_directory_replaceme
     let _listener = tokio::net::UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::set_permissions(ancestor.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(
-        connect_owner_socket(&path).await.is_err(),
-        "a private parent is replaceable through a non-sticky writable ancestor"
+    assert_eq!(
+        connect_owner_socket(&path).await.unwrap_err().to_string(),
+        format!(
+            "socket ancestor {} has mode 0777; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)",
+            ancestor.path().display()
+        )
     );
     std::fs::set_permissions(ancestor.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
     assert!(connect_owner_socket(&path).await.is_ok());
@@ -925,10 +1154,15 @@ async fn owner_socket_rejects_ancestors_that_allow_untrusted_directory_replaceme
     assert!(connect_owner_socket(&path).await.is_ok());
     let alias = ancestor.path().join("alias");
     std::os::unix::fs::symlink(&private, &alias).unwrap();
-    assert!(
+    assert_eq!(
         connect_owner_socket(&alias.join("grpc.sock"))
             .await
-            .is_err()
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "socket directory {} is a symbolic link, not a directory; prefixd requires 0700 and owner uid {uid}",
+            alias.display()
+        )
     );
 }
 
@@ -1906,6 +2140,7 @@ async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let uid = rustix::process::geteuid().as_raw();
         let directory = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -1927,12 +2162,77 @@ async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
         assert_eq!(
             connect_error(&socket).await,
             format!(
-                "rustbgpd connection to unix:{} failed: permission denied: \
-                 a Unix socket and its directory must be owner-only",
+                "rustbgpd connection to unix:{} failed: socket {} has mode 0660; \
+                 prefixd requires 0600 and owner uid {uid}",
+                path.display(),
                 path.display()
             )
         );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            connect_error(&socket).await,
+            format!(
+                "rustbgpd connection to unix:{} failed: socket directory {} has mode 0755; \
+                 prefixd requires 0700 and owner uid {uid}",
+                path.display(),
+                directory.path().display()
+            )
+        );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn socket_refusal_detail_reaches_startup_error_and_retry_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let uid = rustix::process::geteuid().as_raw();
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let path = directory.path().join("grpc.sock");
+    let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let io_error = connect_owner_socket(&path).await.unwrap_err();
+    let detail = format!(
+        "socket directory {} has mode 0755; prefixd requires 0700 and owner uid {uid}",
+        directory.path().display()
+    );
+    assert_eq!(io_error.to_string(), detail);
+    let config = RustBgpdConfig {
+        endpoint: format!("unix://{}", path.display()),
+        ..Default::default()
+    };
+    assert_eq!(
+        connect_error(&config).await,
+        format!(
+            "rustbgpd connection to unix:{} failed: {detail}",
+            path.display()
+        )
+    );
+
+    let logs = CapturedLogs::default();
+    let _guard = capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let mut status = Status::unavailable("transport");
+    status.set_source(Arc::new(io_error));
+    warn_retry("AddFlowSpec", 1, &status);
+    let error = failed("AddFlowSpec", &status).to_string();
+    assert!(error.contains(&detail), "{error}");
+    let text = logs.text();
+    let fields = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|value| value["fields"].clone())
+        .find(|fields| fields["message"] == "retrying rustbgpd RPC")
+        .unwrap_or_else(|| panic!("no retry log in {text}"));
+    assert_eq!(fields["cause"], detail);
 }
 
 /// An OS error of the kind prefixd's own refusals use is not taken for one:
@@ -1941,22 +2241,30 @@ async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
 #[test]
 fn os_errors_do_not_pass_for_prefixd_refusals() {
     use std::io::{Error, ErrorKind};
-    let of = |error: Error| connect_cause(&error);
+    let of = |error: Error| connect_cause(&error).map(|cause| cause.into_owned());
     assert_eq!(
         of(Error::from(ErrorKind::PermissionDenied)),
-        Some("permission denied")
+        Some("permission denied".into())
     );
     assert_eq!(of(Error::from(ErrorKind::Unsupported)), None);
+    #[cfg(unix)]
     assert_eq!(
         of(Error::new(
             ErrorKind::PermissionDenied,
-            Refusal(cause::NOT_OWNER_ONLY)
+            SocketRefusal::DirectoryMode {
+                path: "/var/lib/rustbgpd".into(),
+                actual: 0o755,
+                expected_uid: 999,
+            }
         )),
-        Some("permission denied: a Unix socket and its directory must be owner-only")
+        Some(
+            "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 and owner uid 999"
+                .into()
+        )
     );
     assert_eq!(
         of(Error::other(Refusal(cause::NO_H2))),
-        Some("the server did not negotiate HTTP/2 (ALPN h2)")
+        Some("the server did not negotiate HTTP/2 (ALPN h2)".into())
     );
 }
 
@@ -1965,22 +2273,23 @@ fn os_errors_do_not_pass_for_prefixd_refusals() {
 #[test]
 fn tls_alerts_name_only_what_they_prove() {
     use rustls::{AlertDescription as Alert, Error, PeerIncompatible as Peer};
-    let of = |error: Error| connect_cause(&error);
+    let of = |error: Error| connect_cause(&error).map(|cause| cause.into_owned());
     assert_eq!(
         of(Error::AlertReceived(Alert::HandshakeFailure)),
-        Some("TLS handshake failed: the server refused the handshake")
+        Some("TLS handshake failed: the server refused the handshake".into())
     );
     assert_eq!(
         of(Error::AlertReceived(Alert::AccessDenied)),
         Some(
             "TLS handshake failed: the server denied access, \
              for example because its policy rejects the client certificate"
+                .into()
         )
     );
     for peer in [Peer::NoKxGroupsInCommon, Peer::NoCipherSuitesInCommon] {
         assert_eq!(
             of(Error::PeerIncompatible(peer)),
-            Some("TLS handshake failed: no common key exchange group or cipher suite")
+            Some("TLS handshake failed: no common key exchange group or cipher suite".into())
         );
     }
 }
@@ -1995,6 +2304,34 @@ fn every_connect_cause_is_documented() {
         assert!(
             table.contains(&format!("| `{phrase}` |")),
             "{phrase} is missing from the connection-errors table"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_refusals_are_documented() {
+    let reference = include_str!("../../docs/reference/speaker-backends.md");
+    for phrase in [
+        "socket path {path} has no parent directory",
+        "socket directory {path} is a symbolic link, not a directory",
+        "socket directory {path} is not a directory",
+        "socket directory {path} is owned by uid {actual}",
+        "socket directory {path} has mode {actual:04o}",
+        "socket ancestor {path} is a symbolic link, not a directory",
+        "socket ancestor {path} is not a directory",
+        "socket ancestor {path} is owned by uid {actual}",
+        "socket ancestor {path} has mode {actual:04o}",
+        "socket {path} is a symbolic link, not a socket",
+        "socket {path} is not a Unix socket",
+        "socket {path} is owned by uid {actual}",
+        "socket {path} has mode {actual:04o}",
+        "socket directory {path} resolves to {canonical}",
+        "socket {path} is served by peer uid {actual}",
+    ] {
+        assert!(
+            reference.contains(phrase),
+            "{phrase} is missing from the speaker-backends reference"
         );
     }
 }

@@ -445,6 +445,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refused Unix rustbgpd socket names the failed check, path and owner or
+  mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
+  directory or socket has the wrong mode or owner, is a symlink or not a socket,
+  has a noncanonical parent, or has a mismatched peer UID, with the actual and
+  required values. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 - **Doctor keeps a current-tenure export inventory failure as a failed check.**
   After a fence regain it no longer reports the failure as historical while
   retaining routes from the earlier tenure; an earlier tenure's failure stays

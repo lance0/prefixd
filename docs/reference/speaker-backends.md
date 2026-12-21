@@ -400,10 +400,12 @@ When prefixd cannot reach rustbgpd at startup, it exits with
 `rustbgpd connection to <host:port> failed: <cause>`. For a Unix endpoint the
 target is `unix:<path>`. The target is the endpoint's host and port, never its
 userinfo. The cause comes from the error's source chain, not from rustbgpd's
-log, and is always one of these fixed phrases, so no token, credential path,
-certificate field or peer-supplied text reaches it. A TLS alert proves only
-what its description says, so an alert cause names the refusal and the
-Meaning column lists likely reasons.
+log. TCP and TLS causes are fixed phrases below, so no token, credential path,
+certificate field or peer-supplied text reaches them. Unix socket
+owner-check refusals name the safe path, failed check, actual mode or UID and
+required value, as listed in [Unix socket owner checks](#unix-socket-owner-checks).
+A TLS alert proves only what its description says, so an alert cause names the
+refusal and the Meaning column lists likely reasons.
 
 | Cause | Meaning |
 | --- | --- |
@@ -429,12 +431,38 @@ Meaning column lists likely reasons.
 | `the server closed the connection` | The speaker or something in the path reset or closed the connection during setup. |
 | `permission denied` | The operating system refused the connection, for example a local firewall or SELinux policy. |
 | `no such socket` | The Unix socket does not exist. |
-| `permission denied: a Unix socket and its directory must be owner-only` | The Unix socket or its directory is not owned by the controller's user, or is group- or world-accessible. |
 | `unclassified error` | The connection failed in a way prefixd does not classify. |
 
 The controller exits nonzero as before. A durable RPC that fails while the
 channel reconnects logs `retrying rustbgpd RPC` with the same phrase in its
 `cause` field, and its final error ends with `RPC failed: Unavailable: <cause>`.
+
+#### Unix socket owner checks
+
+The controller's user must own the immediate directory and socket. The
+immediate directory must be mode `0700`, the socket `0600`, and neither may
+contain group or world permissions. Every higher ancestor must be a real
+directory owned by root or the controller's UID, with group and world write
+off or the sticky bit set. The socket must be a real Unix socket, the
+immediate directory path must resolve to itself, and the connected peer's
+UID must match the controller's UID.
+
+| Check | Refusal cause | Fix |
+| --- | --- | --- |
+| Missing parent directory | `socket path {path} has no parent directory; prefixd requires mode 0700 and owner uid {expected_uid}` | Use a socket path with a private directory. |
+| Immediate directory is a symlink | `socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 and owner uid {expected_uid}` | Point `endpoint` at the real directory, not a symlink. |
+| Immediate directory is not a directory | `socket directory {path} is not a directory; prefixd requires 0700 and owner uid {expected_uid}` | Create the parent directory. |
+| Immediate directory wrong owner | `socket directory {path} is owned by uid {actual}; prefixd requires 0700 and owner uid {expected_uid}` | Run both processes as the same UID or `chown` the directory to `{expected_uid}`. |
+| Immediate directory too permissive | `socket directory {path} has mode {actual:04o}; prefixd requires 0700 and owner uid {expected_uid}` | Set the directory to `chmod 0700`. |
+| Ancestor is a symlink or not a directory | `socket ancestor {path} is a symbolic link, not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` / `socket ancestor {path} is not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` | Use a real directory path with no symlink traversal. |
+| Ancestor wrong owner | `socket ancestor {path} is owned by uid {actual}; prefixd requires owner uid 0 or {expected_uid}` | Make the ancestor owned by root or the controller UID. |
+| Ancestor too permissive | `socket ancestor {path} has mode {actual:04o}; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)` | Remove group/world write or set the sticky bit. |
+| Socket is not a Unix socket | `socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid {expected_uid}` | Point `endpoint` at the daemon's Unix socket. |
+| Socket is a symlink | `socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid {expected_uid}` | Use the real socket path. |
+| Socket wrong owner | `socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 owned by uid {expected_uid}` | Run both processes as the same UID or `chown` the socket. |
+| Socket too permissive | `socket {path} has mode {actual:04o}; prefixd requires 0600 and owner uid {expected_uid}` | Set the socket to `chmod 0600`. |
+| Parent resolves elsewhere | `socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 and owner uid {expected_uid}` | Use the canonical directory path in `endpoint`. |
+| Peer UID mismatch | `socket {path} is served by peer uid {actual}; prefixd requires uid {expected_uid}` | Run rustbgpd and prefixd as the same UID. |
 
 ### Scoped and interface-only neighbors
 
