@@ -1768,16 +1768,25 @@ impl RepositoryTrait for Repository {
             Ok::<_, PrefixdError>(tx)
         })
         .await?;
-        self.commit_prepared(
-            "save_diversion",
-            CommitContext::Diversion {
-                diversion_id: intent.id,
-                action,
-            },
-            tx,
-            fence,
-        )
-        .await
+        let committed = self
+            .commit_prepared(
+                "save_diversion",
+                CommitContext::Diversion {
+                    diversion_id: intent.id,
+                    action,
+                },
+                tx,
+                fence,
+            )
+            .await;
+        // A withdrawal's first save is the only diversion save whose unknown
+        // outcome is reported separately from a pre-commit refusal.
+        match committed {
+            Err(PrefixdError::Database(source)) if action == "scrubber_withdraw_requested" => {
+                Err(PrefixdError::WithdrawalCommitUnknown(source))
+            }
+            result => result,
+        }
     }
 
     async fn insert_scrubber_audit(

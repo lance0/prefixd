@@ -1002,7 +1002,14 @@ impl RepositoryTrait for MockRepository {
         *row = intent.clone();
         audit.push(intent.audit(action));
         #[cfg(test)]
-        run_save_hook(&self.after_diversion_commit, action)?;
+        match run_save_hook(&self.after_diversion_commit, action) {
+            // Mirror the repository: only the first withdrawal save maps a
+            // failed COMMIT reply to the unknown-outcome variant.
+            Err(PrefixdError::Database(source)) if action == "scrubber_withdraw_requested" => {
+                return Err(PrefixdError::WithdrawalCommitUnknown(source));
+            }
+            result => result?,
+        }
         Ok(())
     }
     // The covered operations on this in-memory store have no database waits.

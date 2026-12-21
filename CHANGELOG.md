@@ -465,6 +465,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
+  A pool checkout or statement failure before COMMIT now returns
+  `503 storage_unavailable` with `"withdrawal": "not_saved"`. Only a lost
+  initial COMMIT reply is `unknown` (`503 withdrawal_unknown`), including when
+  the controller also lost its fence (`503 fence_lost`). See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **A refused Unix rustbgpd socket names the failed check, path and owner or
   mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
   directory or socket has the wrong mode or owner, is a symlink or not a socket,

@@ -632,7 +632,12 @@ impl ScrubberController {
             return Err(error);
         }
         match saved {
-            Err(error @ PrefixdError::Database(_)) => {
+            Err(error)
+                if matches!(
+                    &error,
+                    PrefixdError::Database(_) | PrefixdError::WithdrawalCommitUnknown(_)
+                ) =>
+            {
                 Self::latch_all(runtime, "durable diversion outcome unknown");
                 Err(error)
             }
@@ -1115,13 +1120,13 @@ impl ScrubberController {
                 (saved, Some(error)) => {
                     let withdrawal = match saved {
                         Ok(()) => WithdrawalOutcome::Pending,
-                        Err(PrefixdError::Database(_)) => WithdrawalOutcome::Unknown,
+                        Err(PrefixdError::WithdrawalCommitUnknown(_)) => WithdrawalOutcome::Unknown,
                         Err(_) => WithdrawalOutcome::NotSaved,
                     };
                     return Err(DiversionWithdrawalFailure { withdrawal, error });
                 }
                 (Ok(()), None) => {}
-                (Err(error @ PrefixdError::Database(_)), None) => {
+                (Err(error @ PrefixdError::WithdrawalCommitUnknown(_)), None) => {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
                     return Err(DiversionWithdrawalFailure::unknown(error));
                 }
