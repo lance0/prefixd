@@ -1,8 +1,15 @@
 //! Observation only. Neither reconciliation nor a scrape waits for the backlog read.
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, MissedTickBehavior};
+use uuid::Uuid;
 
+use crate::domain::{
+    CAUSE_RECONCILIATION_FAILING, CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING,
+    OperationsIncident, OperationsIncidentTransition,
+};
+use crate::error::PrefixdError;
 use crate::{bgp::PeerStatus, fence::Turn, state::AppState};
 
 #[derive(Clone, Copy)]
@@ -229,6 +236,302 @@ pub(crate) async fn sample_automation(state: &AppState, turn: &Turn) {
     automation(state, turn, sample);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConditionSignal {
+    Healthy,
+    Degraded,
+    Unknown,
+}
+
+pub(crate) struct IncidentSignals {
+    pub first_pass: bool,
+    pub withdrawal: ConditionSignal,
+    pub speaker: ConditionSignal,
+    pub reconciliation: ConditionSignal,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IncidentAction {
+    None,
+    Upsert(Vec<String>),
+    Resolve(Option<Uuid>),
+}
+
+/// In-memory confirmation timers for one active fence epoch. The durable row
+/// is the source of already-active causes after failover; a new controller
+/// requires fresh positive evidence before it can clear one.
+#[derive(Default)]
+pub(crate) struct IncidentEvaluator {
+    withdrawal_since: Option<Instant>,
+    active: BTreeMap<String, Option<Instant>>,
+    recorded_causes: Vec<String>,
+    incident_id: Option<Uuid>,
+    last_cleanup: Option<Instant>,
+}
+
+impl IncidentEvaluator {
+    pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
+        self.withdrawal_since = None;
+        self.active.clear();
+        self.recorded_causes.clear();
+        self.incident_id = None;
+        if let Some(open) = open {
+            for cause in &open.causes {
+                self.active.insert(cause.clone(), None);
+            }
+            self.recorded_causes = open.causes;
+            self.incident_id = Some(open.incident_id);
+        }
+    }
+
+    pub(crate) async fn initialize(&mut self, state: &AppState) -> crate::error::Result<()> {
+        let open = state
+            .repo
+            .open_operations_incident(&state.settings.pop)
+            .await?;
+        self.adopt(open);
+        Ok(())
+    }
+
+    fn signal_for(&self, causes: &IncidentSignals, cause: &str) -> ConditionSignal {
+        match cause {
+            CAUSE_WITHDRAWAL_PENDING => causes.withdrawal,
+            CAUSE_SPEAKER_OBSERVATION => causes.speaker,
+            _ => causes.reconciliation,
+        }
+    }
+
+    pub(crate) fn decide(
+        &mut self,
+        signals: &IncidentSignals,
+        now: Instant,
+        recovery_hold: Duration,
+    ) -> IncidentAction {
+        if !signals.first_pass {
+            return IncidentAction::None;
+        }
+        let mut confirmed = Vec::new();
+        if signals.withdrawal == ConditionSignal::Degraded {
+            let since = *self.withdrawal_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(30) {
+                confirmed.push(CAUSE_WITHDRAWAL_PENDING.to_string());
+            }
+        } else {
+            self.withdrawal_since = None;
+        }
+        if signals.speaker == ConditionSignal::Degraded {
+            confirmed.push(CAUSE_SPEAKER_OBSERVATION.to_string());
+        }
+        if signals.reconciliation == ConditionSignal::Degraded {
+            confirmed.push(CAUSE_RECONCILIATION_FAILING.to_string());
+        }
+        let keys: Vec<String> = self.active.keys().cloned().collect();
+        let mut recovered = Vec::new();
+        for cause in keys {
+            match self.signal_for(signals, &cause) {
+                ConditionSignal::Healthy => {
+                    if let Some(healthy_since) = self.active.get_mut(&cause) {
+                        let since = *healthy_since.get_or_insert(now);
+                        if now.duration_since(since) >= recovery_hold {
+                            recovered.push(cause);
+                        }
+                    }
+                }
+                ConditionSignal::Degraded | ConditionSignal::Unknown => {
+                    if let Some(healthy_since) = self.active.get_mut(&cause) {
+                        *healthy_since = None;
+                    }
+                }
+            }
+        }
+        for cause in recovered {
+            self.active.remove(&cause);
+        }
+        for cause in confirmed {
+            self.active
+                .entry(cause)
+                .and_modify(|healthy_since| *healthy_since = None)
+                .or_insert(None);
+        }
+        let causes: Vec<String> = self.active.keys().cloned().collect();
+        if causes.is_empty() {
+            if self.incident_id.is_some() {
+                return IncidentAction::Resolve(self.incident_id);
+            }
+            return IncidentAction::None;
+        }
+        if self.incident_id.is_none() || causes != self.recorded_causes {
+            IncidentAction::Upsert(causes)
+        } else {
+            IncidentAction::None
+        }
+    }
+
+    fn note_upsert(&mut self, transition: OperationsIncidentTransition, causes: Vec<String>) {
+        self.incident_id = Some(transition.incident.incident_id);
+        self.recorded_causes = causes;
+    }
+
+    fn note_resolved(&mut self) {
+        self.incident_id = None;
+        self.recorded_causes.clear();
+        self.active.clear();
+    }
+
+    async fn step(&mut self, state: &AppState, turn: &Turn) -> crate::error::Result<()> {
+        if state.is_dry_run() || state.is_shutting_down() {
+            return Ok(());
+        }
+        let (_, epoch) = turn.held();
+        let snapshot = state.observations.current(Some(epoch));
+        let signals = signals_for(state, &snapshot);
+        if !signals.first_pass {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let recovery_hold = Duration::from_secs(
+            (2 * u64::from(state.settings.timers.reconciliation_interval_seconds)).max(60),
+        );
+        let action = self.decide(&signals, now, recovery_hold);
+        match action {
+            IncidentAction::None => {}
+            IncidentAction::Upsert(causes) => {
+                let transition = state
+                    .repo
+                    .record_operations_degraded(&state.settings.pop, &causes, Some(turn.held()))
+                    .await?;
+                self.note_upsert(transition, causes);
+            }
+            IncidentAction::Resolve(incident_id) => {
+                let resolved = state
+                    .repo
+                    .resolve_operations_incident(
+                        &state.settings.pop,
+                        incident_id,
+                        Some(turn.held()),
+                    )
+                    .await?;
+                self.note_resolved();
+                let _ = resolved;
+            }
+        }
+        if self
+            .last_cleanup
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600))
+        {
+            self.last_cleanup = Some(now);
+            let cutoff = state.clock.now() - chrono::Duration::days(30);
+            if let Err(error) = state
+                .repo
+                .delete_resolved_operations_incidents(cutoff, 100, Some(turn.held()))
+                .await
+            {
+                tracing::warn!(%error, "operations incident retention cleanup failed");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
+    let first_pass = snapshot.reconciliation.is_some();
+    let freshness = freshness(state);
+    let now_unix = state.clock.now().timestamp();
+    let withdrawal = if snapshot.sample_success == Some(true) {
+        match snapshot.backlog {
+            Some(backlog) if now_unix.saturating_sub(backlog.timestamp) <= 60 => {
+                match backlog.oldest_seconds {
+                    Some(age) if age >= 120.0 => ConditionSignal::Degraded,
+                    Some(age) if age < 60.0 => ConditionSignal::Healthy,
+                    _ => ConditionSignal::Unknown,
+                }
+            }
+            _ => ConditionSignal::Unknown,
+        }
+    } else {
+        ConditionSignal::Unknown
+    };
+    let speaker = match snapshot.speaker {
+        Some(SpeakerSample::Observed(stream)) => {
+            let stalled = stream.observed.elapsed() > freshness;
+            let failing = stream.failures >= 2 && stream.failure_span() >= 60.0;
+            if failing || stalled {
+                ConditionSignal::Degraded
+            } else if stream.failures == 0 {
+                ConditionSignal::Healthy
+            } else {
+                ConditionSignal::Unknown
+            }
+        }
+        Some(SpeakerSample::Unsupported(_)) => ConditionSignal::Unknown,
+        None if state.fence.active_duration() >= freshness => ConditionSignal::Degraded,
+        None => ConditionSignal::Unknown,
+    };
+    let reconciliation = match snapshot.reconciliation {
+        Some(stream) if stream.failures >= 3 && stream.failure_span() >= 60.0 => {
+            ConditionSignal::Degraded
+        }
+        Some(stream) if stream.failures == 0 && stream.observed.elapsed() <= freshness => {
+            ConditionSignal::Healthy
+        }
+        _ => ConditionSignal::Unknown,
+    };
+    IncidentSignals {
+        first_pass,
+        withdrawal,
+        speaker,
+        reconciliation,
+    }
+}
+
+/// The active controller evaluates incidents every 5 seconds from the same
+/// observation snapshot; the interval only bounds detection latency and takes
+/// no lifecycle lock or database queue slot.
+pub async fn run_incident_evaluator(state: Arc<AppState>) {
+    let mut shutdown = state.subscribe_shutdown();
+    let mut fence = state.fence.subscribe();
+    while !state.is_shutting_down() {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            ready = fence.wait_for(|active| *active) => if ready.is_err() { return; },
+        }
+        let Ok(turn) = state.fence.begin_turn() else {
+            continue;
+        };
+        let mut evaluator = IncidentEvaluator::default();
+        let mut initialized = false;
+        let mut ticks = tokio::time::interval(Duration::from_secs(5));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let lost = turn.lost();
+        tokio::pin!(lost);
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.recv() => return,
+                _ = &mut lost => break,
+                _ = ticks.tick() => {
+                    if !initialized {
+                        match evaluator.initialize(&state).await {
+                            Ok(()) => initialized = true,
+                            Err(error) => {
+                                tracing::warn!(%error, "operations incident initialization failed");
+                                continue;
+                            }
+                        }
+                    }
+                    if let Err(error) = evaluator.step(&state, &turn).await {
+                        tracing::warn!(%error, "operations incident evaluation failed");
+                        if matches!(error, PrefixdError::Standby) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One non-overlapping read every 15 seconds, including immediately on acquisition.
 /// Fence changes cancel in-flight work, including a coalesced loss and regain.
 pub async fn run_withdrawal_observer(state: Arc<AppState>) {
@@ -262,5 +565,225 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
                 } => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod incident_evaluator_tests {
+    use super::*;
+    use crate::domain::OperationsIncident;
+    use chrono::Utc;
+
+    fn signals(
+        withdrawal: ConditionSignal,
+        speaker: ConditionSignal,
+        reconciliation: ConditionSignal,
+    ) -> IncidentSignals {
+        IncidentSignals {
+            first_pass: true,
+            withdrawal,
+            speaker,
+            reconciliation,
+        }
+    }
+
+    fn transition(id: Uuid, causes: Vec<String>) -> OperationsIncidentTransition {
+        OperationsIncidentTransition {
+            incident: OperationsIncident {
+                incident_id: id,
+                pop: "pop-a".into(),
+                causes,
+                opened_at: Utc::now(),
+                updated_at: Utc::now(),
+                resolved_at: None,
+            },
+            opened: true,
+            updated: false,
+        }
+    }
+
+    #[test]
+    fn withdrawal_opens_after_hold_and_recovers_after_hysteresis() {
+        let mut evaluator = IncidentEvaluator::default();
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(60);
+        let degraded = signals(
+            ConditionSignal::Degraded,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        assert_eq!(evaluator.decide(&degraded, t0, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide(&degraded, t0 + Duration::from_secs(29), hold),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide(&degraded, t0 + Duration::from_secs(30), hold),
+            IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
+        );
+        let id = Uuid::new_v4();
+        evaluator.note_upsert(
+            transition(id, vec![CAUSE_WITHDRAWAL_PENDING.into()]),
+            vec![CAUSE_WITHDRAWAL_PENDING.into()],
+        );
+        let healthy = signals(
+            ConditionSignal::Healthy,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        let t1 = t0 + Duration::from_secs(31);
+        assert_eq!(evaluator.decide(&healthy, t1, hold), IncidentAction::None);
+        let unknown = signals(
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        assert_eq!(
+            evaluator.decide(&unknown, t1 + Duration::from_secs(59), hold),
+            IncidentAction::None
+        );
+        let t2 = t1 + Duration::from_secs(60);
+        assert_eq!(evaluator.decide(&healthy, t2, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide(&healthy, t2 + Duration::from_secs(59), hold),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide(&healthy, t2 + Duration::from_secs(60), hold),
+            IncidentAction::Resolve(Some(id))
+        );
+    }
+
+    #[test]
+    fn joined_cause_updates_row_and_unknown_never_clears_it() {
+        let mut evaluator = IncidentEvaluator::default();
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(60);
+        let speaker = signals(
+            ConditionSignal::Unknown,
+            ConditionSignal::Degraded,
+            ConditionSignal::Unknown,
+        );
+        assert_eq!(
+            evaluator.decide(&speaker, t0, hold),
+            IncidentAction::Upsert(vec![CAUSE_SPEAKER_OBSERVATION.into()])
+        );
+        let id = Uuid::new_v4();
+        evaluator.note_upsert(
+            transition(id, vec![CAUSE_SPEAKER_OBSERVATION.into()]),
+            vec![CAUSE_SPEAKER_OBSERVATION.into()],
+        );
+        let both = signals(
+            ConditionSignal::Degraded,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        assert_eq!(evaluator.decide(&both, t0, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide(&both, t0 + Duration::from_secs(30), hold),
+            IncidentAction::Upsert(vec![
+                CAUSE_SPEAKER_OBSERVATION.into(),
+                CAUSE_WITHDRAWAL_PENDING.into()
+            ])
+        );
+        evaluator.note_upsert(
+            transition(
+                id,
+                vec![
+                    CAUSE_SPEAKER_OBSERVATION.into(),
+                    CAUSE_WITHDRAWAL_PENDING.into(),
+                ],
+            ),
+            vec![
+                CAUSE_SPEAKER_OBSERVATION.into(),
+                CAUSE_WITHDRAWAL_PENDING.into(),
+            ],
+        );
+        let unknown = signals(
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        assert_eq!(
+            evaluator.decide(&unknown, t0 + Duration::from_secs(200), hold),
+            IncidentAction::None
+        );
+        let speaker_healthy = signals(
+            ConditionSignal::Unknown,
+            ConditionSignal::Healthy,
+            ConditionSignal::Unknown,
+        );
+        let clean = t0 + Duration::from_secs(300);
+        assert_eq!(
+            evaluator.decide(&speaker_healthy, clean, hold),
+            IncidentAction::None
+        );
+        let after_hold = clean + Duration::from_secs(60);
+        assert_eq!(
+            evaluator.decide(&speaker_healthy, after_hold, hold),
+            IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
+        );
+        evaluator.note_upsert(
+            transition(id, vec![CAUSE_WITHDRAWAL_PENDING.into()]),
+            vec![CAUSE_WITHDRAWAL_PENDING.into()],
+        );
+        let all_healthy = signals(
+            ConditionSignal::Healthy,
+            ConditionSignal::Healthy,
+            ConditionSignal::Healthy,
+        );
+        assert_eq!(
+            evaluator.decide(&all_healthy, after_hold, hold),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide(&all_healthy, after_hold + Duration::from_secs(60), hold),
+            IncidentAction::Resolve(Some(id))
+        );
+    }
+
+    #[test]
+    fn failover_adopts_open_row_and_requires_fresh_timers() {
+        let mut evaluator = IncidentEvaluator::default();
+        let id = Uuid::new_v4();
+        evaluator.adopt(Some(OperationsIncident {
+            incident_id: id,
+            pop: "pop-a".into(),
+            causes: vec![CAUSE_RECONCILIATION_FAILING.into()],
+            opened_at: Utc::now(),
+            updated_at: Utc::now(),
+            resolved_at: None,
+        }));
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(60);
+        let healthy = signals(
+            ConditionSignal::Healthy,
+            ConditionSignal::Healthy,
+            ConditionSignal::Healthy,
+        );
+        assert_eq!(evaluator.decide(&healthy, t0, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide(&healthy, t0 + Duration::from_secs(59), hold),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide(&healthy, t0 + Duration::from_secs(60), hold),
+            IncidentAction::Resolve(Some(id))
+        );
+    }
+
+    #[test]
+    fn before_first_pass_no_incident_opens() {
+        let mut evaluator = IncidentEvaluator::default();
+        let mut input = signals(
+            ConditionSignal::Degraded,
+            ConditionSignal::Degraded,
+            ConditionSignal::Degraded,
+        );
+        input.first_pass = false;
+        assert_eq!(
+            evaluator.decide(&input, Instant::now(), Duration::from_secs(60)),
+            IncidentAction::None
+        );
     }
 }

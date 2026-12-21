@@ -329,6 +329,7 @@ async fn main() -> anyhow::Result<()> {
     .await;
 
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
+    tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
 
     // Start reconciliation loop
     let reconciler = ReconciliationLoop::new(
