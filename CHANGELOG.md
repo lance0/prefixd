@@ -243,6 +243,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed refresh marks the list stale. The setup commands in the dashboard and
   docs no longer overwrite an existing token file. See
   [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
+- **Watch a FlowSpec rule reach FRR on the local Compose stack.**
+  `docker-compose.lab.yml` adds one FRR peer to either quickstart profile
+  without editing the shipped configs or publishing BGP on the host. See
+  [the FRR lab overlay](docs/how-to/frr-lab.md). This is control-plane
+  evidence only; FRR receiving a rule does not prove traffic is filtered.
 - **The Overview health strip expands per-peer BGP session state for every
   operator role.** The new authenticated `GET /v1/health/peers` projection
   reports peer address, FSM state, administrative state and optional session age,
@@ -584,6 +589,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The dashboard recovers by itself after a long controller outage.** Panels
+  stopped refreshing after about 30 seconds of errors, until you returned to
+  the tab or retried, while the page said it was retrying. Failed reads now
+  retry until they succeed, at most 30 seconds apart. Documented refusals such
+  as `403 forbidden` and `404 not_found` are no longer retried. The live feed
+  also keeps reconnecting instead of stopping after ten attempts, and a panel
+  with no data keeps its error and **Retry** button in place during a retry. See
+  [realtime and polling](docs/how-to/deployment.md#realtime-and-polling).
 - **The `prefixdctl` setup for a new API token keeps the secret out of the
   environment.** The dashboard's snippet and the CLI reference set
   `PREFIXD_TOKEN_FILE` to the token file instead of exporting its contents in

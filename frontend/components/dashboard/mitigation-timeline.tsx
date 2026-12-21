@@ -140,7 +140,7 @@ export function MitigationTimeline({ mitigation, now }: { mitigation: Mitigation
             />
           </div>
         ) : null}
-        {canReadAudit && isLoading ? <p role="status" className="text-xs text-muted-foreground">Loading audit entries…</p> : null}
+        {canReadAudit && isLoading && !error ? <p role="status" className="text-xs text-muted-foreground">Loading audit entries…</p> : null}
         {permissions.settled && !permissions.isOperator ? (
           <p className="text-xs text-muted-foreground">Actors and reasons are in the audit log, which needs the operator role.</p>
         ) : null}
