@@ -1082,30 +1082,35 @@ RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
 rules take 20 RPCs. When the budget ends first, the walks that finished are
 published and the next pass starts at the first unread mitigation.
 
-A page bounds rows, not time, so prefixd also sizes walks from an observed
-affine cost per kind: `overhead + rows × per-row`. For each kind it keeps the
-last two complete walks of different sizes in process memory; a restart
-clears them. One distinct size keeps the elapsed-time-per-row estimate, and
-two different sizes separate fixed request overhead from per-row time. A
-complete walk uses the rows it listed, counting one row for a key with no peer
-rows. A cut-off walk raises the per-row term when the model predicts less than
-its elapsed time, using its estimated rows, its keys times `R`, and never
-lowers the model. Once a cost is known, a walk takes no more rows than fit a
-quarter of the budget, 2.5 seconds; when the fitted overhead is at least that
-target, it sizes against three quarters of the remaining pass budget instead,
-still within one page and at least one key. Until then the page and probe
-rules above apply.
-So a walk the budget cuts off makes the next walk smaller, and the next
-complete walk restores the size its measured cost allows. A fixed 3-second
-request latency with 20 peers takes three 50-key walks in the 10-second pass
-budget and refreshes 150 rules instead of shrinking to one key. Recovery needs
-no pass free of cutoffs. While the request overhead and per-row cost stay
-fixed, the size settles after the cost is fitted and stays there. Walks are
-never published in part, and the cursor and rotation are unchanged. If even a
-one-key walk cannot finish within the budget, nothing is refreshed: each pass
-cuts off its first walk, and every unread key keeps its budget-exhausted
-cause and counts in `flowspec_errors` or `blackhole_errors` with
-`budget_exhausted` set.
+A page bounds rows, not time, so prefixd also sizes walks from a local affine
+estimate per kind: `overhead + rows × per-row`. For each kind it keeps the
+last complete walk and the most recent one of a different size in process
+memory; a restart clears them. A slope is trusted only when the smaller sample
+has at most three quarters the larger's rows; otherwise it keeps the previous
+fit or the elapsed-time-per-row estimate. A complete walk uses the rows it
+listed, counting one row for a key with no peer rows. A cut-off walk raises
+the per-row term when the estimate predicts less than its elapsed time, using
+its estimated rows, its keys times `R`, and never lowers the estimate. Once an
+estimate is known, a walk takes no more rows than fit both the remaining pass
+time after fixed overhead and a 2.5-second cap on the per-row part:
+`min(remaining − overhead, 2.5 s) / per-row`, still within one page and at
+least one key. With no measured fixed overhead, this is the original
+2.5-second per-row target. Until then the page and probe rules above apply.
+When only one distinct size is known, a fit that repeats the last size may use
+a bounded growth probe of at most double that size, capped by one page and the
+remaining-time fit, so a roster-less one-key probe can produce a second
+sample. So a walk the budget cuts off makes the next walk smaller, and the
+next complete walk restores the size its measured cost allows. With negligible
+per-row cost, a fixed 3-second request latency and 20 peers takes three 50-key
+walks in the 10-second pass budget and refreshes 150 rules instead of
+shrinking to one key. Recovery needs no pass free of cutoffs. While the
+request overhead and per-row cost stay fixed, the size settles after the
+estimate is fitted and stays there. A stale sample self-corrects within one or
+two walks as a new complete walk replaces it. Walks are never published in
+part, and the cursor and rotation are unchanged. If even a one-key walk cannot
+finish within the budget, nothing is refreshed: each pass cuts off its first
+walk, and every unread key keeps its budget-exhausted cause and counts in
+`flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's

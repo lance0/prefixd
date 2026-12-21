@@ -564,36 +564,186 @@ async fn walks_recover_from_a_stall_without_a_pass_free_of_cutoffs() {
     assert_eq!(walks, 8 + 19 * 7);
 }
 
-/// Fixed 3 s per request, 20 peers and 1,000 rules. The first two completed
-/// walks (50 and 41 keys) both take 3 s, so the fit separates 3 s of request
-/// overhead from a near-zero per-row cost. Later walks size against the
-/// remaining 10 s pass budget: three page walks of 50 keys take 9 s and
-/// refresh 150 rules; the fourth one-key walk starts with 1 s left and is cut
-/// off.
+/// 20 peers and 1,000 rules over a fixed-latency overhead sweep. The first
+/// three cases use 1 ms per row (B's table); the rest use negligible row cost
+/// (A's probes). With 1 ms per row, 2.45 s and 2.5 s overhead refresh 132 and
+/// 125 rules in steady state instead of 8 and 101 under the old step rule.
+/// At 8 s overhead a page walk still takes 8 s, so steady passes refresh 50
+/// rules instead of being stuck at one key.
 #[tokio::test(start_paused = true)]
-async fn fixed_request_latency_sizes_walks_to_the_remaining_budget() {
+async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    type PassSummary = (Vec<usize>, usize, usize);
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let cases: [(&str, u64, u64, Vec<PassSummary>); 7] = [
+        (
+            "2.0 s + 1 ms/row",
+            2000,
+            1000,
+            vec![
+                (vec![50, 41, 36, 1], 127, 127),
+                (vec![50, 50, 50, 1], 150, 277),
+                (vec![50, 50, 50, 1], 150, 427),
+                (vec![50, 50, 50, 1], 150, 577),
+                (vec![50, 50, 50, 1], 150, 727),
+            ],
+        ),
+        (
+            "2.45 s + 1 ms/row",
+            2450,
+            1000,
+            vec![
+                (vec![50, 36, 46, 1], 132, 132),
+                (vec![50, 50, 32, 1], 132, 264),
+                (vec![50, 50, 32, 1], 132, 396),
+                (vec![50, 50, 32, 1], 132, 528),
+                (vec![50, 50, 32, 1], 132, 660),
+            ],
+        ),
+        (
+            "2.5 s + 1 ms/row",
+            2500,
+            1000,
+            vec![
+                (vec![50, 35, 40], 125, 125),
+                (vec![50, 50, 25], 125, 250),
+                (vec![50, 50, 25], 125, 375),
+                (vec![50, 50, 25], 125, 500),
+                (vec![50, 50, 25], 125, 625),
+            ],
+        ),
+        (
+            "3.0 s + negligible rows",
+            3000,
+            0,
+            vec![
+                (vec![50, 41, 34, 1], 125, 125),
+                (vec![50, 50, 50, 1], 150, 275),
+                (vec![50, 50, 50, 1], 150, 425),
+                (vec![50, 50, 50, 1], 150, 575),
+                (vec![50, 50, 50, 1], 150, 725),
+            ],
+        ),
+        (
+            "3.1 s + negligible rows",
+            3100,
+            0,
+            vec![
+                (vec![50, 40, 32, 1], 122, 122),
+                (vec![50, 50, 50, 1], 150, 272),
+                (vec![50, 50, 50, 1], 150, 422),
+                (vec![50, 50, 50, 1], 150, 572),
+                (vec![50, 50, 50, 1], 150, 722),
+            ],
+        ),
+        (
+            "5 s + negligible rows",
+            5000,
+            0,
+            vec![
+                (vec![50, 25], 75, 75),
+                (vec![50, 50], 100, 175),
+                (vec![50, 50], 100, 275),
+                (vec![50, 50], 100, 375),
+                (vec![50, 50], 100, 475),
+            ],
+        ),
+        (
+            "8 s + negligible rows",
+            8000,
+            0,
+            vec![
+                (vec![50, 15], 50, 50),
+                (vec![15, 1], 15, 65),
+                (vec![50, 1], 50, 115),
+                (vec![50, 1], 50, 165),
+                (vec![50, 1], 50, 215),
+            ],
+        ),
+    ];
+    for (name, overhead_ms, page_ms, expected) in cases {
+        let speaker = Arc::new(CountingSpeaker {
+            peers: 20,
+            fixed: Mutex::new(Duration::from_millis(overhead_ms)),
+            page: Mutex::new(Duration::from_millis(page_ms)),
+            ..Default::default()
+        });
+        let reconciler = speaker.reconciler();
+        let mut passes = Vec::new();
+        for _ in 0..expected.len() {
+            passes.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
+        }
+        assert_eq!(passes, expected, "{name}");
+        assert!(
+            expected
+                .last()
+                .is_some_and(|(_, refreshed, _)| *refreshed >= 50),
+            "{name}: steady pass collapsed"
+        );
+    }
+}
+
+/// 3 s fixed latency plus 2.5 s per 1,000 rows. The first pass learns the
+/// model from the 50-key page walk and a 22-key walk (72 refreshed), then
+/// sizes against the remaining pass time. Steady passes refresh 80 rules
+/// (`50 + 30`) instead of the old step rule's 57 (`50 + 7`).
+#[tokio::test(start_paused = true)]
+async fn mixed_fixed_latency_and_per_row_cost_sizes_from_remaining_budget() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = Arc::new(CountingSpeaker {
         peers: 20,
-        fixed: Mutex::new(Duration::from_secs(3)),
+        fixed: Mutex::new(Duration::from_millis(3000)),
+        page: Mutex::new(Duration::from_millis(2500)),
         ..Default::default()
     });
     let reconciler = speaker.reconciler();
     let rules: Vec<_> = rules().into_iter().take(1000).collect();
     let roster = sessions(20, SessionState::Idle);
     let mut passes = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..5 {
         passes.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
     }
-    assert_eq!(passes[0], (vec![50, 41, 50, 1], 141, 141));
-    for (index, actual) in passes.iter().enumerate().skip(1) {
-        assert_eq!(
-            *actual,
-            (vec![50, 50, 50, 1], 150, 141 + 150 * index),
-            "pass {}",
-            index + 1
-        );
+    assert_eq!(
+        passes,
+        [
+            (vec![50, 22, 1], 72, 72),
+            (vec![50, 30], 80, 152),
+            (vec![50, 30], 80, 232),
+            (vec![50, 30], 80, 312),
+            (vec![50, 30], 80, 392),
+        ]
+    );
+}
+
+/// With the session read failed at 3 s fixed latency, the roster-less probe
+/// is one key. The growth probe doubles it to two keys, gets a second distinct
+/// sample, and then fills the pass with 50-key walks; without the growth
+/// probe every pass stays at `[1, 1, 1, 1]` and refreshes 3 rules.
+#[tokio::test(start_paused = true)]
+async fn failed_session_read_at_fixed_latency_grows_past_one_key() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = Arc::new(CountingSpeaker {
+        peers: 20,
+        fixed: Mutex::new(Duration::from_millis(3000)),
+        ..Default::default()
+    });
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let failed = Err(PrefixdError::Internal("unavailable".into()));
+    let mut passes = Vec::new();
+    for _ in 0..4 {
+        passes.push(pass(&speaker, &reconciler, &rules, Some(&failed)).await);
     }
+    assert_eq!(
+        passes,
+        [
+            (vec![1, 2, 50, 1], 53, 53),
+            (vec![1, 50, 50, 1], 101, 154),
+            (vec![1, 50, 50, 1], 101, 255),
+            (vec![1, 50, 50, 1], 101, 356),
+        ]
+    );
 }
 
 /// With the session read failed, each pass probes one key for the roster.

@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Mutex, atomic::Ordering::Relaxed},
+    sync::{Mutex, PoisonError, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use tokio::time::{Instant, timeout_at};
@@ -20,18 +20,26 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 struct WalkSample {
+    keys: u64,
     rows: u64,
     elapsed_ns: u64,
 }
 
-/// Per-kind export walk size in process memory. Two complete walks of
-/// different sizes separate fixed per-request overhead from per-row time.
+/// Per-kind export walk size in process memory. A local affine estimate from
+/// the last complete walk and the most recent one of a different size, kept
+/// only when the smaller sample has at most three quarters the larger's rows.
 #[derive(Default)]
 pub(super) struct WalkCost {
     overhead_ns: u64,
     per_row_ns: u64,
     last: Option<WalkSample>,
-    previous_distinct: Option<WalkSample>,
+    anchor: Option<WalkSample>,
+    fitted: bool,
+    distinct: bool,
+}
+
+fn spread(large: WalkSample, small: WalkSample) -> bool {
+    large.rows > small.rows && small.rows.saturating_mul(4) <= large.rows.saturating_mul(3)
 }
 
 impl WalkCost {
@@ -40,31 +48,54 @@ impl WalkCost {
             .saturating_add(rows.saturating_mul(self.per_row_ns))
     }
 
-    fn observe_complete(&mut self, rows: usize, elapsed: std::time::Duration) {
-        let sample = WalkSample {
-            rows: rows.max(1) as u64,
-            elapsed_ns: nanos(elapsed),
-        };
-        if self.last.is_some_and(|last| last.rows != sample.rows) {
-            self.previous_distinct = self.last;
-        }
-        self.last = Some(sample);
-        let Some(previous) = self.previous_distinct else {
-            self.overhead_ns = 0;
-            self.per_row_ns = per_row(elapsed, rows);
-            return;
-        };
-        let (large, small) = if sample.rows >= previous.rows {
-            (sample, previous)
+    fn fit(&mut self, sample: WalkSample, other: WalkSample) -> bool {
+        let (large, small) = if sample.rows >= other.rows {
+            (sample, other)
         } else {
-            (previous, sample)
+            (other, sample)
         };
-        let row_delta = (large.rows - small.rows).max(1);
+        if !spread(large, small) {
+            return false;
+        }
+        let row_delta = large.rows - small.rows;
         let per_row = (large.elapsed_ns.saturating_sub(small.elapsed_ns) / row_delta).max(1);
         self.per_row_ns = per_row;
         self.overhead_ns = large
             .elapsed_ns
             .saturating_sub(large.rows.saturating_mul(per_row));
+        self.fitted = true;
+        true
+    }
+
+    fn observe_complete(&mut self, keys: usize, rows: usize, elapsed: std::time::Duration) {
+        let sample = WalkSample {
+            keys: keys.max(1) as u64,
+            rows: rows.max(1) as u64,
+            elapsed_ns: nanos(elapsed),
+        };
+        let previous = self.last;
+        if previous.is_some_and(|last| last.rows != sample.rows) {
+            self.distinct = true;
+        }
+        self.last = Some(sample);
+        if let Some(previous) = previous {
+            if self.fit(sample, previous) {
+                self.anchor = Some(previous);
+                return;
+            }
+            if let Some(anchor) = self.anchor
+                && self.fit(sample, anchor)
+            {
+                return;
+            }
+            if previous.rows != sample.rows && self.anchor.is_none() {
+                self.anchor = Some(previous);
+            }
+        }
+        if !self.fitted {
+            self.overhead_ns = 0;
+            self.per_row_ns = per_row(elapsed, rows);
+        }
     }
 
     fn observe_cutoff(&mut self, rows: usize, elapsed: std::time::Duration) {
@@ -83,20 +114,41 @@ impl WalkCost {
         if self.per_row_ns == 0 {
             return (EXPORT_PAGE_ROWS / rows).clamp(1, limit);
         }
-        let target = EXPORT_OBSERVATION_BUDGET / 4;
-        // A fixed request cost above the quarter-budget target would force one
-        // key forever. Size against three quarters of the pass budget left
-        // when it dominates, reserving the rest for a late small walk.
-        let target_ns = if self.overhead_ns >= nanos(target) {
-            nanos(remaining.saturating_sub(remaining / 4))
+        let target_ns = nanos(EXPORT_OBSERVATION_BUDGET / 4);
+        // Fixed overhead counts against the remaining pass time; the variable
+        // per-row part is capped at a quarter of the budget. With no measured
+        // overhead this keeps the original quarter-budget target.
+        let fit_rows = if self.overhead_ns == 0 {
+            target_ns / self.per_row_ns
         } else {
-            nanos(target)
+            let available = nanos(remaining).saturating_sub(self.overhead_ns);
+            available.min(target_ns) / self.per_row_ns
         };
-        let fit_rows = target_ns
-            .checked_sub(self.overhead_ns)
-            .map_or(0, |available| available / self.per_row_ns);
         let fit = usize::try_from(fit_rows).unwrap_or(usize::MAX);
-        (fit.min(EXPORT_PAGE_ROWS) / rows).clamp(1, limit)
+        let mut keys = (fit.min(EXPORT_PAGE_ROWS) / rows).clamp(1, limit);
+        if !self.distinct
+            && let Some(last) = self.last
+            && let Some(last_keys) = usize::try_from(last.keys).ok()
+            && keys <= last_keys
+        {
+            // A repeated size (for example the one-key probe with the session
+            // read failed) would never give the fit a second sample. When the
+            // fit is already smaller than the last walk, that smaller walk is
+            // the second sample. Otherwise allow bounded growth while the
+            // remaining pass budget can absorb it.
+            let page_keys = (EXPORT_PAGE_ROWS / rows).clamp(1, limit);
+            let doubled = last_keys.saturating_mul(2).min(page_keys).min(limit);
+            let growth_limit = if keys < last_keys {
+                keys
+            } else {
+                let available = nanos(remaining).saturating_sub(self.overhead_ns);
+                usize::try_from(available / self.per_row_ns / rows as u64)
+                    .unwrap_or(usize::MAX)
+                    .max(1)
+            };
+            keys = keys.max(doubled.min(growth_limit));
+        }
+        keys
     }
 }
 
@@ -142,6 +194,7 @@ impl Pass<'_> {
         flowspec: bool,
     ) {
         let cost = &self.costs[usize::from(flowspec)];
+        let keys = rows.len();
         let started = Instant::now();
         let attempted = self.cutoff.is_none() && started < self.deadline;
         let result = if attempted {
@@ -151,9 +204,11 @@ impl Pass<'_> {
         };
         let elapsed = started.elapsed();
         let walk = match result {
-            Some(Ok(values)) if values.len() == rows.len() => {
+            Some(Ok(values)) if values.len() == keys => {
                 let listed: usize = values.iter().map(rows_of).sum();
-                cost.lock().unwrap().observe_complete(listed, elapsed);
+                cost.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .observe_complete(keys, listed, elapsed);
                 Ok(values)
             }
             Some(Ok(_)) => Err(PrefixdError::Internal("incomplete export batch".into())),
@@ -161,7 +216,9 @@ impl Pass<'_> {
             None => {
                 if attempted {
                     let listed = rows.len() * self.roster.unwrap_or(1).max(1);
-                    cost.lock().unwrap().observe_cutoff(listed, elapsed);
+                    cost.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .observe_cutoff(listed, elapsed);
                 }
                 self.cutoff.get_or_insert(start);
                 Err(PrefixdError::Internal(
@@ -289,7 +346,7 @@ impl ReconciliationLoop {
                     remaining: Duration| {
             roster.map_or(1, |rows| {
                 cost.lock()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .next_keys(rows, batch_size(observer), remaining)
             })
         };
