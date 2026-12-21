@@ -238,6 +238,11 @@ enum CommitContext<'a> {
         audit_id: Option<Uuid>,
     },
     Event(Uuid),
+    Diversion {
+        diversion_id: Uuid,
+        action: &'a str,
+    },
+    Audit(Uuid),
     SignalGroup(Uuid),
     Pop(&'a str),
     Prefix(&'a str),
@@ -863,6 +868,12 @@ impl Repository {
                             tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                         }
                     }
+                    CommitContext::Diversion { diversion_id, action } => {
+                        tracing::error!(operation, phase = "commit", %diversion_id, action, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
+                    }
+                    CommitContext::Audit(audit_id) => {
+                        tracing::error!(operation, phase = "commit", %audit_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
+                    }
                     CommitContext::Event(event_id) => {
                         tracing::error!(operation, phase = "commit", %event_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
@@ -1190,8 +1201,9 @@ const ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER: &str = "SELECT COUNT(*) FROM mitigatio
 #[async_trait]
 impl RepositoryTrait for Repository {
     async fn list_diversions(&self, pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
+        self.read_phase("list_diversions", async |db| {
         let rows: Vec<String> = sqlx::query_scalar("SELECT snapshot_json FROM scrubber_diversions WHERE pop=$1 AND status IN ('pending','active','withdrawing') ORDER BY created_at,id LIMIT 1001")
-            .bind(pop).fetch_all(&mut *self.bounded_read_connection().await?).await?;
+            .bind(pop).fetch_all(&mut *db.bounded_read_connection().await?).await?;
         if rows.len() > 1000 {
             return Err(PrefixdError::Internal(
                 "scrubber inventory exceeds its read bound".into(),
@@ -1209,19 +1221,23 @@ impl RepositoryTrait for Repository {
                 Ok(intent)
             })
             .collect()
+        }).await
     }
     async fn get_diversion(&self, id: Uuid) -> Result<Option<crate::scrubber::Diversion>> {
-        let row: Option<String> =
-            sqlx::query_scalar("SELECT snapshot_json FROM scrubber_diversions WHERE id=$1")
-                .bind(id)
-                .fetch_optional(&mut *self.bounded_read_connection().await?)
-                .await?;
-        row.map(|row| {
-            let intent: crate::scrubber::Diversion = serde_json::from_str(&row)?;
-            intent.validate()?;
-            Ok(intent)
+        self.read_phase("get_diversion", async |db| {
+            let row: Option<String> =
+                sqlx::query_scalar("SELECT snapshot_json FROM scrubber_diversions WHERE id=$1")
+                    .bind(id)
+                    .fetch_optional(&mut *db.bounded_read_connection().await?)
+                    .await?;
+            row.map(|row| {
+                let intent: crate::scrubber::Diversion = serde_json::from_str(&row)?;
+                intent.validate()?;
+                Ok(intent)
+            })
+            .transpose()
         })
-        .transpose()
+        .await
     }
     async fn admit_diversion(
         &self,
@@ -1230,8 +1246,9 @@ impl RepositoryTrait for Repository {
         quotas: &QuotasConfig,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<crate::scrubber::Diversion> {
-        let (tx, intent) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(5000, 5000).await?;
+        const OP: &str = "admit_diversion";
+        let (tx, intent) = self.prepare_write(OP, false, "scrubber admission timed out", async |db| {
+            let mut tx = db.write_transaction(5000, 5000).await?;
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)").execute(&mut *tx).await?;
             let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mitigations m WHERE m.pop=$1 AND $2::inet <<= (CASE WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv4' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 4 THEN '0.0.0.0/0' WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv6' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 6 THEN '::/0' ELSE m.match_json::jsonb->>'dst_prefix' END)::inet AND (m.status IN ('active','escalated') OR EXISTS(SELECT 1 FROM withdrawal_requests w WHERE w.mitigation_id=m.mitigation_id AND w.completed_at IS NULL))) OR EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim=$2::inet AND status IN ('pending','active','withdrawing'))")
                 .bind(&intent.pop).bind(intent.victim()).fetch_one(&mut *tx).await?;
@@ -1271,8 +1288,17 @@ impl RepositoryTrait for Repository {
                 .bind(intent.id).bind(&intent.pop).bind(intent.victim()).bind(&intent.customer_id).bind(&intent.profile.id).bind(&intent.profile.revision).bind(revision).bind(intent.status.as_str()).bind(intent.created_at).bind(serde_json::to_string(&intent)?).execute(&mut *tx).await?;
             Self::insert_audit_on(&mut tx,&intent.audit("scrubber_admit")).await?;
             Ok::<_,PrefixdError>((tx,intent))
-        }).await.map_err(|_| PrefixdError::Internal("scrubber admission timed out".into()))??;
-        Self::commit_held(tx, fence).await?;
+        }).await?;
+        self.commit_prepared(
+            OP,
+            CommitContext::Diversion {
+                diversion_id: intent.id,
+                action: "scrubber_admit",
+            },
+            tx,
+            fence,
+        )
+        .await?;
         Ok(intent)
     }
     async fn save_diversion(
@@ -1281,11 +1307,22 @@ impl RepositoryTrait for Repository {
         action: &str,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        // This deadline ends before COMMIT, but the four-second budget of a
-        // scrubber pass covers both. A COMMIT it cancels may still land; that
-        // pass latches every profile and the next one reads the rows again.
-        let tx = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(5000, 5000).await?;
+        // Interactive turns stop charging database time before COMMIT. The
+        // scheduled pass also has a four-second outer deadline, so it can
+        // lose a COMMIT reply. The next pass rereads the rows before draining.
+        // Window and withdrawal intent authorize a later RPC. Only recording
+        // its result or latching a failure may use the finishing reserve.
+        let finishing = matches!(
+            action,
+            "scrubber_withdrawn"
+                | "scrubber_observed_local"
+                | "scrubber_generation"
+                | "scrubber_export_observed"
+                | "scrubber_latched"
+                | "scrubber_withdraw_unconfirmed"
+        );
+        let tx = self.prepare_write("save_diversion", finishing, "scrubber save timed out", async |db| {
+            let mut tx = db.write_transaction(5000, 5000).await?;
             // Mirrors Diversion::may_replace: lifecycle only moves forward, and the
             // first withdrawal reason and requester are immutable.
             let result = sqlx::query("UPDATE scrubber_diversions SET status=$2,snapshot_json=$3 WHERE id=$1 AND pop=$4 AND admission_revision=$5 AND (snapshot_json::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) = ($3::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) AND (status=$2 OR (status='pending' AND $2 IN ('active','withdrawing')) OR (status='active' AND $2='withdrawing') OR (status='withdrawing' AND $2='withdrawn')) AND COALESCE(snapshot_json::jsonb->'withdrawal_reason','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_reason') AND COALESCE(snapshot_json::jsonb->'withdrawal_actor','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_actor')")
@@ -1296,9 +1333,34 @@ impl RepositoryTrait for Repository {
             Self::insert_audit_on(&mut tx, &intent.audit(action)).await?;
             Ok::<_, PrefixdError>(tx)
         })
+        .await?;
+        self.commit_prepared(
+            "save_diversion",
+            CommitContext::Diversion {
+                diversion_id: intent.id,
+                action,
+            },
+            tx,
+            fence,
+        )
         .await
-        .map_err(|_| PrefixdError::Internal("scrubber save timed out".into()))??;
-        Self::commit_held(tx, fence).await
+    }
+
+    async fn insert_scrubber_audit(
+        &self,
+        entry: &AuditEntry,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        const OP: &str = "insert_scrubber_audit";
+        let tx = self
+            .prepare_write(OP, true, "scrubber audit timed out", async |db| {
+                let mut tx = db.write_transaction(5000, 5000).await?;
+                Self::insert_audit_on(&mut tx, entry).await?;
+                Ok(tx)
+            })
+            .await?;
+        self.commit_prepared(OP, CommitContext::Audit(entry.audit_id), tx, Some(fence))
+            .await
     }
     fn for_lifecycle(self: Arc<Self>, budget: super::DbBudget) -> Result<Arc<dyn RepositoryTrait>> {
         if self.read_deadline.is_some() || self.budget.is_some() {
@@ -3202,12 +3264,15 @@ impl RepositoryTrait for Repository {
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
-        let rows = sqlx::query_as::<_, SafelistEntry>(
-            "SELECT prefix, added_at, added_by, reason, expires_at FROM safelist",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
+        self.read_phase("list_safelist", async |db| {
+            let rows = sqlx::query_as::<_, SafelistEntry>(
+                "SELECT prefix, added_at, added_by, reason, expires_at FROM safelist",
+            )
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
+            Ok(rows)
+        })
+        .await
     }
 
     async fn is_safelisted(&self, target: &str) -> Result<bool> {

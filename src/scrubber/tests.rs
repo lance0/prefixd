@@ -695,7 +695,7 @@ async fn failed_profile_cannot_renew_through_a_healthy_profile() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut a,
@@ -705,7 +705,7 @@ async fn failed_profile_cannot_renew_through_a_healthy_profile() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut b,
@@ -739,7 +739,7 @@ async fn an_expired_report_latches_even_when_fresh_readiness_later_returns() {
         state
             .scrubber
             .drive(
-                &state,
+                &ScrubberDb::interactive(&state).unwrap(),
                 &mut runtime,
                 &state.fence.begin_turn().unwrap(),
                 &mut row,
@@ -818,7 +818,7 @@ async fn late_admission_from_an_old_controller_or_epoch_is_drained_without_add()
         state
             .scrubber
             .drive(
-                &state,
+                &ScrubberDb::interactive(&state).unwrap(),
                 &mut runtime,
                 &state.fence.begin_turn().unwrap(),
                 &mut row,
@@ -1009,7 +1009,7 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
@@ -1313,7 +1313,7 @@ async fn audits(repo: &MockRepository) -> usize {
 async fn renew_pass(state: &AppState, rows: &mut [Diversion]) {
     state
         .scrubber
-        .pass(state, vec![], Instant::now() + EXPORT_BUDGET)
+        .pass(state, vec![], Instant::now())
         .await
         .unwrap();
     for row in rows.iter_mut() {
@@ -1607,11 +1607,7 @@ async fn many_active_diversions_renew_once_per_owner_and_slow_exports_only_degra
     let before = audits(&repo).await;
     ready(&state).await;
     let started = Instant::now();
-    state
-        .scrubber
-        .pass(&state, vec![], started + EXPORT_BUDGET)
-        .await
-        .unwrap();
+    state.scrubber.pass(&state, vec![], started).await.unwrap();
     assert!(
         Instant::now() - started <= EXPORT_BUDGET,
         "export reads stop inside the pass budget"
@@ -1650,11 +1646,7 @@ async fn many_active_diversions_renew_once_per_owner_and_slow_exports_only_degra
     fake.export_delay.store(60_000, SeqCst);
     ready(&state).await;
     let started = Instant::now();
-    state
-        .scrubber
-        .pass(&state, vec![], started + EXPORT_BUDGET)
-        .await
-        .unwrap();
+    state.scrubber.pass(&state, vec![], started).await.unwrap();
     assert!(Instant::now() - started <= EXPORT_BUDGET);
     assert!(state.scrubber.profiles().await["a"].armed);
     assert!(
@@ -1690,7 +1682,7 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
@@ -1702,7 +1694,7 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
@@ -1718,7 +1710,7 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
@@ -2194,7 +2186,7 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
@@ -2207,7 +2199,7 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     state
         .scrubber
         .drive(
-            &state,
+            &ScrubberDb::interactive(&state).unwrap(),
             &mut runtime,
             &state.fence.begin_turn().unwrap(),
             &mut row,
