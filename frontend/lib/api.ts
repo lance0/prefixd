@@ -2,6 +2,7 @@ import { parseDestination } from "./destination"
 import { recordApiResponse } from "./freshness"
 import apiErrorCodeFile from "./api-error-codes.json"
 import withdrawalNotSavedFile from "./withdrawal-not-saved.json"
+import diversionOnlyRefusalsFile from "./diversion-only-refusals.json"
 
 // Use relative URL to proxy through Next.js API route
 // This allows the dashboard to work on any host without hardcoded URLs
@@ -86,10 +87,10 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
     ? details.errors.filter((entry): entry is string => isText(entry))
     : []
 
-  // A well-formed future code can carry readable text, but cannot prove a refusal.
+  // A documented API error is not necessarily a pre-save refusal.
   let withdrawal: ParsedApiErrorBody["withdrawal"] = null
 
-  if (value.withdrawal === "not_saved") withdrawal = documentedStatus(code, status) ? "not_saved" : "unknown"
+  if (value.withdrawal === "not_saved") withdrawal = diversionWithdrawalRefused(code, status) ? "not_saved" : "unknown"
   else if (value.withdrawal === "unknown" || value.withdrawal === "pending") withdrawal = value.withdrawal
   const eventOutcome = isRecord(value.event_outcome) ? value.event_outcome : null
 
@@ -925,14 +926,13 @@ const apiErrorCodes: Readonly<Record<string, number>> = apiErrorCodeFile
 
 /** The controller's confirmed withdrawal refusals; a Rust test pins this file to its list. */
 const withdrawalNotSaved: Readonly<Record<string, number>> = withdrawalNotSavedFile
+const diversionOnlyRefusals: Readonly<Record<string, number>> = diversionOnlyRefusalsFile
 
 /** Whether a response with `status` may carry `code`, per the controller's registry. */
 function documentedStatus(code: string, status: number): boolean {
   if (!Object.hasOwn(apiErrorCodes, code)) return false
 
   if (code === "validation_failed") return status >= 400 && status < 500
-
-  if (code === "internal_error") return status >= 500 && status < 600 && status !== 503
 
   return apiErrorCodes[code] === status
 }
@@ -1210,9 +1210,12 @@ function parsePendingFields(
 function withdrawalRefused(code: string, status?: number): boolean {
   if (!Object.hasOwn(withdrawalNotSaved, code)) return false
 
-  const responseStatus = status ?? withdrawalNotSaved[code]
+  return documentedStatus(code, status ?? withdrawalNotSaved[code])
+}
 
-  return documentedStatus(code, responseStatus) && (code !== "internal_error" || responseStatus === withdrawalNotSaved[code])
+function diversionWithdrawalRefused(code: string, status: number): boolean {
+  return withdrawalRefused(code, status)
+    || (Object.hasOwn(diversionOnlyRefusals, code) && diversionOnlyRefusals[code] === status)
 }
 
 function parseWithdrawalErrorBody(

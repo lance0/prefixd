@@ -1049,6 +1049,11 @@ impl HttpFailure {
         self.code
             .is_some_and(|code| code.confirms_withdrawal_refusal(self.status))
     }
+
+    fn confirms_diversion_refusal(&self) -> bool {
+        self.code
+            .is_some_and(|code| code.confirms_diversion_withdrawal_refusal(self.status))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1749,9 +1754,8 @@ async fn cmd_withdraw_diversion(
             .as_deref()
             .map(|detail| format!(" {detail}"))
             .unwrap_or_default();
-        // Like the dashboard, a marker without a recognized code is unknown.
         let message = match body["withdrawal"].as_str() {
-            Some("not_saved") if failure.code.is_some() => Some(format!(
+            Some("not_saved") if failure.confirms_diversion_refusal() => Some(format!(
                 "diversion withdrawal not saved:{lead} This attempt saved nothing and sent no delete."
             )),
             Some("pending") => Some(format!(
@@ -5154,6 +5158,35 @@ mod tests {
         (result, requests.lock().unwrap().clone())
     }
 
+    async fn assert_unconfirmed_diversion(status: reqwest::StatusCode, code: &str) {
+        let body = serde_json::json!({
+            "withdrawal": "not_saved",
+            "code": code,
+            "error": "operator detail",
+        });
+        let (result, _) = run_diversion_withdraw(status, body).await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("diversion withdrawal outcome unknown"),
+            "{message}"
+        );
+        assert!(!message.contains("saved nothing"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_rejects_internal_error_at_501() {
+        assert_unconfirmed_diversion(reqwest::StatusCode::NOT_IMPLEMENTED, "internal_error").await;
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_rejects_withdrawal_unknown_at_503() {
+        assert_unconfirmed_diversion(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "withdrawal_unknown",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn diversion_withdrawal_cli_reads_the_saved_marker() {
         use reqwest::StatusCode;
@@ -5171,6 +5204,13 @@ mod tests {
                 "conflict_scrubber_state",
                 1,
                 "diversion withdrawal pending",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "not_saved",
+                "conflict_scrubber_state",
+                1,
+                "diversion withdrawal not saved",
             ),
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -5229,19 +5269,6 @@ mod tests {
                 [format!("POST /v1/diversions/{WITHDRAW_ID}/withdraw")]
             );
         }
-
-        // The server marker is authoritative even for a code outside the mitigation refusal list.
-        let body = serde_json::json!({
-            "withdrawal": "not_saved",
-            "code": "conflict_scrubber_state",
-            "error": "scrubber intent changed",
-        });
-        let (result, _) = run_diversion_withdraw(StatusCode::CONFLICT, body).await;
-        let message = cli_error(result, 1);
-        assert!(
-            message.contains("diversion withdrawal not saved"),
-            "{message}"
-        );
 
         // A response with no marker is never reported as a confirmed refusal.
         let body = serde_json::json!({"code":"mutation_outcome_unknown","error":"lost"});
