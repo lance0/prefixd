@@ -180,6 +180,517 @@ async fn local_session(observer: &PgPool) -> Id {
     id
 }
 
+fn logout(id: Id) -> Request<Body> {
+    Request::post("/v1/auth/logout")
+        .header(header::COOKIE, format!("id={id}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn write_bound_canceled_logout_releases_connection_before_unlock() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let id = local_session(&observer).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    // SHARE lets the session load finish but blocks the DELETE.
+    tokio::select! {
+        _ = lock_waiter(&observer, "%tower_sessions%session%") => (),
+        answer = app.oneshot(logout(id)) => panic!("delete did not block: {answer:?}"),
+    }
+    let _spare = pool.acquire().await.unwrap();
+    timeout(
+        Duration::from_secs(4),
+        sqlx::query("SELECT 1").execute(&pool),
+    )
+    .await
+    .expect("canceled logout still occupies the pool")
+    .unwrap();
+    lock.rollback().await.unwrap();
+    assert!(
+        PostgresStore::new(observer)
+            .load(&id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn write_bound_limits_are_local_and_never_raise_server_limits() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 1).await;
+    const LIMITS: &str = "SELECT
+        (SELECT setting::int FROM pg_settings WHERE name = 'lock_timeout'),
+        (SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'),
+        (SELECT setting::int FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout')";
+    let limits = || {
+        Repository::credential_write(
+            &pool,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            async |conn| {
+                sqlx::query_as::<_, (i32, i32, i32)>(LIMITS)
+                    .fetch_one(conn)
+                    .await
+            },
+        )
+    };
+    // Control: the same connection without the write transaction is unbounded.
+    let unbounded: (i32, i32, i32) = sqlx::query_as(LIMITS).fetch_one(&pool).await.unwrap();
+    assert_eq!(unbounded, (0, 0, 0));
+    let (lock, statement, idle) = limits().await.unwrap();
+    assert!((1..=1000).contains(&lock));
+    assert!((1..=2500).contains(&statement));
+    assert!((250..=2500).contains(&idle));
+    let restored: (i32, i32, i32) = sqlx::query_as(LIMITS).fetch_one(&pool).await.unwrap();
+    assert_eq!(restored, unbounded);
+    sqlx::raw_sql("SET lock_timeout = 120; SET statement_timeout = 700; SET idle_in_transaction_session_timeout = 200")
+        .execute(&pool).await.unwrap();
+    assert_eq!(limits().await.unwrap(), (120, 700, 200));
+}
+
+async fn password_login(observer: &PgPool, name: &str) -> Request<Body> {
+    use argon2::{Argon2, PasswordHasher};
+    let hash = Argon2::default()
+        .hash_password_with_salt(b"unavailable", b"write-bound-test")
+        .unwrap()
+        .to_string();
+    Repository::new(observer.clone())
+        .create_operator(
+            name,
+            &hash,
+            OperatorRole::Viewer,
+            None,
+            &AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+    Request::post("/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"username": name, "password": "unavailable"}).to_string(),
+        ))
+        .unwrap()
+}
+
+async fn assert_storage_failure(answer: Response) {
+    assert!(!answer.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(answer.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("seeded_store_detail"));
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "storage_unavailable");
+}
+
+#[tokio::test]
+async fn write_bound_login_final_save_fails_closed_without_a_cookie() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let request = password_login(&observer, "failed-create").await;
+    // Rotation deletes successfully; only the middleware INSERT fails.
+    sqlx::query(
+        "ALTER TABLE tower_sessions.session ADD CONSTRAINT seeded_store_detail CHECK (false)",
+    )
+    .execute(&observer)
+    .await
+    .unwrap();
+    assert_storage_failure(app.oneshot(request).await.unwrap()).await;
+}
+
+#[tokio::test]
+async fn write_bound_login_rotation_fails_closed() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let request = password_login(&observer, "failed-rotation").await;
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let answer = timeout(Duration::from_secs(6), app.clone().oneshot(request))
+        .await
+        .expect("sign-in hung on rotation")
+        .unwrap();
+    assert_storage_failure(answer).await;
+}
+
+#[tokio::test]
+async fn write_bound_save_and_logout_refuse_failed_persistence() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let id = Id::default();
+    let store = BoundedSessionStore::new(pool.clone(), Arc::new(Repository::new(pool.clone())));
+    let record = Record {
+        id,
+        data: Default::default(),
+        expiry_date: OffsetDateTime::now_utc() + CookieDuration::hours(1),
+    };
+    timeout(Duration::from_secs(4), store.create(&mut record.clone()))
+        .await
+        .expect("create hung")
+        .unwrap_err();
+    timeout(Duration::from_secs(4), store.save(&record))
+        .await
+        .expect("save hung")
+        .unwrap_err();
+    lock.rollback().await.unwrap();
+    store.save(&record).await.unwrap();
+    let mut other = record.clone();
+    store.create(&mut other).await.unwrap();
+    assert_ne!(other.id, id);
+    assert_eq!(
+        PostgresStore::new(observer.clone())
+            .load(&other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        other.id
+    );
+    let id = local_session(&observer).await;
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let answer = timeout(Duration::from_secs(4), app.oneshot(logout(id)))
+        .await
+        .expect("logout hung")
+        .unwrap();
+    assert_storage_failure(answer).await;
+    lock.rollback().await.unwrap();
+    assert!(store.load(&id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn write_bound_login_survives_blocked_last_login() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let request = password_login(&observer, "blocked-stamp").await;
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operators IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let answer = timeout(Duration::from_secs(5), app.oneshot(request))
+        .await
+        .expect("last_login blocked sign-in")
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(answer.headers().contains_key(header::SET_COOKIE));
+    lock.rollback().await.unwrap();
+    let stamped: bool = sqlx::query_scalar(
+        "SELECT last_login_at IS NOT NULL FROM operators WHERE username = 'blocked-stamp'",
+    )
+    .fetch_one(&observer)
+    .await
+    .unwrap();
+    assert!(!stamped);
+}
+
+#[tokio::test]
+async fn write_bound_refresh_does_not_send_a_cookie_on_timeout() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let id = local_session(&observer).await;
+    let store = PostgresStore::new(observer.clone());
+    let mut record = store.load(&id).await.unwrap().unwrap();
+    record.data.insert(
+        SIGNED_IN_AT.into(),
+        OffsetDateTime::now_utc().unix_timestamp().into(),
+    );
+    store.save(&record).await.unwrap();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let answer = timeout(Duration::from_secs(4), app.clone().oneshot(cookie(id)))
+        .await
+        .expect("refresh hung")
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(!answer.headers().contains_key(header::SET_COOKIE));
+    lock.rollback().await.unwrap();
+    let answer = app.oneshot(cookie(id)).await.unwrap();
+    assert!(answer.headers().contains_key(header::SET_COOKIE));
+}
+
+#[tokio::test]
+async fn write_bound_stamp_releases_its_slot_before_unlock() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let (token, _) = operator_token(&observer).await;
+    let now = chrono::Utc::now();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE api_tokens IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(2),
+        repo.touch_api_token(token.token_id, now, now),
+    )
+    .await
+    .expect("token stamp hung")
+    .unwrap_err();
+    assert_eq!(pool.num_idle(), 2);
+    lock.rollback().await.unwrap();
+    assert_eq!(last_used(&observer, token.token_id).await, None);
+}
+
+/// A refresh of a session stored an hour ago, due because a day is left.
+fn refresh<'a>(
+    repo: &'a Repository,
+    id: &'a str,
+) -> impl Future<Output = crate::error::Result<Option<i64>>> + 'a {
+    let cap = chrono::Utc::now() + chrono::Duration::days(1);
+    repo.extend_session(id, SESSION_IDLE, REFRESH_STEP, cap)
+}
+
+async fn expiry(observer: &PgPool, id: &str) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("SELECT expiry_date FROM tower_sessions.session WHERE id = $1")
+        .bind(id)
+        .fetch_one(observer)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn write_bound_blocked_refreshes_leave_a_slot_for_a_writer() {
+    use futures_util::FutureExt;
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let id = local_session(&observer).await.to_string();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let blocked = refresh(&repo, &id);
+    tokio::pin!(blocked);
+    tokio::select! {
+        _ = lock_waiter(&observer, "%tower_sessions%session%") => (),
+        result = &mut blocked => panic!("refresh did not block: {result:?}"),
+    }
+    // One slot is left, so the next refresh is skipped without queueing.
+    assert!(matches!(refresh(&repo, &id).now_or_never(), Some(Ok(None))));
+    let writer = pool.try_acquire().expect("a refresh took the last slot");
+    drop(writer);
+    lock.rollback().await.unwrap();
+    let _ = timeout(Duration::from_secs(4), blocked)
+        .await
+        .expect("refresh finishes after unlock");
+}
+
+#[tokio::test]
+async fn write_bound_canceled_refresh_releases_its_slot_before_unlock() {
+    use futures_util::FutureExt;
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let id = local_session(&observer).await.to_string();
+    let before = expiry(&observer, &id).await;
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE tower_sessions.session IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    tokio::select! {
+        _ = lock_waiter(&observer, "%tower_sessions%session%") => (),
+        result = refresh(&repo, &id) => panic!("refresh did not block: {result:?}"),
+    }
+    // While the canceled refresh drains, another must not take the last slot.
+    assert!(matches!(refresh(&repo, &id).now_or_never(), Some(Ok(None))));
+    let both = timeout(Duration::from_secs(4), async {
+        (pool.acquire().await.unwrap(), pool.acquire().await.unwrap())
+    })
+    .await
+    .expect("canceled refresh still occupies the pool");
+    drop(both);
+    lock.rollback().await.unwrap();
+    assert_eq!(expiry(&observer, &id).await, before);
+}
+
+/// A TCP proxy to PostgreSQL. Once `frozen` is set it stops forwarding
+/// server replies but keeps both sockets open, like a black-holed path: no
+/// RST, so only a client-side bound ends a wait for a reply.
+async fn freezable_proxy(observer: &PgPool) -> (u16, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let options = observer.connect_options();
+    let target = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let frozen = Arc::new(AtomicBool::new(false));
+    let flag = frozen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(target.clone())
+                .await
+                .unwrap();
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+            });
+            let frozen = flag.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                while let Ok(n @ 1..) = server_read.read(&mut buf).await {
+                    if frozen.load(SeqCst) {
+                        // Hold both halves open and never deliver.
+                        std::future::pending::<()>().await;
+                    }
+                    if client_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, frozen)
+}
+
+/// The release after an advisory write pings, which first waits for any
+/// reply still in flight. A black-holed socket must not hold the request
+/// past the write's deadline, and closing it frees the slot.
+#[tokio::test]
+async fn write_bound_black_holed_release_ends_at_the_deadline() {
+    let (_container, observer) = postgres().await;
+    let (port, frozen) = freezable_proxy(&observer).await;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            observer
+                .connect_options()
+                .as_ref()
+                .clone()
+                .host("127.0.0.1")
+                .port(port),
+        )
+        .await
+        .unwrap();
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let id = local_session(&observer).await.to_string();
+    frozen.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Every reply is now lost. Paused time jumps to each pending timer.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let refreshed = timeout(Duration::from_secs(30), refresh(&repo, &id))
+        .await
+        .expect("the release held the refresh past its deadline");
+    assert!(refreshed.is_err());
+    // Timers fire on the next whole millisecond.
+    assert!(
+        start.elapsed() <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(2),
+        "{:?} {refreshed:?}",
+        start.elapsed()
+    );
+    let stamped = timeout(
+        Duration::from_secs(30),
+        repo.touch_api_token(Uuid::new_v4(), chrono::Utc::now(), chrono::Utc::now()),
+    )
+    .await
+    .expect("the release held the stamp past its deadline");
+    assert!(stamped.is_err());
+    // Both connections were closed, not left draining in the pool.
+    assert_eq!(pool.size(), 0);
+}
+
+/// Constraint details carry the failing row, so its ID. Failed sign-in saves,
+/// refreshes and stamps log only their SQLSTATE.
+#[tokio::test]
+async fn write_bound_failures_log_sqlstate_without_credentials() {
+    use crate::test_support::{CapturedLogs, capture};
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 3).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let repo = Repository::new(pool.clone());
+    let id = local_session(&observer).await;
+    let store = PostgresStore::new(observer.clone());
+    let mut record = store.load(&id).await.unwrap().unwrap();
+    record.data.insert(
+        SIGNED_IN_AT.into(),
+        OffsetDateTime::now_utc().unix_timestamp().into(),
+    );
+    store.save(&record).await.unwrap();
+    let (token, secret) = operator_token(&observer).await;
+    let sign_in = password_login(&observer, "logged-failure").await;
+    sqlx::raw_sql(
+        "ALTER TABLE tower_sessions.session ADD CONSTRAINT seeded_store_detail CHECK (false) NOT VALID;
+         ALTER TABLE operators ADD CONSTRAINT seeded_store_detail CHECK (false) NOT VALID;
+         ALTER TABLE api_tokens ADD CONSTRAINT seeded_store_detail CHECK (false) NOT VALID",
+    )
+    .execute(&observer)
+    .await
+    .unwrap();
+
+    let logs = CapturedLogs::default();
+    let subscriber = capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    assert_storage_failure(app.clone().oneshot(sign_in).await.unwrap()).await;
+    let answer = app.oneshot(cookie(id)).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(!answer.headers().contains_key(header::SET_COOKIE));
+    token::record_use(&repo, token.token_id, &token.name, chrono::Utc::now()).await;
+    drop(subscriber);
+
+    let output = logs.text();
+    for canary in [
+        "seeded_store_detail",
+        "Failing row",
+        &id.to_string(),
+        &secret,
+    ] {
+        assert!(!output.contains(canary), "log named {canary}: {output}");
+    }
+    for message in [
+        "session write failed",
+        "failed to update last login time",
+        "session refresh failed",
+        "failed to record API token use",
+    ] {
+        let warned = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|line| {
+                line["fields"]["message"] == message && line["fields"]["sqlstate"] == "23514"
+            });
+        assert!(warned, "no {message} with its SQLSTATE: {output}");
+    }
+}
+
 fn login() -> Request<Body> {
     Request::post("/v1/auth/login")
         .header(header::CONTENT_TYPE, "application/json")

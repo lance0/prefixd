@@ -6,8 +6,14 @@
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
 `401` or `500`. A database failure while loading a session or its user is
-`503`. Only a corrupt record or a failed session save after the handler ran
-is `500`. Keep the cookie and check database availability and pool pressure.
+`503`. A corrupt record still returns `500`. Keep the cookie and check
+database availability and pool pressure.
+
+`POST /v1/auth/login` now returns `503 storage_unavailable` instead of `500`
+when it cannot confirm session rotation or save. It issues no new cookie.
+Check the current session before retrying: rotation may have ended the old one.
+Other routes can still return `500` after a handler ran but its session save
+failed. Do not assume a mutation rolled back.
 A `503` from `GET /v1/scrubbers` can also mean a busy controller. Retry the
 read rather than treating the profile list as empty. See
 [authentication](../reference/api.md#authentication).
