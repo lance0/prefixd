@@ -771,10 +771,13 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   a withdrawal, expiry or `operations.recovered` stops pending retries of that
   mitigation's or incident's trigger at the same destination, and the resolve
   waits for a trigger request already in flight before it is sent. Operational
-  alerts are handed to alerting in commit order. A trigger request that timed
-  out may still arrive at the provider after the resolve. The ordering state is
-  in memory: a controller restart or configuration reload starts fresh, so a
-  trigger retry from before the reload is not stopped by a later resolve. Chat and generic destinations do not
-  order their messages.
+  alerts are handed to alerting in commit order. Reloading or saving alerting
+  settings preserves this order even if destinations move or filters change.
+  A destination matches by provider, PagerDuty events URL or Opsgenie region,
+  and inline key or environment variable name. Removing or replacing a
+  destination stops pending trigger retries; it does not redirect them or
+  close incidents at the old destination. A request already sent can still
+  arrive after a timeout. Ordering is in memory and resets on controller
+  restart. Chat and generic destinations do not order their messages.
 - **No router evidence.** An alert reports the controller's decision, not that
   a router installed or enforced the rule.

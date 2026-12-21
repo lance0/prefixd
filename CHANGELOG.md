@@ -333,6 +333,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Reloading alerting settings no longer lets a trigger retry reopen a
+  resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
+  triggers and stop pending trigger retries across reloads, for both
+  mitigations and operational incidents. Removing or replacing a destination
+  stops its pending trigger retries.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a

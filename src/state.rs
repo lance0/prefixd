@@ -384,7 +384,7 @@ impl AppState {
             "correlation".to_string(),
         ];
         if let Some(alerting) = alerting {
-            *alerting_guard = AlertingService::new(alerting);
+            *alerting_guard = alerting_guard.reconfigured(alerting);
             *alerting_loaded_at = now;
             reloaded.push("alerting".to_string());
         }
