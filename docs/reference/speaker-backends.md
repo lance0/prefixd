@@ -343,7 +343,7 @@ version](../how-to/upgrading.md#rustbgpd-minimum-version) and the
 procedure](../how-to/upgrading.md#v0291--0300).
 Peer identity fields are decoded. Both export RPCs set `include_configured`,
 so complete walks also identify managed peers without an Established session.
-Batch and per-owner key-listing RPCs remain unused. A daemon rolled back while
+Reconciliation uses both batch export RPCs. A daemon rolled back while
 prefixd runs is still caught at runtime: an `UNIMPLEMENTED` lease RPC withdraws the lease
 capability and the leased add creates nothing.
 
@@ -612,7 +612,7 @@ Canceling is not proof that the speaker did nothing: a request the connection
 has already taken can still be applied after a takeover or an expiry. Neither
 speaker checks prefixd's fence, so the next pass reads the speaker and corrects
 it. Lease renewal does not need the fence. See
-[ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
+[ADR 042](../adr/042-controller-fence.md).
 
 Reconciliation reads the complete desired owner inventory for its POP. Malformed
 persisted rows fail the pass before repairs begin. Pending creation rows are
@@ -952,7 +952,7 @@ it already logs.
 
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
-same owner as the [controller fence](../adr/027-blackhole-mitigations.md#controller-fence).
+same owner as the [controller fence](../adr/042-controller-fence.md).
 At startup `ListInjectionLeases(owner)` recovers a live generation. Failure
 stops startup; a lease with no time left is not adopted. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A
@@ -1047,22 +1047,60 @@ Each step of this ladder is separate evidence, and none implies the next:
 | Router receipt and installation | Not observed by prefixd; the [FRR receipts](qualification/blackhole-frr-2026-10-19.md) are lab evidence only | None |
 | Router enforcement | Not observed | None |
 
-Once per reconciliation pass, after the blackhole stage, prefixd reads
-rustbgpd's `InjectionService.ListPathExportDispositions` for each active,
-enforced-origin blackhole of this POP (the stage's repair candidates), keyed
-on its host prefix and `path_id` 0, and walks every page. It also uses the
-pass's `ListNeighbors` read. Active, unexpired FlowSpec rules of this POP,
-excluding those recorded as dry-run, use `ListFlowSpecExportDispositions` with the exact
-address family and canonical components used by `AddFlowSpec`, including
-source prefixes and ports. An untagged legacy `origin_mode: null` remains
+After the blackhole stage, reconciliation reads rustbgpd's
+`InjectionService.BatchListPathExportDispositions` for this POP's active,
+enforced-origin blackholes (the stage's repair candidates), keyed on host
+prefix and `path_id` 0. Active, unexpired FlowSpec rules of this POP, excluding
+those recorded as dry-run, use `BatchListFlowSpecExportDispositions`. A walk
+can mix global and VPN rules of either IP family. Each key uses the exact
+`AddFlowSpec` family and canonical components, including source prefixes and
+ports, plus the RD for VPN rules. An untagged legacy `origin_mode: null` remains
 unknown; export observation does not infer the rule's admission mode. A
 controller running in dry-run still observes these retained rules: its current
 mode cannot prove earlier speaker state is absent. Observation announces,
 withdraws and renews nothing. Follow the
 [mode-change guidance](../how-to/upgrading.md#mitigation-origin-mode) when
-changing modes. The reads of both kinds share a rotating order and one 10-second budget per pass,
-so a stalled speaker cannot hold up expiry; a read the budget
-cuts off reports an error. A failed or cut-off read keeps the blackhole's
+changing modes. Scrubber scope checks remain separate.
+
+Both kinds share one rotating order and a 10-second budget per pass. The
+earliest unread mitigation in that order chooses the next batch's kind.
+Each page holds up to 1,000 entries. A found key costs one entry per listed
+peer, and a key that is absent, rejected or has no peers costs one. A key's
+peers can span pages. Even when `ListNeighbors` shows no Established peer, the
+batch reads still check local presence and export membership.
+
+prefixd sizes each walk to fit one page. With `R` rows per key, a walk takes
+`max(1, floor(1000 / R))` distinct keys, never more than 1,000. `R` is the
+larger of the pass's `ListNeighbors` peer count and the longest peer list a
+complete walk earlier in the same pass returned for a found key. Until either
+is known, for example when the session read failed, the walk takes one key.
+So a walk is one page while `R` covers the roster, or one key across
+`ceil(R / 1000)` pages when more than 1,000 peers are listed. A walk is never
+published in part. A pass with `N` keys takes about `ceil(N / keys per walk)`
+RPCs; with one configured peer and 1,050 distinct FlowSpec rules, that is two
+RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
+rules take 20 RPCs. When the budget ends first, the walks that finished are
+published and the next pass starts at the first unread mitigation.
+
+A page bounds rows, not time, so prefixd also sizes walks from observed cost.
+For each kind it keeps the last cost per row in process memory; a restart
+clears it. A complete walk sets the cost to its elapsed time over the rows it
+listed, counting one row for a key with no peer rows. A cut-off walk raises
+the cost to at least its elapsed time over its estimated rows, its keys times
+`R`, and never lowers it. Once a cost is known, a walk takes no more rows than
+fit a quarter of the budget, 2.5 seconds, still within one page and at least
+one key. Until then the page and probe rules above apply. So a walk the
+budget cuts off makes the next walk smaller, and the next complete walk
+restores the size its measured cost allows. Recovery needs no pass free of
+cutoffs. While each row costs the same, the size settles after the first
+complete walk and stays there. Walks are never published in part, and
+the cursor and rotation are unchanged. If even a one-key walk cannot finish
+within the budget, nothing is refreshed: each pass cuts off its first walk,
+and every unread key keeps its budget-exhausted cause and counts in
+`flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
+
+A cutoff fails the unfinished walk and marks unread keys as over budget.
+A failed or cut-off read keeps the blackhole's
 warning from its last complete read, so a transient error neither clears nor
 raises degraded health. The pass keeps the result in memory. The mitigation
 detail API, health detail and metrics read that snapshot and never call the
@@ -1114,14 +1152,32 @@ contains a bound address on that interface. The two reads are separate snapshots
 For a failed export read or an absent local route, only the optional session
 snapshot supplies this diagnostic list; null means membership was not observed.
 
-A failed or partial read is an observation error. `NOT_FOUND` on the first page
-means the speaker holds no local route at the key (`no_local_route`, which
-reconciliation repairs). `ABORTED` on any page discards the walk and restarts
-once from the first page; another abort fails the read. Any other error after
-the first page, a repeated page token or scoped peer identity, or an unknown
-disposition fails the whole read. An error is never
-reported as no peers or as success, and it is distinct from a successful empty
-list, which means no peer is Established. GoBGP reports `unsupported`.
+The opaque continuation token binds the ordered keys, `include_configured`
+and the daemon's version checks. There is no separate `page_version` on
+these RPCs. `ABORTED` discards all pages and allows one restart within the
+same budget. A second abort, RPC failure (including `NOT_FOUND`), repeated
+token, malformed peer row or missing key fails the whole walk. Only a complete
+walk can report `found=false` without a key error as `no_local_route`.
+A key error fails that key alone. A found key with no peer rows is an
+observed empty result. GoBGP reports `unsupported`.
+
+When a published pass has any warning or read error, it logs one `export
+observation summary` warning in place of per-rule warnings with `prefix`,
+`kind`, `reason` or `error`. Its fields:
+
+| Field | Value |
+|---|---|
+| `mitigations` | Blackholes and FlowSpec rules chosen for the pass, including keys a cutoff left unread. This is the candidate count, not the number observed, so do not read it as coverage |
+| `committed` | Keys a complete read showed committed to at least one peer |
+| `all_down` | `true` if the pass's session read found no Established FSM; omitted if that read failed or was unsupported |
+| `blackhole_reasons`, `flowspec_reasons` | A JSON object of warning reason to count, keys sorted, as a string; `{}` when none. For example `{"no_established_peer":1050}`. Counts every warning the published evidence holds, including one kept from the last complete read when this pass's read failed or was cut off, so a key can count in both its reason and its errors |
+| `blackhole_errors`, `flowspec_errors` | Keys whose read failed, including cutoffs |
+| `budget_exhausted` | `true` if the budget ended the pass |
+
+A clean pass logs nothing. A pass whose fence epoch changed is not published
+and logs nothing either. `all_down` comes from a separate session read, so a
+peer can come up between reads: `all_down=true` with a nonzero `committed`
+means the export rows saw that peer. The export rows decide dispositions.
 
 An observed blackhole committed to no Established peer, because every listed
 peer is withheld or pending or none is Established, is exported to no router.
@@ -1171,14 +1227,9 @@ A held route is not a missing route: reconciliation repairs only routes absent
 from the speaker's local RIB, so it neither re-adds nor retries one. Any other
 pending reason, or a mix with `selection_deferred`, stays `pending`.
 
-rustbgpd v0.80.0 supplies the FlowSpec export-disposition RPC used here, plus
-batch unicast reads, configured-peer rows and typed validation-deny details.
-prefixd consumes configured-peer rows for both route kinds; blackhole reads
-remain per key, and typed validation-deny detail is not exposed. The separate
-session observation enriches FSM state and unbound interfaces. A read is complete
-or an error. When the daemon aborts a paged read because the route, its Established peers or their
-export settings changed between pages, prefixd discards the pages and restarts
-once; a second abort is an error.
+Changes to a requested route, the managed or Established peer set or export
+settings can invalidate a continuation. Delivery progress remains live across
+pages. The public evidence does not expose typed validation-deny details.
 
 `tests/integration_rustbgpd_peer.rs` reads the dispositions from a released
 rustbgpd peered with GoBGP over IPv4 and IPv6 unicast: `committed` for both

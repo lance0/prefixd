@@ -706,6 +706,29 @@ struct SpeakerHealth {
     scrubbers_unavailable: bool,
     #[serde(default)]
     daemon: Option<DaemonHealthObservation>,
+    /// Existing health-detail exports, read for human reason detail only;
+    /// status JSON keeps its established shape. An unreadable summary reads as
+    /// absent, so status still shows the health that loaded.
+    #[serde(default, deserialize_with = "lenient", skip_serializing)]
+    blackhole_exports: Option<ExportSummary>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing)]
+    flowspec_exports: Option<ExportSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportSummary {
+    #[serde(default)]
+    unexported: Vec<UnexportedRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnexportedRule {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1690,12 +1713,8 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
         DiversionCommands::List => client.get("/v1/diversions").await?,
         DiversionCommands::Get { id } => client.get(&format!("/v1/diversions/{id}")).await?,
         DiversionCommands::Withdraw { id, reason } => {
-            client
-                .post(
-                    &format!("/v1/diversions/{id}/withdraw"),
-                    &serde_json::json!({ "reason": reason }),
-                )
-                .await?
+            let id = id.to_string();
+            cmd_withdraw_diversion(client, &id, reason).await?
         }
         DiversionCommands::Preview { file } => {
             submit_diversion(client, read_diversion_request(&file)?, None).await?
@@ -1711,8 +1730,100 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
     Ok(())
 }
 
+async fn cmd_withdraw_diversion(
+    client: &Client,
+    id: &str,
+    reason: String,
+) -> Result<serde_json::Value, CliError> {
+    let path = format!("/v1/diversions/{id}/withdraw");
+    let resp = client
+        .post_response(&path, &serde_json::json!({ "reason": reason }))
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, None, error))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        let failure = HttpFailure::new(status, &body);
+        let detail = body["error"].as_str().map(human_text);
+        let lead = detail
+            .as_deref()
+            .map(|detail| format!(" {detail}"))
+            .unwrap_or_default();
+        // Like the dashboard, a marker without a recognized code is unknown.
+        let message = match body["withdrawal"].as_str() {
+            Some("not_saved") if failure.code.is_some() => Some(format!(
+                "diversion withdrawal not saved:{lead} This attempt saved nothing and sent no delete."
+            )),
+            Some("pending") => Some(format!(
+                "diversion withdrawal pending:{lead} Saved; completion is unconfirmed. Check the diversions and audit before retrying; do not recreate the rule."
+            )),
+            None if failure.auth_refusal() => detail,
+            Some(_) => Some(format!(
+                "diversion withdrawal outcome unknown:{lead} Check the diversions and audit before retrying; do not recreate the rule."
+            )),
+            None => Some(format!(
+                "diversion withdrawal outcome unknown:{lead} The controller did not say whether the withdrawal was saved. Check the diversions and audit before retrying; do not recreate the rule."
+            )),
+        };
+        return Err(format_http_error(failure, message, client.credential()));
+    }
+    response_json::<serde_json::Value>(resp)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, Some(status), error))
+}
+
 /// How long `status` waits for the operation mode, response body included.
 const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Most per-item detail lines `status` prints under one heading.
+const STATUS_DETAIL_LINES: usize = 32;
+
+/// Human lines for degraded health reasons, including the bounded export reason
+/// from the existing speaker summary when an unexported condition is reported.
+fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
+    let mut lines = Vec::new();
+    for reason in &health.reasons {
+        lines.push(format!(
+            "Reason: {}: {}",
+            human_text(&reason.code),
+            human_text(&reason.message)
+        ));
+        let (kind, exports) = match reason.code.as_str() {
+            "flowspec_export_unexported" => (
+                "FlowSpec",
+                health
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| speaker.flowspec_exports.as_ref()),
+            ),
+            "blackhole_export_unexported" => (
+                "Blackhole",
+                health
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| speaker.blackhole_exports.as_ref()),
+            ),
+            _ => continue,
+        };
+        let Some(exports) = exports else {
+            continue;
+        };
+        // The health list is unbounded; cap it like the down-router lines.
+        for rule in exports.unexported.iter().take(STATUS_DETAIL_LINES) {
+            lines.push(format!(
+                "  {kind} unexported {}: {} - {}",
+                human_text(&rule.prefix),
+                human_text(&rule.reason),
+                human_text(&rule.message),
+            ));
+        }
+        let more = exports.unexported.len().saturating_sub(STATUS_DETAIL_LINES);
+        if more > 0 {
+            lines.push(format!("  and {more} more"));
+        }
+    }
+    lines
+}
 
 fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
     match sessions.status.as_str() {
@@ -1739,7 +1850,9 @@ fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
                     human_text(&down.state)
                 ));
             }
-            let more = enabled.saturating_sub(established).saturating_sub(32);
+            let more = enabled
+                .saturating_sub(established)
+                .saturating_sub(STATUS_DETAIL_LINES);
             if more > 0 {
                 lines.push(format!("  and {more} more"));
             }
@@ -1821,11 +1934,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             println!("{}", serde_json::to_string_pretty(&health).unwrap());
         }
         OutputFormat::Table => {
-            println!("Status: {}", health.status);
-            for reason in &health.reasons {
-                println!("Reason: {}: {}", reason.code, reason.message);
+            println!("Status: {}", human_text(&health.status));
+            for line in status_reason_lines(&health) {
+                println!("{line}");
             }
-            println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
+            println!(
+                "Mode: {}",
+                human_text(health.mode.as_deref().unwrap_or("unavailable"))
+            );
             println!(
                 "Controller version: {}",
                 health
@@ -1833,7 +1949,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     .as_deref()
                     .map_or("unavailable".into(), human_text)
             );
-            println!("Controller build: {}", health.build);
+            println!(
+                "Controller build: {}",
+                human_text(&health.build.to_string())
+            );
             match health.active_mitigations {
                 // The count can include simulations, so it claims intent only.
                 Some(count) if health.mode.as_deref() != Some("dry-run") => {
@@ -1843,7 +1962,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 None => println!("Active Mitigations: unavailable"),
             }
             if let Some(speaker) = &health.speaker {
-                println!("Speaker: {}", speaker.backend);
+                println!("Speaker: {}", human_text(&speaker.backend));
                 if speaker.scrubbers_unavailable {
                     println!("  Scrubber readiness: unavailable");
                 }
@@ -1851,7 +1970,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     Some(daemon) if daemon.status == "observed" => {
                         println!(
                             "  Daemon version: {}",
-                            daemon.version.as_deref().unwrap_or("unavailable")
+                            human_text(daemon.version.as_deref().unwrap_or("unavailable"))
                         );
                         println!(
                             "  Daemon uptime: {}",
@@ -1869,10 +1988,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                         );
                         println!(
                             "  Observed at: {}",
-                            daemon.observed_at.as_deref().unwrap_or("unavailable")
+                            human_text(daemon.observed_at.as_deref().unwrap_or("unavailable"))
                         );
                     }
-                    Some(daemon) => println!("  Daemon metadata: {}", daemon.status),
+                    Some(daemon) => {
+                        println!("  Daemon metadata: {}", human_text(&daemon.status))
+                    }
                     None => println!("  Daemon metadata: unavailable"),
                 }
                 if !speaker.capabilities.rule_reader {
@@ -1886,7 +2007,11 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             } else {
                 "○"
             };
-            println!("  {} Database: {}", db_indicator, health.database);
+            println!(
+                "  {} Database: {}",
+                db_indicator,
+                human_text(&health.database)
+            );
             if let Some(schema) = &health.schema {
                 let applied = schema
                     .applied
@@ -1901,12 +2026,15 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             if let Some(ref err) = health.gobgp.error {
                 println!(
                     "  {} Peer observation: {} ({})",
-                    peer_indicator, health.gobgp.status, err
+                    peer_indicator,
+                    human_text(&health.gobgp.status),
+                    human_text(err)
                 );
             } else {
                 println!(
                     "  {} Peer observation: {}",
-                    peer_indicator, health.gobgp.status
+                    peer_indicator,
+                    human_text(&health.gobgp.status)
                 );
             }
             if let Some(backlog) = &health.withdrawal_backlog {
@@ -1929,7 +2057,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 }
             }
             if let Err(error) = health.require_peer_observation() {
-                println!("  {error}");
+                println!("  {}", human_text(&error));
             } else if health.bgp_sessions.is_empty() {
                 println!("  (none configured)");
             } else {
@@ -2297,15 +2425,36 @@ fn same_mitigation_id(returned: &str, requested: &str) -> bool {
     }
 }
 
-fn unreadable_withdrawal_answer(status: Option<reqwest::StatusCode>, error: CliError) -> CliError {
+/// What a withdrawal command names and where it sends the operator to check.
+struct WithdrawalSubject {
+    name: &'static str,
+    check: &'static str,
+}
+
+const MITIGATION_WITHDRAWAL: WithdrawalSubject = WithdrawalSubject {
+    name: "withdrawal",
+    check: "pending withdrawals",
+};
+
+const DIVERSION_WITHDRAWAL: WithdrawalSubject = WithdrawalSubject {
+    name: "diversion withdrawal",
+    check: "the diversions",
+};
+
+fn unreadable_withdrawal_answer(
+    subject: WithdrawalSubject,
+    status: Option<reqwest::StatusCode>,
+    error: CliError,
+) -> CliError {
     if status.is_none() && error.category != ExitCategory::Connection {
         return error;
     }
     let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
+    let WithdrawalSubject { name, check } = subject;
     CliError::new(
         error.category,
         format!(
-            "withdrawal outcome unknown{status}: {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+            "{name} outcome unknown{status}: {error}. Check {check} and audit before retrying; do not recreate the rule."
         ),
     )
 }
@@ -2321,7 +2470,7 @@ async fn cmd_withdraw_mitigation(
     let resp = client
         .post_response(&path, &body)
         .await
-        .map_err(|error| unreadable_withdrawal_answer(None, error))?;
+        .map_err(|error| unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, None, error))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -2340,9 +2489,9 @@ async fn cmd_withdraw_mitigation(
         };
         return Err(format_http_error(failure, message, client.credential()));
     }
-    let answer: serde_json::Value = response_json(resp)
-        .await
-        .map_err(|error| unreadable_withdrawal_answer(Some(status), error))?;
+    let answer: serde_json::Value = response_json(resp).await.map_err(|error| {
+        unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, Some(status), error)
+    })?;
     if answer["mitigation_id"]
         .as_str()
         .is_some_and(|returned| same_mitigation_id(returned, id))
@@ -3157,6 +3306,215 @@ mod tests {
         let odd = read(serde_json::json!(30), serde_json::json!(null));
         assert_eq!(odd.version, None);
         assert_eq!(odd.status, "degraded");
+    }
+
+    #[test]
+    fn status_reason_lines_show_degraded_reasons_and_unexported_export_reason() {
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": {
+                    "rules": 1,
+                    "unexported": [{
+                        "mitigation_id": "00000000-0000-0000-0000-000000000001",
+                        "prefix": "203.0.113.10/32",
+                        "reason": "no_established_peer",
+                        "message": "No peer session is Established, so no router is sent the route."
+                    }]
+                }
+            },
+            "reasons": [
+                {
+                    "code": "flowspec_export_unexported",
+                    "message": "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported."
+                },
+                {
+                    "code": "router_session_down",
+                    "message": "An enabled router session is not Established; active rules are not applied there. See router_sessions."
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            status_reason_lines(&health),
+            vec![
+                "Reason: flowspec_export_unexported: An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.".to_string(),
+                "  FlowSpec unexported 203.0.113.10/32: no_established_peer - No peer session is Established, so no router is sent the route.".to_string(),
+                "Reason: router_session_down: An enabled router session is not Established; active rules are not applied there. See router_sessions.".to_string(),
+            ]
+        );
+        let json = serde_json::to_value(&health).unwrap();
+        assert!(
+            json["speaker"].get("flowspec_exports").is_none(),
+            "status JSON keeps its established shape: {json}"
+        );
+        assert!(
+            json["speaker"].get("blackhole_exports").is_none(),
+            "status JSON keeps its established shape: {json}"
+        );
+    }
+
+    #[test]
+    fn status_reason_lines_are_empty_when_healthy_or_dry_run() {
+        let healthy: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy",
+            "bgp_sessions": { "192.0.2.1": "established" },
+            "active_mitigations": 0,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 0, "unexported": [] }
+            },
+            "reasons": []
+        }))
+        .unwrap();
+        assert!(status_reason_lines(&healthy).is_empty());
+
+        // A fresh dry-run mitigation is simulated, not announced, and excluded
+        // from export evidence, so status has no reason lines.
+        let dry_run: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy",
+            "mode": "dry-run",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 0, "unexported": [] }
+            },
+            "reasons": []
+        }))
+        .unwrap();
+        assert!(status_reason_lines(&dry_run).is_empty());
+    }
+
+    #[test]
+    fn status_reason_lines_cap_unexported_rules() {
+        let unexported: Vec<_> = (0..40)
+            .map(|index| {
+                serde_json::json!({
+                    "prefix": format!("203.0.113.{index}/32"),
+                    "reason": "no_established_peer",
+                    "message": "No peer session is Established."
+                })
+            })
+            .collect();
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 40,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 40, "unexported": unexported }
+            },
+            "reasons": [{
+                "code": "flowspec_export_unexported",
+                "message": "An active FlowSpec rule is committed to no Established peer."
+            }]
+        }))
+        .unwrap();
+        let lines = status_reason_lines(&health);
+        // One reason, 32 rule lines and the remainder.
+        assert_eq!(lines.len(), 34, "{lines:#?}");
+        assert_eq!(
+            lines[32],
+            "  FlowSpec unexported 203.0.113.31/32: no_established_peer - No peer session is Established."
+        );
+        assert_eq!(lines[33], "  and 8 more");
+    }
+
+    #[test]
+    fn status_reads_a_malformed_export_summary_as_absent() {
+        for exports in [
+            serde_json::json!(null),
+            serde_json::json!("unreadable"),
+            serde_json::json!({ "unexported": "unreadable" }),
+            serde_json::json!({ "unexported": [{ "prefix": 5 }] }),
+        ] {
+            let health: HealthResponse = serde_json::from_value(serde_json::json!({
+                "status": "degraded",
+                "bgp_sessions": {},
+                "active_mitigations": 1,
+                "database": "connected",
+                "gobgp": { "status": "connected" },
+                "speaker": {
+                    "backend": "rustbgpd",
+                    "capabilities": { "rule_reader": true, "peer_observer": true },
+                    "flowspec_exports": exports,
+                    "blackhole_exports": exports
+                },
+                "reasons": [
+                    { "code": "flowspec_export_unexported", "message": "FlowSpec." },
+                    { "code": "blackhole_export_unexported", "message": "Blackhole." }
+                ]
+            }))
+            .unwrap_or_else(|error| panic!("{exports}: {error}"));
+            assert_eq!(
+                status_reason_lines(&health),
+                vec![
+                    "Reason: flowspec_export_unexported: FlowSpec.".to_string(),
+                    "Reason: blackhole_export_unexported: Blackhole.".to_string(),
+                ],
+                "{exports}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_reason_lines_escape_health_and_export_text() {
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": {
+                    "unexported": [{
+                        "prefix": "203.0.113.10/32\nspoof",
+                        "reason": "no_established_peer",
+                        "message": "x\u{1b}[31my"
+                    }]
+                }
+            },
+            "reasons": [
+                {
+                    "code": "flowspec_export_unexported",
+                    "message": "bad\u{1b}[2J\nline"
+                },
+                {
+                    "code": "schema_mismatch",
+                    "message": "a\u{202e}b"
+                }
+            ]
+        }))
+        .unwrap();
+        let lines = status_reason_lines(&health);
+        let joined = lines.join("\n");
+        assert_eq!(lines.len(), 3);
+        assert!(joined.contains("\\u{1b}[2J\\nline"), "{joined}");
+        assert!(joined.contains("a\\u{202e}b"), "{joined}");
+        assert!(
+            joined.contains("203.0.113.10/32\\nspoof: no_established_peer - x\\u{1b}[31my"),
+            "{joined}"
+        );
+        assert!(!joined.contains('\u{1b}'), "{joined}");
+        assert!(!joined.contains('\u{202e}'), "{joined}");
     }
 
     #[test]
@@ -4766,6 +5124,153 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, requests, server)
+    }
+
+    async fn run_diversion_withdraw(
+        status: reqwest::StatusCode,
+        body: serde_json::Value,
+    ) -> (Result<(), CliError>, Vec<String>) {
+        let (base, requests, server) = one_response_server(status, body).await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_diversions(
+            &client,
+            DiversionCommands::Withdraw {
+                id: uuid::Uuid::parse_str(WITHDRAW_ID).unwrap(),
+                reason: "attack ended".into(),
+            },
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        (result, requests.lock().unwrap().clone())
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_reads_the_saved_marker() {
+        use reqwest::StatusCode;
+        for (status, marker, code, exit, label) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "not_saved",
+                "invalid_reason",
+                6,
+                "diversion withdrawal not saved",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "pending",
+                "conflict_scrubber_state",
+                1,
+                "diversion withdrawal pending",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "pending",
+                "fence_lost",
+                1,
+                "diversion withdrawal pending",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown",
+                "mutation_outcome_unknown",
+                1,
+                "diversion withdrawal outcome unknown",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "pending",
+                "conflict_wrong_pop",
+                1,
+                "diversion withdrawal pending",
+            ),
+        ] {
+            let body = serde_json::json!({
+                "withdrawal": marker,
+                "code": code,
+                "error": "operator detail",
+            });
+            let (result, requests) = run_diversion_withdraw(status, body).await;
+            let message = cli_error(result, exit);
+            assert!(message.contains(label), "{message}");
+            assert!(message.contains("operator detail"), "{message}");
+            assert_eq!(
+                requests,
+                [format!("POST /v1/diversions/{WITHDRAW_ID}/withdraw")]
+            );
+        }
+
+        // The server marker is authoritative even for a code outside the mitigation refusal list.
+        let body = serde_json::json!({
+            "withdrawal": "not_saved",
+            "code": "conflict_scrubber_state",
+            "error": "scrubber intent changed",
+        });
+        let (result, _) = run_diversion_withdraw(StatusCode::CONFLICT, body).await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("diversion withdrawal not saved"),
+            "{message}"
+        );
+
+        // A response with no marker is never reported as a confirmed refusal.
+        let body = serde_json::json!({"code":"mutation_outcome_unknown","error":"lost"});
+        let (result, _) = run_diversion_withdraw(StatusCode::INTERNAL_SERVER_ERROR, body).await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("diversion withdrawal outcome unknown"),
+            "{message}"
+        );
+
+        // A `not_saved` marker without a recognized code is not trusted.
+        for code in [serde_json::json!("no_such_code"), serde_json::Value::Null] {
+            let body = serde_json::json!({
+                "withdrawal": "not_saved",
+                "code": code,
+                "error": "operator detail",
+            });
+            let (result, _) = run_diversion_withdraw(StatusCode::CONFLICT, body).await;
+            let message = cli_error(result, 1);
+            assert!(
+                message.contains("diversion withdrawal outcome unknown"),
+                "{message}"
+            );
+        }
+
+        // A missing `error` leaves no double space.
+        let body = serde_json::json!({"withdrawal":"not_saved","code":"invalid_reason"});
+        let (result, _) = run_diversion_withdraw(StatusCode::BAD_REQUEST, body).await;
+        let message = cli_error(result, 6);
+        assert!(
+            message.contains("diversion withdrawal not saved: This attempt"),
+            "{message}"
+        );
+        assert!(!message.contains("  "), "{message}");
+    }
+
+    /// A `2xx` whose body cannot be read may still have saved the withdrawal.
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_reports_an_unreadable_accepted_answer_as_unknown() {
+        let (base, server) = body_response_server(202, "Accepted", b"not json", 8, false).await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_diversions(
+            &client,
+            DiversionCommands::Withdraw {
+                id: uuid::Uuid::parse_str(WITHDRAW_ID).unwrap(),
+                reason: "attack ended".into(),
+            },
+        )
+        .await;
+        server.abort();
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("diversion withdrawal outcome unknown (202 Accepted)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Check the diversions and audit"),
+            "{message}"
+        );
     }
 
     async fn run_mitigation_withdraw(

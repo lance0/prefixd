@@ -5,6 +5,8 @@ use crate::db::{MockRepository, RepositoryTrait};
 mod return_leg;
 #[path = "turn_tests.rs"]
 mod turns;
+#[path = "withdrawal_marker_tests.rs"]
+mod withdrawal_markers;
 use async_trait::async_trait;
 use std::sync::{
     Mutex as StdMutex,
