@@ -4,7 +4,9 @@
 use super::*;
 use crate::bgp::{FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
-use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter};
+use crate::db::turn_tests::{
+    configure_synchronous_standby, lock_waiter, wait_backend_gone, wait_sync_rep,
+};
 use crate::observability::metrics::{GUARDRAIL_REJECTIONS, METRICS_TEST_LOCK};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -401,50 +403,6 @@ async fn manual_creation_count_and_rate_reads_charge_the_lifecycle_budget() {
     }
     blocker.rollback().await.unwrap();
     original_pool_settings(&single).await;
-}
-
-pub(super) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
-    let gone = async {
-        loop {
-            let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
-                    .bind(backend)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if !alive {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .expect("terminated backend exits");
-}
-
-pub(super) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
-    let waiting = async {
-        loop {
-            let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
-                   AND application_name = $1 AND pid <> pg_backend_pid()
-                 LIMIT 1",
-            )
-            .bind(application)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(pid) = waiter {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("COMMIT waits for the synchronous standby")
 }
 
 async fn row_for(pool: &PgPool, host: &str) -> Option<(Uuid, String)> {
@@ -1222,7 +1180,6 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
         let single = lifecycle_pool(&pool, MANUAL_APP).await;
         configure_synchronous_standby(
             &pool,
-            &[&single],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -1289,13 +1246,8 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
                 .iter()
                 .any(|action| action == "create")
         );
-        configure_synchronous_standby(
-            &pool,
-            &[&single],
-            "ALTER SYSTEM RESET synchronous_standby_names",
-            "",
-        )
-        .await;
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
         original_pool_settings(&single).await;
     }
 
@@ -1377,7 +1329,6 @@ async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
     state.repo.insert_mitigation(&m).await.unwrap();
     configure_synchronous_standby(
         &pool,
-        &[&single],
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         "prefixd_missing_standby",
     )
@@ -1403,13 +1354,7 @@ async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
     assert_eq!(answer["code"], "withdrawal_unknown");
     assert!(!answer.to_string().contains("SQLSTATE"));
     wait_backend_gone(&pool, pid).await;
-    configure_synchronous_standby(
-        &pool,
-        &[&single],
-        "ALTER SYSTEM RESET synchronous_standby_names",
-        "",
-    )
-    .await;
+    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
     let saved = state.repo.pending_withdrawals(Some(POP)).await.unwrap();
     assert_eq!(saved.len(), 1);
     let (status, replay) = post(&app, &path, json!({"reason":"replacement"})).await;

@@ -3,7 +3,9 @@
 //! slow successful speaker delete that leaves Finish its own share.
 
 use super::*;
-use crate::db::turn_tests::{configure_synchronous_standby, postgres};
+use crate::db::turn_tests::{
+    configure_synchronous_standby, postgres, wait_backend_gone, wait_sync_rep,
+};
 use crate::db::{ListParams, Repository, RepositoryTrait};
 use crate::domain::{DeferredUnban, FlowSpecRule, WithdrawalRequest};
 use crate::error::PrefixdError;
@@ -814,50 +816,6 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
 
 const COMPLETION_APP: &str = "scheduler-withdraw-completion";
 
-async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
-    let waiting = async {
-        loop {
-            let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
-                   AND application_name = $1 AND pid <> pg_backend_pid()
-                 LIMIT 1",
-            )
-            .bind(application)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(pid) = waiter {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("COMMIT waits for the synchronous standby")
-}
-
-async fn wait_backend_gone(pool: &PgPool, backend: i32) {
-    let gone = async {
-        loop {
-            let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
-                    .bind(backend)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if !alive {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .expect("terminated backend exits");
-}
-
 async fn repair_pass(reconciler: &ReconciliationLoop, blackhole: bool) -> anyhow::Result<()> {
     if blackhole {
         let mut readd = false;
@@ -978,7 +936,6 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         let request = observer.begin_withdrawal(&request, None).await.unwrap();
         configure_synchronous_standby(
             &pool,
-            &[&completion_pool],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -1054,13 +1011,8 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
             "blackhole={blackhole}"
         );
         assert!(state.mitigation_lock.try_lock().is_ok());
-        configure_synchronous_standby(
-            &pool,
-            &[&completion_pool, &single],
-            "ALTER SYSTEM RESET synchronous_standby_names",
-            "",
-        )
-        .await;
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
         completion_pool.close().await;
         single.close().await;
     }
@@ -1089,7 +1041,6 @@ async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
         };
         configure_synchronous_standby(
             &pool,
-            &[&f.single],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -1114,13 +1065,8 @@ async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
             "finish={finish}: unknown commit reported success: {error:?}"
         );
         wait_backend_gone(&pool, pid).await;
-        configure_synchronous_standby(
-            &pool,
-            &[&f.single],
-            "ALTER SYSTEM RESET synchronous_standby_names",
-            "",
-        )
-        .await;
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
 
         let request = request_row(&pool, id)
             .await

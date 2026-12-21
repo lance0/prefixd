@@ -4,7 +4,7 @@ use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecWriter};
 use crate::config::{
     AuthMode, BgpMode, BlackholeConfig, Inventory, OperationMode, Playbooks, Settings,
 };
-use crate::db::turn_tests::configure_synchronous_standby;
+use crate::db::turn_tests::{configure_synchronous_standby, wait_backend_gone, wait_sync_rep};
 use crate::domain::{
     ActionParams, ActionType, AttackVector, BlackholeRule, MatchCriteria, Mitigation,
     MitigationIntent, WithdrawalRequest,
@@ -250,50 +250,6 @@ async fn row_status(pool: &PgPool, id: Uuid) -> String {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
-    let waiting = async {
-        loop {
-            let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
-                   AND application_name = $1 AND pid <> pg_backend_pid()
-                 LIMIT 1",
-            )
-            .bind(application)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(pid) = waiter {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("COMMIT waits for the synchronous standby")
-}
-
-async fn wait_backend_gone(pool: &PgPool, backend: i32) {
-    let gone = async {
-        loop {
-            let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
-                    .bind(backend)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if !alive {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .expect("terminated backend exits");
 }
 
 fn error_lines(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
@@ -922,7 +878,6 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         live(&Repository::new(pool.clone()), &speaker, &row).await;
         configure_synchronous_standby(
             &pool,
-            &[&single],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -982,13 +937,8 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         );
         assert!(pending_ids(&pool).await.is_empty());
         assert_eq!(speaker.deletes.load(SeqCst), 0);
-        configure_synchronous_standby(
-            &pool,
-            &[&single],
-            "ALTER SYSTEM RESET synchronous_standby_names",
-            "",
-        )
-        .await;
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
         original_pool_settings(&single).await;
     }
     // Fence loss before the upsert commits: 503 and no entry or sweep.
@@ -1359,7 +1309,6 @@ async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_erro
     .unwrap();
     configure_synchronous_standby(
         &pool,
-        &[&single],
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         "prefixd_missing_standby",
     )
@@ -1430,13 +1379,7 @@ async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_erro
     assert_eq!(pending_ids(&pool).await, vec![row.mitigation_id]);
     assert_eq!(row_status(&pool, row.mitigation_id).await, "active");
     assert_eq!(speaker.deletes.load(SeqCst), 0);
-    configure_synchronous_standby(
-        &pool,
-        &[&single],
-        "ALTER SYSTEM RESET synchronous_standby_names",
-        "",
-    )
-    .await;
+    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
     original_pool_settings(&single).await;
 }
 
