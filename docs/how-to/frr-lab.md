@@ -8,7 +8,10 @@ Containerlab is not needed.
 FRR stores received FlowSpec routes in its BGP table. It does not program a
 dataplane or filter traffic here, so the output is control-plane evidence only.
 The overlay does not publish BGP ports on the host or edit your configuration
-files; it is enabled only when you select `docker-compose.lab.yml`.
+files; it is enabled only when you select `docker-compose.lab.yml`. Use it on a
+fresh test stack only: it removes the speaker's published BGP port 179, so on a
+stack with real routers it would drop their sessions. It needs Docker Compose
+2.24.4 or later because it uses `!reset`.
 
 ## Start the stack with the overlay
 
@@ -58,9 +61,11 @@ MITIGATION_ID=$(
     --action discard --ttl-seconds 300 --reason "lab FlowSpec check" \
     < .prefixd/cli.token | jq -r .mitigation_id
 )
+echo "$MITIGATION_ID"
 ```
 
-The command prints the new mitigation as JSON. Read FRR's table again:
+The command substitution stores the new mitigation ID for the withdrawal, and
+`echo` prints it as a check that it is not empty. Read FRR's table again:
 
 ```bash
 docker compose exec frr vtysh -c "show bgp ipv4 flowspec"
@@ -75,9 +80,16 @@ The table now contains the rule, for example:
 Displayed 1 routes and 1 total paths
 ```
 
-`203.0.113.10/32` is the destination, `proto = 17` is UDP, `dstp = 53` is the
-destination port, and the empty extended community action is discard. If the
-table stays empty, check `show bgp neighbors 192.0.2.2`: a peer AS mismatch
+`203.0.113.10/32` is the destination, `proto = 17` is UDP, and `dstp = 53` is
+the destination port. This summary table does not show the action; the detail
+view does:
+
+```bash
+docker compose exec frr vtysh -c "show bgp ipv4 flowspec detail json"
+```
+
+Its output includes `"ecomlist":"FS:rate 0.000000"` for this discard rule. If
+the table stays empty, check `show bgp neighbors 192.0.2.2`: a peer AS mismatch
 leaves the session out of `Established`.
 
 ## Withdraw the rule
