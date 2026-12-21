@@ -388,6 +388,15 @@ Check these on the release candidate before opening the release PR:
       one Compose quickstart on the `rustbgpd` profile. Pull requests don't run
       them, and `just gate` covers only the host's architecture. A failure there
       blocks the release.
+- [ ] Online `prefixdctl update verify` passes against a published release,
+      including a live `cosign initialize`. PR CI checks verification only
+      against a recorded trusted root. With cosign 3.1.6 on `PATH` and direct
+      HTTPS access to GitHub and Sigstore, run:
+
+      ```bash
+      cargo test --locked --all-features --test integration_update_verify published_release -- --ignored
+      ```
+
 - [ ] Interop, including the FastNetMon lane, passes on the release candidate.
       Record its run URL and commit. After merge, the release gate also requires
       a successful Interop push run on the exact release commit.

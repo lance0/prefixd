@@ -207,16 +207,22 @@ mod tests {
         }
     }
 
-    // A bogus mirror breaks any TUF lookup, so this passes only if every
-    // verify-blob uses the initialized trusted root.
+    // Lay out a home as `initialize` leaves it, with the recorded trusted root
+    // and a bogus mirror that breaks any TUF lookup. This passes only if every
+    // verify-blob uses the initialized trusted root. `published_release` covers
+    // a live `initialize` (release checklist preconditions).
     #[tokio::test]
-    #[ignore = "requires network and independently installed cosign 3.1.6"]
+    #[ignore = "requires independently installed cosign 3.1.6"]
     async fn initialized_root_is_the_only_trust_source() {
-        let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let release = fixtures.join("update");
         let manifest = fs::read(release.join(MANIFEST)).unwrap();
         let signed = super::super::policy::parse(&manifest, "v0.30.0").unwrap();
-        let trust = initialize().await.unwrap();
-        let home = home(trust.path());
+        let dir = tempfile::tempdir().unwrap();
+        let home = home(dir.path());
+        let root = trusted_root(&home);
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        fs::copy(fixtures.join("update-trust/trusted-root.json"), &root).unwrap();
         fs::write(
             home.join(".sigstore/root/remote.json"),
             r#"{"mirror":"https://tuf.example.invalid"}"#,
