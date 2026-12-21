@@ -198,7 +198,8 @@ describe("alerting panel operational incidents", () => {
   })
 
   it("shows the opt-in and removes it cleanly when unchecked", async () => {
-    const opted: AlertingDestination[] = [{ ...destinations[0]!, operations: true }, destinations[1]!]
+    // The saved key comes first, so unchecking and checking again moves it to the end.
+    const opted: AlertingDestination[] = [{ operations: true, ...destinations[0]! }, destinations[1]!]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [] }))
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
     renderApp(<AlertingConfigPanel />)
@@ -208,10 +209,12 @@ describe("alerting panel operational incidents", () => {
     const toggle = screen.getByRole("checkbox", { name: "Operational incidents" })
     expect(toggle).toBeChecked()
 
-    // Unchecking and checking again leaves nothing to save.
+    // Unchecking and checking again leaves nothing to save, whatever the key order.
     fireEvent.click(toggle)
+    expect(screen.getByText("Unsaved changes")).toBeVisible()
     fireEvent.click(toggle)
     expect(screen.queryByText("Unsaved changes")).toBeNull()
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
 
     fireEvent.click(toggle)
     fireEvent.click(screen.getByRole("button", { name: "Save" }))

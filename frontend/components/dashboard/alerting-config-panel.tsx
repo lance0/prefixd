@@ -88,6 +88,13 @@ function stripDraftId(d: DraftDestination): AlertingDestination {
   return rest
 }
 
+// Destinations as JSON with each destination's keys sorted, so a field the
+// draft removed and added again compares equal wherever its key now sits.
+// The editor never reorders nested `headers` or `events`.
+function canonicalDestinations(destinations: AlertingDestination[]): string {
+  return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(dest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
+}
+
 function destSummary(d: AlertingDestination): string {
   if (d.type === "slack" && d.channel) return d.channel
 
@@ -387,7 +394,7 @@ export function AlertingConfigPanel() {
     if (!draft || !draftEvents || !data) return false
     const strippedDraft = draft.map(stripDraftId)
 
-    return JSON.stringify(strippedDraft) !== JSON.stringify(data.destinations) ||
+    return canonicalDestinations(strippedDraft) !== canonicalDestinations(data.destinations) ||
       JSON.stringify(draftEvents) !== JSON.stringify(data.events)
   }, [draft, draftEvents, data])
 

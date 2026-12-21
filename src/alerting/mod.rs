@@ -1651,6 +1651,9 @@ pub struct AlertingService {
     orders: Mutex<HashMap<(usize, String), Arc<IncidentOrder>>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
+    /// Every alert passed to `notify`, in call order.
+    #[cfg(test)]
+    pub(crate) notified: Mutex<Vec<Alert>>,
 }
 
 impl AlertingService {
@@ -1674,7 +1677,16 @@ impl AlertingService {
             orders: Mutex::new(HashMap::new()),
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            notified: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_notified(&self) -> std::sync::MutexGuard<'_, Vec<Alert>> {
+        self.notified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_orders(
@@ -1726,6 +1738,8 @@ impl AlertingService {
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
     pub fn notify(self: &Arc<Self>, alert: Alert) {
+        #[cfg(test)]
+        self.lock_notified().push(alert.clone());
         let resolve = is_resolve_alert(&alert);
         if resolve {
             for (index, dest) in self.config.destinations.iter().enumerate() {
@@ -2042,6 +2056,8 @@ impl Default for AlertingService {
             orders: Mutex::new(HashMap::new()),
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            notified: Mutex::default(),
         }
     }
 }
@@ -2356,6 +2372,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -2377,6 +2394,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         // Dest overrides global: only withdrawn
         let dest = DestinationConfig::Slack {
@@ -2403,6 +2421,7 @@ mod tests {
             destination_in_flight: destination_limits(0),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         };
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -2437,6 +2456,7 @@ mod tests {
             destination_in_flight: destination_limits(destination_count),
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
+            notified: Mutex::default(),
         });
         let failed = || {
             kinds
