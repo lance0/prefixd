@@ -75,7 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rules, including detector rules, record `destination_owned: true`;
   source-only VPN rules omit it. Unmanaged CIDRs remain refused.
   `prefixdctl mitigations create` prints the warning before creating, and the
-  manual form requires confirmation before creating a warned rule.
+  manual form requires confirmation before creating a warned rule or a global
+  rule whose ownership check is unavailable; a fresh admission check clears an
+  earlier pending confirmation.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

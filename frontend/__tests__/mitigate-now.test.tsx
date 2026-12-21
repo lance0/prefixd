@@ -88,6 +88,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
 
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     expect(controller.calls("POST", "/v1/events")).toHaveLength(0)
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
@@ -165,6 +166,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
 
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "2001:db8::10", protocol: "udp", action: "police", rate_bps: 5_000_000, ttl_seconds: 90 })
   })
@@ -374,6 +376,7 @@ describe("mitigate now dialog stacking and focus", () => {
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "incident 42" } })
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
 
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
