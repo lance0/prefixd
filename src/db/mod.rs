@@ -8,6 +8,8 @@ pub mod migrate;
 pub mod mock;
 #[cfg(all(test, feature = "test-utils"))]
 mod operations_incident_tests;
+#[cfg(all(test, feature = "test-utils"))]
+mod policy_decision_tests;
 pub mod repository;
 pub mod traits;
 #[cfg(all(test, feature = "test-utils"))]

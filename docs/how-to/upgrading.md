@@ -108,6 +108,19 @@ A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
 server error during admission.
 
+### Policy decisions and migration 032
+
+Back up PostgreSQL and stop all controllers sharing the database. Upgrade
+them together. Migration 032 adds a nullable `policy_decision` column to
+`mitigations`. It takes a brief exclusive table lock without rewriting
+existing rows. Older binaries refuse schema 32. To downgrade, restore the
+backup using the [database downgrade procedure](#database-schema-version-and-downgrade).
+
+[Mitigation detail](../reference/api.md#get-mitigation) now reports the
+original detector decision. Older and manual mitigations have no record.
+Clients must allow a missing decision and a missing correlation explanation.
+An extension does not fill in missing history.
+
 ### Operations incidents and migration 031
 
 Back up PostgreSQL and stop all controllers sharing the database before
@@ -1873,14 +1886,20 @@ The response adds the controller's `mode` and nullable
 `has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
 approximate local monotonic estimate, not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
-renewal task stalls; it does not declare the remote lease expired. Once one
-lease has passed since the last live observation, `state` becomes `expired`,
-`renewal_overdue` reads `false` and the health reason changes from
-`lease_renewal_overdue` to `lease_expired`, whether or not renewal stopped; a
-monitor keyed only on `renewal_overdue` must also match `expired`, or alert on
-`prefixd_injection_lease_renewal_overdue`, which stays `1`. Failed
-renewal attempts do not reset the countdown; `last_renewal_at` is the time of
-the last attempt, successful or otherwise. The dashboard shows one warning for
+renewal task stalls; it does not declare the remote lease expired.
+
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation,
+  which may have used a different configuration. A renewal attempt can shorten
+  the estimate even if its reply is lost. Only a successful renewal or leased
+  add can extend it. `last_renewal_at` records attempts, including failures.
+- **Check monitors keyed only on `renewal_overdue`.** At the estimated
+  deadline, `state` becomes `expired`, `renewal_overdue` reads `false` and
+  the health reason changes from `lease_renewal_overdue` to `lease_expired`,
+  whether or not renewal stopped. Match both reasons or alert on
+  `prefixd_injection_lease_renewal_overdue`, which stays `1`.
+
+The dashboard shows one warning for
 standby, dry-run, or lease failure/expiry/overdue renewal, in that order. Failed and stale health reads show their own
 warning and do not keep an old countdown. Deploy the matching dashboard to
 show these warnings; no configuration or database migration is required.

@@ -2,8 +2,8 @@ use super::{
     AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
     DaemonHealthObserver, DoctorPeers, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
     FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
-    LeaseGeneration, PeerAdminState, PeerExport, PeerFamilies, PeerObserver, PeerStatus,
-    RetryPolicy, SessionState, UnrecognizedRoute,
+    LeaseGeneration, LeaseObservation, PeerAdminState, PeerExport, PeerFamilies, PeerObserver,
+    PeerStatus, RetryPolicy, SessionState, UnrecognizedRoute,
     announcer::{Attempts, Mutation, Stop, bounded_peer_description},
     rustbgpd_pb as pb,
 };
@@ -2280,7 +2280,7 @@ impl InjectionLeases for RustBgpdAnnouncer {
         .map(|response| response.incarnation)
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
         let request = pb::ListInjectionLeasesRequest {
             owner: owner.into(),
         };
@@ -2291,16 +2291,14 @@ impl InjectionLeases for RustBgpdAnnouncer {
                     .await
             })
             .await?;
-        if response.leases.len() > 1 || response.leases.iter().any(|lease| lease.owner != owner) {
-            return Err(invalid("lease listing ignored the owner filter"));
+        match response.leases.as_slice() {
+            [] => Ok(None),
+            [lease] if lease.owner == owner => Ok(Some(LeaseObservation {
+                generation: generation(lease.generation)?,
+                remaining_ms: lease.lease_remaining_ms,
+            })),
+            _ => Err(invalid("lease listing ignored the owner filter")),
         }
-        // Zero remaining is expired, withdrawal pending: not renewable, so not adopted.
-        response
-            .leases
-            .into_iter()
-            .find(|lease| lease.lease_remaining_ms > 0)
-            .map(|lease| generation(lease.generation))
-            .transpose()
     }
 
     async fn renew_lease(

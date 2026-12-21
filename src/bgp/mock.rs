@@ -5,7 +5,8 @@ use tokio::sync::RwLock;
 use super::{
     AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, ExportDisposition,
     ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter,
-    InjectionLeases, LeaseGeneration, PeerExport, PeerObserver, PeerStatus, SessionState,
+    InjectionLeases, LeaseGeneration, LeaseObservation, PeerExport, PeerObserver, PeerStatus,
+    SessionState,
 };
 use crate::domain::FlowSpecRule;
 use crate::error::{InjectionRefusalReason, PrefixdError, Result};
@@ -15,7 +16,8 @@ use crate::error::{InjectionRefusalReason, PrefixdError, Result};
 struct MockLeases {
     incarnation: u64,
     sequence: u64,
-    live: std::collections::HashMap<String, LeaseGeneration>,
+    // Tests drive expiry explicitly with expire_lease.
+    live: std::collections::HashMap<String, LeaseObservation>,
 }
 
 /// Mock announcer for testing
@@ -148,13 +150,18 @@ impl MockAnnouncer {
     }
 
     /// Join the owner's live lease or start the next generation.
-    fn join_lease(&self, owner: &str) -> LeaseGeneration {
+    fn join_lease(&self, owner: &str, lease_seconds: u32) -> LeaseGeneration {
         let mut leases = self.leases.lock().unwrap();
         let next = LeaseGeneration {
             incarnation: leases.incarnation,
             sequence: leases.sequence + 1,
         };
-        let generation = *leases.live.entry(owner.into()).or_insert(next);
+        let lease = leases.live.entry(owner.into()).or_insert(LeaseObservation {
+            generation: next,
+            remaining_ms: 0,
+        });
+        lease.remaining_ms = lease.remaining_ms.max(lease_seconds * 1000);
+        let generation = lease.generation;
         leases.sequence = leases.sequence.max(generation.sequence);
         generation
     }
@@ -258,7 +265,7 @@ impl FlowSpecWriter for MockAnnouncer {
     async fn announce_leased(
         &self,
         rule: &FlowSpecRule,
-        _lease_seconds: u32,
+        lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
         self.validate_flowspec_key(&rule.nlri)?;
@@ -284,7 +291,7 @@ impl FlowSpecWriter for MockAnnouncer {
                     .map(|r| r.owner.as_str()),
             ));
         }
-        let generation = self.join_lease(&rule.owner);
+        let generation = self.join_lease(&rule.owner, lease_seconds);
         rules.retain(|r| r.nlri_hash() != hash);
         rules.push(rule.clone());
         Ok(generation)
@@ -368,7 +375,7 @@ impl BlackholeSpeaker for MockAnnouncer {
     async fn announce_leased_blackhole(
         &self,
         route: &BlackholeRoute,
-        _lease_seconds: u32,
+        lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
         let mut routes = self.blackholes.write().await;
@@ -386,7 +393,7 @@ impl BlackholeSpeaker for MockAnnouncer {
                     .map(|r| r.owner()),
             ));
         }
-        let generation = self.join_lease(route.owner());
+        let generation = self.join_lease(route.owner(), lease_seconds);
         Ok((generation, upsert_blackhole(&mut routes, route)))
     }
     async fn withdraw_blackhole(
@@ -426,16 +433,25 @@ impl InjectionLeases for MockAnnouncer {
         Ok(self.leases.lock().unwrap().incarnation)
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
         Ok(self.leases.lock().unwrap().live.get(owner).copied())
     }
     async fn renew_lease(
         &self,
         owner: &str,
         generation: LeaseGeneration,
-        _lease_seconds: u32,
+        lease_seconds: u32,
     ) -> Result<bool> {
-        Ok(self.leases.lock().unwrap().live.get(owner) == Some(&generation))
+        let mut leases = self.leases.lock().unwrap();
+        let Some(lease) = leases
+            .live
+            .get_mut(owner)
+            .filter(|row| row.generation == generation)
+        else {
+            return Ok(false);
+        };
+        lease.remaining_ms = lease_seconds * 1000;
+        Ok(true)
     }
 }
 /// Synthetic: a held route is committed to every Established mock peer.
@@ -693,8 +709,8 @@ impl InjectionLeases for FaultyBlackholes {
         self.inner.incarnation().await
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
-        self.inner.live_lease(owner).await
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+        self.inner.observe_lease(owner).await
     }
     async fn renew_lease(
         &self,

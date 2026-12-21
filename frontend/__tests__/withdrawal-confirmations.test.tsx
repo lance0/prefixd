@@ -281,8 +281,12 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     }
   })
 
-  it("reports an unreadable 200 response as unknown, hides actions and keeps retry disabled while the state is unread", async () => {
-    withdrawals(() => new Response("{not-json", { status: 200 }))
+  it.each([
+    ["an unreadable 200 response", () => new Response("{not-json", { status: 200 })],
+    ["not_saved with an unknown code", () => json({ code: "future_refusal", error: "request rejected", withdrawal: "not_saved" }, 409)],
+    ["not_saved with a mismatched status", () => json({ code: "storage_unavailable", error: "request rejected", withdrawal: "not_saved" }, 409)],
+  ] as const)("reports %s as unknown and keeps retry disabled while the state is unread", async (_label, answer) => {
+    withdrawals(answer)
     await renderView(view)
     const freshRead = deferred<void>()
     controller.route("GET", detailPath, () => freshRead.promise.then(() => failure(500, "unavailable")))

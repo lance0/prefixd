@@ -20,7 +20,7 @@ use tokio::sync::watch;
 use crate::bgp::{
     AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker,
     DaemonHealthObserver, ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader,
-    FlowSpecWriter, InjectionLeases, LeaseGeneration, PeerObserver,
+    FlowSpecWriter, InjectionLeases, LeaseGeneration, LeaseObservation, PeerObserver,
 };
 use crate::domain::{FlowSpecNlri, FlowSpecRule};
 use crate::error::{PrefixdError, Result};
@@ -538,8 +538,8 @@ impl InjectionLeases for FencedAnnouncer {
         self.inner_leases()?.incarnation().await
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
-        self.inner_leases()?.live_lease(owner).await
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+        self.inner_leases()?.observe_lease(owner).await
     }
 
     /// Not fenced: renewal only extends what this owner already holds and can
@@ -809,7 +809,7 @@ mod tests {
         let leases = writer
             .injection_leases()
             .expect("lease capability passes through");
-        assert_eq!(leases.live_lease(leased.owner()).await.unwrap(), None);
+        assert_eq!(leases.observe_lease(leased.owner()).await.unwrap(), None);
         assert!(
             (&writer as &dyn FlowSpecAnnouncer)
                 .capabilities()

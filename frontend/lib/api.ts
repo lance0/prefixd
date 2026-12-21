@@ -2,6 +2,7 @@ import { parseDestination } from "./destination"
 import { recordApiResponse } from "./freshness"
 import apiErrorCodeFile from "./api-error-codes.json"
 import withdrawalNotSavedFile from "./withdrawal-not-saved.json"
+import diversionOnlyRefusalsFile from "./diversion-only-refusals.json"
 
 // Use relative URL to proxy through Next.js API route
 // This allows the dashboard to work on any host without hardcoded URLs
@@ -54,7 +55,7 @@ interface ParsedApiErrorBody {
  * own; the cause `code` and the other structured fields are trusted only when
  * the body carries a valid code.
  */
-function parseApiErrorBody(rawBody: string): ParsedApiErrorBody | null {
+function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody | null {
   let value: JsonValue
 
   try {
@@ -86,7 +87,11 @@ function parseApiErrorBody(rawBody: string): ParsedApiErrorBody | null {
     ? details.errors.filter((entry): entry is string => isText(entry))
     : []
 
-  const withdrawal = value.withdrawal === "not_saved" || value.withdrawal === "unknown" || value.withdrawal === "pending" ? value.withdrawal : null
+  // A documented API error is not necessarily a pre-save refusal.
+  let withdrawal: ParsedApiErrorBody["withdrawal"] = null
+
+  if (value.withdrawal === "not_saved") withdrawal = diversionWithdrawalRefused(code, status) ? "not_saved" : "unknown"
+  else if (value.withdrawal === "unknown" || value.withdrawal === "pending") withdrawal = value.withdrawal
   const eventOutcome = isRecord(value.event_outcome) ? value.event_outcome : null
 
   const retryAfterSeconds = isWholeNumber(value.retry_after_seconds) && value.retry_after_seconds >= 0
@@ -121,7 +126,7 @@ export class ApiError extends Error {
   readonly retry_after_seconds: number | null
 
   constructor(status: number, rawBody: string) {
-    const body = parseApiErrorBody(rawBody)
+    const body = parseApiErrorBody(rawBody, status)
     super(body?.error ? `API error ${status}: ${body.error}` : `API error ${status}`)
     this.name = "ApiError"
     this.status = status
@@ -921,12 +926,15 @@ const apiErrorCodes: Readonly<Record<string, number>> = apiErrorCodeFile
 
 /** The controller's confirmed withdrawal refusals; a Rust test pins this file to its list. */
 const withdrawalNotSaved: Readonly<Record<string, number>> = withdrawalNotSavedFile
+const diversionOnlyRefusals: Readonly<Record<string, number>> = diversionOnlyRefusalsFile
 
-/** Whether a response with `status` may carry `code`, per the controller's registry. */
+/** Match the registered status (500 for `internal_error`). Only `validation_failed` accepts any 4xx. */
 function documentedStatus(code: string, status: number): boolean {
+  if (!Object.hasOwn(apiErrorCodes, code)) return false
+
   if (code === "validation_failed") return status >= 400 && status < 500
 
-  return Object.hasOwn(apiErrorCodes, code) && apiErrorCodes[code] === status
+  return apiErrorCodes[code] === status
 }
 
 function refusalMatches(code: string, status: number) {
@@ -1196,15 +1204,18 @@ function parsePendingFields(
 }
 
 /**
- * Only the controller's confirmed set proves an attempt saved nothing; any other code is an
- * unknown outcome. A bulk item has no HTTP status of its own, so its code's status applies.
+ * Mitigations also require the narrower refusal set, with internal_error only at 500.
+ * A bulk item has no HTTP status of its own, so its code's status applies.
  */
 function withdrawalRefused(code: string, status?: number): boolean {
   if (!Object.hasOwn(withdrawalNotSaved, code)) return false
 
-  if (status === undefined) return true
+  return documentedStatus(code, status ?? withdrawalNotSaved[code])
+}
 
-  return code === "validation_failed" ? status >= 400 && status < 500 : status === withdrawalNotSaved[code]
+function diversionWithdrawalRefused(code: string, status: number): boolean {
+  return withdrawalRefused(code, status)
+    || (Object.hasOwn(diversionOnlyRefusals, code) && diversionOnlyRefusals[code] === status)
 }
 
 function parseWithdrawalErrorBody(
