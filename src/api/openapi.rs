@@ -318,8 +318,7 @@ struct TokenResponses;
 
 impl utoipa::Modify for TokenResponses {
     fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        const UNAVAILABLE: &str =
-            "API token store unavailable (`credential store unavailable; retry`)";
+        const UNAVAILABLE: &str = "API token store unavailable (`credential store unavailable; retry`) or session lookup unavailable";
         const OTHER_POP: &str = "API token bound to another POP";
         for (path, item) in openapi.paths.paths.iter_mut() {
             if !path.starts_with("/v1/")
@@ -516,7 +515,7 @@ mod tests {
         assert!(has_503(&paths["/v1/events"].post));
         // Reads accept tokens, so a token store outage is 503 there too.
         assert!(has_503(&paths["/v1/mitigations"].get));
-        assert!(!has_503(&paths["/v1/auth/login"].post));
+        assert!(has_503(&paths["/v1/auth/login"].post));
         assert!(!has_503(&paths["/v1/health"].get));
         assert!(has_503(&paths["/v1/ready"].get));
         let schema =

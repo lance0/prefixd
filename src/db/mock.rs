@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::{
     GlobalStats, ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
-    PendingWithdrawal, PopInfo, PopStats, RepositoryTrait, SafelistEntry, TimeseriesBucket,
-    WithdrawalBacklog,
+    PendingWithdrawal, PopInfo, PopStats, QuotaUsage, RepositoryTrait, SafelistEntry,
+    TimeseriesBucket, WithdrawalBacklog,
 };
 use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
@@ -178,6 +178,9 @@ pub struct MockRepository {
     /// The next operations-incident read pauses before it answers.
     #[cfg(test)]
     pub during_operations_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// The next active-quota usage snapshot pauses before it answers.
+    #[cfg(test)]
+    pub during_quota_usage: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// The next health active-mitigation count pauses before it answers.
     #[cfg(test)]
     pub during_health_count: Mutex<Option<std::sync::Arc<MockPause>>>,
@@ -322,6 +325,41 @@ impl MockRepository {
         u32::try_from(rules).unwrap_or(u32::MAX)
     }
 
+    fn active_flowspec_usage(&self, pop: Option<&str>, customer_id: Option<&str>) -> u32 {
+        let mitigations = self.mitigations.lock().unwrap();
+        let count = mitigations
+            .iter()
+            .filter(|m| {
+                m.action_type != crate::domain::ActionType::Blackhole
+                    && m.is_active()
+                    && pop.is_none_or(|pop| m.pop == pop)
+                    && customer_id.is_none_or(|id| m.customer_id.as_deref() == Some(id))
+            })
+            .count();
+        let rules = self.diversion_rules(|row| {
+            pop.is_none_or(|pop| row.pop == pop)
+                && customer_id.is_none_or(|id| row.customer_id == id)
+        });
+        u32::try_from(count)
+            .unwrap_or(u32::MAX)
+            .saturating_add(rules)
+    }
+
+    fn active_blackhole_usage(&self, pop: Option<&str>) -> u32 {
+        let mitigations = self.mitigations.lock().unwrap();
+        u32::try_from(
+            mitigations
+                .iter()
+                .filter(|m| {
+                    m.action_type == crate::domain::ActionType::Blackhole
+                        && m.is_active()
+                        && pop.is_none_or(|pop| m.pop == pop)
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
     #[cfg(test)]
     pub fn lifecycle_read_counts(&self) -> (usize, usize) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -414,6 +452,11 @@ impl MockRepository {
     #[cfg(test)]
     pub fn insert_withdrawal_for_test(&self, request: crate::domain::WithdrawalRequest) {
         self.withdrawals.lock().unwrap().push(request);
+    }
+
+    #[cfg(test)]
+    pub fn insert_diversion_for_test(&self, row: crate::scrubber::Diversion) {
+        self.diversions.lock().unwrap().push(row);
     }
 
     fn pending_ledger_available(&self) -> Result<()> {
@@ -525,6 +568,8 @@ impl MockRepository {
             stall_operations_reads: Default::default(),
             #[cfg(test)]
             during_operations_read: Default::default(),
+            #[cfg(test)]
+            during_quota_usage: Default::default(),
             #[cfg(test)]
             during_health_count: Default::default(),
             #[cfg(test)]
@@ -2860,16 +2905,7 @@ impl RepositoryTrait for MockRepository {
             ));
         }
 
-        let mitigations = self.mitigations.lock().unwrap();
-        Ok(mitigations
-            .iter()
-            .filter(|m| {
-                m.action_type != crate::domain::ActionType::Blackhole
-                    && m.customer_id.as_deref() == Some(customer_id)
-                    && m.is_active()
-            })
-            .count() as u32
-            + self.diversion_rules(|row| row.customer_id == customer_id))
+        Ok(self.active_flowspec_usage(None, Some(customer_id)))
     }
 
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
@@ -2885,16 +2921,7 @@ impl RepositoryTrait for MockRepository {
             ));
         }
 
-        let mitigations = self.mitigations.lock().unwrap();
-        Ok(mitigations
-            .iter()
-            .filter(|m| {
-                m.action_type != crate::domain::ActionType::Blackhole
-                    && m.pop == pop
-                    && m.is_active()
-            })
-            .count() as u32
-            + self.diversion_rules(|row| row.pop == pop))
+        Ok(self.active_flowspec_usage(Some(pop), None))
     }
 
     async fn count_active_flowspec_global(&self) -> Result<u32> {
@@ -2908,12 +2935,28 @@ impl RepositoryTrait for MockRepository {
             ));
         }
 
-        let mitigations = self.mitigations.lock().unwrap();
-        Ok(mitigations
-            .iter()
-            .filter(|m| m.action_type != crate::domain::ActionType::Blackhole && m.is_active())
-            .count() as u32
-            + self.diversion_rules(|_| true))
+        Ok(self.active_flowspec_usage(None, None))
+    }
+
+    async fn active_quota_usage(&self, pop: &str) -> Result<QuotaUsage> {
+        #[cfg(test)]
+        pause_once(&self.during_quota_usage).await;
+        #[cfg(test)]
+        if self
+            .fail_quota_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::Internal(
+                "sensitive storage diagnostic".into(),
+            ));
+        }
+
+        Ok(QuotaUsage {
+            flowspec_pop: self.active_flowspec_usage(Some(pop), None),
+            flowspec_global: self.active_flowspec_usage(None, None),
+            blackhole_pop: self.active_blackhole_usage(Some(pop)),
+            blackhole_global: self.active_blackhole_usage(None),
+        })
     }
 
     async fn count_active_detector_prefix_by_customer(&self, customer_id: &str) -> Result<u32> {
@@ -3422,6 +3465,12 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    /// The mock keeps no sessions. A cookie meets an unreachable session
+    /// store, so tests can keep the token store readable during that outage.
+    async fn session_data(&self, _id: &str) -> Result<Option<Vec<u8>>> {
+        Err(PrefixdError::CredentialStoreUnavailable)
+    }
+
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
         #[cfg(test)]
         self.wait_for_lookup().await;
@@ -3430,7 +3479,7 @@ impl RepositoryTrait for MockRepository {
             .fail_token_reads
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(PrefixdError::Internal("token store unavailable".into()));
+            return Err(PrefixdError::CredentialStoreUnavailable);
         }
         Ok(self
             .api_tokens

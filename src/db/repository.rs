@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, PgPool, Row};
+use sqlx::{Connection as _, FromRow, PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{
     ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
-    PendingWithdrawal, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
+    PendingWithdrawal, QuotaUsage, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
 };
 use crate::config::{BlackholeConfig, QuotasConfig};
 use crate::correlation::engine::{
@@ -45,9 +45,119 @@ pub(super) fn check_room(quota_type: &str, current: u32, rules: u32, max: u32) -
 
 /// Router rules held by scrubber diversions: a return-leg pair counts as two
 /// (ADR 030 R3). Creation rate and the row bound still count rows.
+macro_rules! diversion_rule_weight {
+    () => {
+        "CASE WHEN snapshot_json::jsonb->'return_rule' IS NULL THEN 1 ELSE 2 END"
+    };
+}
+
 macro_rules! diversion_rules {
     () => {
-        "COALESCE(SUM(CASE WHEN snapshot_json::jsonb->'return_rule' IS NULL THEN 1 ELSE 2 END),0)"
+        concat!("COALESCE(SUM(", diversion_rule_weight!(), "),0)")
+    };
+}
+
+/// Active FlowSpec rules as one row per router rule, owned by a mitigation or
+/// an outstanding scrubber diversion. Admission and quota reads share this
+/// predicate and the return-leg weighting.
+macro_rules! active_flowspec_usage_sql {
+    () => {
+        concat!(
+            "SELECT pop, customer_id, 1::bigint AS rules FROM mitigations ",
+            "WHERE action_type != 'blackhole' AND status IN ('active', 'escalated') ",
+            "UNION ALL ",
+            "SELECT pop, customer_id, ",
+            diversion_rule_weight!(),
+            " AS rules FROM scrubber_diversions ",
+            "WHERE status IN ('pending','active','withdrawing')"
+        )
+    };
+}
+
+/// Active blackholes as one row per mitigation. Admission and quota reads share
+/// this predicate.
+macro_rules! active_blackhole_usage_sql {
+    () => {
+        "SELECT pop, 1::bigint AS rules FROM mitigations \
+         WHERE action_type = 'blackhole' AND status IN ('active', 'escalated')"
+    };
+}
+
+macro_rules! active_flowspec_customer_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE customer_id = $1"
+        )
+    };
+}
+
+macro_rules! active_flowspec_scope_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE ($1 = 'global') ",
+            "OR ($1 = 'customer' AND customer_id = $2) ",
+            "OR ($1 = 'pop' AND pop = $3)"
+        )
+    };
+}
+
+macro_rules! active_flowspec_pop_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage WHERE pop = $1"
+        )
+    };
+}
+
+macro_rules! active_flowspec_global_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_flowspec_usage_sql!(),
+            ") active_usage"
+        )
+    };
+}
+
+macro_rules! active_blackhole_pop_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_blackhole_usage_sql!(),
+            ") active_usage WHERE pop = $1"
+        )
+    };
+}
+
+macro_rules! active_blackhole_global_count_sql {
+    () => {
+        concat!(
+            "SELECT COALESCE(SUM(rules),0)::bigint FROM (",
+            active_blackhole_usage_sql!(),
+            ") active_usage"
+        )
+    };
+}
+
+macro_rules! active_quota_usage_sql {
+    () => {
+        concat!(
+            "WITH active_flowspec AS (",
+            active_flowspec_usage_sql!(),
+            "), active_blackhole AS (",
+            active_blackhole_usage_sql!(),
+            ") SELECT ",
+            "COALESCE((SELECT SUM(rules) FROM active_flowspec WHERE pop = $1),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_flowspec),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_blackhole WHERE pop = $1),0)::bigint, ",
+            "COALESCE((SELECT SUM(rules) FROM active_blackhole),0)::bigint"
+        )
     };
 }
 
@@ -237,6 +347,8 @@ pub struct Repository {
     pool: PgPool,
     read_deadline: Option<Instant>,
     budget: Option<Arc<super::DbBudget>>,
+    /// Shared by every view of this repository; see `credential_read`.
+    credential_reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// The stored reason of a paused event. It names the pause but not the operator's
@@ -597,7 +709,9 @@ impl Repository {
         )
         .await?;
         let value = Self::incident_prepare(deadline, stop, async {
-            self.limit_transaction(&mut tx, 1000, 2000).await?;
+            self.at_deadline(deadline)
+                .limit_transaction(&mut tx, 1000, 2000)
+                .await?;
             prepare(&mut tx).await
         })
         .await?;
@@ -626,6 +740,43 @@ impl Repository {
                 result.map_err(|_| sqlx::Error::PoolTimedOut)?.map_err(Into::into)
             }
         }
+    }
+
+    /// Keep the session's isolation and active query limits for these writes.
+    async fn begin_startup_or_access_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        let idle = Self::idle_limit(&mut tx, 5000).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{idle}ms'"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx)
+    }
+
+    /// The idle limit in milliseconds that releases locks if the client stops
+    /// between commands: `milliseconds`, at least 250, and never above a
+    /// stricter nonzero server value. Only `SHOW` and `SET LOCAL` may run
+    /// before the caller's lock: unlike a `SELECT`, they take no snapshot, so a
+    /// REPEATABLE READ session default still snapshots after the lock wait.
+    async fn idle_limit(connection: &mut PgConnection, milliseconds: i32) -> Result<i32> {
+        let shown: String = sqlx::raw_sql("SHOW idle_in_transaction_session_timeout")
+            .fetch_one(&mut *connection)
+            .await?
+            .try_get(0)?;
+        let server = shown_milliseconds(&shown).ok_or_else(|| {
+            PrefixdError::Internal(format!(
+                "unexpected idle_in_transaction_session_timeout {shown}"
+            ))
+        })?;
+        let limit = milliseconds.max(250);
+        Ok(match server {
+            0 => limit,
+            // Lossless: the minimum is at most `limit`.
+            server => server.min(i64::from(limit)) as i32,
+        })
     }
 
     /// A write transaction with lock and statement limits in milliseconds. A
@@ -891,11 +1042,16 @@ impl Repository {
         Ok(())
     }
 
+    /// Create one repository per pool and clone it. Each new instance has its
+    /// own budget of `max - 1` credential reads, so two would allow twice that.
     pub fn new(pool: PgPool) -> Self {
+        let max = pool.options().get_max_connections() as usize;
         Self {
             pool,
             read_deadline: None,
             budget: None,
+            // A serial pool has no slot to spare. Its single read queues.
+            credential_reads: Arc::new(tokio::sync::Semaphore::new(max.saturating_sub(1).max(1))),
         }
     }
 
@@ -904,6 +1060,7 @@ impl Repository {
             pool: self.pool.clone(),
             read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
             budget: None,
+            credential_reads: self.credential_reads.clone(),
         }
     }
 
@@ -999,13 +1156,18 @@ impl Repository {
             Some(deadline) => Self::statement_budget(deadline)?,
             None => i32::MAX,
         };
-        for (setting, limit) in [("lock_timeout", lock), ("statement_timeout", statement)] {
-            sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
-                .bind(setting)
-                .bind(limit.min(budget).to_string())
-                .execute(&mut *connection)
-                .await?;
-        }
+        let statement = statement.min(budget);
+        let idle = Self::idle_limit(connection, statement).await?;
+        // Every value is an integer computed here. SET LOCAL takes no
+        // snapshot, and the simple protocol caches no statement per value.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{idle}ms';
+             SET LOCAL lock_timeout = '{}ms';
+             SET LOCAL statement_timeout = '{statement}ms'",
+            lock.min(budget)
+        )))
+        .execute(connection)
+        .await?;
         Ok(())
     }
 
@@ -1022,6 +1184,64 @@ impl Repository {
             return Err(sqlx::Error::PoolTimedOut.into());
         }
         Ok(milliseconds)
+    }
+
+    /// Credential reads wait, within their deadline, for one of `max - 1`
+    /// shared permits, so at most `max - 1` of them hold or wait for a
+    /// connection at once. A read with a permit then waits in the pool's queue
+    /// within the same deadline. After checkout and before any SQL, it returns
+    /// the connection and answers 503 if it took the last one. The check
+    /// counts a connection that other work is still returning as busy.
+    ///
+    /// There is no check before checkout, unlike the withdrawal sampler. A
+    /// pool that is full for a moment, for example with token-use stamps,
+    /// would then refuse reads that a released connection serves within
+    /// milliseconds. So a queued read can get a released connection ahead of
+    /// a writer that queued after it. If the pool is still full, it hands the
+    /// connection back without running SQL, so at most `max - 1` reads each
+    /// delay that writer by one release. A serial pool has no spare; its reads
+    /// queue within the deadline.
+    ///
+    /// A finished read returns its connection before it releases its permit,
+    /// so the next read finds it idle. A canceled read releases its permit at
+    /// once, and its connection holds a slot until the server's statement
+    /// limit ends the query and the rollback finishes.
+    async fn credential_read<T>(
+        &self,
+        read: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> Result<T> {
+        let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+        let deadline = self.read_deadline.map_or(deadline, |d| d.min(deadline));
+        tokio::time::timeout_at(deadline, async {
+            let _permit = self
+                .credential_reads
+                .acquire()
+                .await
+                .map_err(|_| PrefixdError::CredentialStoreUnavailable)?;
+            #[cfg(test)]
+            checkout_hook::pause().await;
+            let mut connection = self.pool.acquire().await?;
+            let max = self.pool.options().get_max_connections();
+            let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
+            if max > 1 && in_use >= max {
+                connection.return_to_pool().await;
+                return Err(PrefixdError::CredentialStoreUnavailable);
+            }
+            let result = async {
+                let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
+                Self::limit_read_statement(&mut tx, deadline).await?;
+                Ok(read(&mut tx).await?)
+            }
+            .await;
+            // `return_to_pool` is public but doc-hidden in sqlx-core 0.9.1.
+            // `session_restoration_succeeds_on_a_healthy_two_slot_pool` pins
+            // this awaited release. Dropping the transaction queued its
+            // rollback; the release ping flushes it.
+            connection.return_to_pool().await;
+            result
+        })
+        .await
+        .map_err(|_| PrefixdError::CredentialStoreUnavailable)?
     }
 
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
@@ -1376,7 +1596,7 @@ impl RepositoryTrait for Repository {
                 .bind(&intent.pop).bind(&profile.id).bind(Utc::now()-NEW_MITIGATION_WINDOW).fetch_one(&mut *tx).await?;
             check_new_mitigation_rate(u32::try_from(new).unwrap_or(u32::MAX), profile.max_new_per_minute)?;
             for (scope, limit) in [("customer",quotas.max_active_per_customer),("pop",quotas.max_active_per_pop),("global",quotas.max_active_global)] {
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type!='blackhole' AND status IN ('active','escalated') AND ($1!='customer' OR customer_id=$2) AND ($1!='pop' OR pop=$3)) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing') AND ($1!='customer' OR customer_id=$2) AND ($1!='pop' OR pop=$3))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_scope_count_sql!())
                     .bind(scope).bind(&intent.customer_id).bind(&intent.pop).fetch_one(&mut *tx).await?;
                 check_room(scope, u32::try_from(count).unwrap_or(u32::MAX), rules, limit)?;
             }
@@ -1476,6 +1696,7 @@ impl RepositoryTrait for Repository {
             pool: self.pool.clone(),
             read_deadline: None,
             budget: Some(Arc::new(budget)),
+            credential_reads: self.credential_reads.clone(),
         }))
     }
 
@@ -1498,7 +1719,7 @@ impl RepositoryTrait for Repository {
                 "speaker POP must not be empty".into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Also serializes the absent-row case and competing POPs for one target.
         // This is startup ownership registration, not an interprocess runtime lease.
         sqlx::query("LOCK TABLE speaker_pop_bindings IN SHARE ROW EXCLUSIVE MODE")
@@ -1589,7 +1810,7 @@ impl RepositoryTrait for Repository {
         pop: &str,
         mode: crate::config::OperationMode,
     ) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let tagged = sqlx::query("UPDATE mitigations SET origin_mode = $2 WHERE pop = $1 AND origin_mode IS NULL AND status IN ('active', 'escalated')")
             .bind(pop).bind(mode.as_str()).execute(&mut *tx).await?.rows_affected();
         if tagged > 0 {
@@ -2778,7 +2999,7 @@ impl RepositoryTrait for Repository {
                     }
                 }
                 if let Some(customer_id) = &m.customer_id {
-                    let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"))
+                    let count: i64 = sqlx::query_scalar(active_flowspec_customer_count_sql!())
                         .bind(customer_id).fetch_one(&mut *tx).await?;
                     check_active_quota("customer", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_per_customer)?;
                     // The detector prefix budget never caps manual CIDRs.
@@ -2792,10 +3013,10 @@ impl RepositoryTrait for Repository {
                         check_active_quota("prefix_customer", u32::try_from(prefix_count).unwrap_or(u32::MAX), quotas.max_active_prefix_per_customer)?;
                     }
                 }
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_pop_count_sql!())
                     .bind(&m.pop).fetch_one(&mut *tx).await?;
                 check_active_quota("pop", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_per_pop)?;
-                let count: i64 = sqlx::query_scalar(concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"))
+                let count: i64 = sqlx::query_scalar(active_flowspec_global_count_sql!())
                     .fetch_one(&mut *tx).await?;
                 check_active_quota("global", u32::try_from(count).unwrap_or(u32::MAX), quotas.max_active_global)?;
             }
@@ -2808,10 +3029,10 @@ impl RepositoryTrait for Repository {
                         "victim has live or pending scrubber diversion",
                     ));
                 }
-                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')")
+                let count: i64 = sqlx::query_scalar(active_blackhole_pop_count_sql!())
                     .bind(&m.pop).fetch_one(&mut *tx).await?;
                 check_active_quota("blackhole_pop", u32::try_from(count).unwrap_or(u32::MAX), blackhole.max_active_per_pop)?;
-                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations WHERE action_type = 'blackhole' AND status IN ('active', 'escalated')")
+                let count: i64 = sqlx::query_scalar(active_blackhole_global_count_sql!())
                     .fetch_one(&mut *tx).await?;
                 check_active_quota("blackhole_global", u32::try_from(count).unwrap_or(u32::MAX), blackhole.max_active_global)?;
             }
@@ -3379,12 +3600,10 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32> {
         self.read_phase("count_active_flowspec_by_customer", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"),
-            )
-            .bind(customer_id)
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_customer_count_sql!())
+                .bind(customer_id)
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
         })
         .await
@@ -3393,12 +3612,10 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
         self.read_phase("count_active_flowspec_by_pop", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"),
-            )
-            .bind(pop)
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_pop_count_sql!())
+                .bind(pop)
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
         })
         .await
@@ -3407,12 +3624,32 @@ impl RepositoryTrait for Repository {
     async fn count_active_flowspec_global(&self) -> Result<u32> {
         self.read_phase("count_active_flowspec_global", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row: (i64,) = sqlx::query_as(
-                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"),
-            )
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(active_flowspec_global_count_sql!())
+                .fetch_one(&mut *connection)
+                .await?;
             Ok(row.0 as u32)
+        })
+        .await
+    }
+
+    async fn active_quota_usage(&self, pop: &str) -> Result<QuotaUsage> {
+        self.read_phase("active_quota_usage", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let (flowspec_pop, flowspec_global, blackhole_pop, blackhole_global): (
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = sqlx::query_as(active_quota_usage_sql!())
+                .bind(pop)
+                .fetch_one(&mut *connection)
+                .await?;
+            Ok(QuotaUsage {
+                flowspec_pop: u32::try_from(flowspec_pop).unwrap_or(u32::MAX),
+                flowspec_global: u32::try_from(flowspec_global).unwrap_or(u32::MAX),
+                blackhole_pop: u32::try_from(blackhole_pop).unwrap_or(u32::MAX),
+                blackhole_global: u32::try_from(blackhole_global).unwrap_or(u32::MAX),
+            })
         })
         .await
     }
@@ -3771,29 +4008,37 @@ impl RepositoryTrait for Repository {
 
     // Operator methods
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>> {
-        let row = sqlx::query_as::<_, OperatorRow>(
-            r#"
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OperatorRow>(
+                r#"
             SELECT operator_id, username, password_hash, role, created_at, created_by, last_login_at
             FROM operators WHERE username = $1
             "#,
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+            )
+            .bind(username)
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>> {
-        let row = sqlx::query_as::<_, OperatorRow>(
-            r#"
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OperatorRow>(
+                r#"
             SELECT operator_id, username, password_hash, role, created_at, created_by, last_login_at
             FROM operators WHERE operator_id = $1
             "#,
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+            )
+            .bind(id)
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn create_operator(
@@ -3804,7 +4049,7 @@ impl RepositoryTrait for Repository {
         created_by: Option<&str>,
         writer: &AccessWriter,
     ) -> Result<Operator> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let (_, actor) =
             Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
         // Keeps the transaction usable, so an ended session is reported first.
@@ -3860,7 +4105,7 @@ impl RepositoryTrait for Repository {
             OperatorRole::Admin
         };
         let writer = AccessWriter::Session(session.clone());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let (exists, actor) =
             Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await?;
         if !exists {
@@ -3885,7 +4130,7 @@ impl RepositoryTrait for Repository {
         // waited for its lock drops out of the result. The target may not be an
         // Admin. Locking it here too keeps every operator lock in ID order, so
         // two of these transactions cannot deadlock.
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let locked: Vec<(Uuid, String, String)> = sqlx::query_as(
             "SELECT operator_id, username, role FROM operators \
              WHERE role = 'admin' OR operator_id = $1 ORDER BY operator_id FOR UPDATE",
@@ -3979,7 +4224,7 @@ impl RepositoryTrait for Repository {
     }
 
     async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Either branch holds the row lock until commit, so a concurrent
         // account deletion sees this grant or runs entirely before it.
         // PostgreSQL locks the row before it checks the WHERE, so a deletion
@@ -4033,14 +4278,17 @@ impl RepositoryTrait for Repository {
         grant_id: Uuid,
         config_hash: &Sha256Hash,
     ) -> Result<Option<OidcGrant>> {
-        sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
-            .bind(identity_id)
-            .bind(grant_id)
-            .bind(&config_hash[..])
-            .fetch_optional(&self.pool)
-            .await?
-            .map(TryInto::try_into)
-            .transpose()
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
+                .bind(identity_id)
+                .bind(grant_id)
+                .bind(&config_hash[..])
+                .fetch_optional(conn)
+                .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn delete_oidc_grant(&self, grant_id: Uuid) -> Result<()> {
@@ -4064,7 +4312,7 @@ impl RepositoryTrait for Repository {
     }
 
     async fn delete_sso_account(&self, identity_id: Uuid, actor: &str) -> Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         // Lock the account before deleting grants: a sign-in that holds the
         // lock commits first, and a later statement then sees its grant.
         let locked = sqlx::query(
@@ -4167,7 +4415,7 @@ impl RepositoryTrait for Repository {
         audit: &AuditEntry,
         writer: &AccessWriter,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
         // Keeps the transaction usable, so an ended session is reported first.
         let inserted = sqlx::query(
@@ -4208,16 +4456,33 @@ impl RepositoryTrait for Repository {
         Ok(())
     }
 
+    async fn session_data(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.credential_read(async |conn| {
+            sqlx::query_scalar(
+                "SELECT data FROM tower_sessions.session WHERE id = $1 AND expiry_date > $2",
+            )
+            .bind(id)
+            .bind(tower_sessions::cookie::time::OffsetDateTime::now_utc())
+            .fetch_optional(conn)
+            .await
+        })
+        .await
+    }
+
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
-        let row = sqlx::query_as::<_, ApiTokenRow>(concat!(
-            "SELECT ",
-            api_token_columns!(),
-            " FROM api_tokens WHERE token_hash = $1"
-        ))
-        .bind(&token_hash[..])
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+        self.credential_read(async |conn| {
+            sqlx::query_as::<_, ApiTokenRow>(concat!(
+                "SELECT ",
+                api_token_columns!(),
+                " FROM api_tokens WHERE token_hash = $1"
+            ))
+            .bind(&token_hash[..])
+            .fetch_optional(conn)
+            .await
+        })
+        .await?
+        .map(TryInto::try_into)
+        .transpose()
     }
 
     async fn list_api_tokens(&self, created_by: Option<&str>) -> Result<Vec<ApiToken>> {
@@ -4241,7 +4506,7 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_startup_or_access_write().await?;
         let revoked = sqlx::query_as::<_, ApiTokenRow>(concat!(
             "UPDATE api_tokens SET revoked_at = $2, revoked_by = $3
              WHERE name = $1 AND revoked_at IS NULL
@@ -4279,11 +4544,22 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
     ) -> Result<()> {
+        // A stamp is advisory. Like the withdrawal sampler, it takes an idle
+        // or newly opened connection only if one stays free, and never queues
+        // for a busy pool, so it cannot take capacity that credential reads
+        // and writers need. Otherwise it is skipped and the next due request
+        // stamps.
+        let Ok(mut connection) =
+            super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500))
+                .await
+        else {
+            return Ok(());
+        };
         // One statement that never waits: a row another session holds locked
         // (a revocation in flight, an operator's open transaction) is skipped,
         // so stamps cannot queue on it and pin the pool. A revoked token is
         // never stamped.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE api_tokens SET last_used_at = $2
              WHERE token_id = (
                  SELECT token_id FROM api_tokens
@@ -4295,8 +4571,12 @@ impl RepositoryTrait for Repository {
         .bind(token_id)
         .bind(now)
         .bind(stale_before)
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *connection)
+        .await;
+        // Return the connection before the caller drops the token's claim, so
+        // the next stamp never overlaps this one's release.
+        connection.return_to_pool().await;
+        result?;
         Ok(())
     }
 
@@ -5193,6 +5473,24 @@ struct OperatorRow {
     last_login_at: Option<DateTime<Utc>>,
 }
 
+/// Milliseconds from `SHOW` of a millisecond setting. PostgreSQL prints the
+/// largest unit that divides the value exactly, such as `0`, `750ms` or `5s`.
+fn shown_milliseconds(shown: &str) -> Option<i64> {
+    let digits = shown
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(shown.len());
+    let (value, unit) = shown.split_at(digits);
+    let scale = match unit {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    value.parse::<i64>().ok()?.checked_mul(scale)
+}
+
 fn session_ended() -> PrefixdError {
     PrefixdError::unauthorized(
         UnauthorizedCause::SessionEnded,
@@ -5520,6 +5818,10 @@ mod checked_timestamp_rows {
     }
 }
 #[cfg(all(test, feature = "test-utils"))]
+#[path = "idle_transaction_tests.rs"]
+mod idle_transaction_tests;
+
+#[cfg(all(test, feature = "test-utils"))]
 mod unban_plan_under_lock {
     //! ADR 036: a pending immutable withdrawal wins over an in-hold deferral,
     //! and a new deferral versions the row it changes.
@@ -5535,6 +5837,96 @@ mod unban_plan_under_lock {
     use testcontainers_modules::postgres::Postgres;
 
     const POP: &str = "unban-plan-pop";
+
+    #[tokio::test]
+    async fn idle_writer_releases_replay_lock_and_late_commit_is_not_success() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let old = Repository::new(pool.clone());
+        let new = Repository::new(pool.clone());
+        let mut event = unban("detector", "192.0.2.3");
+        let old_id = event.event_id;
+        let mut tx = old.write_transaction(1500, 1500).await.unwrap();
+        Repository::lock_unban_replay(
+            &mut tx,
+            POP,
+            &event.source,
+            event.external_event_id.as_deref(),
+        )
+        .await
+        .unwrap();
+        Repository::insert_event_on(&mut tx, &event, Some((POP, &[], &[])))
+            .await
+            .unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+
+        // Stop polling this connection. The next owner needs the very same
+        // key; prove it is waiting on our idle backend, not just a slow query.
+        event.event_id = Uuid::new_v4();
+        let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Utc::now(), None);
+        tokio::pin!(write);
+        let blocked = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
+                        WHERE a.pid=$1 AND a.state='idle in transaction'
+                          AND l.locktype='advisory' AND l.granted
+                          AND EXISTS (SELECT FROM pg_locks w WHERE NOT w.granted
+                              AND w.locktype='advisory' AND a.pid=ANY(pg_blocking_pids(w.pid))))",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::select! {
+            waited = blocked => waited.expect("the second writer waits on the idle backend"),
+            _ = &mut write => panic!("the second writer never waited for the replay lock"),
+        }
+        write
+            .await
+            .expect("the idle backend must release the replay lock");
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let error = old
+            .commit_prepared("insert_event", CommitContext::Event(old_id), tx, None)
+            .await
+            .unwrap_err();
+        assert!(error.status_code().is_server_error());
+        let PrefixdError::Database(driver) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(
+            driver.as_database_error().unwrap().code().as_deref(),
+            Some("25P03")
+        );
+        let text = logs.text();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("database commit outcome unknown")
+                    && line.contains("sqlstate=\"25P03\"")
+                    && line.contains(&old_id.to_string())),
+            "{text}"
+        );
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT event_id FROM events")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [event.event_id]);
+    }
 
     fn micros(now: DateTime<Utc>) -> DateTime<Utc> {
         DateTime::from_timestamp_micros(now.timestamp_micros()).expect("valid timestamp")
@@ -6168,5 +6560,30 @@ mod unban_plan_under_lock {
 
         pool.close().await;
         container.rm().await.unwrap();
+    }
+}
+
+/// Lets a test act between a credential read's permit and its checkout.
+#[cfg(test)]
+pub(crate) mod checkout_hook {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    /// `paused` fires when the read reaches checkout; it waits for `resume`.
+    #[derive(Clone, Default)]
+    pub(crate) struct Hook {
+        pub(crate) paused: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+
+    tokio::task_local! {
+        pub(crate) static HOOK: Hook;
+    }
+
+    pub(super) async fn pause() {
+        if let Ok(hook) = HOOK.try_with(Hook::clone) {
+            hook.paused.notify_one();
+            hook.resume.notified().await;
+        }
     }
 }

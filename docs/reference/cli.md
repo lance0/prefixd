@@ -753,6 +753,8 @@ status (`active`, `revoked` or `expired`); `-f json` prints the record with a
 unknown, revoked or expired token and for malformed input, and writes nothing,
 `last_used_at` included. `scripts/compose-bootstrap.sh` uses it to check the
 token files it keeps.
+The hash lookup has a three-second limit. A database timeout does not tell
+you whether the token is valid.
 
 ### Revoke Token
 
