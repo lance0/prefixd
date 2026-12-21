@@ -644,6 +644,180 @@ async fn quota_gauge_matches_guardrails_and_admission_usage() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover() {
+    use crate::auth::token::{NewToken, create};
+    use crate::domain::{AccessWriter, TokenScope};
+
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+    let mut state = action_state(repo.clone(), Arc::new(WriteOnly::default()))
+        .with_clock(clock.clone())
+        .unwrap();
+    Arc::get_mut(&mut state).unwrap().settings.http.auth.mode =
+        crate::config::AuthMode::Credentials;
+    let now = clock.now();
+    let (token, secret) = create(
+        repo.as_ref(),
+        NewToken {
+            name: "private-name".into(),
+            scope: TokenScope::Ingest,
+            source: Some("private-source".into()),
+            pop: Some(state.settings.pop.clone()),
+            expires_at: Some(now + chrono::Duration::seconds(120)),
+        },
+        "private-creator",
+        &AccessWriter::LocalCli,
+        now,
+    )
+    .await
+    .unwrap();
+    repo.touch_api_token(token.token_id, now, now)
+        .await
+        .unwrap();
+
+    let pause_next = || {
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.during_token_expiry.lock().unwrap() = Some(pause.clone());
+        pause
+    };
+    let _guard = state.mitigation_lock.lock().await;
+    state.fence.set(true);
+    let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+    let tick = |seconds| {
+        clock.advance(chrono::Duration::seconds(seconds));
+        advance(Duration::from_secs(seconds as u64))
+    };
+    let first = pause_next();
+    assert!(observer.poll().is_pending());
+    assert!(repo.during_token_expiry.lock().unwrap().is_none());
+    has(&scrape(&state), "prefixd_withdrawal_sample_success 1");
+    tick(3).await;
+    assert!(observer.poll().is_pending());
+    let cold = scrape(&state);
+    has(&cold, "prefixd_api_token_expiry_monitoring_enabled 1");
+    has(&cold, "prefixd_api_token_expiry_sample_success 0");
+    assert!(!cold.contains("prefixd_api_token_expiry_count"));
+    assert!(!cold.contains("prefixd_api_token_expiry_last_success"));
+    drop(first);
+
+    let check = |text: &str, age: i64, expected: &str| {
+        assert!(!text.contains("private-") && !text.contains(&secret));
+        assert_eq!(
+            metric_value(
+                text,
+                "prefixd_api_token_expiry_last_success_timestamp_seconds",
+                &[]
+            ),
+            (now.timestamp() + age) as f64
+        );
+        let count = "prefixd_api_token_expiry_count";
+        assert_eq!(
+            text.lines().filter(|line| line.starts_with(count)).count(),
+            9
+        );
+        for scope in ["ingest", "operator", "admin"] {
+            for window in ["soon", "expired_recent_use", "expired_other"] {
+                let labels = [
+                    &format!("scope=\"{scope}\"")[..],
+                    &format!("window=\"{window}\"")[..],
+                ];
+                assert_eq!(
+                    metric_value(text, count, &labels),
+                    f64::from(scope == "ingest" && window == expected)
+                );
+            }
+        }
+    };
+    tick(57).await;
+    assert!(observer.poll().is_pending());
+    let good = scrape(&state);
+    has(&good, "prefixd_api_token_expiry_sample_success 1");
+    check(&good, 60, "soon");
+
+    // Scrape while a new read straddles expiry. Neither an incomplete read
+    // nor its timeout can replace the previous sample with a healthy zero.
+    let _blocked = pause_next();
+    tick(60).await;
+    assert!(observer.poll().is_pending());
+    assert!(repo.during_token_expiry.lock().unwrap().is_none());
+    check(&scrape(&state), 60, "soon");
+    tick(3).await;
+    assert!(observer.poll().is_pending());
+    let failed = scrape(&state);
+    has(&failed, "prefixd_api_token_expiry_sample_success 0");
+    check(&failed, 60, "soon");
+    // Scrape A has taken its snapshot but not collected the vector yet.
+    let retained = state
+        .fence
+        .with_observation_epoch(|epoch| state.observations.current(epoch).token_expiry.unwrap());
+    tick(57).await;
+    assert!(observer.poll().is_pending());
+    let recovered = scrape(&state);
+    has(&recovered, "prefixd_api_token_expiry_sample_success 1");
+    check(&recovered, 180, "expired_recent_use");
+    // Finish A after scrape B has already collected the replacement vector.
+    assert_eq!(retained.timestamp, now.timestamp() + 60);
+    assert_eq!(
+        retained.counts.with_label_values(&["ingest", "soon"]).get(),
+        1.0
+    );
+    assert_eq!(
+        retained
+            .counts
+            .with_label_values(&["ingest", "expired_recent_use"])
+            .get(),
+        0.0
+    );
+
+    let old = pause_next();
+    tick(60).await;
+    assert!(observer.poll().is_pending());
+    assert!(repo.during_token_expiry.lock().unwrap().is_none());
+    state.fence.set(false);
+    let standby = scrape(&state);
+    has(&standby, "prefixd_api_token_expiry_monitoring_enabled 0");
+    assert!(!standby.contains("prefixd_api_token_expiry_count"));
+    state.fence.set(true);
+    let new = pause_next();
+    old.release.notify_one();
+    assert!(observer.poll().is_pending());
+    let pending = scrape(&state);
+    assert!(!pending.contains("prefixd_api_token_expiry_sample_success"));
+    assert!(!pending.contains("prefixd_api_token_expiry_count"));
+    new.release.notify_one();
+    assert!(observer.poll().is_pending());
+    check(&scrape(&state), 240, "expired_recent_use");
+    state.trigger_shutdown();
+    assert!(observer.poll().is_ready());
+    let draining = scrape(&state);
+    has(&draining, "prefixd_api_token_expiry_monitoring_enabled 0");
+    assert!(!draining.contains("prefixd_api_token_expiry_count"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn token_expiry_never_reads_outside_credentials_mode() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    for mode in [crate::config::AuthMode::None, crate::config::AuthMode::Mtls] {
+        let repo = Arc::new(MockRepository::new());
+        let mut state = action_state(repo.clone(), Arc::new(WriteOnly::default()));
+        Arc::get_mut(&mut state).unwrap().settings.http.auth.mode = mode;
+        state.fence.set(true);
+        *repo.during_token_expiry.lock().unwrap() = Some(Default::default());
+        let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+        assert!(observer.poll().is_pending());
+        advance(Duration::from_secs(65)).await;
+        assert!(observer.poll().is_pending());
+        assert!(repo.during_token_expiry.lock().unwrap().is_some());
+        let text = scrape(&state);
+        has(&text, "prefixd_api_token_expiry_monitoring_enabled 0");
+        assert!(!text.contains("prefixd_api_token_expiry_count"));
+        state.trigger_shutdown();
+        assert!(observer.poll().is_ready());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn quota_failure_keeps_last_good_usage_and_timestamp() {
     let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
     let repo = Arc::new(MockRepository::new());

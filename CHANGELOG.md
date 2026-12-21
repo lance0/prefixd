@@ -231,6 +231,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
+  warn 14 days before expiry and flag recently used ingest tokens that have
+  expired. A separate warning covers missing or stale samples. The counts
+  expose no credential identifiers.
 - **See API tokens that are about to expire.** Administration → API tokens
   labels tokens that expire within 14 days, and expired tokens that were
   recently used, with the exact expiry and last use. Expired ingest tokens in
