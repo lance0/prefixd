@@ -706,6 +706,28 @@ struct SpeakerHealth {
     scrubbers_unavailable: bool,
     #[serde(default)]
     daemon: Option<DaemonHealthObservation>,
+    /// Existing health-detail exports, read for human reason detail only;
+    /// status JSON keeps its established shape.
+    #[serde(default, skip_serializing)]
+    blackhole_exports: Option<ExportSummary>,
+    #[serde(default, skip_serializing)]
+    flowspec_exports: Option<ExportSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportSummary {
+    #[serde(default)]
+    unexported: Vec<UnexportedRule>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UnexportedRule {
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1714,6 +1736,48 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
 /// How long `status` waits for the operation mode, response body included.
 const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Human lines for degraded health reasons, including the bounded export reason
+/// from the existing speaker summary when an unexported condition is reported.
+fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
+    let mut lines = Vec::new();
+    for reason in &health.reasons {
+        lines.push(format!(
+            "Reason: {}: {}",
+            human_text(&reason.code),
+            human_text(&reason.message)
+        ));
+        let (kind, exports) = match reason.code.as_str() {
+            "flowspec_export_unexported" => (
+                "FlowSpec",
+                health
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| speaker.flowspec_exports.as_ref()),
+            ),
+            "blackhole_export_unexported" => (
+                "Blackhole",
+                health
+                    .speaker
+                    .as_ref()
+                    .and_then(|speaker| speaker.blackhole_exports.as_ref()),
+            ),
+            _ => continue,
+        };
+        let Some(exports) = exports else {
+            continue;
+        };
+        for rule in &exports.unexported {
+            lines.push(format!(
+                "  {kind} unexported {}: {} - {}",
+                human_text(&rule.prefix),
+                human_text(&rule.reason),
+                human_text(&rule.message),
+            ));
+        }
+    }
+    lines
+}
+
 fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
     match sessions.status.as_str() {
         "observed" => {
@@ -1821,11 +1885,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             println!("{}", serde_json::to_string_pretty(&health).unwrap());
         }
         OutputFormat::Table => {
-            println!("Status: {}", health.status);
-            for reason in &health.reasons {
-                println!("Reason: {}: {}", reason.code, reason.message);
+            println!("Status: {}", human_text(&health.status));
+            for line in status_reason_lines(&health) {
+                println!("{line}");
             }
-            println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
+            println!(
+                "Mode: {}",
+                human_text(health.mode.as_deref().unwrap_or("unavailable"))
+            );
             println!(
                 "Controller version: {}",
                 health
@@ -1833,7 +1900,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     .as_deref()
                     .map_or("unavailable".into(), human_text)
             );
-            println!("Controller build: {}", health.build);
+            println!(
+                "Controller build: {}",
+                human_text(&health.build.to_string())
+            );
             match health.active_mitigations {
                 // The count can include simulations, so it claims intent only.
                 Some(count) if health.mode.as_deref() != Some("dry-run") => {
@@ -1843,7 +1913,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 None => println!("Active Mitigations: unavailable"),
             }
             if let Some(speaker) = &health.speaker {
-                println!("Speaker: {}", speaker.backend);
+                println!("Speaker: {}", human_text(&speaker.backend));
                 if speaker.scrubbers_unavailable {
                     println!("  Scrubber readiness: unavailable");
                 }
@@ -1851,7 +1921,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     Some(daemon) if daemon.status == "observed" => {
                         println!(
                             "  Daemon version: {}",
-                            daemon.version.as_deref().unwrap_or("unavailable")
+                            human_text(daemon.version.as_deref().unwrap_or("unavailable"))
                         );
                         println!(
                             "  Daemon uptime: {}",
@@ -1869,10 +1939,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                         );
                         println!(
                             "  Observed at: {}",
-                            daemon.observed_at.as_deref().unwrap_or("unavailable")
+                            human_text(daemon.observed_at.as_deref().unwrap_or("unavailable"))
                         );
                     }
-                    Some(daemon) => println!("  Daemon metadata: {}", daemon.status),
+                    Some(daemon) => {
+                        println!("  Daemon metadata: {}", human_text(&daemon.status))
+                    }
                     None => println!("  Daemon metadata: unavailable"),
                 }
                 if !speaker.capabilities.rule_reader {
@@ -1886,7 +1958,11 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             } else {
                 "○"
             };
-            println!("  {} Database: {}", db_indicator, health.database);
+            println!(
+                "  {} Database: {}",
+                db_indicator,
+                human_text(&health.database)
+            );
             if let Some(schema) = &health.schema {
                 let applied = schema
                     .applied
@@ -1901,12 +1977,15 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             if let Some(ref err) = health.gobgp.error {
                 println!(
                     "  {} Peer observation: {} ({})",
-                    peer_indicator, health.gobgp.status, err
+                    peer_indicator,
+                    human_text(&health.gobgp.status),
+                    human_text(err)
                 );
             } else {
                 println!(
                     "  {} Peer observation: {}",
-                    peer_indicator, health.gobgp.status
+                    peer_indicator,
+                    human_text(&health.gobgp.status)
                 );
             }
             if let Some(backlog) = &health.withdrawal_backlog {
@@ -1929,7 +2008,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 }
             }
             if let Err(error) = health.require_peer_observation() {
-                println!("  {error}");
+                println!("  {}", human_text(&error));
             } else if health.bgp_sessions.is_empty() {
                 println!("  (none configured)");
             } else {
@@ -3157,6 +3236,140 @@ mod tests {
         let odd = read(serde_json::json!(30), serde_json::json!(null));
         assert_eq!(odd.version, None);
         assert_eq!(odd.status, "degraded");
+    }
+
+    #[test]
+    fn status_reason_lines_show_degraded_reasons_and_unexported_export_reason() {
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": {
+                    "rules": 1,
+                    "unexported": [{
+                        "mitigation_id": "00000000-0000-0000-0000-000000000001",
+                        "prefix": "203.0.113.10/32",
+                        "reason": "no_established_peer",
+                        "message": "No peer session is Established, so no router is sent the route."
+                    }]
+                }
+            },
+            "reasons": [
+                {
+                    "code": "flowspec_export_unexported",
+                    "message": "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported."
+                },
+                {
+                    "code": "router_session_down",
+                    "message": "An enabled router session is not Established; active rules are not applied there. See router_sessions."
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            status_reason_lines(&health),
+            vec![
+                "Reason: flowspec_export_unexported: An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.".to_string(),
+                "  FlowSpec unexported 203.0.113.10/32: no_established_peer - No peer session is Established, so no router is sent the route.".to_string(),
+                "Reason: router_session_down: An enabled router session is not Established; active rules are not applied there. See router_sessions.".to_string(),
+            ]
+        );
+        let json = serde_json::to_value(&health).unwrap();
+        assert!(
+            json["speaker"].get("flowspec_exports").is_none(),
+            "status JSON keeps its established shape: {json}"
+        );
+        assert!(
+            json["speaker"].get("blackhole_exports").is_none(),
+            "status JSON keeps its established shape: {json}"
+        );
+    }
+
+    #[test]
+    fn status_reason_lines_are_empty_when_healthy_or_dry_run() {
+        let healthy: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy",
+            "bgp_sessions": { "192.0.2.1": "established" },
+            "active_mitigations": 0,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 0, "unexported": [] }
+            },
+            "reasons": []
+        }))
+        .unwrap();
+        assert!(status_reason_lines(&healthy).is_empty());
+
+        // A fresh dry-run mitigation is simulated, not announced, and excluded
+        // from export evidence, so status has no reason lines.
+        let dry_run: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "healthy",
+            "mode": "dry-run",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": { "rules": 0, "unexported": [] }
+            },
+            "reasons": []
+        }))
+        .unwrap();
+        assert!(status_reason_lines(&dry_run).is_empty());
+    }
+
+    #[test]
+    fn status_reason_lines_escape_health_and_export_text() {
+        let health: HealthResponse = serde_json::from_value(serde_json::json!({
+            "status": "degraded",
+            "bgp_sessions": {},
+            "active_mitigations": 1,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "speaker": {
+                "backend": "rustbgpd",
+                "capabilities": { "rule_reader": true, "peer_observer": true },
+                "flowspec_exports": {
+                    "unexported": [{
+                        "prefix": "203.0.113.10/32\nspoof",
+                        "reason": "no_established_peer",
+                        "message": "x\u{1b}[31my"
+                    }]
+                }
+            },
+            "reasons": [
+                {
+                    "code": "flowspec_export_unexported",
+                    "message": "bad\u{1b}[2J\nline"
+                },
+                {
+                    "code": "schema_mismatch",
+                    "message": "a\u{202e}b"
+                }
+            ]
+        }))
+        .unwrap();
+        let lines = status_reason_lines(&health);
+        let joined = lines.join("\n");
+        assert_eq!(lines.len(), 3);
+        assert!(joined.contains("\\u{1b}[2J\\nline"), "{joined}");
+        assert!(joined.contains("a\\u{202e}b"), "{joined}");
+        assert!(
+            joined.contains("203.0.113.10/32\\nspoof: no_established_peer - x\\u{1b}[31my"),
+            "{joined}"
+        );
+        assert!(!joined.contains('\u{1b}'), "{joined}");
+        assert!(!joined.contains('\u{202e}'), "{joined}");
     }
 
     #[test]

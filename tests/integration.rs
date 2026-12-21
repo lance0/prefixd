@@ -1494,6 +1494,56 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
 }
 
 #[tokio::test]
+async fn dry_run_mitigation_health_is_healthy_without_export_reason() {
+    let app = setup_app().await;
+    let body = serde_json::json!({
+        "reason": "manual mitigation",
+        "victim_ip": "203.0.113.10",
+        "protocol": "udp",
+        "dst_ports": [53],
+        "action": "discard",
+        "ttl_seconds": 120
+    });
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/mitigations")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/health/detail")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["mode"], "dry-run");
+    assert_eq!(json["active_mitigations"], 1);
+    assert_eq!(json["status"], "healthy", "{json}");
+    assert_eq!(json["reasons"], serde_json::json!([]));
+    assert_eq!(json["speaker"]["flowspec_exports"]["rules"], 0);
+    assert_eq!(
+        json["speaker"]["flowspec_exports"]["unexported"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
 async fn test_health_detail_endpoint() {
     let app = setup_app().await;
 
