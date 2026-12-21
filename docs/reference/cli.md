@@ -37,14 +37,18 @@ Scripts and container commands continue to use the installed `prefixdctl` binary
 ```bash
 export PREFIXD_API=http://localhost         # API endpoint (nginx entrypoint)
 # An operator API token, minted once in the controller service
-(umask 077 && docker compose exec -T prefixd-rustbgpd \
-    prefixdctl tokens create --name ops-cli --scope operator > "$HOME/.prefixd-ops-cli.token")
-export PREFIXD_TOKEN_FILE="$HOME/.prefixd-ops-cli.token"
+(set -C; umask 077; docker compose exec -T prefixd-rustbgpd \
+    prefixdctl tokens create --name ops-cli --scope operator > "$HOME/.prefixd-ops-cli.token") &&
+  export PREFIXD_TOKEN_FILE="$HOME/.prefixd-ops-cli.token"
 ```
 
 `tokens create` prints only the secret on stdout, so the redirect stores just
-the token; it is shown once and cannot be retrieved later. The `umask` creates
-the file with mode 0600. prefixdctl needs only read access to it, so mode 0400
+the token; it is shown once and cannot be retrieved later. `set -C` refuses to
+overwrite an existing file, so running the block again cannot destroy a working
+token. If `tokens create` itself fails, it leaves an empty file: check with
+`ls -l`, remove it only if its size is 0, and run the block again. Names are
+never reused, so use a new `--name` if that one is taken. The `umask` creates the
+file with mode 0600. prefixdctl needs only read access to it, so mode 0400
 owned by the account that runs prefixdctl is enough; prefixdctl does not check
 the mode. Leave `PREFIXD_TOKEN` unset, since both together are a usage error.
 Use `prefixd-gobgp` with the `gobgp` profile.
@@ -856,8 +860,10 @@ prefixdctl tokens create --name ci-deploy --scope operator --expires-in 90d
 | `--expires-in` | A number and `s`, `m`, `h` or `d`, such as `90d`; default never |
 
 The token is shown once. In table format the details go to stderr and only the
-secret to stdout, so `(umask 077 && prefixdctl tokens create ... > ops.token)`
-stores just the token in a private file. `-f json` prints the token record with
+secret to stdout, so `(set -C; umask 077; prefixdctl tokens create ... > ops.token)`
+stores just the token in a new private file. `set -C` keeps an existing file,
+which may hold a working token; remove an empty file left by a failed create
+before you retry. `-f json` prints the token record with
 a `token` field.
 
 ### List Tokens

@@ -48,7 +48,7 @@ function initialApiBase(): string {
   }
 }
 
-/** Expiry warnings look this far ahead, and this far back for a recent use or expiry. */
+/** Expiry warnings look this far ahead and this far back. A last use this recent is "recently used". */
 const EXPIRY_WINDOW_MS = 14 * 24 * 60 * 60 * 1000
 
 type TokenState = "active" | "soon" | "expired-recently-used" | "expired" | "revoked"
@@ -61,7 +61,7 @@ interface TokenExpiry {
 
 /**
  * A token's state at `now`, and whether it needs attention. An expired token stops warning
- * once both its expiry and its last recorded use are more than 14 days old.
+ * once its expiry is more than 14 days old, whatever its last recorded use.
  */
 export function tokenExpiry(token: Pick<ApiToken, "expires_at" | "last_used_at" | "revoked_at">, now: number): TokenExpiry {
   if (token.revoked_at) return { state: "revoked", warns: false }
@@ -74,7 +74,7 @@ export function tokenExpiry(token: Pick<ApiToken, "expires_at" | "last_used_at" 
   if (remaining > 0) return { state: "soon", warns: true }
   const recentlyUsed = token.last_used_at !== null && now - Date.parse(token.last_used_at) <= EXPIRY_WINDOW_MS
 
-  return { state: recentlyUsed ? "expired-recently-used" : "expired", warns: recentlyUsed || -remaining <= EXPIRY_WINDOW_MS }
+  return { state: recentlyUsed ? "expired-recently-used" : "expired", warns: -remaining <= EXPIRY_WINDOW_MS }
 }
 
 interface TokenRow extends TokenExpiry {
@@ -145,9 +145,10 @@ export function tokenSnippets(token: Pick<ApiToken, "name" | "scope" | "source">
 
   const fileSetup = [
     "# Paste the token, press Enter, then Ctrl-D. Only CLIENT_USER can read the file.",
+    "# An existing file is never overwritten. If an earlier try left it empty, remove it first.",
     `CLIENT_USER="${user}"`,
     "sudo install -d -m 0755 /etc/prefixd",
-    `sudo sh -c 'umask 077 && cat > ${file}'`,
+    `sudo sh -c 'set -C; umask 077; cat > ${file}'`,
     `sudo chown "$CLIENT_USER" ${file}`,
     `sudo chmod 0400 ${file}`,
   ]

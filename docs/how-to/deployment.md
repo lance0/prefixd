@@ -227,9 +227,9 @@ expire soon, earliest first. An expired ingest token that was recently used is a
 possible detector outage, not proof of lost events: check that the detector can
 still deliver. A missing last use does not mean a token is unused.
 
-A notice above the table counts tokens that expire within 14 days, or whose
-expiry or last use is at most 14 days old. The count ignores the creator filter
-and offers to clear it when it hides a warning. The table refreshes every minute
+A notice above the table counts tokens that expire within 14 days or expired at
+most 14 days ago; a recent use alone does not count. The count ignores the
+creator filter and offers to clear it when it hides a warning. The table refreshes every minute
 and when the window regains focus. If a refresh fails, the last list stays and
 is marked stale; do not read it as all clear. These labels use the browser's
 clock; the controller's clock decides when a token stops working.
@@ -240,7 +240,7 @@ source for an ingest token (it suggests `fastnetmon`, `fastnetmon-hostgroup`,
 correlation sources), an optional POP and an optional expiry. The new token is
 shown once, with a copy button and ready-to-paste client setup. The setup stores
 the token in `/etc/prefixd/<name>.token`, owned by the client's account with
-mode 0400, and reads it from there: the FastNetMon script's
+mode 0400, never overwrites an existing file, and reads the token from there: the FastNetMon script's
 `/etc/default/prefixd` lines, a FastNetMon hostgroup shim, an Alertmanager
 receiver with `credentials_file`, a webhook or Grafana header, or `prefixdctl`
 with `PREFIXD_TOKEN_FILE`, plus a `curl -K -` test that keeps the token off the

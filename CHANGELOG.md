@@ -229,7 +229,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recently used, with the exact expiry and last use. Expired ingest tokens in
   recent use come first, since their detector may be locked out. A count above
   the table ignores the creator filter. The table refreshes every minute, and a
-  failed refresh marks the list stale. See
+  failed refresh marks the list stale. The setup commands in the dashboard and
+  docs no longer overwrite an existing token file. See
   [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
 - **The Overview health strip expands per-peer BGP session state for every
   operator role.** The new authenticated `GET /v1/health/peers` projection

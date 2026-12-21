@@ -299,6 +299,7 @@ describe("token expiry", () => {
     ["used 14 d + 1 ms ago", -1, -window - 1, "expired", true],
     ["expired exactly 14 d ago", -window, null, "expired", true],
     ["expired 14 d + 1 ms ago", -window - 1, null, "expired", false],
+    ["expired 14 d + 1 ms ago but just used", -window - 1, -1, "expired-recently-used", false],
   ] as const)("%s", (_, expires, used, expected, warns) => {
     expect(state(expires, used)).toEqual({ state: expected, warns })
   })
@@ -554,7 +555,7 @@ describe("token snippets", () => {
     expect(commands).toEqual([
       `CLIENT_USER="${user}"`,
       "sudo install -d -m 0755 /etc/prefixd",
-      `sudo sh -c 'umask 077 && cat > ${file}'`,
+      `sudo sh -c 'set -C; umask 077; cat > ${file}'`,
       `sudo chown "$CLIENT_USER" ${file}`,
       `sudo chmod 0400 ${file}`,
     ])
