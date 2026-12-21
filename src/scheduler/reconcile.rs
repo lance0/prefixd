@@ -552,9 +552,10 @@ impl ReconciliationLoop {
                 if let (Some(state), Some(epoch)) = (&self.state, export_epoch) {
                     state.fence.with_observation_epoch(|current| {
                         if current == Some(epoch) {
-                            state
-                                .flowspec_export_evidence
-                                .inventory_failed("FlowSpec export inventory unavailable".into());
+                            state.flowspec_export_evidence.inventory_failed(
+                                epoch,
+                                "FlowSpec export inventory unavailable".into(),
+                            );
                         }
                     });
                 }

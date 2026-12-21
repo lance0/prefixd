@@ -534,11 +534,12 @@ fn live_intent_marker(note: Option<&str>) -> &'static str {
     }
 }
 
-/// Escape control characters for terminal output while keeping normal Unicode.
+/// Escape control, separator and invisible format characters for terminal
+/// output while keeping normal Unicode.
 fn human_text(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
-        if ch.is_control() {
+        if prefixd::observability::is_unsafe_display_char(ch) {
             escaped.extend(ch.escape_default());
         } else {
             escaped.push(ch);
@@ -2996,6 +2997,16 @@ mod tests {
         assert!(escaped.contains("\\u{1b}[31m"));
         assert!(escaped.contains("\\nnext"));
         assert!(escaped.contains("\"quoted\""));
+
+        // Bidi isolates, zero-width characters and the byte order mark are
+        // escaped; combining marks stay raw.
+        assert_eq!(
+            human_text("a\u{2066}b\u{2069}c\u{feff}d\u{202e}e\u{200b}f"),
+            "a\\u{2066}b\\u{2069}c\\u{feff}d\\u{202e}e\\u{200b}f"
+        );
+        assert_eq!(human_text("e\u{301}"), "e\u{301}");
+        // Joiners that Persian, Indic and emoji text need stay raw.
+        assert_eq!(human_text("a\u{200c}b\u{200d}c"), "a\u{200c}b\u{200d}c");
     }
 
     #[test]
