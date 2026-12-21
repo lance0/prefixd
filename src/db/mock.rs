@@ -1367,6 +1367,10 @@ impl RepositoryTrait for MockRepository {
             event.outcome.outcome = record.outcome;
             event
                 .outcome
+                .port_coverage
+                .clone_from(&record.port_coverage);
+            event
+                .outcome
                 .outcome_reason
                 .clone_from(&record.outcome_reason);
         }

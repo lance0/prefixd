@@ -219,7 +219,7 @@ retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
 Ban deduplication is per source and external `event_id`. A final outcome or
 any durably admitted mitigation returns `409` on resend. That response adds
-`event_outcome`, containing `outcome`, `outcome_reason` and
+`event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
 
@@ -306,9 +306,36 @@ A new event ID with the same report omits the same ports. To cover them,
 create a manual rule or send a shorter report that includes them.
 
 For partial admission the same warning lists the ports created, extended,
-refused or unconfirmed. If all chunks fail, the error response has no
+refused or unconfirmed. In this warning, `unconfirmed` corresponds to the
+`unknown` list below. If all chunks fail, the error response has no
 `warning`. The stored `outcome_reason` includes the omissions alongside
 the ranked error or partial coverage when that write succeeds.
+
+Use `port_coverage` on the stored event rather than parsing `outcome_reason`.
+For example, if the first chunk was admitted, the second refused and two
+eligible ports exceeded the policy cap, the event can show:
+
+```json
+{"port_coverage": {"omitted": [10, 9], "refused": [6, 7, 8], "unknown": []}}
+```
+
+- `omitted` lists distinct eligible ports beyond the cap in detector order.
+- `refused` lists ports in rejected chunks, including those marked `paused`
+  when a pause interrupts a partial admission.
+- `unknown` lists ports whose admission result is unknown after a server
+  error. The rule may exist. Check the active mitigations before acting.
+  An admitted rule with `announcement_outcome: "unconfirmed"` has no
+  admission gap: the speaker did not confirm the announcement.
+
+All three lists preserve detector order and keep only the first occurrence
+of each port. Three empty lists mean no recorded gaps in the evaluated destination
+rules, not proof of router enforcement. The field is `null` when coverage
+was not recorded. This includes older events, events that never reached
+admission and events whose rules match no destination ports. A detector
+can report ports even when a `rules` step or blackhole ignores them.
+A retry that fails before admission replaces earlier coverage with `null`
+when it updates the outcome and reason. Older controllers omit the field.
+Neither `null` nor an absent field means full coverage.
 
 Manual creation is unchanged: manual `dst_ports` above `max_ports` returns 422
 and manual rules are never split. A static playbook source-port list with more
@@ -907,6 +934,7 @@ also retains visited pages for the app lifetime. Large-history memory and
       "action": "ban",
       "outcome": "mitigated",
       "outcome_reason": null,
+      "port_coverage": {"omitted": [], "refused": [], "unknown": []},
       "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
     }
   ],
@@ -939,6 +967,11 @@ For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
 `warning`. For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
+
+`port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
+as `omitted`, `refused` and `unknown` port lists, or `null` when not recorded.
+The same field appears in [IP history](#ip-history) and the duplicate ban's
+`409` response under `event_outcome`.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -3678,7 +3711,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 28, "expected": 28},
+  "schema": {"applied": 30, "expected": 30},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -4066,7 +4099,12 @@ affect this history request. Embedded mitigation objects do not include
   "customer": { "customer_id": "acme", "name": "ACME Corp", "policy_profile": "normal" },
   "service": { "service_id": "web", "name": "Web Frontend" },
   "events": [
-    { "event_id": "...", "source": "fastnetmon", "event_timestamp": "...", "vector": "udp_flood", "bps": 5000000000, "pps": 1200000, "confidence": 0.95 }
+    {
+      "event_id": "...", "source": "fastnetmon", "event_timestamp": "...",
+      "ingested_at": "...", "vector": "udp_flood", "bps": 5000000000,
+      "pps": 1200000, "confidence": 0.95,
+      "port_coverage": { "omitted": [], "refused": [443], "unknown": [] }
+    }
   ],
   "mitigations": [
     { "mitigation_id": "...", "status": "active", "action_type": "police", "vector": "udp_flood", "created_at": "...", "expires_at": "..." }
