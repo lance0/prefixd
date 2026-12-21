@@ -429,16 +429,87 @@ impl Repository {
                                 status = $4,
                                 -- Sticky (ADR 022): a stale write never clears it.
                                 corroboration_met = corroboration_met OR $5,
-                                -- POPs only join a group. A stale write never
-                                -- drops one, or its pause would stop holding
-                                -- the group (ADR 039 section 3).
-                                primary_dimensions = jsonb_set($6, '{pops}', (
-                                    SELECT COALESCE(jsonb_agg(DISTINCT pop ORDER BY pop), '[]'::jsonb)
-                                    FROM jsonb_array_elements(
-                                        COALESCE(primary_dimensions->'pops', '[]'::jsonb)
-                                            || COALESCE($6->'pops', '[]'::jsonb)
-                                    ) AS pop
-                                )),
+                                -- Dimensions only join a group. A stale write
+                                -- never drops one, or a later signal could miss
+                                -- its group; POPs also gate a pause (ADR 039).
+                                primary_dimensions = (
+                                    SELECT interfaces.base
+                                    FROM (
+                                        SELECT jsonb_set($6, '{pops}', (
+                                            SELECT COALESCE(jsonb_agg(DISTINCT pop ORDER BY pop), '[]'::jsonb)
+                                            FROM jsonb_array_elements(
+                                                COALESCE(primary_dimensions->'pops', '[]'::jsonb)
+                                                    || COALESCE($6->'pops', '[]'::jsonb)
+                                            ) AS pop
+                                        )) AS base
+                                    ) AS pops
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'customer_ids') = 'array'
+                                              OR (jsonb_typeof($6->'customer_ids') = 'array'
+                                                  AND jsonb_array_length($6->'customer_ids') > 0)
+                                            THEN jsonb_set(pops.base, '{customer_ids}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'customer_ids') = 'array'
+                                                        THEN primary_dimensions->'customer_ids' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'customer_ids') = 'array'
+                                                        THEN $6->'customer_ids' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'customer_ids') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'customer_ids' IS NOT NULL
+                                                    THEN jsonb_set(pops.base, '{customer_ids}', primary_dimensions->'customer_ids')
+                                                    ELSE pops.base - 'customer_ids'
+                                                END
+                                            ELSE pops.base
+                                        END AS base
+                                    ) AS customers
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'service_ids') = 'array'
+                                              OR (jsonb_typeof($6->'service_ids') = 'array'
+                                                  AND jsonb_array_length($6->'service_ids') > 0)
+                                            THEN jsonb_set(customers.base, '{service_ids}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'service_ids') = 'array'
+                                                        THEN primary_dimensions->'service_ids' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'service_ids') = 'array'
+                                                        THEN $6->'service_ids' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'service_ids') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'service_ids' IS NOT NULL
+                                                    THEN jsonb_set(customers.base, '{service_ids}', primary_dimensions->'service_ids')
+                                                    ELSE customers.base - 'service_ids'
+                                                END
+                                            ELSE customers.base
+                                        END AS base
+                                    ) AS services
+                                    CROSS JOIN LATERAL (
+                                        SELECT CASE
+                                            WHEN jsonb_typeof(primary_dimensions->'interfaces') = 'array'
+                                              OR (jsonb_typeof($6->'interfaces') = 'array'
+                                                  AND jsonb_array_length($6->'interfaces') > 0)
+                                            THEN jsonb_set(services.base, '{interfaces}', (
+                                                SELECT COALESCE(jsonb_agg(DISTINCT element ORDER BY element), '[]'::jsonb)
+                                                FROM jsonb_array_elements(
+                                                    COALESCE(CASE WHEN jsonb_typeof(primary_dimensions->'interfaces') = 'array'
+                                                        THEN primary_dimensions->'interfaces' END, '[]'::jsonb)
+                                                    || COALESCE(CASE WHEN jsonb_typeof($6->'interfaces') = 'array'
+                                                        THEN $6->'interfaces' END, '[]'::jsonb)
+                                                ) AS joined(element)
+                                            ))
+                                            WHEN jsonb_typeof($6->'interfaces') = 'array' THEN
+                                                CASE WHEN primary_dimensions->'interfaces' IS NOT NULL
+                                                    THEN jsonb_set(services.base, '{interfaces}', primary_dimensions->'interfaces')
+                                                    ELSE services.base - 'interfaces'
+                                                END
+                                            ELSE services.base
+                                        END AS base
+                                    ) AS interfaces
+                                ),
                                 playbook_name = COALESCE($7, playbook_name)
                             WHERE group_id = $1 AND status = 'open'
                             "#,
