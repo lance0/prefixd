@@ -871,7 +871,7 @@ struct SafelistEntry {
     reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AddSafelistResponse {
     #[serde(default)]
     withdrawn_mitigation_ids: Vec<uuid::Uuid>,
@@ -1009,11 +1009,16 @@ fn format_http_error(
 async fn response_json<T: for<'de> Deserialize<'de>>(
     resp: reqwest::Response,
 ) -> Result<T, CliError> {
+    let body = response_body(resp).await?;
+    serde_json::from_slice(&body)
+        .map_err(|error| CliError::failure(format!("parse error: {error}")))
+}
+
+async fn response_body(resp: reqwest::Response) -> Result<Vec<u8>, CliError> {
     let body = resp.bytes().await.map_err(|error| {
         CliError::new(ExitCategory::Connection, format!("request failed: {error}"))
     })?;
-    serde_json::from_slice(&body)
-        .map_err(|error| CliError::failure(format!("parse error: {error}")))
+    Ok(body.into())
 }
 
 fn preview_refusal(preview: &serde_json::Value) -> String {
@@ -2150,9 +2155,24 @@ async fn cmd_safelist(
                 "prefix": prefix,
                 "reason": reason
             });
-            let value: serde_json::Value = client.post("/v1/safelist", &body).await?;
-            let response: AddSafelistResponse = serde_json::from_value(value.clone())
-                .map_err(|error| CliError::failure(format!("parse error: {error}")))?;
+            let resp = client.post_response("/v1/safelist", &body).await?;
+            if !resp.status().is_success() {
+                return Err(response_error(resp, client.credential()).await);
+            }
+            let bytes = response_body(resp).await?;
+            // Controllers v0.20 and older answer an add with an empty body.
+            let (value, response) = if bytes.trim_ascii().is_empty() {
+                (None, AddSafelistResponse::default())
+            } else {
+                let saved = |error: serde_json::Error| {
+                    CliError::failure(format!(
+                        "parse error: {error}. The safelist entry may be saved; check `prefixdctl safelist list`."
+                    ))
+                };
+                let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(saved)?;
+                let response = serde_json::from_value(value.clone()).map_err(saved)?;
+                (Some(value), response)
+            };
             let partial = |warning: String| {
                 CliError::new(
                     ExitCategory::PartialSuccess,
@@ -2162,7 +2182,9 @@ async fn cmd_safelist(
 
             match format {
                 OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                    if let Some(value) = value {
+                        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                    }
                     if let Some(warning) = response.withdrawal_error {
                         return Err(partial(warning));
                     }

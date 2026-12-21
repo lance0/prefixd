@@ -492,8 +492,9 @@ export default function AdminPage() {
                       <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
                     )}
                     <p>Covered host FlowSpec rules are not withdrawn.</p>
-                    <Link href={`/mitigations?ip=${encodeURIComponent(safelistNotice.prefix)}`} className="inline-flex font-medium underline underline-offset-2">
-                      Review mitigations
+                    {/* No ip filter: it is a substring match on victim_ip and hides covering rules. */}
+                    <Link href="/mitigations" className="inline-flex font-medium underline underline-offset-2">
+                      Review active mitigations
                     </Link>
                   </div>
                 ) : (

@@ -61,14 +61,14 @@ describe("safelist additions", () => {
     expect(alert).toHaveTextContent(error)
     expect(alert).toHaveTextContent(`Withdrawn mitigations: ${id}`)
     expect(alert).toHaveTextContent("Covered host FlowSpec rules are not withdrawn.")
-    expect(within(alert).getByRole("link", { name: "Review mitigations" })).toHaveAttribute(
-      "href",
-      `/mitigations?ip=${encodeURIComponent("203.0.113.10/32")}`,
-    )
+    // An ip filter would hide covering rules such as 203.0.113.0/24.
+    const review = within(alert).getByRole("link", { name: "Review active mitigations" })
+    expect(review).toHaveAttribute("href", "/mitigations")
+    expect(review.getAttribute("href")).not.toMatch(/[?&](ip|q)=/)
     expect(screen.queryByText("Added 203.0.113.10/32 to safelist.")).not.toBeInTheDocument()
   })
 
-  it("treats an older controller response without withdrawal fields as success", async () => {
+  it("treats a response without withdrawal_error as a complete add", async () => {
     controller.route("POST", "/v1/safelist", () => json({}, 201))
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
     await addSafelist("203.0.113.30/32")

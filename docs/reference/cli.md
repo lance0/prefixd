@@ -662,8 +662,11 @@ not withdrawn. If the response carries `withdrawal_error`, the command prints
 the warning on stderr, adds the host FlowSpec note there, and exits 9; stdout
 still lists any mitigation IDs that finished withdrawing. Inspect active
 mitigations before treating the address as clear. `-f json` prints the whole
-response body on stdout and uses the same exit code. An older controller
-response without `withdrawal_error` is treated as a successful add.
+response body on stdout and uses the same exit code. A response without
+`withdrawal_error` is a complete add. Controllers v0.20 and older answer with
+an empty body; that is also a complete add with no withdrawal details, and
+`-f json` prints nothing on stdout. A malformed non-empty body exits 1, and the
+entry may still be saved; check `prefixdctl safelist list`.
 
 ### Remove from Safelist
 
