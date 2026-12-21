@@ -97,7 +97,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tower::Service;
 
-    use crate::api::listener::tests::within_a_wall_clock_minute;
+    use crate::api::listener::tests::{hold_auto_advance, within_a_wall_clock_minute};
 
     /// Only stops a test that would otherwise hang.
     const HUNG: Duration = Duration::from_secs(60);
@@ -314,12 +314,30 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The clock is held until the server has read the head, so the
+    /// first-request limit cannot close the connection before the body limit
+    /// runs.
     #[tokio::test(start_paused = true)]
     async fn a_body_that_times_out_closes_the_connection() {
         for f in fixtures(AuthMode::None, None).await {
             for body in UNFINISHED {
-                let mut client = Client::connect(&f.app).await;
-                client.send("POST /v1/events", body).await;
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let notify = entered.clone();
+                let app = f.app.clone().layer(axum::middleware::from_fn(
+                    move |request: Request, next: Next| {
+                        notify.notify_one();
+                        next.run(request)
+                    },
+                ));
+                let mut client = Client::connect(&app).await;
+                within_a_wall_clock_minute(
+                    hold_auto_advance(async {
+                        client.send("POST /v1/events", body).await;
+                        entered.notified().await;
+                    }),
+                    "the server never read the head",
+                )
+                .await;
                 let got = client.response().await;
                 assert_eq!(got, (408, close()), "{}: {body:?}", f.case);
                 client.closed().await;

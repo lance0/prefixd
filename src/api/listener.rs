@@ -244,7 +244,8 @@ pub(crate) mod tests {
 
     struct Listener {
         address: SocketAddr,
-        /// Notified when a handler starts, after the server has read the head.
+        /// Notified when a `/slow` handler starts, after the server has read
+        /// the head. `/` does not notify, so no permit is left over.
         entered: Arc<Notify>,
     }
 
@@ -254,7 +255,6 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let entered = Arc::new(Notify::new());
-        let root_entered = entered.clone();
         let slow_entered = entered.clone();
         let slow = move |Path(seconds): Path<u64>| {
             let entered = slow_entered.clone();
@@ -265,16 +265,7 @@ pub(crate) mod tests {
             }
         };
         let router = Router::new()
-            .route(
-                "/",
-                get(move || {
-                    let entered = root_entered.clone();
-                    async move {
-                        entered.notify_one();
-                        "ok"
-                    }
-                }),
-            )
+            .route("/", get(|| async { "ok" }))
             .route("/slow/{seconds}", get(slow))
             .route(
                 "/ws",
@@ -419,7 +410,8 @@ pub(crate) mod tests {
     async fn a_partial_first_request_head_is_closed_at_the_first_request_timeout() {
         let listener = listen().await;
         let mut socket = TcpStream::connect(listener.address).await.unwrap();
-        hold_auto_advance(socket.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n"))
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n")
             .await
             .unwrap();
         let closed = closed_after(&mut socket).await;
@@ -444,7 +436,8 @@ pub(crate) mod tests {
         request(&mut socket, "/").await;
         let start = Instant::now();
         tokio::time::sleep(HEADER_READ_TIMEOUT / 2).await;
-        hold_auto_advance(socket.write_all(b"GET / HTTP/1.1\r\nhost: x\r\n"))
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n")
             .await
             .unwrap();
         closed_after(&mut socket).await;
