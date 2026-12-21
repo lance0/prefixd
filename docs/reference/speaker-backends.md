@@ -1134,41 +1134,39 @@ RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
 rules take 20 RPCs. When the budget ends first, the walks that finished are
 published and the next pass starts at the first unread mitigation.
 
-A page bounds rows, not time, so prefixd also sizes walks from a local affine
-estimate per kind: `overhead + rows × per-row`. For each kind it keeps the
-last complete walk and the most recent one of a different size in process
-memory; a restart clears them. A slope is trusted only when the smaller sample
-has at most three quarters the larger's rows; otherwise it keeps the previous
-fit or the elapsed-time-per-row estimate. A complete walk uses the rows it
-listed, counting one row for a key with no peer rows. A cut-off walk raises
-the per-row term when the estimate predicts less than its elapsed time, using
-its estimated rows, its keys times `R`, and never lowers the estimate. Once an
-estimate is known, a walk takes no more rows than fit both the remaining pass
-time after fixed overhead and a deadline margin, and a 2.5-second cap on the
-per-row part: `min(remaining − overhead − slack, 2.5 s) / per-row`, where
-`slack` is the larger of 5% of the remaining pass time and 100 ms, still
-within one page and at least one key. With no measured fixed overhead, sizing
-ignores the remaining time and keeps the original 2.5-second per-row target.
-Until then the page and probe rules above apply. When only one distinct size
-is known, a fit that repeats the last size may use a bounded growth probe of
-at most double that size, capped by one page and the remaining-time fit, so a
-roster-less one-key probe can produce a second sample. A cut-off of a walk
-whose fixed overhead estimate expected it to fit raises the per-row term to at
-least `(elapsed − overhead) / max(rows/2, 1)`, so the next walk is at least
-halved; a walk at one key stays there only when even one key cannot fit. With
-no measured fixed overhead, the original per-row update applies. Thus a
-cut-off walk that the estimate expected to fit makes the next walk smaller,
-and the next complete walk restores the size its measured cost allows. With
-negligible per-row cost, a fixed 3-second request latency and 20 peers takes
-three 50-key walks in the 10-second pass budget and refreshes 150 rules
-instead of shrinking to one key. Recovery needs no pass free of cutoffs.
-While the request overhead and per-row cost stay fixed, the size settles after
-the estimate is fitted and stays there. A stale sample self-corrects within
-one or two walks as a new complete walk replaces it. Walks are never published
-in part, and the cursor and rotation are unchanged. If even a one-key walk
-cannot finish within the budget, nothing is refreshed: each pass cuts off its
-first walk, and every unread key keeps its budget-exhausted cause and counts
-in `flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
+A page bounds rows, not time. For each kind, prefixd measures elapsed time per
+listed row on every complete walk. A cutoff sets a lower bound of the
+elapsed time divided by the estimated rows (keys times `R`). Without a fixed
+latency estimate, prefixd targets 2.5 seconds at the measured rate. If only
+one size has completed and that size would repeat, prefixd can probe up to
+twice as many keys when the remaining time allows it. With a session roster,
+a complete page that still fits the 2.5-second target keeps its full size.
+
+To distinguish request latency from row cost, prefixd compares a complete
+walk with the previous one or a saved earlier sample. It estimates
+`fixed latency + rows × row cost` only when the smaller sample has at most
+three quarters as many rows as the larger one. With positive fixed latency,
+unless the fast-page rule applies, the row budget is the smaller of 2.5 seconds
+and the remaining time less fixed latency and a margin for jitter (5% of
+remaining time or 100 ms, whichever is greater). The limits are still one
+key to one page. A single key can span pages.
+
+If a multi-key walk that the fit predicted would finish times out, prefixd
+discards the fit and earlier cutoff bounds. It takes the higher of the last
+complete measurement and this timeout's lower bound. This keeps the cost of
+a short, unfinished tail from limiting later page walks. A one-key tail does
+not invalidate the fit. A walk that completes in less than three quarters
+of its predicted time starts a new pair of samples. Restart clears all timing
+history. A new pass has a fresh budget, so a late cutoff need not make the
+next pass's first walk smaller.
+
+In a controlled example with 1,000 rules, 20 peers, three seconds per request
+and negligible row cost, steady passes refresh 150 rules instead of three
+with elapsed time per row alone. This is not a minimum. After a cost change,
+a pass can refresh nothing while prefixd relearns the cost. If even one key
+cannot finish in ten seconds, every unread key keeps its budget-exhausted
+cause and counts in `flowspec_errors` or `blackhole_errors` with
+`budget_exhausted` set.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's

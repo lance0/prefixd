@@ -25,17 +25,28 @@ struct WalkSample {
     elapsed_ns: u64,
 }
 
-/// Per-kind export walk size in process memory. A local affine estimate from
-/// the last complete walk and the most recent one of a different size, kept
-/// only when the smaller sample has at most three quarters the larger's rows.
-#[derive(Default)]
-pub(super) struct WalkCost {
+#[derive(Clone, Copy)]
+struct Fit {
     overhead_ns: u64,
     per_row_ns: u64,
+}
+
+impl Fit {
+    fn estimate_ns(self, rows: u64) -> u64 {
+        self.overhead_ns
+            .saturating_add(rows.saturating_mul(self.per_row_ns))
+    }
+}
+
+/// Per kind, keep measured cost independent of the two-sample estimate.
+/// A contradiction discards the samples, not the cost of the walk just seen.
+#[derive(Default)]
+pub(super) struct WalkCost {
+    raw_ns: u64,
     last: Option<WalkSample>,
+    // Present once two different sizes have completed, even before enough spread.
     anchor: Option<WalkSample>,
-    fitted: bool,
-    distinct: bool,
+    fit: Option<Fit>,
 }
 
 fn spread(large: WalkSample, small: WalkSample) -> bool {
@@ -43,11 +54,6 @@ fn spread(large: WalkSample, small: WalkSample) -> bool {
 }
 
 impl WalkCost {
-    fn estimate_ns(&self, rows: u64) -> u64 {
-        self.overhead_ns
-            .saturating_add(rows.saturating_mul(self.per_row_ns))
-    }
-
     fn fit(&mut self, sample: WalkSample, other: WalkSample) -> bool {
         let (large, small) = if sample.rows >= other.rows {
             (sample, other)
@@ -59,11 +65,12 @@ impl WalkCost {
         }
         let row_delta = large.rows - small.rows;
         let per_row = (large.elapsed_ns.saturating_sub(small.elapsed_ns) / row_delta).max(1);
-        self.per_row_ns = per_row;
-        self.overhead_ns = large
-            .elapsed_ns
-            .saturating_sub(large.rows.saturating_mul(per_row));
-        self.fitted = true;
+        self.fit = Some(Fit {
+            per_row_ns: per_row,
+            overhead_ns: large
+                .elapsed_ns
+                .saturating_sub(large.rows.saturating_mul(per_row)),
+        });
         true
     }
 
@@ -73,12 +80,15 @@ impl WalkCost {
             rows: rows.max(1) as u64,
             elapsed_ns: nanos(elapsed),
         };
-        let previous = self.last;
-        if previous.is_some_and(|last| last.rows != sample.rows) {
-            self.distinct = true;
+        self.raw_ns = per_row(elapsed, rows);
+        // A much faster completion starts a new sample pair. Refitting it
+        // against an old slow anchor can pin the next walk at one key.
+        if self.fit.is_some_and(|fit| {
+            u128::from(sample.elapsed_ns) * 4 < u128::from(fit.estimate_ns(sample.rows)) * 3
+        }) {
+            self.forget_fit();
         }
-        self.last = Some(sample);
-        if let Some(previous) = previous {
+        if let Some(previous) = self.last.replace(sample) {
             if self.fit(sample, previous) {
                 self.anchor = Some(previous);
                 return;
@@ -92,85 +102,74 @@ impl WalkCost {
                 self.anchor = Some(previous);
             }
         }
-        if !self.fitted {
-            self.overhead_ns = 0;
-            self.per_row_ns = per_row(elapsed, rows);
-        }
     }
 
-    fn observe_cutoff(&mut self, rows: usize, elapsed: std::time::Duration) {
-        let rows = rows.max(1) as u64;
-        let elapsed_ns = nanos(elapsed);
-        if self.overhead_ns == 0 {
-            // Keep the PR 697 zero-overhead per-row update and sequences.
-            if self.estimate_ns(rows) >= elapsed_ns {
-                return;
+    fn forget_fit(&mut self) {
+        self.last = None;
+        self.anchor = None;
+        self.fit = None;
+    }
+
+    fn observe_cutoff(&mut self, rows: usize, elapsed: Duration, predicted_fit: bool) {
+        let bound = per_row(elapsed, rows);
+        if predicted_fit {
+            // A prior forced tail can be much more expensive per row than
+            // this walk: 2 s / 20 rows vs 10 s / 1,000. Discard that censored
+            // history with the fit, keeping the last actual measurement.
+            if let Some(last) = self.last {
+                self.raw_ns = (last.elapsed_ns / last.rows).max(1);
             }
-            let per_row = (elapsed_ns / rows).max(1);
-            self.per_row_ns = self.per_row_ns.max(per_row);
-            return;
+            self.forget_fit();
         }
-        if self.estimate_ns(rows) > elapsed_ns {
-            return;
-        }
-        // The estimate said this walk would fit, but it hit the deadline.
-        // Double its elapsed per-row cost so the next walk is at least halved.
-        let affordable = elapsed_ns.saturating_sub(self.overhead_ns);
-        let per_row = (affordable / (rows / 2).max(1)).max(1);
-        self.per_row_ns = self.per_row_ns.max(per_row);
+        self.raw_ns = self.raw_ns.max(bound);
     }
 
-    fn next_keys(&self, roster: usize, limit: usize, remaining: std::time::Duration) -> usize {
+    fn next_keys(
+        &self,
+        roster: usize,
+        limit: usize,
+        remaining: Duration,
+        sessions_known: bool,
+    ) -> usize {
         let rows = roster.max(1);
-        if self.per_row_ns == 0 {
-            return (EXPORT_PAGE_ROWS / rows).clamp(1, limit);
+        let page = (EXPORT_PAGE_ROWS / rows).clamp(1, limit);
+        if self.raw_ns == 0 {
+            return page;
         }
-        let target_ns = nanos(EXPORT_OBSERVATION_BUDGET / 4);
-        // Fixed overhead counts against the remaining pass time; the variable
-        // per-row part is capped at a quarter of the budget. With no measured
-        // overhead this keeps the original quarter-budget target.
-        let available = if self.overhead_ns == 0 {
-            None
-        } else {
-            // ponytail: keep a margin so a walk is not sized to end exactly at
-            // the deadline; 5% of the remaining pass time, at least 100 ms.
-            let slack = (nanos(remaining) / 20).max(100_000_000);
-            Some(
-                nanos(remaining)
-                    .saturating_sub(self.overhead_ns)
-                    .saturating_sub(slack),
-            )
+        let target = nanos(EXPORT_OBSERVATION_BUDGET / 4);
+        let keys_for = |budget: u64, cost: u64| {
+            usize::try_from(budget / cost / rows as u64)
+                .unwrap_or(usize::MAX)
+                .clamp(1, page)
         };
-        let fit_rows = match available {
-            None => target_ns / self.per_row_ns,
-            Some(available) => available.min(target_ns) / self.per_row_ns,
-        };
-        let fit = usize::try_from(fit_rows).unwrap_or(usize::MAX);
-        let mut keys = (fit.min(EXPORT_PAGE_ROWS) / rows).clamp(1, limit);
-        if !self.distinct
-            && let Some(last) = self.last
-            && let Some(last_keys) = usize::try_from(last.keys).ok()
-            && keys <= last_keys
+        let measured = keys_for(target, self.raw_ns);
+        // Keep a proven fast page intact, even late in a pass. Without a
+        // session read the roster still starts with a one-key probe each pass.
+        if sessions_known
+            && measured == page
+            && self.last.is_some_and(|last| last.keys == page as u64)
         {
-            // A repeated size (for example the one-key probe with the session
-            // read failed) would never give the fit a second sample. When the
-            // fit is already smaller than the last walk, that smaller walk is
-            // the second sample. Otherwise allow bounded growth while the
-            // remaining pass budget can absorb it.
-            let page_keys = (EXPORT_PAGE_ROWS / rows).clamp(1, limit);
-            let doubled = last_keys.saturating_mul(2).min(page_keys).min(limit);
-            let growth_limit = if keys < last_keys {
-                keys
-            } else {
-                let available =
-                    available.unwrap_or_else(|| nanos(remaining).saturating_sub(self.overhead_ns));
-                usize::try_from(available / self.per_row_ns / rows as u64)
-                    .unwrap_or(usize::MAX)
-                    .max(1)
-            };
-            keys = keys.max(doubled.min(growth_limit));
+            return page;
         }
-        keys
+        if let Some(fit) = self.fit.filter(|fit| fit.overhead_ns > 0) {
+            // ponytail: allow 5% of the remaining time (at least 100 ms)
+            // for latency variation rather than aim for a deadline tie.
+            let slack = (nanos(remaining) / 20).max(100_000_000);
+            let available = nanos(remaining)
+                .saturating_sub(fit.overhead_ns)
+                .saturating_sub(slack);
+            return keys_for(available.min(target), fit.per_row_ns);
+        }
+        // A repeated sample cannot distinguish fixed cost from per-row cost.
+        // Probe at most twice its size, only if the measured rate permits it.
+        if self.anchor.is_none() && self.last.is_some_and(|last| last.keys == measured as u64) {
+            return measured.max(
+                measured
+                    .saturating_mul(2)
+                    .min(keys_for(nanos(remaining), self.raw_ns)),
+            );
+        }
+        measured
     }
 }
 
@@ -204,9 +203,8 @@ impl Pass<'_> {
     /// The batch result is atomic. A missing key must not shift the rest of
     /// the answers to different mitigation IDs, or publish a partial walk.
     /// Raises `roster` to the longest peer list a complete walk listed for a
-    /// found key. A complete walk records its cost per row; a cut-off walk
-    /// whose fixed overhead estimate expected it to fit raises that cost
-    /// enough to at least halve the next walk.
+    /// found key. A cutoff bounds measured cost from below. Only a missed
+    /// multi-key prediction invalidates the fit, not a forced one-key tail.
     async fn observe(
         &mut self,
         start: usize,
@@ -220,6 +218,16 @@ impl Pass<'_> {
         let keys = rows.len();
         let started = Instant::now();
         let attempted = self.cutoff.is_none() && started < self.deadline;
+        let estimated_rows = keys * self.roster.unwrap_or(1).max(1);
+        let predicted_fit = attempted
+            && keys > 1
+            && cost
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .fit
+                .is_some_and(|fit| {
+                    fit.estimate_ns(estimated_rows as u64) <= nanos(self.deadline - started)
+                });
         let result = if attempted {
             timeout_at(self.deadline, read).await.ok()
         } else {
@@ -238,10 +246,9 @@ impl Pass<'_> {
             Some(Err(error)) => Err(error),
             None => {
                 if attempted {
-                    let listed = rows.len() * self.roster.unwrap_or(1).max(1);
                     cost.lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .observe_cutoff(listed, elapsed);
+                        .observe_cutoff(estimated_rows, elapsed, predicted_fit);
                 }
                 self.cutoff.get_or_insert(start);
                 Err(PrefixdError::Internal(
@@ -363,6 +370,7 @@ impl ReconciliationLoop {
         // complete walk returned. Until one is known, a batch is one key.
         // A page bounds rows, not time, so once a kind's cost is known, a walk
         // also takes no more rows than fit its time target.
+        let sessions_known = pass.sessions.is_some();
         let keys = |roster: Option<usize>,
                     observer: &dyn ExportObserver,
                     cost: &Mutex<WalkCost>,
@@ -370,7 +378,7 @@ impl ReconciliationLoop {
             roster.map_or(1, |rows| {
                 cost.lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .next_keys(rows, batch_size(observer), remaining)
+                    .next_keys(rows, batch_size(observer), remaining, sessions_known)
             })
         };
         let [path_cost, rule_cost] = &self.export_walk_costs;
@@ -498,21 +506,27 @@ mod walk_cost_tests {
 
     #[test]
     fn close_sizes_with_jitter_do_not_trust_the_slope() {
-        let mut cost = WalkCost::default();
-        cost.observe_complete(49, 980, Duration::from_millis(3000));
-        cost.observe_complete(50, 1000, Duration::from_millis(3200));
-        assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10)), 39);
+        // The first pair would fit zero overhead, where measured cost also
+        // protects us. The second would infer a spurious 700 ms fixed cost.
+        for first_ms in [3000, 3150] {
+            let mut cost = WalkCost::default();
+            cost.observe_complete(49, 980, Duration::from_millis(first_ms));
+            cost.observe_complete(50, 1000, Duration::from_millis(3200));
+            assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10), true), 39);
+        }
     }
 
     #[test]
-    fn cutoff_of_a_walk_expected_to_fit_halves_the_next_walk() {
+    fn late_miss_relearns_from_measured_cost_not_the_previous_fit() {
         let mut cost = WalkCost::default();
-        cost.observe_complete(50, 1000, Duration::from_millis(5500));
-        cost.observe_complete(25, 500, Duration::from_millis(4250));
-        // 3 s overhead and 2.5 ms per row: 600 rows were predicted to take
-        // exactly 4.5 s, then hit the deadline at 4.5 s.
-        cost.observe_cutoff(600, Duration::from_millis(4500));
-        assert_eq!(cost.per_row_ns, 5_000_000);
-        assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10)), 25);
+        cost.observe_complete(50, 1000, Duration::from_millis(3000));
+        cost.observe_complete(25, 500, Duration::from_millis(2500));
+        assert_eq!(
+            cost.next_keys(20, 1000, Duration::from_millis(2400), true),
+            14
+        );
+        cost.observe_cutoff(280, Duration::from_millis(2400), true);
+        // A fresh pass has 10 s again. Its first walk need not halve the late one.
+        assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10), true), 14);
     }
 }
