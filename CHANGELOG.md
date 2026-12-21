@@ -500,6 +500,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
+  A pool checkout or statement failure before COMMIT, including a database
+  timeout, now returns `503 storage_unavailable` with
+  `"withdrawal": "not_saved"` instead of a `500`. Only a lost initial COMMIT
+  reply is `unknown` (`503 withdrawal_unknown`), including when the controller
+  also lost its fence (`503 fence_lost`). A scheduled pass or a create that
+  loses the COMMIT reply of a withdrawal it saved now stops the turn and
+  latches every profile, as for any other lost COMMIT. See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **Slow export speakers keep large walks despite fixed request latency.**
   Export walk sizing now uses a local `overhead + rows × per-row` estimate from
   complete walks whose smaller sample has at most three quarters the larger's

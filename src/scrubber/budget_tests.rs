@@ -26,6 +26,37 @@ async fn setup(pool: &PgPool) -> (Arc<AppState>, Arc<Fake>) {
     (state, fake)
 }
 
+async fn withdraw_http(
+    state: &Arc<AppState>,
+    id: Uuid,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let response = crate::api::create_test_router(state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/v1/diversions/{id}/withdraw"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"reason":"investigated"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn active_diversion(state: &Arc<AppState>) -> Diversion {
+    let request = confirmed(state, "a", 20).await;
+    let row = state
+        .scrubber
+        .create(state, &request, "admin")
+        .await
+        .unwrap();
+    assert_eq!(row.status, DiversionStatus::Active);
+    row
+}
+
 async fn block(pool: &PgPool, sql: &'static str) -> Blocker {
     let mut held = pool.begin().await.unwrap();
     sqlx::query(sql).execute(&mut *held).await.unwrap();
@@ -431,7 +462,7 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
         .unwrap();
     assert_eq!(
         response.status(),
-        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
     );
     let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
@@ -439,7 +470,7 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({
-            "code": "internal_error",
+            "code": "storage_unavailable",
             "error": "This request saved no diversion withdrawal and sent no delete. Check the diversion before retrying.",
             "withdrawal": "not_saved",
         })
@@ -547,6 +578,147 @@ async fn lost_observation_commit_does_not_overwrite_the_unknown_snapshot() {
     pass(&state).await.unwrap();
     assert_eq!(fake.deleted.lock().unwrap().len(), 1);
     assert_eq!(fake.added.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn diversion_withdrawal_first_save_statement_failure_is_not_saved() {
+    let (_container, pool) = postgres().await;
+    let (state, fake) = setup(&pool).await;
+    let row = active_diversion(&state).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_withdraw_save() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF NEW.status = 'withdrawing' THEN
+               RAISE EXCEPTION 'seeded pre-commit withdrawal failure';
+             END IF;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER fail_withdraw_save BEFORE UPDATE ON scrubber_diversions
+           FOR EACH ROW EXECUTE FUNCTION fail_withdraw_save();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = withdraw_http(&state, row.id).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["code"], "storage_unavailable", "{body}");
+    assert_eq!(body["withdrawal"], "not_saved", "{body}");
+    assert!(
+        !body
+            .to_string()
+            .contains("seeded pre-commit withdrawal failure"),
+        "{body}"
+    );
+    assert!(
+        crate::error::ApiErrorCode::StorageUnavailable
+            .confirms_diversion_withdrawal_refusal(status)
+    );
+    let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Active);
+    assert!(saved.withdrawal_actor.is_none());
+    assert!(fake.deleted.lock().unwrap().is_empty());
+    assert!(state.scrubber.profiles().await["a"].armed);
+}
+
+#[tokio::test]
+async fn diversion_withdrawal_first_save_commit_failure_is_unknown() {
+    let (_container, pool) = postgres().await;
+    let (state, fake) = setup(&pool).await;
+    let row = active_diversion(&state).await;
+    commit::hold_commits(&pool, "UPDATE", "withdrawing").await;
+    let barrier = commit::hold(&pool).await;
+    let mut call = std::pin::pin!(withdraw_http(&state, row.id));
+    let backend = waiting(&pool, call.as_mut(), "COMMIT%").await;
+    commit::terminate(&pool, backend).await;
+    barrier.rollback().await.unwrap();
+    let (status, body) = call.await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["code"], "withdrawal_unknown", "{body}");
+    assert_eq!(body["withdrawal"], "unknown", "{body}");
+    let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Active);
+    assert!(fake.deleted.lock().unwrap().is_empty());
+    assert!(!state.scrubber.profiles().await["a"].armed);
+}
+
+#[tokio::test]
+async fn diversion_withdrawal_precommit_failure_with_lost_fence_is_not_saved() {
+    let (_container, pool) = postgres().await;
+    let (state, fake) = setup(&pool).await;
+    let row = active_diversion(&state).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_withdraw_after_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF NEW.status = 'withdrawing' THEN
+               PERFORM pg_advisory_xact_lock(4106, 7);
+               RAISE EXCEPTION 'seeded pre-commit withdrawal failure';
+             END IF;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER fail_withdraw_after_lock BEFORE UPDATE ON scrubber_diversions
+           FOR EACH ROW EXECUTE FUNCTION fail_withdraw_after_lock();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(4106, 7)")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let fence = state.fence.clone();
+    let mut call = std::pin::pin!(withdraw_http(&state, row.id));
+    waiting(&pool, call.as_mut(), "UPDATE scrubber_diversions%").await;
+    fence.set(false);
+    fence.set(true);
+    barrier.rollback().await.unwrap();
+    let (status, body) = call.await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["code"], "fence_lost", "{body}");
+    assert_eq!(body["withdrawal"], "not_saved", "{body}");
+    let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Active);
+    assert!(fake.deleted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn diversion_withdrawal_commit_failure_with_lost_fence_is_unknown() {
+    let (_container, pool) = postgres().await;
+    let (state, fake) = setup(&pool).await;
+    let row = active_diversion(&state).await;
+    commit::hold_commits(&pool, "UPDATE", "withdrawing").await;
+    let barrier = commit::hold(&pool).await;
+    let fence = state.fence.clone();
+    let mut call = std::pin::pin!(withdraw_http(&state, row.id));
+    let backend = waiting(&pool, call.as_mut(), "COMMIT%").await;
+    fence.set(false);
+    fence.set(true);
+    commit::terminate(&pool, backend).await;
+    barrier.rollback().await.unwrap();
+    let (status, body) = call.await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["code"], "fence_lost", "{body}");
+    assert_eq!(body["withdrawal"], "unknown", "{body}");
+    let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Active);
+    assert!(fake.deleted.lock().unwrap().is_empty());
+    assert!(!state.scrubber.profiles().await["a"].armed);
 }
 
 #[tokio::test]
