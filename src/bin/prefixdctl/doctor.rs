@@ -151,18 +151,18 @@ fn table_text(report: &DoctorReport) -> String {
     .unwrap();
     writeln!(out, "STATE CHECK SUBJECT REASON").unwrap();
     for row in &report.checks {
-        write!(out, "{} {}", label(row.state), row.check).unwrap();
+        write!(out, "{} {}", label(row.state), human_text(&row.check)).unwrap();
         if let Some(peer) = &row.peer {
             write!(out, " {}", human_text(peer)).unwrap();
         }
         for s in [&row.family, &row.version].into_iter().flatten() {
-            write!(out, " {s}").unwrap();
+            write!(out, " {}", human_text(s)).unwrap();
         }
         if let Some(id) = row.mitigation_id {
             write!(out, " {id}").unwrap();
         }
         if let Some(minimum) = &row.minimum {
-            write!(out, " minimum={minimum}").unwrap();
+            write!(out, " minimum={}", human_text(minimum)).unwrap();
         }
         if let Some(count) = row.count {
             write!(out, " count={count}").unwrap();
@@ -176,7 +176,7 @@ fn table_text(report: &DoctorReport) -> String {
         {
             write!(out, " -").unwrap();
         }
-        writeln!(out, " {}", row.reason).unwrap();
+        writeln!(out, " {}", human_text(&row.reason)).unwrap();
     }
     out
 }
@@ -219,10 +219,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_sanitizes_peer_controls_and_keeps_format_characters() {
+    fn table_escapes_controls_and_format_characters_in_every_text_field() {
         let peer = "interface:a\u{202e}b\u{200b}\u{1b}[31m";
-        let mut check = DoctorCheck::new("peer", Pass, "established", None);
+        let mut check = DoctorCheck::new("peer\u{2066}", Pass, "establ\u{feff}ished\n", None);
         check.peer = Some(peer.into());
+        check.family = Some("ipv4\u{200b}".into());
+        check.version = Some("0.88.0\u{202e}".into());
+        check.minimum = Some("0.88.0\u{1b}".into());
         let report = DoctorReport {
             schema_version: 1,
             pop: "pop-a".into(),
@@ -235,9 +238,15 @@ mod tests {
         };
         let text = table_text(&report);
         assert!(
-            text.contains("pass peer interface:a\u{202e}b\u{200b}\\u{1b}[31m"),
+            text.contains(
+                "pass peer\\u{2066} interface:a\\u{202e}b\\u{200b}\\u{1b}[31m \
+                 ipv4\\u{200b} 0.88.0\\u{202e} minimum=0.88.0\\u{1b} \
+                 establ\\u{feff}ished\\n\n"
+            ),
             "{text}"
         );
-        assert!(!text.contains('\u{1b}'), "{text:?}");
+        for raw in ['\u{1b}', '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}'] {
+            assert!(!text.contains(raw), "{raw:?} in {text:?}");
+        }
     }
 }

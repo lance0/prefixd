@@ -668,7 +668,8 @@ pub enum PrefixdError {
     Database(#[from] sqlx::Error),
 
     /// PostgreSQL canceled a read at the statement limit this client imposed.
-    #[error("database error: {0}")]
+    /// The driver text stays out of the message; it remains the error source.
+    #[error("database read canceled at the client statement limit")]
     ReadStatementLimit(#[source] sqlx::Error),
 
     #[error("migration error: {0}")]

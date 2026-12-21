@@ -556,8 +556,10 @@ impl ExportEvidenceStore {
         summary
     }
 
-    /// Attempted read errors still count, but historical dispositions and
-    /// warnings are not presented as current; ownership loss invents no RPC failure.
+    /// `errors` counts every stored route whose own read failed, including a
+    /// route kept from an earlier tenure, plus an inventory-level failure only
+    /// when it was recorded in `epoch`. Historical dispositions and warnings
+    /// are not presented as current; ownership loss invents no RPC failure.
     pub fn current_summary(&self, epoch: Option<u64>) -> BlackholeExportSummary {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
         Self::summarize_snapshot(&snapshot, epoch, false)

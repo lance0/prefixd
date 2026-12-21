@@ -4899,6 +4899,10 @@ mod error_response_tests {
         let secret = "postgres://seed-user:seed-password@db.example/prefixd?password=seed-canary";
         let error = seeded_statement_limit_error(secret);
         assert_eq!(error.sqlstate().as_deref(), Some("57014"));
+        assert_eq!(
+            error.to_string(),
+            "database read canceled at the client statement limit"
+        );
         let logs = crate::test_support::CapturedLogs::default();
         let _guard = crate::test_support::capture(
             tracing_subscriber::fmt()
