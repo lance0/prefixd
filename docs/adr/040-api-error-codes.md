@@ -12,8 +12,10 @@ Full consumer migration is slice 3.
 Status note 2026-12-21: implemented and complete. PR #671 added the shared
 registry, `/v1` boundary conversion, `ErrorResponse` fields and OpenAPI schema;
 PR #678 moved route-specific responses to the registry; PR #694 moved the CLI,
-FastNetMon script and dashboard to typed codes and the withdrawal marker. No
-consumer migration remains.
+FastNetMon script and dashboard to typed codes and the withdrawal marker;
+PR #702 added the marker to diversion withdrawal errors and moved the
+diversion consumers, the dashboard and `prefixdctl diversions withdraw`, to
+read it. No consumer migration remains.
 
 ## Context
 
@@ -132,37 +134,54 @@ table. Typed causes (`ConflictCause`, `UnauthorizedCause`, `ForbiddenCause`,
 `GuardrailError`) map to codes by cause, never by message text. Tests pin the
 variant names, status table, cause mappings and OpenAPI enum. The complete
 stable list, fallback and reserved-code rules are in
-[docs/reference/api.md](../../docs/reference/api.md#error-codes); adding a code
+[docs/reference/api.md](../reference/api.md#error-codes); adding a code
 is additive, while renaming or removing one or changing the error envelope is
 breaking. Clients branch on `code`, not on `error` text.
 
 Withdrawal routes add a second field, `withdrawal`, because a code names the
-cause and not whether this attempt saved intent
+cause and not whether this attempt saved intent. Both operator withdrawal
+routes carry it: `POST /v1/mitigations/{id}/withdraw` through
+`WithdrawalError` and its `202` `PendingWithdrawalAnswer`, and
+`POST /v1/diversions/{id}/withdraw` through `DiversionWithdrawalError`
 ([src/api/handlers/withdrawal.rs](../../src/api/handlers/withdrawal.rs),
-[docs/reference/api.md](../../docs/reference/api.md#withdraw-mitigation)):
+[docs/reference/api.md](../reference/api.md#withdraw-mitigation),
+[docs/reference/api.md](../reference/api.md#manual-scrubber-diversion)). All
+three share one type, `WithdrawalOutcome` in [src/error.rs](../../src/error.rs),
+and OpenAPI publishes one schema for it:
 
-- `pending` is the `202` answer from `PendingWithdrawalAnswer`: intent is saved,
-  but deletion completion is unconfirmed and may already have happened. Only a
-  `200` with the terminal mitigation is done. The response retains the original
-  `operation_id`, `requested_at`, actor and reason; a repeat while pending
-  returns the same values and sends no second speaker RPC from that request.
-- `not_saved` is `Failure::NotSaved` on `WithdrawalError`: this attempt saved
-  no withdrawal and sent no delete, though it does not promise the rule is
-  still installed or that no earlier request exists. It is valid only for a
-  code in `ApiErrorCode::WITHDRAWAL_NOT_SAVED` at a status where
-  `confirms_withdrawal_refusal(status)` is true. That predicate requires
-  membership in `WITHDRAWAL_NOT_SAVED`, `allows_status(status)`, and for
-  `internal_error` exactly `500` (stored-data decode failures keep `500`).
-  The controller sends any other refusal code as `unknown`; the dashboard
-  mirrors the list in `frontend/lib/withdrawal-not-saved.json`, and a test
-  keeps the two lists equal.
-- `unknown` is `Failure::Unknown` on `WithdrawalError`: the initial withdrawal
-  COMMIT reply was lost (`503` `withdrawal_unknown`) or a session-layer failure
-  may have replaced the handler's answer (`500` `mutation_outcome_unknown`).
-  Clients must check the mitigation detail's `withdrawal_pending`, terminal
-  status and audit before retrying and must never recreate the rule. A
-  `not_saved` answer whose code is absent from `WITHDRAWAL_NOT_SAVED` or does
-  not confirm its status is treated as unknown.
+- `pending`: intent is saved, but completion is unconfirmed and may already
+  have happened. A mitigation withdrawal sends `pending` only in its `202`
+  answer, never in an error; only a `200` with the terminal mitigation is done.
+  The `202` retains the original `operation_id`, `requested_at`, actor and
+  reason, and a repeat while pending returns the same values and sends no
+  second speaker RPC from that request. A diversion withdrawal error can carry
+  `pending` after a committed save, for example a post-save `fence_lost`,
+  `conflict_scrubber_state` or `mutation_outcome_unknown`.
+- `not_saved`: this attempt saved no withdrawal and sent no delete, though it
+  does not promise the rule is still installed or that no earlier request
+  exists. The allowed codes are per route. A mitigation withdrawal sends
+  `not_saved` only for a code in `ApiErrorCode::WITHDRAWAL_NOT_SAVED` at a
+  status where `confirms_withdrawal_refusal(status)` is true. That predicate
+  requires membership in `WITHDRAWAL_NOT_SAVED`, `allows_status(status)`, and
+  for `internal_error` exactly `500` (stored-data decode failures keep `500`).
+  A diversion withdrawal uses `confirms_diversion_withdrawal_refusal`, which
+  is the mitigation set plus `conflict_scrubber_state`, enforced in
+  `DiversionWithdrawalError::refused`. The dashboard mirrors the mitigation
+  list in `frontend/lib/withdrawal-not-saved.json`, and a test keeps the two
+  lists equal.
+- `unknown`: the outcome is unconfirmed. Sources are a lost initial withdrawal
+  COMMIT reply (`503` `withdrawal_unknown`), a session-layer failure that may
+  have replaced the handler's answer (`500` `mutation_outcome_unknown`), any
+  other non-`503` `5xx` reaching the withdrawal boundary unclassified
+  (`withdrawal_refusal`, `diversion_withdrawal_refusal`), and any refusal
+  whose code the route's predicate does not accept (`refused`). Clients must
+  check the mitigation or diversion detail, terminal status and audit before
+  retrying and must never recreate the rule. A `not_saved` answer whose code
+  the route does not accept at that status is treated as unknown.
+
+`fence_lost` and `conflict_scrubber_state` can mean either `not_saved` or
+`pending` on a diversion withdrawal, so clients read `withdrawal`, not the code
+alone.
 
 Bulk withdrawal uses the same marker per item: item statuses are `withdrawn`,
 `pending`, `not_saved` and `unknown`, with `failed` counting only `not_saved`

@@ -4,10 +4,10 @@
 - Date: 2026-10-22
 
 Status note 2026-12-21: implemented and shipped in prefixd 0.23.0
-(2026-10-26) by PR #307 (`675a58ca`). The destination-CIDR relaxation cited
-in the decision shipped in the same release by PR #324 (`382a6461`). The
-qualification limits below remain: router matching and traffic filtering
-require a dated receipt for the receiving platform.
+(2026-10-26) by PR #307 (merge commit `d89c83b3`). The destination-CIDR
+relaxation cited in the decision shipped in the same release by PR #324
+(`382a6461`). The qualification limits below remain: router matching and
+traffic filtering require a dated receipt for the receiving platform.
 
 ## Context
 

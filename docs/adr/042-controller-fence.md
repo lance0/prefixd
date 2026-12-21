@@ -37,12 +37,17 @@ keepalives (`tcp_keepalives_idle = 10`, interval `5`, count `3`), and calls
 `pg_try_advisory_lock(key)` once. A failed connection or lock attempt fails
 startup; another session holding the lock starts this controller in standby.
 One-shot maintenance operations use the same fence through
-`acquire_for_maintenance` and refuse while a controller holds it. Target
-adoption and dry-run retirement take that maintenance fence before writing
-([src/main.rs](../../src/main.rs)).
+`acquire_for_maintenance` and refuse while a controller holds it
+([src/main.rs](../../src/main.rs)). Target adoption takes that maintenance
+fence before registration only when the target is already registered; a
+target that was never registered has no owner a controller could hold.
+Dry-run retirement registers the speaker target first and takes the
+maintenance fence before changing intent.
 
-Before creating a speaker connection, startup acquires the controller fence and
-wraps the speaker in `FencedAnnouncer`. A background task then owns the session:
+Before creating a speaker connection, startup tries the controller fence. It
+creates the speaker connection whether or not it holds the fence, and wraps it
+in `FencedAnnouncer` in both cases, so a standby controller observes the
+speaker but cannot mutate it. A background task then owns the session:
 it probes the held connection with `SELECT 1` every 2 seconds with a 2-second
 timeout, and while in standby retries `pg_try_advisory_lock` every 5 seconds with
 a timeout rather than blocking in `pg_advisory_lock`. A probe failure or closed
@@ -75,7 +80,7 @@ speak for a tenure that ended.
 
 `FencedAnnouncer` applies `turn.ensure_for` immediately before each FlowSpec,
 blackhole, and guarded-FlowSpec writer call: adds, leased adds, bounded adds,
-withdrawals, guarded windows, and guarded deletes. Reads and observations pass
+withdrawals, and guarded windows, adds, renewals, and deletes. Reads and observations pass
 through, so a standby controller can still observe health, peering, leases,
 and export state. Callers also re-check their turn before their durable commits
 and after speaker calls; repository fenced helpers in
@@ -157,9 +162,13 @@ commit checks, while a second process is invisible to the mutex.
 - **Another database.** The advisory lock is scoped to one PostgreSQL database
   and owner. A controller using another database can hold the same owner and
   mutate the same speaker. Startup's lease check against speaker rules and
-  routes under that owner is the only check for that case
+  routes under that owner is the only check for that case, and it runs only
+  when a lease is configured: `bgp.rustbgpd.leased_flowspec` for FlowSpec, or
+  leased blackholes on a speaker with the injection lease
   ([src/guardrails/blackhole.rs](../../src/guardrails/blackhole.rs),
   [docs/reference/speaker-backends.md](../reference/speaker-backends.md#injection-lease)).
+  With GoBGP, or with no lease configured, nothing detects a controller on
+  another database.
 - **Another tool writing to the speaker.** A script, operator, or second
   controller using different ownership does not take this lock. Speaker
   ownership checks refuse foreign injected routes, but the fence does not
