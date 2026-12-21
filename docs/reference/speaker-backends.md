@@ -1168,6 +1168,13 @@ cannot finish in ten seconds, every unread key keeps its budget-exhausted
 cause and counts in `flowspec_errors` or `blackhole_errors` with
 `budget_exhausted` set.
 
+In one controlled example with 1,000 rules, 20 peers and a failed session read,
+the first walk of each pass learns the peer count. A ten-second pass budget
+with a fixed 3 s latency per request refreshes 101 rules; at a fixed 5 s or
+more it can refresh only 1 to 2 keys until a session read succeeds. These
+counts are one example, not a minimum, and the 5 s count includes a possible
+deadline tie.
+
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's
 warning from its last complete read, so a transient error neither clears nor
