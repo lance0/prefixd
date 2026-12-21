@@ -604,30 +604,35 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
     /// Open the POP's incident, or update its active causes in place. The
-    /// unique partial index guarantees one open row per POP; the fence is
-    /// checked immediately before COMMIT.
+    /// unique partial index guarantees one open row per POP. The fence epoch
+    /// and `stop` are checked immediately before COMMIT; `stop` also abandons
+    /// preparation.
     async fn record_operations_degraded(
         &self,
         pop: &str,
         causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<OperationsIncidentTransition>;
-    /// Resolve the POP's open incident, returning it only when this call
-    /// changed the row. The fence is checked immediately before COMMIT.
+    /// Resolve the POP's open incident `incident_id`, returning it only when
+    /// this call closed it. Never closes a different episode.
     async fn resolve_operations_incident(
         &self,
         pop: &str,
-        incident_id: Option<Uuid>,
+        incident_id: Uuid,
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<OperationsIncident>>;
-    /// The POP's open incident, read for health detail.
+    /// The POP's open incident.
     async fn open_operations_incident(&self, pop: &str) -> Result<Option<OperationsIncident>>;
-    /// Delete at most `limit` resolved incidents older than `cutoff`.
+    /// Delete at most `limit` of this POP's resolved incidents older than `cutoff`.
     async fn delete_resolved_operations_incidents(
         &self,
+        pop: &str,
         cutoff: DateTime<Utc>,
         limit: i64,
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<u64>;
 
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total

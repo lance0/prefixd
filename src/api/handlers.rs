@@ -5941,6 +5941,66 @@ mod tests {
             assert_eq!(down["description"].as_str().unwrap().chars().count(), 64);
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn health_operations_reports_each_incident_state() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::RepositoryTrait;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            use std::sync::atomic::Ordering;
+            let operations = |state: &Arc<AppState>| {
+                let app = crate::api::create_test_router(state.clone());
+                async move { get(&app, "/v1/health/detail").await.1["operations"].clone() }
+            };
+            let repo = Arc::new(MockRepository::new());
+            let dry = state(
+                OperationMode::DryRun,
+                repo.clone(),
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            // Before the first pass nothing is evaluated.
+            assert_eq!(operations(&state).await["status"], "not_evaluated");
+            // A first pass alone is not enough: no evaluator step completed.
+            seed_incident_evaluation(&state, false);
+            assert_eq!(operations(&state).await["status"], "unknown");
+            seed_incident_evaluation(&state, true);
+            let ok = operations(&state).await;
+            assert_eq!(ok["status"], "ok", "{ok}");
+            assert!(ok["incident"].is_null());
+
+            let pop = state.settings.pop.clone();
+            let open = repo
+                .record_operations_degraded(&pop, &["speaker_observation".into()], None, None)
+                .await
+                .unwrap()
+                .incident;
+            let degraded = operations(&state).await;
+            assert_eq!(degraded["status"], "degraded", "{degraded}");
+            assert_eq!(
+                degraded["incident"]["incident_id"],
+                open.incident_id.to_string()
+            );
+
+            repo.fail_operations_reads.store(true, Ordering::SeqCst);
+            assert_eq!(operations(&state).await["status"], "unknown");
+            repo.fail_operations_reads.store(false, Ordering::SeqCst);
+            repo.stall_operations_reads.store(true, Ordering::SeqCst);
+            assert_eq!(operations(&state).await["status"], "unknown");
+            repo.stall_operations_reads.store(false, Ordering::SeqCst);
+
+            state.fence.set(false);
+            assert_eq!(operations(&state).await["status"], "not_evaluated");
+
+            seed_incident_evaluation(&dry, true);
+            assert_eq!(operations(&dry).await["status"], "not_evaluated");
+        }
+
         #[tokio::test]
         async fn health_detail_reads_fence_once_for_status_and_reasons() {
             use crate::bgp::MockAnnouncer;

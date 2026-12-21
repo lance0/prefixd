@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -80,6 +81,9 @@ pub(crate) struct Snapshot {
     /// lower it, so a late older reply cannot replace a newer state.
     automation_revision: i64,
     pub peers: Option<prometheus::GaugeVec>,
+    /// The incident evaluator's last step in this epoch succeeded with no
+    /// degradation inside its confirmation hold.
+    pub incidents_evaluated: bool,
 }
 
 #[derive(Default)]
@@ -96,6 +100,17 @@ impl Observations {
             Snapshot::default()
         }
     }
+}
+
+/// Publish a completed first pass and the evaluator's last result, as the
+/// scheduler would, for health tests.
+#[cfg(test)]
+pub(crate) fn seed_incident_evaluation(state: &AppState, evaluated: bool) {
+    let turn = state.fence.begin_turn().unwrap();
+    publish(state, &turn, |snapshot, now| {
+        snapshot.reconciliation = Some(Stream::next(None, true, now));
+        snapshot.incidents_evaluated = evaluated;
+    });
 }
 
 pub(crate) fn freshness(state: &AppState) -> Duration {
@@ -254,7 +269,7 @@ pub(crate) struct IncidentSignals {
 pub(crate) enum IncidentAction {
     None,
     Upsert(Vec<String>),
-    Resolve(Option<Uuid>),
+    Resolve(Uuid),
 }
 
 /// In-memory confirmation timers for one active fence epoch. The durable row
@@ -264,33 +279,26 @@ pub(crate) enum IncidentAction {
 pub(crate) struct IncidentEvaluator {
     withdrawal_since: Option<Instant>,
     active: BTreeMap<String, Option<Instant>>,
+    /// Recovered causes that stay active until the write that clears them commits.
+    staged: Vec<String>,
     recorded_causes: Vec<String>,
     incident_id: Option<Uuid>,
+    initialized: bool,
     last_cleanup: Option<Instant>,
+    last_reread: Option<Instant>,
 }
 
 impl IncidentEvaluator {
+    /// Merge the durable open row. Its causes join `active` without recovery
+    /// evidence, so clearing one needs a fresh hold in this epoch.
     pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
-        self.withdrawal_since = None;
-        self.active.clear();
-        self.recorded_causes.clear();
-        self.incident_id = None;
         if let Some(open) = open {
             for cause in &open.causes {
-                self.active.insert(cause.clone(), None);
+                self.active.entry(cause.clone()).or_insert(None);
             }
             self.recorded_causes = open.causes;
             self.incident_id = Some(open.incident_id);
         }
-    }
-
-    pub(crate) async fn initialize(&mut self, state: &AppState) -> crate::error::Result<()> {
-        let open = state
-            .repo
-            .open_operations_incident(&state.settings.pop)
-            .await?;
-        self.adopt(open);
-        Ok(())
     }
 
     fn signal_for(&self, causes: &IncidentSignals, cause: &str) -> ConditionSignal {
@@ -301,12 +309,18 @@ impl IncidentEvaluator {
         }
     }
 
+    /// Whether a degradation is still inside its confirmation hold.
+    fn holding(&self) -> bool {
+        self.withdrawal_since.is_some() && !self.active.contains_key(CAUSE_WITHDRAWAL_PENDING)
+    }
+
     pub(crate) fn decide(
         &mut self,
         signals: &IncidentSignals,
         now: Instant,
         recovery_hold: Duration,
     ) -> IncidentAction {
+        self.staged.clear();
         if !signals.first_pass {
             return IncidentAction::None;
         }
@@ -328,24 +342,18 @@ impl IncidentEvaluator {
         let keys: Vec<String> = self.active.keys().cloned().collect();
         let mut recovered = Vec::new();
         for cause in keys {
-            match self.signal_for(signals, &cause) {
-                ConditionSignal::Healthy => {
-                    if let Some(healthy_since) = self.active.get_mut(&cause) {
-                        let since = *healthy_since.get_or_insert(now);
-                        if now.duration_since(since) >= recovery_hold {
-                            recovered.push(cause);
-                        }
-                    }
+            let signal = self.signal_for(signals, &cause);
+            let Some(healthy_since) = self.active.get_mut(&cause) else {
+                continue;
+            };
+            if signal == ConditionSignal::Healthy {
+                let since = *healthy_since.get_or_insert(now);
+                if now.duration_since(since) >= recovery_hold {
+                    recovered.push(cause);
                 }
-                ConditionSignal::Degraded | ConditionSignal::Unknown => {
-                    if let Some(healthy_since) = self.active.get_mut(&cause) {
-                        *healthy_since = None;
-                    }
-                }
+            } else {
+                *healthy_since = None;
             }
-        }
-        for cause in recovered {
-            self.active.remove(&cause);
         }
         for cause in confirmed {
             self.active
@@ -353,14 +361,28 @@ impl IncidentEvaluator {
                 .and_modify(|healthy_since| *healthy_since = None)
                 .or_insert(None);
         }
-        let causes: Vec<String> = self.active.keys().cloned().collect();
-        if causes.is_empty() {
-            if self.incident_id.is_some() {
-                return IncidentAction::Resolve(self.incident_id);
+        let causes: Vec<String> = self
+            .active
+            .keys()
+            .filter(|cause| !recovered.contains(cause))
+            .cloned()
+            .collect();
+        let Some(incident_id) = self.incident_id else {
+            // Nothing durable to clear: an unwritten cause just recovers.
+            for cause in &recovered {
+                self.active.remove(cause);
             }
-            return IncidentAction::None;
-        }
-        if self.incident_id.is_none() || causes != self.recorded_causes {
+            return if causes.is_empty() {
+                IncidentAction::None
+            } else {
+                IncidentAction::Upsert(causes)
+            };
+        };
+        // A recovered cause stays active until its write commits.
+        self.staged = recovered;
+        if causes.is_empty() {
+            IncidentAction::Resolve(incident_id)
+        } else if causes != self.recorded_causes {
             IncidentAction::Upsert(causes)
         } else {
             IncidentAction::None
@@ -368,17 +390,56 @@ impl IncidentEvaluator {
     }
 
     fn note_upsert(&mut self, transition: OperationsIncidentTransition, causes: Vec<String>) {
+        for cause in self.staged.drain(..) {
+            self.active.remove(&cause);
+        }
         self.incident_id = Some(transition.incident.incident_id);
         self.recorded_causes = causes;
     }
 
     fn note_resolved(&mut self) {
+        self.staged.clear();
         self.incident_id = None;
         self.recorded_causes.clear();
         self.active.clear();
     }
 
-    async fn step(&mut self, state: &AppState, turn: &Turn) -> crate::error::Result<()> {
+    /// A write that did not commit clears nothing. Its recovered causes stay
+    /// active and need a fresh recovery hold.
+    fn note_failed(&mut self) {
+        for cause in self.staged.drain(..) {
+            if let Some(healthy_since) = self.active.get_mut(&cause) {
+                *healthy_since = None;
+            }
+        }
+    }
+
+    /// Read the POP's open row under a short deadline. `stop` abandons it.
+    async fn read_open(
+        state: &AppState,
+        stop: &watch::Receiver<bool>,
+    ) -> crate::error::Result<Option<OperationsIncident>> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let read = async {
+            let repo = state.repo.clone().for_bounded_reads(deadline)?;
+            repo.open_operations_incident(&state.settings.pop).await
+        };
+        let mut stop = stop.clone();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => Err(PrefixdError::ShuttingDown),
+            read = tokio::time::timeout_at(deadline, read) => {
+                read.map_err(|_| PrefixdError::from(sqlx::Error::PoolTimedOut))?
+            }
+        }
+    }
+
+    async fn step(
+        &mut self,
+        state: &AppState,
+        turn: &Turn,
+        stop: &watch::Receiver<bool>,
+    ) -> crate::error::Result<()> {
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(());
         }
@@ -389,36 +450,51 @@ impl IncidentEvaluator {
             return Ok(());
         }
         let now = Instant::now();
+        if !self.initialized {
+            self.adopt(Self::read_open(state, stop).await?);
+            self.initialized = true;
+            self.last_reread = Some(now);
+        } else if self.incident_id.is_none()
+            && self
+                .last_reread
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        {
+            // A previous owner's COMMIT can land after `initialize`. Adopt
+            // that row so this controller can resolve it.
+            self.last_reread = Some(now);
+            self.adopt(Self::read_open(state, stop).await?);
+        }
         let recovery_hold = Duration::from_secs(
             (2 * u64::from(state.settings.timers.reconciliation_interval_seconds)).max(60),
         );
         let action = self.decide(&signals, now, recovery_hold);
-        match action {
-            IncidentAction::None => {}
-            IncidentAction::Upsert(causes) => {
-                let transition = state
-                    .repo
-                    .record_operations_degraded(&state.settings.pop, &causes, Some(turn.held()))
-                    .await?;
-                if transition.opened || transition.updated {
-                    broadcast_incident(state, &transition.incident, "open");
-                }
-                self.note_upsert(transition, causes);
-            }
-            IncidentAction::Resolve(incident_id) => {
-                let resolved = state
-                    .repo
-                    .resolve_operations_incident(
-                        &state.settings.pop,
-                        incident_id,
-                        Some(turn.held()),
-                    )
-                    .await?;
-                if let Some(incident) = resolved {
-                    broadcast_incident(state, &incident, "resolved");
-                }
-                self.note_resolved();
-            }
+        let pop = &state.settings.pop;
+        let written = match action {
+            IncidentAction::None => Ok(()),
+            IncidentAction::Upsert(causes) => state
+                .repo
+                .record_operations_degraded(pop, &causes, Some(turn.held()), Some(stop))
+                .await
+                .map(|transition| {
+                    if transition.opened || transition.updated {
+                        broadcast_incident(state, &transition.incident, "open");
+                    }
+                    self.note_upsert(transition, causes);
+                }),
+            IncidentAction::Resolve(incident_id) => state
+                .repo
+                .resolve_operations_incident(pop, incident_id, Some(turn.held()), Some(stop))
+                .await
+                .map(|resolved| {
+                    if let Some(incident) = resolved {
+                        broadcast_incident(state, &incident, "resolved");
+                    }
+                    self.note_resolved();
+                }),
+        };
+        if let Err(error) = written {
+            self.note_failed();
+            return Err(error);
         }
         if self
             .last_cleanup
@@ -428,7 +504,13 @@ impl IncidentEvaluator {
             let cutoff = state.clock.now() - chrono::Duration::days(30);
             if let Err(error) = state
                 .repo
-                .delete_resolved_operations_incidents(cutoff, 100, Some(turn.held()))
+                .delete_resolved_operations_incidents(
+                    pop,
+                    cutoff,
+                    100,
+                    Some(turn.held()),
+                    Some(stop),
+                )
                 .await
             {
                 tracing::warn!(%error, "operations incident retention cleanup failed");
@@ -511,6 +593,7 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
 pub async fn run_incident_evaluator(state: Arc<AppState>) {
     let mut shutdown = state.subscribe_shutdown();
     let mut fence = state.fence.subscribe();
+    let mut last_busy_warning: Option<Instant> = None;
     while !state.is_shutting_down() {
         tokio::select! {
             biased;
@@ -521,7 +604,6 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
             continue;
         };
         let mut evaluator = IncidentEvaluator::default();
-        let mut initialized = false;
         let mut ticks = tokio::time::interval(Duration::from_secs(5));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let lost = turn.lost();
@@ -531,24 +613,61 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
                 biased;
                 _ = shutdown.recv() => return,
                 _ = &mut lost => break,
-                _ = ticks.tick() => {
-                    if !initialized {
-                        match evaluator.initialize(&state).await {
-                            Ok(()) => initialized = true,
-                            Err(error) => {
-                                tracing::warn!(%error, "operations incident initialization failed");
-                                continue;
-                            }
-                        }
-                    }
-                    if let Err(error) = evaluator.step(&state, &turn).await {
-                        tracing::warn!(%error, "operations incident evaluation failed");
-                        if matches!(error, PrefixdError::Standby) {
-                            break;
-                        }
-                    }
-                }
+                _ = ticks.tick() => {}
             }
+            let (stop_tx, stop) = watch::channel(false);
+            let (result, stopped) = {
+                let work = evaluator.step(&state, &turn, &stop);
+                tokio::pin!(work);
+                // Shutdown or fence loss abandons preparation. A COMMIT already
+                // sent still finishes; the repository refuses to send one after
+                // `stop`. Check both flags on every wake, before polling the work.
+                let mut stopped = false;
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = std::future::poll_fn(|_| {
+                            if !stopped && (state.is_shutting_down() || turn.ensure().is_err()) {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        }) => { stopped = true; stop_tx.send_replace(true); }
+                        _ = shutdown.recv(), if !stopped => { stopped = true; stop_tx.send_replace(true); }
+                        _ = &mut lost, if !stopped => { stopped = true; stop_tx.send_replace(true); }
+                        result = &mut work => break result,
+                    }
+                };
+                (result, stopped)
+            };
+            if stopped {
+                if state.is_shutting_down() {
+                    return;
+                }
+                break;
+            }
+            let healthy = match result {
+                Ok(()) => !evaluator.holding(),
+                Err(error) => {
+                    let busy = matches!(error, PrefixdError::Database(sqlx::Error::PoolTimedOut));
+                    if !busy
+                        || last_busy_warning
+                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+                    {
+                        if busy {
+                            last_busy_warning = Some(Instant::now());
+                        }
+                        tracing::warn!(%error, "operations incident evaluation failed");
+                    }
+                    if matches!(error, PrefixdError::Standby) {
+                        break;
+                    }
+                    false
+                }
+            };
+            publish(&state, &turn, |snapshot, _| {
+                snapshot.incidents_evaluated = healthy
+            });
         }
     }
 }
@@ -592,6 +711,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
 #[cfg(test)]
 mod incident_evaluator_tests {
     use super::*;
+    use crate::db::RepositoryTrait;
     use crate::domain::OperationsIncident;
     use chrono::Utc;
 
@@ -671,7 +791,7 @@ mod incident_evaluator_tests {
         );
         assert_eq!(
             evaluator.decide(&healthy, t2 + Duration::from_secs(60), hold),
-            IncidentAction::Resolve(Some(id))
+            IncidentAction::Resolve(id)
         );
     }
 
@@ -759,7 +879,7 @@ mod incident_evaluator_tests {
         );
         assert_eq!(
             evaluator.decide(&all_healthy, after_hold + Duration::from_secs(60), hold),
-            IncidentAction::Resolve(Some(id))
+            IncidentAction::Resolve(id)
         );
     }
 
@@ -789,7 +909,7 @@ mod incident_evaluator_tests {
         );
         assert_eq!(
             evaluator.decide(&healthy, t0 + Duration::from_secs(60), hold),
-            IncidentAction::Resolve(Some(id))
+            IncidentAction::Resolve(id)
         );
     }
 
@@ -805,6 +925,258 @@ mod incident_evaluator_tests {
         assert_eq!(
             evaluator.decide(&input, Instant::now(), Duration::from_secs(60)),
             IncidentAction::None
+        );
+    }
+
+    fn incident_state(
+        mode: crate::config::OperationMode,
+    ) -> (Arc<AppState>, Arc<crate::db::MockRepository>) {
+        let repo = Arc::new(crate::db::MockRepository::new());
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.pop = "test".into();
+        settings.bgp.mode = crate::config::BgpMode::Mock;
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.mode = mode;
+        let state = AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            repo.clone(),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        (state, repo)
+    }
+
+    fn stream(failures: u64) -> Stream {
+        Stream {
+            completed: 0,
+            failures,
+            observed: Instant::now(),
+            failure_start: Instant::now(),
+        }
+    }
+
+    /// Every input fresh and successful: every signal is healthy.
+    fn healthy_snapshot(state: &AppState) -> Snapshot {
+        Snapshot {
+            speaker: Some(SpeakerSample::Observed(stream(0))),
+            reconciliation: Some(stream(0)),
+            sample_success: Some(true),
+            backlog: Some(BacklogSample {
+                timestamp: state.clock.now().timestamp(),
+                pending: 0,
+                oldest_seconds: Some(0.0),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn set_snapshot(state: &AppState, turn: &Turn, value: Snapshot) {
+        publish(state, turn, |snapshot, _| {
+            *snapshot = Snapshot {
+                epoch: snapshot.epoch,
+                ..value
+            };
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signals_for_never_calls_missing_or_stale_evidence_healthy() {
+        let (state, _) = incident_state(crate::config::OperationMode::Enforced);
+        let baseline = signals_for(&state, &healthy_snapshot(&state));
+        assert_eq!(baseline.withdrawal, ConditionSignal::Healthy);
+        assert_eq!(baseline.speaker, ConditionSignal::Healthy);
+        assert_eq!(baseline.reconciliation, ConditionSignal::Healthy);
+
+        let failed_sample = Snapshot {
+            sample_success: Some(false),
+            ..healthy_snapshot(&state)
+        };
+        assert_eq!(
+            signals_for(&state, &failed_sample).withdrawal,
+            ConditionSignal::Unknown
+        );
+
+        let mut stale_backlog = healthy_snapshot(&state);
+        stale_backlog.backlog.as_mut().unwrap().timestamp -= 61;
+        assert_eq!(
+            signals_for(&state, &stale_backlog).withdrawal,
+            ConditionSignal::Unknown
+        );
+
+        let unsupported = Snapshot {
+            speaker: Some(SpeakerSample::Unsupported(0)),
+            ..healthy_snapshot(&state)
+        };
+        assert_eq!(
+            signals_for(&state, &unsupported).speaker,
+            ConditionSignal::Unknown
+        );
+
+        let one_failure = Snapshot {
+            speaker: Some(SpeakerSample::Observed(stream(1))),
+            ..healthy_snapshot(&state)
+        };
+        assert_eq!(
+            signals_for(&state, &one_failure).speaker,
+            ConditionSignal::Unknown
+        );
+
+        let stale = healthy_snapshot(&state);
+        tokio::time::advance(freshness(&state) + Duration::from_secs(1)).await;
+        let stale = Snapshot {
+            speaker: None,
+            ..stale
+        };
+        assert_eq!(
+            signals_for(&state, &stale).reconciliation,
+            ConditionSignal::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn step_writes_nothing_in_dry_run_after_fence_loss_or_before_first_pass() {
+        let degraded = |state: &AppState| Snapshot {
+            speaker: Some(SpeakerSample::Observed(Stream {
+                failures: 5,
+                failure_start: Instant::now() - Duration::from_secs(120),
+                ..stream(5)
+            })),
+            ..healthy_snapshot(state)
+        };
+
+        // Control: the same evidence opens an incident when enforced and active.
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        set_snapshot(&state, &turn, degraded(&state));
+        let (_tx, stop) = watch::channel(false);
+        IncidentEvaluator::default()
+            .step(&state, &turn, &stop)
+            .await
+            .unwrap();
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let (state, repo) = incident_state(crate::config::OperationMode::DryRun);
+        let turn = state.fence.begin_turn().unwrap();
+        set_snapshot(&state, &turn, degraded(&state));
+        IncidentEvaluator::default()
+            .step(&state, &turn, &stop)
+            .await
+            .unwrap();
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        set_snapshot(&state, &turn, degraded(&state));
+        state.fence.set(false);
+        state.fence.set(true);
+        let lost = IncidentEvaluator::default()
+            .step(&state, &turn, &stop)
+            .await;
+        assert!(matches!(lost, Err(PrefixdError::Standby)), "{lost:?}");
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        set_snapshot(
+            &state,
+            &turn,
+            Snapshot {
+                reconciliation: None,
+                ..degraded(&state)
+            },
+        );
+        IncidentEvaluator::default()
+            .step(&state, &turn, &stop)
+            .await
+            .unwrap();
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_resolve_keeps_the_cause_through_a_later_unknown_sample() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let open = repo
+            .record_operations_degraded("test", &[CAUSE_SPEAKER_OBSERVATION.into()], None, None)
+            .await
+            .unwrap()
+            .incident;
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        repo.fail_operations_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(evaluator.step(&state, &turn, &stop).await.is_err());
+        repo.fail_operations_writes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The speaker is now unknown: nothing may clear its cause.
+        set_snapshot(
+            &state,
+            &turn,
+            Snapshot {
+                speaker: Some(SpeakerSample::Observed(stream(1))),
+                ..healthy_snapshot(&state)
+            },
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        let still = repo.open_operations_incident("test").await.unwrap();
+        assert_eq!(still.map(|row| row.incident_id), Some(open.incident_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_previous_owner_row_is_adopted_and_resolved() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, healthy_snapshot(&state));
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        // The previous owner's COMMIT lands after this controller initialized.
+        let late = repo
+            .record_operations_degraded("test", &[CAUSE_SPEAKER_OBSERVATION.into()], None, None)
+            .await
+            .unwrap()
+            .incident;
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+        }
+        assert!(
+            repo.open_operations_incident("test")
+                .await
+                .unwrap()
+                .is_none(),
+            "incident {} stayed open",
+            late.incident_id
         );
     }
 }

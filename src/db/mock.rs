@@ -169,6 +169,15 @@ pub struct MockRepository {
     pub fail_active_reads: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
+    /// Every operations-incident read fails, as an unavailable database does.
+    #[cfg(test)]
+    pub fail_operations_reads: std::sync::atomic::AtomicBool,
+    /// Every operations-incident read waits forever.
+    #[cfg(test)]
+    pub stall_operations_reads: std::sync::atomic::AtomicBool,
+    /// Every operations-incident write fails before COMMIT.
+    #[cfg(test)]
+    pub fail_operations_writes: std::sync::atomic::AtomicBool,
     /// Highest migration the health read reports.
     #[cfg(test)]
     pub applied_schema: Mutex<Option<i32>>,
@@ -500,6 +509,12 @@ impl MockRepository {
             fail_active_reads: Default::default(),
             #[cfg(test)]
             stall_active_count: Default::default(),
+            #[cfg(test)]
+            fail_operations_reads: Default::default(),
+            #[cfg(test)]
+            stall_operations_reads: Default::default(),
+            #[cfg(test)]
+            fail_operations_writes: Default::default(),
             #[cfg(test)]
             fail_pending_reads: Default::default(),
             #[cfg(test)]
@@ -1816,7 +1831,18 @@ impl RepositoryTrait for MockRepository {
         pop: &str,
         causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<crate::domain::OperationsIncidentTransition> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -1860,16 +1886,28 @@ impl RepositoryTrait for MockRepository {
     async fn resolve_operations_incident(
         &self,
         pop: &str,
-        incident_id: Option<Uuid>,
+        incident_id: Uuid,
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<crate::domain::OperationsIncident>> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
         let mut incidents = self.operations_incidents.lock().unwrap();
-        let Some(row) = incidents.iter_mut().find(|row| {
-            row.pop == pop && row.is_open() && incident_id.is_none_or(|id| row.incident_id == id)
-        }) else {
+        let Some(row) = incidents
+            .iter_mut()
+            .find(|row| row.pop == pop && row.is_open() && row.incident_id == incident_id)
+        else {
             return Ok(None);
         };
         let now = Utc::now();
@@ -1882,6 +1920,20 @@ impl RepositoryTrait for MockRepository {
         &self,
         pop: &str,
     ) -> Result<Option<crate::domain::OperationsIncident>> {
+        #[cfg(test)]
+        if self
+            .fail_operations_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        #[cfg(test)]
+        if self
+            .stall_operations_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         Ok(self
             .operations_incidents
             .lock()
@@ -1893,10 +1945,22 @@ impl RepositoryTrait for MockRepository {
 
     async fn delete_resolved_operations_incidents(
         &self,
+        pop: &str,
         cutoff: chrono::DateTime<Utc>,
         limit: i64,
         fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<u64> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -1904,7 +1968,9 @@ impl RepositoryTrait for MockRepository {
         let mut deleted = 0u64;
         let mut index = 0;
         while index < incidents.len() && (deleted as i64) < limit.max(0) {
-            if incidents[index].resolved_at.is_some_and(|at| at < cutoff) {
+            if incidents[index].pop == pop
+                && incidents[index].resolved_at.is_some_and(|at| at < cutoff)
+            {
                 incidents.remove(index);
                 deleted += 1;
             } else {

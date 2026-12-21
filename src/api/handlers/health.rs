@@ -64,7 +64,7 @@ pub struct HealthResponse {
     automation: super::AutomationStatus,
     /// Enabled/disabled router session summary from health's fresh peer read.
     router_sessions: RouterSessionsHealth,
-    /// Operations incident state for this POP: observed, degraded, unknown or
+    /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
@@ -101,12 +101,8 @@ async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) ->
     let Ok(epoch) = state.fence.epoch() else {
         return OperationsHealth::not_evaluated();
     };
-    if state
-        .observations
-        .current(Some(epoch))
-        .reconciliation
-        .is_none()
-    {
+    let snapshot = state.observations.current(Some(epoch));
+    if snapshot.reconciliation.is_none() {
         return OperationsHealth::not_evaluated();
     }
     let repo = match state.repo.clone().for_bounded_reads(deadline) {
@@ -121,10 +117,12 @@ async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) ->
             status: "degraded",
             incident: Some(incident),
         },
-        Ok(None) => OperationsHealth {
+        // `ok` needs a clean evaluator step in this epoch, not just no row.
+        Ok(None) if snapshot.incidents_evaluated => OperationsHealth {
             status: "ok",
             incident: None,
         },
+        Ok(None) => OperationsHealth::unknown(),
         Err(error) => {
             tracing::warn!(%error, "operations incident health check failed");
             OperationsHealth::unknown()
