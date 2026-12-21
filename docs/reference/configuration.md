@@ -692,7 +692,7 @@ lifecycle lock. Usage uses the same admission predicates: active and escalated
 FlowSpec mitigations plus outstanding scrubber diversion rules, with a
 return-leg pair counting two, and separate active blackhole rows. The gauges
 are absent on standby and before the first successful read; a failed read sets
-`prefixd_quota_read_ok` to `0` while retaining the last-good usage, limit and
+`prefixd_quota_read_ok` to `0` while retaining the last-good usage and
 timestamp. The [quota alerts](../how-to/grafana.md#operational-alerts) require
 a fresh successful read.
 

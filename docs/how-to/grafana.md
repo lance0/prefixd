@@ -367,13 +367,29 @@ withdrawal and automation samples and without taking the lifecycle lock.
 Usage shares admission's predicates, including return-leg pair weighting for
 scrubber diversions and separate blackhole budgets. The usage and limit series
 are absent before the first successful read and on standby; a failed read sets
-`prefixd_quota_read_ok` to `0` and retains the last-good usage, limit and
-timestamp. `PrefixdQuotaNearLimit` requires a fresh successful read, and
+`prefixd_quota_read_ok` to `0` and retains the last-good usage and timestamp.
+The limit is the configured value at scrape time. A limit of `0` refuses every admission for that quota;
+`PrefixdQuotaNearLimit` ignores zero limits by design, because there is no
+headroom to warn about, and requires a fresh successful read, while
 `PrefixdQuotaRefused` uses the existing refusal counter, whose bounded quota,
 match-kind and action combinations are exported at zero from startup.
 `PrefixdBGPDown` requires a supported, fresh, error-free observation on an
 active enforced controller, but no active mitigations: a down session matters
 even when no rule is currently installed.
+
+Session samples carry `backend` and `peer`. A successful complete observation
+removes deleted peers. The dashboard uses an instant query to avoid showing
+their historical state. Failed, stalled or unsupported reads retain the last
+complete samples, so peer values can be stale; a retained `UP` is not proof of
+a fresh observation. The BGP Sessions panel shows a peer sample only after a
+supported observation completed successfully within `F` (fresh completion and
+zero failure streak) on the active controller. The Speaker Observation panels
+and speaker observation alerts show supported state, completion age, failure
+streak and failure span; the streak and span stay visible between slow
+failures. The dashboard also shows
+`prefixd_speaker_capability{backend,capability}`. Backend support is separate
+from health: lease support does not mean a lease is configured or live.
+See [speaker series](../reference/api.md#speaker-series).
 
 Speaker observation publishes `prefixd_speaker_observation_supported`,
 `prefixd_speaker_observation_last_completed_timestamp_seconds`,
@@ -445,9 +461,10 @@ The `prefixd-alerting` group reports failed and dropped webhook deliveries:
 | `PrefixdAlertDeliveryDropped` | `increase(prefixd_alerts_dropped_total{job="prefixd"}[5m]) > 0` | A destination's queue was full in the last 5 minutes; check delivery latency and the destination. Other destinations and mitigation handling are not delayed |
 
 The `status="error"` series is seeded at zero per destination type so the first
-failure fires, and these rules do not require an active controller: a failed
-test delivery on standby is still real. Normal standby sends nothing and has no
-increase.
+failure fires. These rules do not require an active controller, so a failure
+recorded just before the controller lost the fence still alerts. A standby
+refuses `POST /v1/config/alerting/test` with `503` and sends no test delivery;
+normal standby sends nothing and has no increase.
 
 ### Export alerts
 
@@ -507,20 +524,6 @@ adds do not increment the counter.
 ### Example rules
 
 More example Prometheus alerting rules:
-
-Session samples carry `backend` and `peer`. A successful complete observation
-removes deleted peers. The dashboard uses an instant query to avoid showing
-their historical state. Failed, stalled or unsupported reads retain the last
-complete samples, so peer values can be stale; a retained `UP` is not proof of
-a fresh observation. The BGP Sessions panel shows a peer sample only after a
-supported observation completed successfully within `F` (fresh completion and
-zero failure streak) on the active controller. The Speaker Observation panels
-and speaker observation alerts show supported state, completion age, failure
-streak and failure span; the streak and span stay visible between slow
-failures. The dashboard also shows
-`prefixd_speaker_capability{backend,capability}`. Backend support is separate
-from health: lease support does not mean a lease is configured or live.
-See [speaker series](../reference/api.md#speaker-series).
 
 ```yaml
 groups:

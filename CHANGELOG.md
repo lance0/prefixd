@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was renamed or removed, but zero-valued `prefixd_alerts_sent_total{status="error"}`,
   `prefixd_alerts_dropped_total`, and bounded
   `prefixd_event_rule_quota_rejections_total` series are now exported from
-  startup, and active controllers add `prefixd_build_info` and quota gauges.
+  startup. Every controller adds `prefixd_build_info`; active controllers add
+  quota gauges.
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is

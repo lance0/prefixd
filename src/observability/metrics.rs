@@ -791,7 +791,7 @@ pub(crate) fn gather_controller_metrics(
         let limit = prometheus::GaugeVec::new(
             prometheus::Opts::new(
                 "prefixd_quota_limit",
-                "Configured active quota limit for the last successful read",
+                "Configured active quota limit at scrape time",
             ),
             &["quota_type", "pop"],
         )

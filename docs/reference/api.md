@@ -4853,7 +4853,7 @@ type from startup, so the first failure or drop is visible to `increase()`.
 | --- | --- | --- |
 | `prefixd_build_info` | `version` | Running package version, value `1`. Present in enforced, dry-run and standby scrapes. |
 | `prefixd_quota_usage` | `quota_type`, `pop` | Active usage from the last successful quota read. `quota_type` is `pop`, `global`, and when blackholes are enabled `blackhole_pop` or `blackhole_global`; `pop` is the configured POP for per-POP types and empty for global types. |
-| `prefixd_quota_limit` | `quota_type`, `pop` | Configured limit for the same quota, from the last successful read. |
+| `prefixd_quota_limit` | `quota_type`, `pop` | Configured limit for the same quota, read from the running configuration at scrape time. `0` refuses every admission for that quota; `PrefixdQuotaNearLimit` ignores zero limits. |
 | `prefixd_quota_read_ok` | none | `1` if the latest read succeeded, `0` if it failed or timed out. |
 | `prefixd_quota_last_success_timestamp_seconds` | none | Unix time of the last successful quota read. |
 
@@ -4864,10 +4864,10 @@ return-leg weighting: FlowSpec usage counts active and escalated FlowSpec
 mitigations plus outstanding scrubber diversion rules (a return-leg pair counts
 two), while blackholes use their own active rows and never consume FlowSpec
 slots. Customer, detector-prefix and source-only quotas are not exported as
-gauges. `prefixd_quota_usage` and `prefixd_quota_limit` are absent on standby,
-before the first successful read, and when the read has never succeeded. A failed
-read sets `prefixd_quota_read_ok` to `0` and retains the last successful usage,
-limit and timestamp; it never exports a failed read as zero. The shipped
+gauges. `prefixd_quota_usage` and `prefixd_quota_limit` are absent on standby
+and before the first successful read. A failed read sets
+`prefixd_quota_read_ok` to `0` and retains the last successful usage and
+timestamp; it never exports a failed read as zero. The shipped
 [quota alerts](../how-to/grafana.md#operational-alerts) require fresh successful
 reads.
 
