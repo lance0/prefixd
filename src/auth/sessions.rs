@@ -18,6 +18,22 @@ tokio::task_local! {
     static LOOKUP_FAILED: Cell<bool>;
 }
 
+/// Whether a credential read failed because storage could not answer, as
+/// opposed to returning a row that will not decode.
+pub(super) fn is_outage(error: &PrefixdError) -> bool {
+    match error {
+        PrefixdError::CredentialStoreUnavailable => true,
+        PrefixdError::Database(error) => !matches!(
+            error,
+            sqlx::Error::ColumnDecode { .. }
+                | sqlx::Error::Decode(_)
+                | sqlx::Error::ColumnNotFound(_)
+                | sqlx::Error::TypeNotFound { .. }
+        ),
+        _ => false,
+    }
+}
+
 pub(super) fn lookup_failed() -> PrefixdError {
     let _ = LOOKUP_FAILED.try_with(|failed| failed.set(true));
     PrefixdError::CredentialStoreUnavailable
@@ -77,7 +93,13 @@ impl SessionStore for BoundedSessionStore {
         self.repo
             .session_data(&id.to_string())
             .await
-            .map_err(|_| session_store::Error::Backend(lookup_failed().to_string()))?
+            .map_err(|error| {
+                if is_outage(&error) {
+                    session_store::Error::Backend(lookup_failed().to_string())
+                } else {
+                    session_store::Error::Decode("invalid session record".into())
+                }
+            })?
             .map(|bytes| {
                 rmp_serde::from_slice(&bytes)
                     .map_err(|_| session_store::Error::Decode("invalid session record".into()))

@@ -264,12 +264,13 @@ impl AuthnBackend for AuthBackend {
     }
 }
 
-/// A failed read is an outage. A corrupt row, such as an unknown role, is
-/// not: retrying will not fix it, so it stays an internal error.
+/// A failed read is an outage. A corrupt row, such as an unknown role or a
+/// column that will not decode, is not: retrying will not fix it, so it stays
+/// an internal error.
 fn unavailable(error: crate::error::PrefixdError) -> crate::error::PrefixdError {
-    use crate::error::PrefixdError::{CredentialStoreUnavailable, Database};
-    match error {
-        CredentialStoreUnavailable | Database(_) => super::sessions::lookup_failed(),
-        other => other,
+    if super::sessions::is_outage(&error) {
+        super::sessions::lookup_failed()
+    } else {
+        error
     }
 }

@@ -138,6 +138,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
         (status = 200, description = "Login successful", body = LoginResponse),
         (status = 401, description = "Invalid credentials"),
         (status = 403, description = "Login is disabled when authentication mode is none"),
+        (status = 500, description = "The operator record is corrupt, such as an unknown role"),
         (status = 503, description = "Session or operator lookup unavailable")
     )
 )]
@@ -249,7 +250,7 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
     tag = "auth",
     responses(
         (status = 200, description = "Current operator", body = LoginResponse),
-        (status = 401, description = "Not authenticated"),
+        (status = 401, description = "Not authenticated. In mtls mode, also a leftover session whose user could not be read"),
         (status = 503, description = "Session lookup unavailable")
     )
 )]

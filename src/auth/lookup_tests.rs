@@ -62,6 +62,19 @@ async fn small_pool(observer: &PgPool, slots: u32) -> PgPool {
         .unwrap()
 }
 
+/// Open `slots` connections and wait until all are idle, so no checkout in
+/// the test waits on a TCP connect or on another task's release.
+async fn warm(pool: &PgPool, slots: usize) {
+    drop(join_all((0..slots).map(|_| pool.acquire())).await);
+    timeout(Duration::from_secs(2), async {
+        while pool.num_idle() < slots {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pool opens every connection");
+}
+
 fn cookie(id: Id) -> Request<Body> {
     Request::get("/v1/auth/me")
         .header(header::COOKIE, format!("id={id}"))
@@ -183,6 +196,7 @@ fn login() -> Request<Body> {
 async fn session_restoration_succeeds_on_a_healthy_two_slot_pool() {
     let (_container, observer) = postgres().await;
     let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
     let app = router(&pool, AuthMode::Credentials);
     let id = local_session(&observer).await;
     for _ in 0..3 {
@@ -328,15 +342,7 @@ async fn lock_waiters(observer: &PgPool, query: &str) -> i64 {
 async fn credential_reads_wait_for_capacity_and_leave_the_last_slot() {
     let (_container, observer) = postgres().await;
     let pool = small_pool(&observer, 3).await;
-    // Open every slot first, so no checkout below waits on a TCP connect.
-    drop(join_all((0..3).map(|_| pool.acquire())).await);
-    timeout(Duration::from_secs(2), async {
-        while pool.num_idle() < 3 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the pool opens three connections");
+    warm(&pool, 3).await;
     let repo = Repository::new(pool.clone());
     let mut lock = observer.begin().await.unwrap();
     sqlx::query("LOCK TABLE operators IN ACCESS EXCLUSIVE MODE")
@@ -411,4 +417,92 @@ async fn mtls_ignores_an_unreadable_session_user() {
         credentials.get_user(&user).await,
         Err(PrefixdError::CredentialStoreUnavailable)
     ));
+}
+
+/// A column that will not decode is a corrupt row, not an outage.
+#[tokio::test]
+async fn an_undecodable_operator_row_is_an_internal_error_not_unavailable() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let id = local_session(&observer).await;
+    sqlx::query("UPDATE operators SET created_at = 'infinity' WHERE username = 'lookup-test'")
+        .execute(&observer)
+        .await
+        .unwrap();
+    let error = Repository::new(pool.clone())
+        .get_operator_by_username("lookup-test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PrefixdError::Database(sqlx::Error::ColumnDecode { .. })
+        ),
+        "{error:?}"
+    );
+    for request in [login(), cookie(id)] {
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+/// A credential read that queued for a full pool before a writer gets the
+/// next released connection first. The pool is still full, so it hands the
+/// connection to the writer without running SQL.
+#[tokio::test]
+async fn a_queued_credential_read_hands_a_full_pool_back_to_a_writer() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let first = pool.acquire().await.unwrap();
+    let _second = pool.acquire().await.unwrap();
+    let mut read = std::pin::pin!(repo.get_operator_by_id(Uuid::new_v4()));
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let mut writer = std::pin::pin!(pool.acquire());
+    assert!(futures_util::poll!(&mut writer).is_pending());
+    drop(first);
+    let result = timeout(Duration::from_secs(2), read)
+        .await
+        .expect("the read answers");
+    assert!(
+        matches!(result, Err(PrefixdError::CredentialStoreUnavailable)),
+        "the read ran on the last slot: {result:?}"
+    );
+    timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("the writer gets the connection")
+        .unwrap();
+}
+
+/// Another task takes the spare connection between the read's permit and its
+/// checkout. The read must notice after checkout, return the last
+/// slot and run no SQL.
+#[tokio::test]
+async fn a_credential_read_returns_a_last_slot_taken_after_its_check() {
+    use crate::db::checkout_hook::{HOOK, Hook};
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 3).await;
+    warm(&pool, 3).await;
+    let repo = Repository::new(pool.clone());
+    let _first = pool.acquire().await.unwrap();
+    let hook = Hook::default();
+    let read = tokio::spawn(HOOK.scope(hook.clone(), async move {
+        repo.get_operator_by_id(Uuid::new_v4()).await
+    }));
+    timeout(Duration::from_secs(2), hook.paused.notified())
+        .await
+        .expect("the read reached checkout");
+    let _second = pool.acquire().await.unwrap();
+    hook.resume.notify_one();
+    let result = timeout(Duration::from_secs(2), read)
+        .await
+        .expect("the read answers")
+        .unwrap();
+    assert!(
+        matches!(result, Err(PrefixdError::CredentialStoreUnavailable)),
+        "the read ran on the last slot: {result:?}"
+    );
+    warm(&pool, 1).await;
 }

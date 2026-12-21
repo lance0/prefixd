@@ -800,6 +800,8 @@ impl Repository {
         Ok(())
     }
 
+    /// Create one repository per pool and clone it. Each new instance has its
+    /// own budget of `max - 1` credential reads, so two would allow twice that.
     pub fn new(pool: PgPool) -> Self {
         let max = pool.options().get_max_connections() as usize;
         Self {
@@ -938,27 +940,39 @@ impl Repository {
     }
 
     /// Credential reads wait, within their deadline, for one of `max - 1`
-    /// permits, so at most `max - 1` of them hold or wait for a connection and
-    /// they never queue ahead of a writer for the last one. Writers can still
-    /// fill the pool: as in the withdrawal sampler, check after checkout and
-    /// before any SQL that this read did not take the last slot.
+    /// shared permits, so at most `max - 1` of them hold or wait for a
+    /// connection at once. A read with a permit then waits in the pool's queue
+    /// within the same deadline. After checkout and before any SQL, it returns
+    /// the connection and answers 503 if it took the last one. The check
+    /// counts a connection that other work is still returning as busy.
+    ///
+    /// There is no check before checkout, unlike the withdrawal sampler. A
+    /// pool that is full for a moment, for example with token-use stamps,
+    /// would then refuse reads that a released connection serves within
+    /// milliseconds. So a queued read can get a released connection ahead of
+    /// a writer that queued after it. If the pool is still full, it hands the
+    /// connection back without running SQL, so at most `max - 1` reads each
+    /// delay that writer by one release. A serial pool has no spare; its reads
+    /// queue within the deadline.
     ///
     /// A finished read returns its connection before it releases its permit,
     /// so the next read finds it idle. A canceled read releases its permit at
     /// once, and its connection holds a slot until the server's statement
-    /// limit ends the query and the rollback finishes. That limit, not the
-    /// client, bounds it.
+    /// limit ends the query and the rollback finishes.
     async fn credential_read<T>(
         &self,
         read: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
     ) -> Result<T> {
         let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+        let deadline = self.read_deadline.map_or(deadline, |d| d.min(deadline));
         tokio::time::timeout_at(deadline, async {
             let _permit = self
                 .credential_reads
                 .acquire()
                 .await
                 .map_err(|_| PrefixdError::CredentialStoreUnavailable)?;
+            #[cfg(test)]
+            checkout_hook::pause().await;
             let mut connection = self.pool.acquire().await?;
             let max = self.pool.options().get_max_connections();
             let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
@@ -972,8 +986,10 @@ impl Repository {
                 Ok(read(&mut tx).await?)
             }
             .await;
-            // Dropping the transaction queued its rollback. The release ping
-            // flushes it.
+            // `return_to_pool` is public but doc-hidden in sqlx-core 0.9.1.
+            // `session_restoration_succeeds_on_a_healthy_two_slot_pool` pins
+            // this awaited release. Dropping the transaction queued its
+            // rollback; the release ping flushes it.
             connection.return_to_pool().await;
             result
         })
@@ -5932,5 +5948,30 @@ mod unban_plan_under_lock {
 
         pool.close().await;
         container.rm().await.unwrap();
+    }
+}
+
+/// Lets a test act between a credential read's permit and its checkout.
+#[cfg(test)]
+pub(crate) mod checkout_hook {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    /// `paused` fires when the read reaches checkout; it waits for `resume`.
+    #[derive(Clone, Default)]
+    pub(crate) struct Hook {
+        pub(crate) paused: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+
+    tokio::task_local! {
+        pub(crate) static HOOK: Hook;
+    }
+
+    pub(super) async fn pause() {
+        if let Ok(hook) = HOOK.try_with(Hook::clone) {
+            hook.paused.notify_one();
+            hook.resume.notified().await;
+        }
     }
 }
