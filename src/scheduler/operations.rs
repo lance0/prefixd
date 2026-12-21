@@ -509,7 +509,7 @@ impl IncidentEvaluator {
             biased;
             _ = stop.wait_for(|stop| *stop) => Err(PrefixdError::ShuttingDown),
             read = tokio::time::timeout_at(deadline, read) => {
-                read.map_err(|_| PrefixdError::from(sqlx::Error::PoolTimedOut))?
+                read.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
             }
         }
     }
@@ -904,6 +904,40 @@ mod incident_evaluator_tests {
     use crate::db::RepositoryTrait;
     use crate::domain::OperationsIncident;
     use chrono::Utc;
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_cause_incident_reread() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        repo.stall_operations_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (_sender, stop) = watch::channel(false);
+        assert!(matches!(
+            IncidentEvaluator::read_open(&state, &stop).await,
+            Err(PrefixdError::DatabaseBudgetExceeded)
+        ));
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn incident_reread_preserves_an_earlier_pool_timeout() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let _held = pool.acquire().await.unwrap();
+        let (mut state, _) = incident_state(crate::config::OperationMode::Enforced);
+        Arc::get_mut(&mut state).unwrap().repo = Arc::new(crate::db::Repository::new(pool));
+        let (_sender, stop) = watch::channel(false);
+        tokio::time::pause();
+        assert!(matches!(
+            IncidentEvaluator::read_open(&state, &stop).await,
+            Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
+        ));
+        tokio::time::resume();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn busy_warnings_share_one_window_across_checkout_timers() {

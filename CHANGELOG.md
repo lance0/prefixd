@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Update log alerts that match the old messages. See
   [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
   [summary fields](docs/reference/speaker-backends.md#export-evidence).
+- **Review database timeout alerts and log filters.** A client deadline on a
+  write or idle path now reports `cause=client_deadline` in lifecycle logs,
+  so an alert that filters on `cause=pool_timeout` misses it. The same
+  deadline outside a lifecycle phase now logs `error=database work timed out
+  before commit` instead of the SQLx pool timeout text, without `operation`,
+  `phase` or `cause`. This affects the backlog health, hostgroup and detector
+  unban, API token lookup and incident evaluation warnings, and the
+  `prefixdctl tokens verify` error. The text names the client deadline; it
+  does not mean a commit was skipped. See
+  [Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize
   recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
@@ -102,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Existing alert destinations receive no new events until they set
   `operations: true`.
   See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
+- **[Upgrade controllers together for migration 032](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
+  Back up PostgreSQL and stop all controllers sharing it first. Downgrading
+  requires a restore. Older rows have no recorded policy decision or
+  correlation explanation.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -187,8 +201,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **Check monitors keyed only on lease renewal overdue.** One lease after the
-  last live observation, health now reports `speaker.lease.state: expired`
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation.
+  A renewal attempt can shorten that estimate even if the reply is lost.
+- **Check monitors keyed only on lease renewal overdue.** At the estimated
+  deadline, health now reports `speaker.lease.state: expired`
   with `renewal_overdue: false` and the `lease_expired` reason instead of
   `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or
   alert on `prefixd_injection_lease_renewal_overdue`, which still fires. See
@@ -196,6 +213,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
+  and `prefixdctl mitigations get` show the original playbook, rule, port
+  group, fallback and correlation evidence, even after withdrawal. List rows
+  and WebSocket mitigation messages carry a `policy_decision` summary. An event
+  that extends a mitigation under another playbook names both playbooks. A
+  decision this controller cannot read has `status: "unreadable"` and never
+  blocks expiry, withdrawal or reconciliation.
 - **See who created a local account.** Admin → Users and `prefixdctl operators
   list` show the recorded creator or **Not recorded**. The audit log now
   records when directory sign-in creates an account or restores one after
@@ -312,6 +336,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`correlation` on detector mitigations is the admission snapshot.**
+  Mitigations admitted since migration 032 report the group's confidence and
+  sources as they were at admission, with `corroboration_met: true`, instead of
+  the group's current values. `mitigation_updated` and the other WebSocket
+  mitigation messages now carry `correlation`; before, it was `null`. Detail no
+  longer rebuilds `explanation` for older correlated rows, so it is `null`
+  there. A recorded explanation names at most eight sources, one entry each.
+
 - **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
   blackhole walks share the same 10-second budget, and each walk is sized to
   one 1,000-row page from the configured peer count, so a large peer roster
@@ -338,9 +370,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retries `rate_limited` with a wait capped at 15 seconds by default and stops
   on HTTP errors without a recognized retry code.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
-  timeouts.** When the lifecycle deadline expires during connection checkout,
-  the log now reports `cause=client_deadline`. A timeout from the pool still
-  reports `cause=pool_timeout`.
+  timeouts.** When the client runs out of time during checkout or while
+  setting up read, write or idle limits, the log reports `cause=client_deadline`.
+  A timeout from the pool still reports `cause=pool_timeout`.
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
   category instead.
@@ -500,6 +532,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Restarting prefixd no longer resets the lease countdown.** Health starts
+  `remaining_seconds` at the time rustbgpd reports for the adopted generation,
+  even if the previous controller used a longer or shorter lease. A missing
+  generation now stops startup even on a row awaiting removal. See
+  [injection lease recovery](docs/reference/speaker-backends.md#injection-lease).
 - **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
   A pool checkout or statement failure before COMMIT, including a database
   timeout, now returns `503 storage_unavailable` with
@@ -509,6 +546,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loses the COMMIT reply of a withdrawal it saved now stops the turn and
   latches every profile, as for any other lost COMMIT. See
   [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
+- **The dashboard and `prefixdctl` check withdrawal refusals before reporting
+  that nothing was saved.** Both treat `not_saved` as unknown unless the error
+  code and HTTP status confirm a refusal for that withdrawal. For example,
+  `503 withdrawal_unknown` cannot confirm that a diversion withdrawal saved
+  nothing. Check the outcome before retrying.
 - **Slow export speakers keep large walks despite fixed request latency.**
   Export walk sizing now uses a local `overhead + rows × per-row` estimate from
   complete walks whose smaller sample has at most three quarters the larger's
@@ -518,7 +560,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latency and 20 peers takes three 50-key walks and refreshes 150 rules per
   pass instead of shrinking to one key. See
   [export evidence](docs/reference/speaker-backends.md#export-evidence).
-- **A held lease reads `expired` one lease after its last live observation.**
+- **A held lease reads `expired` at its estimated deadline.**
   Failed renewals already read `expired` after a lease; a stalled renewal task
   and a TTL refresh after a stop at the bound now do too, and the lease stays
   `expired` until a successful renewal or leased add restores `live`.
@@ -575,7 +617,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already-past latest expiry or an empty stored set stops renewal at once until
   a read or leased write confirms active intent. Runtime reads keep the margin,
   and health estimates a lease's lapse from the last confirmed-live
-  observation plus one lease, whether or not renewal stopped (see the
+  observation and its remaining time, whether or not renewal stopped (see the
   `expired` entry above), and a startup stop logs `injection lease renewal
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
@@ -647,8 +689,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Canceled authentication reads no longer tie up connections behind table
   locks.** PostgreSQL now limits session, operator, directory grant and API
   token lookups even after a client disconnects. `GET /v1/scrubbers` returns
-  `503` if it cannot read the profile snapshot within three seconds. A burst
-  of requests with one API token now writes one `last_used_at` stamp at a
+  `503` if it cannot read the profile snapshot within three seconds. A
+  lookup that finds every connection busy waits for one within its three
+  seconds, behind any queued write, and answers `503` only if none frees. A
+  burst of requests with one API token now writes one `last_used_at` stamp at a
   time, and a stamp is skipped rather than waiting for a connection, so
   `last_used_at` can lag under load.
 - **Other rules from an event say when they could not be loaded.** If the

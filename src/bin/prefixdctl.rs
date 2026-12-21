@@ -816,6 +816,11 @@ struct MitigationResponse {
         deserialize_with = "deserialize_present_option"
     )]
     withdrawal_pending: Option<Option<WithdrawalPending>>,
+    /// Recorded policy selection and admission correlation. Absent for manual,
+    /// legacy and older-controller rows. Kept as sent and parsed per part, so
+    /// a newer controller's variant never fails a list or get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_decision: Option<serde_json::Value>,
 }
 
 /// Keep a present JSON `null` distinct from an absent field.
@@ -880,6 +885,98 @@ impl MitigationResponse {
         } else {
             &self.victim_ip
         }
+    }
+
+    /// Human detail lines for the recorded policy decision: selection
+    /// identity, why it was chosen, any vector fallback and the admission
+    /// correlation, or unavailable for manual, legacy and older rows. Every
+    /// line is escaped for terminal output.
+    fn policy_decision_lines(&self) -> Vec<String> {
+        use prefixd::domain::{AdmissionCorrelation, PolicySelection};
+        let decision = match &self.policy_decision {
+            None | Some(serde_json::Value::Null) => {
+                return vec![
+                    human_text("Policy:         unavailable"),
+                    human_text("Correlation:    unavailable"),
+                ];
+            }
+            Some(decision) if decision["status"] == "unreadable" => {
+                return vec!["Policy:         unreadable (newer controller or damaged)".into()];
+            }
+            Some(decision) => decision,
+        };
+        let mut lines = Vec::new();
+        match PolicySelection::deserialize(&decision["selection"]) {
+            Err(_) => lines.push("Policy:         unrecognized".into()),
+            Ok(selection) => {
+                let rule = selection
+                    .rule_index
+                    .map_or_else(|| "none".to_string(), |index| index.to_string());
+                let vectors = if selection.original_vector == selection.effective_vector {
+                    selection.effective_vector.to_string()
+                } else {
+                    format!(
+                        "{} -> {}",
+                        selection.original_vector, selection.effective_vector
+                    )
+                };
+                lines.push(format!(
+                    "Policy:         playbook {}, step {}, rule {}, chunk {}",
+                    selection.playbook, selection.step_index, rule, selection.chunk_index
+                ));
+                lines.push(format!("Policy vector:  {vectors}"));
+                if let Some(reason) = decision["reason"].as_str() {
+                    lines.push(format!("Policy reason:  {reason}"));
+                }
+                if let Some(fallback) = &selection.fallback_reason {
+                    lines.push(format!("Fallback:       {fallback}"));
+                }
+            }
+        }
+        match decision.get("correlation") {
+            None | Some(serde_json::Value::Null) => {
+                lines.push("Correlation:    unavailable".into())
+            }
+            Some(correlation) => match AdmissionCorrelation::deserialize(correlation) {
+                Err(_) => lines.push("Correlation:    unrecognized".into()),
+                Ok(AdmissionCorrelation::Disabled) => lines.push("Correlation:    disabled".into()),
+                Ok(AdmissionCorrelation::Recorded {
+                    signal_group_id,
+                    min_sources,
+                    confidence_threshold,
+                    derived_confidence,
+                    source_count,
+                    contributing_sources,
+                    explanation,
+                    gate_playbook,
+                }) => {
+                    lines.push(format!("Correlation:    group {signal_group_id}"));
+                    let mut sources = if contributing_sources.is_empty() {
+                        "none".to_string()
+                    } else {
+                        contributing_sources.join(", ")
+                    };
+                    let unnamed = usize::try_from(source_count)
+                        .unwrap_or(0)
+                        .saturating_sub(contributing_sources.len());
+                    if unnamed > 0 {
+                        sources.push_str(&format!(", +{unnamed} more"));
+                    }
+                    lines.push(format!(
+                        "Sources:        {source_count} (minimum {min_sources}): {sources}"
+                    ));
+                    let gate = gate_playbook.map_or_else(
+                        || "global thresholds".to_string(),
+                        |playbook| format!("playbook {playbook}"),
+                    );
+                    lines.push(format!(
+                        "Confidence:     {derived_confidence} derived (threshold {confidence_threshold}, {gate})"
+                    ));
+                    lines.push(format!("Explanation:    {explanation}"));
+                }
+            },
+        }
+        lines.into_iter().map(|line| human_text(&line)).collect()
     }
 
     /// One-line match, for example `udp src 123,389` or `udp non-first fragments`.
@@ -1048,6 +1145,11 @@ impl HttpFailure {
     fn confirms_refusal(&self) -> bool {
         self.code
             .is_some_and(|code| code.confirms_withdrawal_refusal(self.status))
+    }
+
+    fn confirms_diversion_refusal(&self) -> bool {
+        self.code
+            .is_some_and(|code| code.confirms_diversion_withdrawal_refusal(self.status))
     }
 }
 
@@ -1749,9 +1851,8 @@ async fn cmd_withdraw_diversion(
             .as_deref()
             .map(|detail| format!(" {detail}"))
             .unwrap_or_default();
-        // Like the dashboard, a marker without a recognized code is unknown.
         let message = match body["withdrawal"].as_str() {
-            Some("not_saved") if failure.code.is_some() => Some(format!(
+            Some("not_saved") if failure.confirms_diversion_refusal() => Some(format!(
                 "diversion withdrawal not saved:{lead} This attempt saved nothing and sent no delete."
             )),
             Some("pending") => Some(format!(
@@ -2357,6 +2458,9 @@ async fn cmd_mitigations(
                         human_text(m.customer_id.as_deref().unwrap_or("N/A"))
                     );
                     println!("Reason:         {}", human_text(&m.reason));
+                    for line in m.policy_decision_lines() {
+                        println!("{line}");
+                    }
                     println!("Created:        {}", m.created_at);
                     println!("Expires:        {}", m.expires_at);
                     match &m.withdrawal_pending {
@@ -4872,6 +4976,267 @@ mod tests {
         assert!(line.contains("\\u{1b}[2J\\nforged"));
     }
 
+    fn mitigation_with_policy_decision(extra: serde_json::Value) -> MitigationResponse {
+        let mut value = serde_json::json!({
+            "mitigation_id": "m", "status": "active", "customer_id": null,
+            "victim_ip": "203.0.113.10", "vector": "udp_flood",
+            "action_type": "discard", "rate_bps": null, "created_at": "",
+            "expires_at": "", "scope_hash": "s"
+        });
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn mitigation_policy_decision_deserializes_typed_fields_and_escapes_output() {
+        let response = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "version": "v1",
+                "selection": {
+                    "playbook": "dns\u{1b}[31m\nplaybook",
+                    "step_index": 0,
+                    "rule_index": null,
+                    "chunk_index": 2,
+                    "original_vector": "udp_amplification",
+                    "effective_vector": "udp_flood",
+                    "fallback_reason": "no_reflector_ports"
+                },
+                "reason": "chose café\u{1b}[2J\nnext",
+                "correlation": {
+                    "status": "recorded",
+                    "signal_group_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+                    "min_sources": 2,
+                    "confidence_threshold": 0.8,
+                    "derived_confidence": 0.9,
+                    "source_count": 2,
+                    "contributing_sources": ["arbor\u{1b}[0m", "fastnetmon"],
+                    "explanation": "sources agreed\u{1b}[33m\n\u{202e}forged",
+                    "gate_playbook": "dns\u{1b}[31m"
+                }
+            }
+        }));
+        let lines = response.policy_decision_lines();
+        assert_eq!(
+            lines,
+            vec![
+                "Policy:         playbook dns\\u{1b}[31m\\nplaybook, step 0, rule none, chunk 2",
+                "Policy vector:  udp_amplification -> udp_flood",
+                "Policy reason:  chose café\\u{1b}[2J\\nnext",
+                "Fallback:       no reflector source ports",
+                "Correlation:    group 7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+                "Sources:        2 (minimum 2): arbor\\u{1b}[0m, fastnetmon",
+                "Confidence:     0.9 derived (threshold 0.8, playbook dns\\u{1b}[31m)",
+                "Explanation:    sources agreed\\u{1b}[33m\\n\\u{202e}forged",
+            ]
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains(['\u{1b}', '\n', '\u{202e}']))
+        );
+
+        let json = serde_json::to_value(&response).unwrap();
+        let decision = &json["policy_decision"];
+        assert_eq!(decision["version"], "v1");
+        assert!(
+            decision["selection"]
+                .as_object()
+                .unwrap()
+                .contains_key("rule_index")
+        );
+        assert!(decision["selection"]["rule_index"].is_null());
+        assert_eq!(decision["reason"], "chose café\u{1b}[2J\nnext");
+        assert_eq!(decision["correlation"]["status"], "recorded");
+    }
+
+    #[test]
+    fn mitigation_policy_decision_output_handles_disabled_and_unavailable() {
+        let absent = mitigation_with_policy_decision(serde_json::json!({}));
+        assert!(absent.policy_decision.is_none());
+        assert_eq!(
+            absent.policy_decision_lines(),
+            vec!["Policy:         unavailable", "Correlation:    unavailable",]
+        );
+        assert!(
+            serde_json::to_value(&absent)
+                .unwrap()
+                .get("policy_decision")
+                .is_none()
+        );
+
+        let null = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": null
+        }));
+        assert!(null.policy_decision.is_none());
+        assert_eq!(
+            null.policy_decision_lines(),
+            vec!["Policy:         unavailable", "Correlation:    unavailable",]
+        );
+
+        let disabled = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "version": "v1",
+                "selection": {
+                    "playbook": "udp_default",
+                    "step_index": 0,
+                    "rule_index": 1,
+                    "chunk_index": 0,
+                    "original_vector": "udp_flood",
+                    "effective_vector": "udp_flood",
+                    "fallback_reason": null
+                },
+                "reason": "udp_flood to dns (playbook: udp_default, rule 1)",
+                "correlation": { "status": "disabled" }
+            }
+        }));
+        assert_eq!(
+            disabled.policy_decision_lines(),
+            vec![
+                "Policy:         playbook udp_default, step 0, rule 1, chunk 0",
+                "Policy vector:  udp_flood",
+                "Policy reason:  udp_flood to dns (playbook: udp_default, rule 1)",
+                "Correlation:    disabled",
+            ]
+        );
+
+        let no_correlation = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "version": "v1",
+                "selection": {
+                    "playbook": "udp_default",
+                    "step_index": 0,
+                    "rule_index": null,
+                    "chunk_index": 0,
+                    "original_vector": "udp_amplification",
+                    "effective_vector": "udp_flood",
+                    "fallback_reason": "no_matching_playbook"
+                },
+                "reason": "fallback"
+            }
+        }));
+        assert_eq!(
+            no_correlation.policy_decision_lines(),
+            vec![
+                "Policy:         playbook udp_default, step 0, rule none, chunk 0",
+                "Policy vector:  udp_amplification -> udp_flood",
+                "Policy reason:  fallback",
+                "Fallback:       no udp_amplification playbook",
+                "Correlation:    unavailable",
+            ]
+        );
+        let json = serde_json::to_value(&no_correlation).unwrap();
+        assert!(json["policy_decision"].get("correlation").is_none());
+    }
+
+    #[test]
+    fn mitigation_policy_decision_reads_newer_controller_variants() {
+        let newer = serde_json::json!({
+            "status": "recorded",
+            "version": "v2",
+            "selection": {
+                "playbook": "udp_default",
+                "step_index": 0,
+                "rule_index": null,
+                "chunk_index": 0,
+                "original_vector": "udp_amplification",
+                "effective_vector": "udp_flood",
+                "fallback_reason": "a_future_reason"
+            },
+            "reason": "fell back",
+            "correlation": { "status": "a_future_status" }
+        });
+        // Control: the server's strict type rejects this fixture.
+        assert!(
+            serde_json::from_value::<prefixd::api::handlers::PolicyDecisionResponse>(newer.clone())
+                .is_err()
+        );
+        let listed: Vec<MitigationResponse> = serde_json::from_value(serde_json::json!([
+            mitigation_with_policy_decision(serde_json::json!({ "policy_decision": newer })),
+            mitigation_with_policy_decision(serde_json::json!({
+                "policy_decision": { "status": "unreadable" }
+            })),
+        ]))
+        .unwrap();
+        assert_eq!(
+            listed[0].policy_decision_lines(),
+            vec![
+                "Policy:         unrecognized",
+                "Correlation:    unrecognized"
+            ]
+        );
+        assert_eq!(
+            listed[1].policy_decision_lines(),
+            vec!["Policy:         unreadable (newer controller or damaged)"]
+        );
+        // JSON output passes the decision through unchanged.
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap()["policy_decision"],
+            newer
+        );
+
+        let capped = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "selection": newer["selection"].clone(),
+                "correlation": {
+                    "status": "recorded",
+                    "signal_group_id": "01936b8e-7c4d-7000-8000-000000000001",
+                    "min_sources": 2,
+                    "confidence_threshold": 0.5,
+                    "derived_confidence": 0.9,
+                    "source_count": 11,
+                    "contributing_sources": ["a", "b"],
+                    "explanation": "capped",
+                    "gate_playbook": null
+                }
+            }
+        }));
+        let lines = capped.policy_decision_lines();
+        assert_eq!(lines[0], "Policy:         unrecognized");
+        assert_eq!(lines[2], "Sources:        11 (minimum 2): a, b, +9 more");
+    }
+
+    #[test]
+    fn mitigation_policy_decision_recorded_sources_render_empty_list() {
+        let response = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "version": "v1",
+                "selection": {
+                    "playbook": "udp_default",
+                    "step_index": 0,
+                    "rule_index": 0,
+                    "chunk_index": 0,
+                    "original_vector": "udp_flood",
+                    "effective_vector": "udp_flood",
+                    "fallback_reason": null
+                },
+                "reason": "udp_flood",
+                "correlation": {
+                    "status": "recorded",
+                    "signal_group_id": "01936b8e-7c4d-7000-8000-000000000001",
+                    "min_sources": 1,
+                    "confidence_threshold": 0.5,
+                    "derived_confidence": 0.5,
+                    "source_count": 0,
+                    "contributing_sources": [],
+                    "explanation": "none recorded",
+                    "gate_playbook": null
+                }
+            }
+        }));
+        let lines = response.policy_decision_lines();
+        assert_eq!(
+            &lines[3..],
+            [
+                "Correlation:    group 01936b8e-7c4d-7000-8000-000000000001",
+                "Sources:        0 (minimum 1): none",
+                "Confidence:     0.5 derived (threshold 0.5, global thresholds)",
+                "Explanation:    none recorded",
+            ]
+        );
+    }
+
     #[test]
     fn mitigation_match_summary_shows_amplification_fields() {
         let base = serde_json::json!({
@@ -5154,6 +5519,35 @@ mod tests {
         (result, requests.lock().unwrap().clone())
     }
 
+    async fn assert_unconfirmed_diversion(status: reqwest::StatusCode, code: &str) {
+        let body = serde_json::json!({
+            "withdrawal": "not_saved",
+            "code": code,
+            "error": "operator detail",
+        });
+        let (result, _) = run_diversion_withdraw(status, body).await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("diversion withdrawal outcome unknown"),
+            "{message}"
+        );
+        assert!(!message.contains("saved nothing"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_rejects_internal_error_at_501() {
+        assert_unconfirmed_diversion(reqwest::StatusCode::NOT_IMPLEMENTED, "internal_error").await;
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_rejects_withdrawal_unknown_at_503() {
+        assert_unconfirmed_diversion(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "withdrawal_unknown",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn diversion_withdrawal_cli_reads_the_saved_marker() {
         use reqwest::StatusCode;
@@ -5171,6 +5565,13 @@ mod tests {
                 "conflict_scrubber_state",
                 1,
                 "diversion withdrawal pending",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "not_saved",
+                "conflict_scrubber_state",
+                1,
+                "diversion withdrawal not saved",
             ),
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -5229,19 +5630,6 @@ mod tests {
                 [format!("POST /v1/diversions/{WITHDRAW_ID}/withdraw")]
             );
         }
-
-        // The server marker is authoritative even for a code outside the mitigation refusal list.
-        let body = serde_json::json!({
-            "withdrawal": "not_saved",
-            "code": "conflict_scrubber_state",
-            "error": "scrubber intent changed",
-        });
-        let (result, _) = run_diversion_withdraw(StatusCode::CONFLICT, body).await;
-        let message = cli_error(result, 1);
-        assert!(
-            message.contains("diversion withdrawal not saved"),
-            "{message}"
-        );
 
         // A response with no marker is never reported as a confirmed refusal.
         let body = serde_json::json!({"code":"mutation_outcome_unknown","error":"lost"});

@@ -1021,20 +1021,13 @@ mod tests {
     use super::{ApiErrorCode, ConflictCause, ForbiddenCause, PrefixdError, UnauthorizedCause};
     use axum::http::StatusCode;
 
-    /// The dashboard reads each code's status from this checked-in file.
-    #[test]
-    fn dashboard_code_registry_matches_the_server() {
-        let server: std::collections::BTreeMap<String, u16> = ApiErrorCode::ALL
-            .iter()
+    fn check_dashboard_registry(path: &str, codes: impl Iterator<Item = ApiErrorCode>) {
+        let server: std::collections::BTreeMap<String, u16> = codes
             .map(|code| {
                 let name = serde_json::to_value(code).unwrap();
                 (name.as_str().unwrap().to_owned(), code.status().as_u16())
             })
             .collect();
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/frontend/lib/api-error-codes.json"
-        );
         let dashboard: std::collections::BTreeMap<String, u16> =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default())
                 .unwrap_or_default();
@@ -1042,6 +1035,31 @@ mod tests {
             dashboard == server,
             "regenerate {path}:\n{}",
             serde_json::to_string_pretty(&server).unwrap()
+        );
+    }
+
+    #[test]
+    fn dashboard_code_registry_matches_the_server() {
+        check_dashboard_registry(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/frontend/lib/api-error-codes.json"
+            ),
+            ApiErrorCode::ALL.iter().copied(),
+        );
+    }
+
+    #[test]
+    fn dashboard_diversion_only_refusals_match_the_server() {
+        check_dashboard_registry(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/frontend/lib/diversion-only-refusals.json"
+            ),
+            ApiErrorCode::ALL.iter().copied().filter(|code| {
+                code.confirms_diversion_withdrawal_refusal(code.status())
+                    && !code.confirms_withdrawal_refusal(code.status())
+            }),
         );
     }
 

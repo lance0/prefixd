@@ -851,6 +851,13 @@ pub struct LeaseGeneration {
     pub sequence: u64,
 }
 
+/// One owner row. Zero time means expired with removal pending, not absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseObservation {
+    pub generation: LeaseGeneration,
+    pub remaining_ms: u32,
+}
+
 /// Owner-scoped injection lease RPCs (ADR 027). Availability is not success.
 #[async_trait]
 pub trait InjectionLeases: Send + Sync {
@@ -858,9 +865,8 @@ pub trait InjectionLeases: Send + Sync {
     /// an owner's lease remains live.
     async fn incarnation(&self) -> Result<u64>;
 
-    /// `ListInjectionLeases(owner)`: the owner's live generation if its lease
-    /// has time left, otherwise `None`.
-    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>>;
+    /// `ListInjectionLeases(owner)`: `None` only for a successful empty read.
+    async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>>;
     /// `RenewLease`: `false` when the generation is not live, which never
     /// resurrects a lease. Any other failure is an error.
     async fn renew_lease(

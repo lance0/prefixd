@@ -52,6 +52,32 @@ not as evidence that a peer is enabled. The [health detail reference](../referen
 lists the values. The `bgp_sessions` map and `prefixd_bgp_session_up` still
 report only the BGP session state.
 
+### Review database timeout alerts
+
+If an alert counts all database timeouts by matching `cause=pool_timeout`,
+include `cause=client_deadline` as well. The latter includes a request that
+has too little time left to start a statement. Keep the causes separate
+when diagnosing pool pressure. These are [log fields](../reference/speaker-backends.md#scheduler-database-waits),
+not new Prometheus metrics.
+
+Outside a lifecycle phase, a client deadline now logs `error=database work
+timed out before commit` instead of `database error: pool timed out while
+waiting for an open connection`. These lines carry no `operation`, `phase` or
+`cause`:
+
+- `withdrawal backlog health check failed`
+- `hostgroup unban ban lookup failed`
+- `detector unban storage access failed`
+- `API token lookup failed`
+- `operations incident evaluation failed`
+
+`prefixdctl tokens verify` reports the same text. Update alerts that match the
+SQLx text. A filter on `database work timed out before commit` now also
+matches these lines, so select lifecycle timeouts by `operation` or `cause`.
+The message names the client deadline, not the commit boundary: a credential
+read has no commit, and a session write's deadline includes its commit, so
+the write may have landed.
+
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
@@ -81,6 +107,19 @@ Older events have no [recorded port coverage](../reference/api.md#destination-po
 A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
 server error during admission.
+
+### Policy decisions and migration 032
+
+Back up PostgreSQL and stop all controllers sharing the database. Upgrade
+them together. Migration 032 adds a nullable `policy_decision` column to
+`mitigations`. It takes a brief exclusive table lock without rewriting
+existing rows. Older binaries refuse schema 32. To downgrade, restore the
+backup using the [database downgrade procedure](#database-schema-version-and-downgrade).
+
+[Mitigation detail](../reference/api.md#get-mitigation) now reports the
+original detector decision. Older and manual mitigations have no record.
+Clients must allow a missing decision and a missing correlation explanation.
+An extension does not fill in missing history.
 
 ### Operations incidents and migration 031
 
@@ -1847,14 +1886,20 @@ The response adds the controller's `mode` and nullable
 `has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
 approximate local monotonic estimate, not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
-renewal task stalls; it does not declare the remote lease expired. Once one
-lease has passed since the last live observation, `state` becomes `expired`,
-`renewal_overdue` reads `false` and the health reason changes from
-`lease_renewal_overdue` to `lease_expired`, whether or not renewal stopped; a
-monitor keyed only on `renewal_overdue` must also match `expired`, or alert on
-`prefixd_injection_lease_renewal_overdue`, which stays `1`. Failed
-renewal attempts do not reset the countdown; `last_renewal_at` is the time of
-the last attempt, successful or otherwise. The dashboard shows one warning for
+renewal task stalls; it does not declare the remote lease expired.
+
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
+  restart it starts from the time rustbgpd reports for the adopted generation,
+  which may have used a different configuration. A renewal attempt can shorten
+  the estimate even if its reply is lost. Only a successful renewal or leased
+  add can extend it. `last_renewal_at` records attempts, including failures.
+- **Check monitors keyed only on `renewal_overdue`.** At the estimated
+  deadline, `state` becomes `expired`, `renewal_overdue` reads `false` and
+  the health reason changes from `lease_renewal_overdue` to `lease_expired`,
+  whether or not renewal stopped. Match both reasons or alert on
+  `prefixd_injection_lease_renewal_overdue`, which stays `1`.
+
+The dashboard shows one warning for
 standby, dry-run, or lease failure/expiry/overdue renewal, in that order. Failed and stale health reads show their own
 warning and do not keep an old countdown. Deploy the matching dashboard to
 show these warnings; no configuration or database migration is required.

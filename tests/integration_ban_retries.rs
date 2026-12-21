@@ -784,17 +784,16 @@ async fn postgres_duplicate_lookup_bounds_pool_acquisition() {
         held.push(ctx.pool.acquire().await.unwrap());
     }
     assert_eq!(ctx.pool.num_idle(), 0);
-    let failed = tokio::time::timeout(
-        Duration::from_secs(6),
-        ctx.repo
-            .find_ban_event_by_external_id("retry-test", "pool-held"),
-    )
-    .await
-    .expect("outer lookup deadline bounds exhausted pool acquisition")
-    .unwrap_err();
+    tokio::time::pause();
+    let failed = ctx
+        .repo
+        .find_ban_event_by_external_id("retry-test", "pool-held")
+        .await
+        .unwrap_err();
+    tokio::time::resume();
     assert!(matches!(
         failed,
-        prefixd::error::PrefixdError::Database(sqlx::Error::PoolTimedOut)
+        prefixd::error::PrefixdError::DatabaseBudgetExceeded
     ));
     assert_eq!(
         ctx.pool.num_idle(),

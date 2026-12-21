@@ -178,6 +178,10 @@ macro_rules! api_token_columns {
     };
 }
 
+/// How long a credential read waits before checking out again after it found
+/// the pool full. A connection usually frees within milliseconds.
+const FULL_POOL_RETRY: Duration = Duration::from_millis(5);
+
 /// Live or pending outstanding diversions whose return leg selects a victim
 /// inside the source prefix `$2` at POP `$1` (ADR 030 R5).
 const PAIR_VICTIM_IN_SOURCE: &str = "SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND snapshot_json::jsonb->'return_rule' IS NOT NULL AND status IN ('pending','active','withdrawing'))";
@@ -192,7 +196,7 @@ SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.vict
        m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
        m.deferred_unban_event_id, m.deferred_unban_source,
        m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-       m.deferred_unban_at
+       m.deferred_unban_at, m.policy_decision
 FROM mitigations m
 WHERE m.status IN ('active', 'escalated')
   AND m.expires_at <= $1
@@ -779,7 +783,7 @@ impl Repository {
             biased;
             _ = stopped => Err(PrefixdError::ShuttingDown),
             result = tokio::time::timeout_at(deadline, step) => {
-                result.map_err(|_| sqlx::Error::PoolTimedOut)?.map_err(Into::into)
+                result.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?.map_err(Into::into)
             }
         }
     }
@@ -1013,6 +1017,8 @@ impl Repository {
         let match_json = serde_json::to_string(&m.match_criteria)?;
         let action_params_json = serde_json::to_string(&m.action_params)?;
 
+        // The recorded policy decision is admission history: no update,
+        // extension or withdrawal rewrites it.
         sqlx::query(
             r#"
             UPDATE mitigations SET
@@ -1195,7 +1201,7 @@ impl Repository {
         statement: i32,
     ) -> Result<()> {
         let budget = match self.read_deadline {
-            Some(deadline) => Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?,
+            Some(deadline) => Self::statement_budget(deadline)?,
             None => i32::MAX,
         };
         let statement = statement.min(budget);
@@ -1216,12 +1222,14 @@ impl Repository {
     /// Milliseconds a statement may run before `deadline`. The server limit ends
     /// before the request deadline, so a cancelled statement has finished by the
     /// time the pool's release ping waits on it.
-    fn statement_budget(deadline: Instant) -> Option<i32> {
+    fn statement_budget(deadline: Instant) -> Result<i32> {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
-            .checked_sub(Duration::from_millis(500))?;
+            .saturating_sub(Duration::from_millis(500));
         let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-        (milliseconds > 0).then_some(milliseconds)
+        (milliseconds > 0)
+            .then_some(milliseconds)
+            .ok_or(PrefixdError::DatabaseBudgetExceeded)
     }
 
     /// Unlike a lifecycle turn, each auth write stands alone. The caller's
@@ -1233,7 +1241,7 @@ impl Repository {
     ) -> Result<T> {
         let mut connection = tokio::time::timeout_at(deadline, pool.acquire())
             .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)??;
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)??;
         Self::credential_write_on(&mut connection, deadline, write).await
     }
 
@@ -1273,9 +1281,9 @@ impl Repository {
     ) -> Result<T> {
         tokio::time::timeout_at(deadline, async {
             let mut tx = connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-            let budget = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+            let budget = Self::statement_budget(deadline)?;
             let idle = Self::idle_limit(&mut tx, budget).await?;
-            let statement = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+            let statement = Self::statement_budget(deadline)?;
             // pg_settings reports these timeouts in ms. Zero disables a
             // timeout; never raise a stricter nonzero server setting.
             sqlx::query(
@@ -1295,24 +1303,26 @@ impl Repository {
             Ok(result)
         })
         .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     /// Credential reads wait, within their deadline, for one of `max - 1`
     /// shared permits, so at most `max - 1` of them hold or wait for a
     /// connection at once. A read with a permit then waits in the pool's queue
-    /// within the same deadline. After checkout and before any SQL, it returns
-    /// the connection and answers 503 if it took the last one. The check
-    /// counts a connection that other work is still returning as busy.
+    /// within the same deadline. After checkout and before any SQL, a read
+    /// that took the last connection returns it and checks out again, still
+    /// within that deadline. It answers 503 only when the deadline ends. The
+    /// check counts a connection that other work is still returning as busy.
     ///
     /// There is no check before checkout, unlike the withdrawal sampler. A
     /// pool that is full for a moment, for example with token-use stamps,
-    /// would then refuse reads that a released connection serves within
+    /// would then hold back reads that a released connection serves within
     /// milliseconds. So a queued read can get a released connection ahead of
     /// a writer that queued after it. If the pool is still full, it hands the
-    /// connection back without running SQL, so at most `max - 1` reads each
-    /// delay that writer by one release. A serial pool has no spare; its reads
-    /// queue within the deadline.
+    /// connection back without running SQL and queues again behind that
+    /// writer, so at most `max - 1` reads each delay the writer by one
+    /// release. A serial pool has no spare; its reads queue within the
+    /// deadline.
     ///
     /// A finished read returns its connection before it releases its permit,
     /// so the next read finds it idle. A canceled read releases its permit at
@@ -1332,16 +1342,25 @@ impl Repository {
                 .map_err(|_| PrefixdError::CredentialStoreUnavailable)?;
             #[cfg(test)]
             checkout_hook::pause().await;
-            let mut connection = self.pool.acquire().await?;
             let max = self.pool.options().get_max_connections();
-            let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
-            if max > 1 && in_use >= max {
+            let mut connection = loop {
+                let mut connection = self.pool.acquire().await?;
+                let in_use = self.pool.size().saturating_sub(self.pool.num_idle() as u32);
+                if max <= 1 || in_use < max {
+                    break connection;
+                }
+                // The last connection: hand it to any queued writer and run
+                // no SQL. The deadline above turns a pool that stays full
+                // into 503.
                 connection.return_to_pool().await;
-                return Err(PrefixdError::CredentialStoreUnavailable);
-            }
+                // ponytail: sqlx has no release notification, so poll. Each
+                // attempt runs no query but still costs a release ping to
+                // PostgreSQL; use a notification if sqlx exposes one.
+                tokio::time::sleep(FULL_POOL_RETRY).await;
+            };
             let result = async {
                 let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
-                let budget = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+                let budget = Self::statement_budget(deadline)?;
                 Self::limit_read_statement(&mut tx, budget).await?;
                 Ok(read(&mut tx).await?)
             }
@@ -1354,7 +1373,7 @@ impl Repository {
             result
         })
         .await
-        .map_err(|_| PrefixdError::CredentialStoreUnavailable)?
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
@@ -1366,13 +1385,12 @@ impl Repository {
         };
         // Do not queue for a connection if the release reserve already consumes
         // the budget. Recompute after checkout; a pool error is a different cause.
-        Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+        Self::statement_budget(deadline)?;
         // The deadline covers the pool, BEGIN and its setup. Cancelling any of
         // them rolls back, as in `write_transaction`.
         tokio::time::timeout_at(deadline, async {
             let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
-            let budget =
-                Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+            let budget = Self::statement_budget(deadline)?;
             let limit = Self::limit_read_statement(&mut transaction, budget).await?;
             Ok(ReadConnection::ReadOnly(transaction, limit))
         })
@@ -1413,8 +1431,8 @@ impl Repository {
                 signal_group_id, origin_mode, unban_hold_until,
                 deferred_unban_operation_id, deferred_unban_event_id, deferred_unban_source,
                 deferred_unban_actor_type, deferred_unban_actor, deferred_unban_reason,
-                deferred_unban_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+                deferred_unban_at, policy_decision
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
             "#,
         )
         .bind(m.mitigation_id)
@@ -1447,6 +1465,7 @@ impl Repository {
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.actor.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.reason.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at))
+        .bind(m.policy_decision.as_ref().map(sqlx::types::Json))
         .execute(connection)
         .await?;
         Ok(())
@@ -2276,7 +2295,7 @@ impl RepositoryTrait for Repository {
         }
         tokio::time::timeout(Duration::from_secs(5), lookup(self))
             .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)?
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
     async fn begin_ban_admission(
@@ -3424,7 +3443,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at
+                   deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations WHERE mitigation_id = $1
             "#,
             )
@@ -3452,7 +3471,7 @@ impl RepositoryTrait for Repository {
                    m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-                   m.deferred_unban_at,
+                   m.deferred_unban_at, m.policy_decision,
                    w.requested_at AS pending_requested_at,
                    w.operation_id AS pending_operation_id,
                    w.actor AS pending_actor,
@@ -3498,7 +3517,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at
+                   deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations
             WHERE scope_hash = $1 AND pop = $2 AND status IN ('active', 'escalated')
             "#,
@@ -3530,7 +3549,7 @@ impl RepositoryTrait for Repository {
                    m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor,
-                   m.deferred_unban_reason, m.deferred_unban_at
+                   m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision
             FROM mitigations m
             JOIN events e ON e.event_id = m.triggering_event_id
             WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
@@ -3569,7 +3588,7 @@ impl RepositoryTrait for Repository {
                    m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-                   m.deferred_unban_at,
+                   m.deferred_unban_at, m.policy_decision,
                    w.requested_at AS pending_requested_at,
                    w.operation_id AS pending_operation_id,
                    w.actor AS pending_actor,
@@ -3701,7 +3720,7 @@ impl RepositoryTrait for Repository {
                     && let Some(deadline) = db.read_deadline {
                     // Spend only what is left: a slow version read must not
                     // push the count past the request deadline.
-                    let budget = Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+                    let budget = Self::statement_budget(deadline)?;
                     // If the setting didn't change, retain its original source.
                     if let Some(shorter) = Self::limit_read_statement(tx, budget).await? {
                         *limit = Some(shorter);
@@ -3830,7 +3849,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at
+                   deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations
             WHERE status IN ('active', 'escalated') AND expires_at <= $1
               AND ($2::text IS NULL OR pop = $2)
@@ -4112,7 +4131,7 @@ impl RepositoryTrait for Repository {
                        acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                        unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
                        deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                       deferred_unban_reason, deferred_unban_at
+                       deferred_unban_reason, deferred_unban_at, policy_decision
                 FROM mitigations
                 WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
                 ORDER BY created_at DESC LIMIT $2
@@ -5863,7 +5882,7 @@ mod checked_timestamp_rows {
         );
         check_row!(
             MitigationRow,
-            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason",
+            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason, NULL::jsonb AS policy_decision",
             [created_at, updated_at, expires_at],
             [
                 withdrawn_at,
