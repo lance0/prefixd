@@ -598,7 +598,7 @@ mod tests {
     use super::*;
     use crate::bgp::{
         FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, InjectionLeases,
-        LeaseGeneration,
+        LeaseGeneration, LeaseObservation,
     };
     use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
     use crate::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
@@ -680,7 +680,10 @@ mod tests {
         async fn incarnation(&self) -> crate::error::Result<u64> {
             self.rpc()
         }
-        async fn live_lease(&self, _owner: &str) -> crate::error::Result<Option<LeaseGeneration>> {
+        async fn observe_lease(
+            &self,
+            _owner: &str,
+        ) -> crate::error::Result<Option<LeaseObservation>> {
             self.rpc()
         }
         async fn renew_lease(

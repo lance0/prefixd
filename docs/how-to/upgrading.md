@@ -1847,8 +1847,11 @@ The response adds the controller's `mode` and nullable
 `has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
 approximate local monotonic estimate, not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
-renewal task stalls; it does not declare the remote lease expired. Once one
-lease has passed since the last live observation, `state` becomes `expired`,
+renewal task stalls; it does not declare the remote lease expired. After a
+restart, do not cap the countdown at the current `lease_seconds`. It starts
+at the time rustbgpd reports for the adopted generation, which may have
+been renewed under a different configuration. The renewal interval still
+uses the current configuration. At the estimated deadline, `state` becomes `expired`,
 `renewal_overdue` reads `false` and the health reason changes from
 `lease_renewal_overdue` to `lease_expired`, whether or not renewal stopped; a
 monitor keyed only on `renewal_overdue` must also match `expired`, or alert on

@@ -29,9 +29,8 @@ pub enum LeaseState {
     Live,
     /// The last renewal failed, but the lease may still be live.
     RenewalFailing,
-    /// The generation was lost, or a full lease has passed since this
-    /// controller's last live observation. The latter is a local estimate:
-    /// another controller or an earlier run's longer lease can keep it live.
+    /// The generation was lost, or the estimated deadline passed.
+    /// Another controller may have renewed it since the last observation.
     Expired,
     /// Dry-run: renewal is a speaker mutation, so the lease is never renewed
     /// and leased routes lapse within one lease.
@@ -70,8 +69,8 @@ pub struct LeaseHealth {
     pub lease_seconds: u32,
     pub state: LeaseState,
     pub generation: Option<LeaseGeneration>,
-    /// Local estimate from the last live observation, not remote installation
-    /// evidence. Zero when expired; unknown with no lease, in dry-run or standby.
+    /// Local estimate seeded at adoption from the speaker's remaining time,
+    /// not installation evidence. Unknown with no lease, in dry-run or standby.
     pub remaining_seconds: Option<u64>,
     /// A held live or failing lease has missed two renewal intervals, or
     /// renewal stopped at the TTL bound. This does not prove remote expiry.
@@ -159,12 +158,29 @@ impl RenewUntil {
     }
 }
 
+/// Renewal overdue uses the age of the proof, not the estimated deadline:
+/// an adopted lease may have a different duration from this controller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveSample {
+    at: Instant,
+    deadline: Instant,
+}
+
+impl LiveSample {
+    fn new(remaining: Duration) -> Self {
+        let at = Instant::now();
+        Self {
+            at,
+            deadline: at + remaining,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Held {
     generation: Option<LeaseGeneration>,
     state: LeaseState,
-    /// Last proof the lease was live: a successful renewal or leased add.
-    live_at: Option<Instant>,
+    live: Option<LiveSample>,
     last_renewal: Option<(DateTime<Utc>, &'static str)>,
     /// Latest leased-intent expiry a successful read saw, raised by every
     /// leased write since. Renewal stops one margin after it. `None` means no
@@ -222,7 +238,7 @@ impl LeaseKeeper {
             held: Mutex::new(Held {
                 generation: None,
                 state: LeaseState::None,
-                live_at: None,
+                live: None,
                 last_renewal: None,
                 renew_until: None,
                 written_since_read: None,
@@ -295,8 +311,8 @@ impl LeaseKeeper {
             || held.generation.is_none()
             || self.stopped_at_bound(held)
             || held
-                .live_at
-                .is_none_or(|at| at.elapsed() >= self.renew_interval() * 2)
+                .live
+                .is_none_or(|sample| sample.at.elapsed() >= self.renew_interval() * 2)
     }
 
     fn lease_duration(&self) -> Duration {
@@ -510,12 +526,17 @@ impl LeaseKeeper {
     /// prefixd restart. A failed read is an error, so configured leases refuse
     /// startup rather than starting without recovery.
     pub async fn recover(&self, leases: &dyn InjectionLeases) -> Result<()> {
-        if let Some(generation) = leases.live_lease(&self.owner).await? {
+        if let Some(sample) = leases.observe_lease(&self.owner).await?
+            && sample.remaining_ms > 0
+        {
+            let generation = sample.generation;
             let mut held = self.held.lock().unwrap();
             if held.generation.is_none() {
                 held.generation = Some(generation);
                 held.state = LeaseState::Live;
-                held.live_at = Some(Instant::now());
+                held.live = Some(LiveSample::new(Duration::from_millis(u64::from(
+                    sample.remaining_ms,
+                ))));
                 drop(held);
                 self.publish(self.state());
                 tracing::info!(owner = %self.owner, ?generation, "adopted the live injection lease");
@@ -529,8 +550,15 @@ impl LeaseKeeper {
     pub fn observe_add(&self, generation: LeaseGeneration) {
         let previous = {
             let mut held = self.held.lock().unwrap();
+            // Joining extends an existing deadline but never shortens it.
+            let mut sample = LiveSample::new(self.lease_duration());
+            if held.generation == Some(generation)
+                && let Some(previous) = held.live
+            {
+                sample.deadline = sample.deadline.max(previous.deadline);
+            }
             held.state = LeaseState::Live;
-            held.live_at = Some(Instant::now());
+            held.live = Some(sample);
             held.generation.replace(generation)
         };
         self.publish(self.state());
@@ -638,7 +666,7 @@ impl LeaseKeeper {
             match outcome {
                 "success" => {
                     held.state = LeaseState::Live;
-                    held.live_at = Some(Instant::now());
+                    held.live = Some(LiveSample::new(self.lease_duration()));
                     false
                 }
                 "not_live" => {
@@ -668,7 +696,6 @@ impl LeaseKeeper {
         if !self.renewing {
             return LeaseState::NotRenewing;
         }
-        let lease = self.lease_duration();
         match held.state {
             // A standby stopped at the bound cannot read leased intent; the
             // active controller may still keep the lease live.
@@ -681,8 +708,8 @@ impl LeaseKeeper {
             // renewal or leased add confirms the generation is live again.
             LeaseState::Live | LeaseState::RenewalFailing
                 if held
-                    .live_at
-                    .is_none_or(|live_at| live_at.elapsed() >= lease) =>
+                    .live
+                    .is_none_or(|sample| Instant::now() >= sample.deadline) =>
             {
                 LeaseState::Expired
             }
@@ -717,9 +744,12 @@ impl LeaseKeeper {
             state,
             generation: held.generation,
             remaining_seconds: match state {
-                LeaseState::Live | LeaseState::RenewalFailing => held
-                    .live_at
-                    .map(|at| self.lease_duration().saturating_sub(at.elapsed()).as_secs()),
+                LeaseState::Live | LeaseState::RenewalFailing => held.live.map(|sample| {
+                    sample
+                        .deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                }),
                 LeaseState::Expired => Some(0),
                 LeaseState::None | LeaseState::NotRenewing | LeaseState::Standby => None,
             },
@@ -863,7 +893,7 @@ pub async fn run_lease_renewals(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::{BlackholeRoute, BlackholeSpeaker, FaultyBlackholes};
+    use crate::bgp::{BlackholeRoute, BlackholeSpeaker, FaultyBlackholes, LeaseObservation};
     use crate::db::RepositoryTrait as _;
     use std::sync::atomic::Ordering::SeqCst;
 
@@ -996,7 +1026,7 @@ mod tests {
                 Ok(self.incarnation)
             }
         }
-        async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
+        async fn observe_lease(&self, _: &str) -> Result<Option<LeaseObservation>> {
             unreachable!()
         }
         async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
@@ -1095,7 +1125,7 @@ mod tests {
             let keeper = LeaseKeeper::new(OWNER.into(), 60);
             keeper.take_readd();
             keeper.observe_add(generation);
-            let live_at = keeper.held.lock().unwrap().live_at;
+            let live = keeper.held.lock().unwrap().live;
             let probe = Probe {
                 incarnation,
                 fail,
@@ -1117,7 +1147,7 @@ mod tests {
                 }
             );
             assert_eq!(keeper.take_readd(), changed);
-            assert_eq!(keeper.held.lock().unwrap().live_at, live_at);
+            assert_eq!(keeper.held.lock().unwrap().live, live);
             assert!(keeper.health().last_renewal_at.is_none());
             assert!(keeper.health().last_renewal_result.is_none());
             if changed {
@@ -1184,13 +1214,13 @@ mod tests {
         speaker.fail_renewals.store(true, SeqCst);
         keeper.renew_once(&speaker).await;
         let before = keeper.health();
-        let live_at = keeper.held.lock().unwrap().live_at;
+        let live = keeper.held.lock().unwrap().live;
         tokio::time::advance(Duration::from_secs(60)).await;
         keeper.probe_restart(&speaker).await;
         assert_eq!(keeper.health().state, LeaseState::Expired);
         assert_eq!(keeper.health().last_renewal_at, before.last_renewal_at);
         assert_eq!(keeper.health().last_renewal_result, Some("error"));
-        assert_eq!(keeper.held.lock().unwrap().live_at, live_at);
+        assert_eq!(keeper.held.lock().unwrap().live, live);
         assert!(!keeper.take_readd());
     }
 
@@ -1243,14 +1273,18 @@ mod tests {
             Ok(self.generation.incarnation)
         }
 
-        async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
-            let mut deadline = self.deadline.lock().unwrap();
-            if owner == self.owner && deadline.is_some_and(|at| Instant::now() < at) {
-                Ok(Some(self.generation))
-            } else {
-                *deadline = None;
-                Ok(None)
-            }
+        async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+            let deadline = *self.deadline.lock().unwrap();
+            Ok(deadline
+                .filter(|_| owner == self.owner)
+                .map(|at| LeaseObservation {
+                    generation: self.generation,
+                    remaining_ms: at
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .try_into()
+                        .unwrap(),
+                }))
         }
 
         async fn renew_lease(
@@ -1891,7 +1925,7 @@ mod tests {
         assert_eq!(keeper.generation(), Some(next));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn failed_renewals_report_failing_then_expired() {
         let speaker = FaultyBlackholes::default();
         let keeper = LeaseKeeper::new(OWNER.into(), 5);
@@ -1912,7 +1946,7 @@ mod tests {
             "a transport error is not proof of loss"
         );
         // A whole lease without proof of life is reported expired.
-        keeper.held.lock().unwrap().live_at = Some(Instant::now() - Duration::from_secs(5));
+        tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(keeper.health().state, LeaseState::Expired);
         assert_eq!(keeper.generation(), Some(generation));
     }
@@ -2512,6 +2546,94 @@ mod tests {
         assert_eq!(speaker.renewals.load(SeqCst), 0);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn adoption_counts_down_the_speaker_sample_independently_of_renewal() {
+        let speaker = RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: LeaseGeneration {
+                incarnation: 7,
+                sequence: 1,
+            },
+            deadline: std::sync::Mutex::new(Some(Instant::now() + Duration::from_secs(300))),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        };
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        assert_eq!(keeper.health().remaining_seconds, Some(180));
+        assert_eq!(keeper.health().renewal_stopped, Some(TTL_BOUND));
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        assert!(!keeper.renewal_overdue());
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(keeper.renewal_overdue());
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(keeper.health().state, LeaseState::Live);
+        assert_eq!(keeper.health().remaining_seconds, Some(120));
+
+        // Joining the same generation cannot shorten the previous deadline.
+        keeper.observe_add(speaker.generation);
+        assert_eq!(keeper.health().remaining_seconds, Some(120));
+        assert!(!keeper.renewal_overdue());
+        keeper.renew_once(&speaker).await;
+        assert_eq!(keeper.health().remaining_seconds, Some(60));
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adoption_preserves_short_samples_and_skips_pending_removal() {
+        let speaker = RestartLoopSpeaker {
+            owner: OWNER.into(),
+            generation: LeaseGeneration {
+                incarnation: 7,
+                sequence: 1,
+            },
+            deadline: std::sync::Mutex::new(Some(Instant::now() + Duration::from_secs(7))),
+            renewals: std::sync::atomic::AtomicUsize::new(0),
+            renewed: tokio::sync::Notify::new(),
+        };
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        assert_eq!(keeper.health().remaining_seconds, Some(7));
+        tokio::time::advance(Duration::from_millis(6999)).await;
+        let last = LeaseKeeper::new(OWNER.into(), 60);
+        last.recover(&speaker).await.unwrap();
+        assert_eq!(last.generation(), Some(speaker.generation));
+        assert_eq!(last.health().state, LeaseState::Live);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        for active in [&keeper, &last] {
+            assert_eq!(active.health().state, LeaseState::Expired);
+            assert_eq!(active.health().remaining_seconds, Some(0));
+        }
+        let expired = LeaseKeeper::new(OWNER.into(), 60);
+        expired.recover(&speaker).await.unwrap();
+        assert_eq!(expired.generation(), None);
+        assert_eq!(expired.health().state, LeaseState::None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adoption_keeps_failed_renewal_evidence_only_for_the_same_generation() {
+        let speaker = FaultyBlackholes::default();
+        let generation = speaker
+            .announce_leased_blackhole(&route(), 300, crate::fence::fixture::auth())
+            .await
+            .unwrap()
+            .0;
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        speaker.fail_renewals.store(true, SeqCst);
+        keeper.renew_once(&speaker).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(keeper.health().state, LeaseState::RenewalFailing);
+        assert_eq!(keeper.health().remaining_seconds, Some(239));
+        keeper.observe_add(LeaseGeneration {
+            sequence: generation.sequence + 1,
+            ..generation
+        });
+        assert_eq!(keeper.health().remaining_seconds, Some(60));
+    }
+
     #[tokio::test]
     async fn recovery_adopts_only_a_live_lease() {
         let speaker = crate::bgp::MockAnnouncer::new();
@@ -2549,7 +2671,7 @@ mod tests {
             async fn incarnation(&self) -> Result<u64> {
                 unreachable!()
             }
-            async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
+            async fn observe_lease(&self, _: &str) -> Result<Option<LeaseObservation>> {
                 Err(PrefixdError::Internal("lease listing failed".into()))
             }
             async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
@@ -2643,8 +2765,8 @@ mod tests {
             async fn incarnation(&self) -> Result<u64> {
                 self.inner.incarnation().await
             }
-            async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
-                self.inner.live_lease(owner).await
+            async fn observe_lease(&self, owner: &str) -> Result<Option<LeaseObservation>> {
+                self.inner.observe_lease(owner).await
             }
             async fn renew_lease(
                 &self,
