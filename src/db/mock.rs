@@ -1601,6 +1601,19 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
+    async fn insert_scrubber_audit(
+        &self,
+        entry: &AuditEntry,
+        (fence, epoch): crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        run_once(&self.on_audit);
+        let mut audit = self.audit.lock().unwrap();
+        fence.ensure_epoch(epoch)?;
+        audit.push(entry.clone());
+        Ok(())
+    }
+
     async fn insert_speaker_audit(
         &self,
         entry: &AuditEntry,

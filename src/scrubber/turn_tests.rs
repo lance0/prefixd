@@ -35,10 +35,7 @@ async fn latched(state: &AppState) -> Option<String> {
 }
 
 async fn pass(state: &AppState) -> Result<()> {
-    state
-        .scrubber
-        .pass(state, vec![], Instant::now() + EXPORT_BUDGET)
-        .await
+    state.scrubber.pass(state, vec![], Instant::now()).await
 }
 
 async fn act(
@@ -270,8 +267,7 @@ async fn an_admission_stored_as_its_turn_ended_goes_no_further() {
     }
 }
 
-/// The turn ends while the first readiness change is written. The pass writes no
-/// second one.
+/// Losing the fence during preparation rolls back the first audit and stops the pass.
 #[tokio::test]
 async fn a_pass_that_lost_its_turn_in_an_audit_writes_no_other() {
     for lost in [false, true] {
@@ -283,14 +279,13 @@ async fn a_pass_that_lost_its_turn_in_an_audit_writes_no_other() {
         let ids = ["a".to_string(), "b".to_string()];
         let unknown = || Err(PrefixdError::Internal("no report".into()));
         let probes = ids.iter().map(|id| (id, unknown())).collect();
-        let deadline = Instant::now() + EXPORT_BUDGET;
-        let outcome = state.scrubber.pass(&state, probes, deadline).await;
+        let outcome = state.scrubber.pass(&state, probes, Instant::now()).await;
         assert_eq!(
             matches!(outcome, Err(PrefixdError::FenceLost)),
             lost,
             "{outcome:?}"
         );
-        assert_eq!(audits(&repo).await, if lost { 1 } else { 2 });
+        assert_eq!(audits(&repo).await, if lost { 0 } else { 2 });
     }
 }
 
@@ -364,11 +359,9 @@ async fn a_pass_that_waited_out_its_turn_writes_nothing() {
         let unknown = PrefixdError::Internal("no report".into());
         *repo.on_diversion_read.lock().unwrap() = Some(Box::new(|| {}));
         let guard = state.mitigation_lock.lock().await;
-        let running = state.scrubber.pass(
-            &state,
-            vec![(&id, Err(unknown))],
-            Instant::now() + EXPORT_BUDGET,
-        );
+        let running = state
+            .scrubber
+            .pass(&state, vec![(&id, Err(unknown))], Instant::now());
         tokio::pin!(running);
         assert!(poll!(&mut running).is_pending());
         if lost {
@@ -918,11 +911,10 @@ async fn a_turn_that_ends_in_a_deciding_read_calls_no_speaker() {
     }
 }
 
-/// A profile is armed only by the turn that proved it. Nothing that a read or a
-/// call returned in an ended turn refuses the request, fails it or is followed
-/// by another step. The controls give the same results in a live turn.
-#[tokio::test]
-async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
+async fn readiness_server() -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -936,6 +928,15 @@ async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
     });
     let router = axum::Router::new().route("/readiness", report);
     let server = tokio::spawn(axum::serve(listener, router).into_future());
+    (address, server)
+}
+
+/// A profile is armed only by the turn that proved it. Nothing that a read or a
+/// call returned in an ended turn refuses the request, fails it or is followed
+/// by another step. The controls give the same results in a live turn.
+#[tokio::test]
+async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
+    let (address, server) = readiness_server().await;
     // Where the turn ends, what that step returns, and the windows opened.
     for (step, result, windows) in [
         ("rows", "clean", 0),
@@ -1015,7 +1016,7 @@ async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
             let opened = fake.writes.load(SeqCst) - before.0;
             assert_eq!(opened, if armed { 1 } else { windows }, "{case}");
             let audited = audits(&repo).await - before.1;
-            assert_eq!(audited, usize::from(armed || step == "audit"), "{case}");
+            assert_eq!(audited, usize::from(armed), "{case}");
             assert_eq!(state.scrubber.profiles().await["a"].armed, armed, "{case}");
             let reason = latched(&state).await;
             let expected = lost.then_some("controller ownership changed");
@@ -1664,13 +1665,17 @@ async fn a_failed_renewal_in_an_ended_turn_stops_before_readback_and_exports() {
 }
 
 #[cfg(feature = "test-utils")]
+#[path = "budget_tests.rs"]
+mod budget;
+
+#[cfg(feature = "test-utils")]
 mod commit {
     use super::*;
     use crate::db::Repository;
     use crate::db::turn_tests::{lock_waiter, postgres};
 
     /// Blocks the COMMIT of rows that match `when` on this advisory lock.
-    async fn hold_commits(pool: &sqlx::PgPool, event: &str, when: &str) {
+    pub(super) async fn hold_commits(pool: &sqlx::PgPool, event: &str, when: &str) {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
                BEGIN PERFORM pg_advisory_xact_lock(4106, 2); RETURN NULL; END $$;
@@ -1683,7 +1688,7 @@ mod commit {
         .unwrap();
     }
 
-    async fn hold(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    pub(super) async fn hold(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
         let mut barrier = pool.begin().await.unwrap();
         sqlx::query("SELECT pg_advisory_xact_lock(4106, 2)")
             .execute(&mut *barrier)
@@ -1692,7 +1697,7 @@ mod commit {
         barrier
     }
 
-    async fn terminate(pool: &sqlx::PgPool, backend: i32) {
+    pub(super) async fn terminate(pool: &sqlx::PgPool, backend: i32) {
         sqlx::query("SELECT pg_terminate_backend($1)")
             .bind(backend)
             .execute(pool)
@@ -1715,7 +1720,7 @@ mod commit {
             .expect("the backend ends");
     }
 
-    async fn skip(seconds: u64) {
+    pub(super) async fn skip(seconds: u64) {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::time::resume();

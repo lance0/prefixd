@@ -365,7 +365,7 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         state
             .scrubber
             .drive(
-                &state,
+                &ScrubberDb::interactive(&state).unwrap(),
                 &mut runtime,
                 &state.fence.begin_turn().unwrap(),
                 &mut row,
@@ -378,7 +378,7 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         state
             .scrubber
             .drive(
-                &state,
+                &ScrubberDb::interactive(&state).unwrap(),
                 &mut runtime,
                 &state.fence.begin_turn().unwrap(),
                 &mut row,
@@ -394,7 +394,7 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         state
             .scrubber
             .drive(
-                &state,
+                &ScrubberDb::interactive(&state).unwrap(),
                 &mut runtime,
                 &state.fence.begin_turn().unwrap(),
                 &mut row,
