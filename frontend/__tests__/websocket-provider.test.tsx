@@ -384,6 +384,9 @@ describe("WebSocketProvider server frames", () => {
     expect(healthReads()).toBeGreaterThan(0)
     const resolved = await screen.findByText("Operations incident resolved")
     expect(resolved.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "success")
+    // Sonner can render late, so count once the resolve toast is visible: the
+    // cleared cause must not have raised a second warning.
+    expect(screen.getAllByText("Operations incident opened or changed")).toHaveLength(1)
     expect(toasts()).toHaveLength(2)
   })
 
