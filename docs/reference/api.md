@@ -149,8 +149,13 @@ http:
 | Mode | Description |
 |------|-------------|
 | `credentials` | Username/password login with session cookies, and API tokens |
-| `mtls` | Client certificate auth at TLS layer; every client is Admin and tokens are not consulted |
+| `mtls` | Direct API clients only. Every verified certificate grants Admin access; tokens are not consulted |
 | `none` | No authentication (development only); credentials are ignored |
+
+Use `credentials` for dashboard access. The dashboard server makes a separate
+API request, so prefixd does not receive the browser's client certificate.
+A certificate alone does not sign a user in to `/v1/auth/me` or the WebSocket
+feed.
 
 The `bearer` mode and its shared token were removed in 0.28.0; see
 [Source-bound ingest tokens](../how-to/upgrading.md#source-bound-ingest-tokens).
@@ -3216,6 +3221,7 @@ Deletes the stored session and clears its cookie. This endpoint remains availabl
 in `none` mode so clients can remove a session retained from another mode.
 
 A request with no session has nothing to delete and answers `200` in every mode.
+Sign-out only clears a session. It does not revoke a client certificate.
 
 **Errors**
 
@@ -4929,7 +4935,8 @@ An unexpected failure returns 500 with the same shape.
 WebSocket: ws://localhost/v1/ws/feed
 ```
 
-Requires session authentication (send session cookie).
+Requires a session cookie unless authentication is disabled (`none`). A client
+certificate alone does not authenticate the WebSocket upgrade.
 
 **Message Types:**
 

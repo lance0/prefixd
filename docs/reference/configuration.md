@@ -105,7 +105,7 @@ http:
 | Mode | Dashboard | API/CLI | Notes |
 |------|-----------|---------|-------|
 | `credentials` | Session login | API tokens or a session cookie | Recommended |
-| `mtls` | N/A | Client certificates | Machine-to-machine; every client is Admin |
+| `mtls` | Unavailable | Client certificates | Every verified API client is Admin; tokens are not consulted |
 | `none` | Anonymous; login returns 403 | No auth | Development only |
 
 In `none` mode, requests have anonymous administrator permissions and every
@@ -113,8 +113,15 @@ credential, API tokens included, is ignored. Named sessions
 are ignored before request tracing, `/v1/auth/me` returns 401, and WebSocket
 connections use the anonymous identity. The dashboard hides named preferences and
 sign-out controls. `/v1/auth/logout` still deletes a retained session and clears
-its cookie. Credential sessions are unchanged. In `mtls` mode every verified
-client certificate is Admin and API tokens are not consulted.
+its cookie. Credential sessions are unchanged.
+
+`mtls` is for direct API clients. The dashboard server opens a separate
+connection to prefixd, so the browser's certificate does not reach prefixd.
+Use `credentials` for the dashboard. Sign-out ends a session, not certificate
+access.
+
+> **Warning:** Never configure the dashboard server with its own client
+> certificate. That would give every dashboard visitor Admin access to the API.
 
 Credentials authentication uses PostgreSQL operator accounts, Argon2 password
 verification and PostgreSQL-backed browser sessions, plus named API tokens for
@@ -192,7 +199,8 @@ configuration loading before database, speaker or listener startup. The same
 validation applies when constructing application state programmatically.
 
 The native TLS listener verifies client certificates against `ca_path`; a trusted
-client retains administrator access. TLS termination at a reverse proxy and
+client has Admin access to the API. A certificate is not a session for the
+dashboard, WebSocket feed or identity management. TLS termination at a reverse proxy and
 forwarded identity headers do not satisfy this mode. Use `credentials` mode
 (sessions and API tokens) when the proxy connects to prefixd over plaintext. Other
 authentication modes may use TLS without a client CA.
