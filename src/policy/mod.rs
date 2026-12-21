@@ -4,9 +4,16 @@ use crate::config::{
 
 use crate::domain::{
     ActionParams, ActionType, AttackEvent, AttackVector, FlowSpecAction, MatchCriteria,
-    MitigationIntent, canonical_ports,
+    MitigationIntent, PolicyFallback, PolicySelection, canonical_ports,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
+
+/// One selected rule intent and the policy path that chose it.
+#[derive(Debug, Clone)]
+pub struct SelectedIntent {
+    pub intent: MitigationIntent,
+    pub selection: PolicySelection,
+}
 
 /// Policy output for one event: one intent per rule, admitted per rule (ADR 028).
 #[derive(Debug)]
@@ -14,7 +21,7 @@ pub struct PolicyDecision {
     /// The vector the mitigations record: `udp_flood` when an amplification
     /// event fell back.
     pub vector: AttackVector,
-    pub intents: Vec<MitigationIntent>,
+    pub intents: Vec<SelectedIntent>,
     /// Eligible destinations beyond the detector selection limit, in report order.
     pub omitted_dst_ports: Vec<u16>,
 }
@@ -93,21 +100,22 @@ impl PolicyEngine {
             })?;
         let scope = EventScope::for_destination(&destination);
         let vector = event.attack_vector();
-        let why = match self.evaluate_as(event, context, destination, vector, scope) {
+        let why = match self.evaluate_as(event, context, destination, vector, scope, None) {
             Ok(Some(decision)) => return Ok(decision),
-            Ok(None) => "no reflector source ports",
+            Ok(None) => PolicyFallback::NoReflectorPorts,
             Err(PrefixdError::NoPlaybookFound(_)) if vector == AttackVector::UdpAmplification => {
-                "no udp_amplification playbook"
+                PolicyFallback::NoMatchingPlaybook
             }
             Err(error) => return Err(error),
         };
         // An amplification event is never less mitigated than a UDP flood (ADR 028).
         let fallback = AttackVector::UdpFlood;
         let mut decision = self
-            .evaluate_as(event, context, destination, fallback, scope)?
+            .evaluate_as(event, context, destination, fallback, scope, Some(why))?
             .ok_or_else(|| PrefixdError::NoPlaybookFound(fallback.to_string()))?;
-        for intent in &mut decision.intents {
-            intent
+        for selected in &mut decision.intents {
+            selected
+                .intent
                 .reason
                 .push_str(&format!(" [udp_amplification fallback: {why}]"));
         }
@@ -115,6 +123,10 @@ impl PolicyEngine {
     }
 
     /// `None` when a `from_event` rule has no library ports to match.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "private helper sharing evaluate's resolved inputs"
+    )]
     fn evaluate_as(
         &self,
         event: &AttackEvent,
@@ -122,6 +134,7 @@ impl PolicyEngine {
         destination: ipnet::IpNet,
         vector: AttackVector,
         scope: EventScope,
+        fallback_reason: Option<PolicyFallback>,
     ) -> Result<Option<PolicyDecision>> {
         let dst_prefix = destination.to_string();
         let ports = event.top_dst_ports();
@@ -144,12 +157,21 @@ impl PolicyEngine {
 
         if !step.rules.is_empty() {
             let intents = self.rule_intents(
-                event, context, dst_prefix, vector, scope, playbook, step, service,
+                event,
+                context,
+                dst_prefix,
+                vector,
+                scope,
+                playbook,
+                step,
+                service,
+                fallback_reason,
             )?;
             // Load refuses other prefix rules; this keeps a bypassed file from
             // producing a prefix discard or fragment rule (ADR 033).
             if scope == EventScope::Prefix {
-                for intent in intents.iter().flatten() {
+                for selected in intents.iter().flatten() {
+                    let intent = &selected.intent;
                     crate::guardrails::check_prefix_l4(intent.action_type, &intent.match_criteria)?;
                 }
             }
@@ -183,9 +205,18 @@ impl PolicyEngine {
                 self.timers(playbook, step),
                 reason,
             )?;
+            let selection = PolicySelection {
+                playbook: playbook.name.clone(),
+                step_index: 0,
+                rule_index: None,
+                chunk_index: 0,
+                original_vector: event.attack_vector(),
+                effective_vector: vector,
+                fallback_reason,
+            };
             return Ok(Some(PolicyDecision {
                 vector,
-                intents: vec![intent],
+                intents: vec![SelectedIntent { intent, selection }],
                 omitted_dst_ports: Vec::new(),
             }));
         }
@@ -225,7 +256,16 @@ impl PolicyEngine {
             self.timers(playbook, step),
             reason,
         )?;
-        let intents = self.destination_intents(intent, &ranked)?;
+        let selection = PolicySelection {
+            playbook: playbook.name.clone(),
+            step_index: 0,
+            rule_index: None,
+            chunk_index: 0,
+            original_vector: event.attack_vector(),
+            effective_vector: vector,
+            fallback_reason,
+        };
+        let intents = self.destination_intents(SelectedIntent { intent, selection }, &ranked)?;
         Ok(Some(PolicyDecision {
             vector,
             intents,
@@ -237,12 +277,16 @@ impl PolicyEngine {
     /// quota admission. Never apply this to source rules or fragment tails.
     fn destination_intents(
         &self,
-        mut intent: MitigationIntent,
+        selected: SelectedIntent,
         ranked: &[u16],
-    ) -> Result<Vec<MitigationIntent>> {
-        if intent.match_criteria.dst_ports.len() <= self.max_ports {
-            return Ok(vec![intent]);
+    ) -> Result<Vec<SelectedIntent>> {
+        if selected.intent.match_criteria.dst_ports.len() <= self.max_ports {
+            return Ok(vec![selected]);
         }
+        let SelectedIntent {
+            mut intent,
+            selection,
+        } = selected;
         let ports = std::mem::take(&mut intent.match_criteria.dst_ports);
         let count = ports.len().div_ceil(self.max_ports);
         if let Some(rate) = intent.action_params.rate_bps {
@@ -257,15 +301,20 @@ impl PolicyEngine {
             intent.action_params.rate_bps = Some(share);
         }
         let mut intents = Vec::with_capacity(count);
-        for chunk in ports.chunks(self.max_ports) {
+        for (chunk_index, chunk) in ports.chunks(self.max_ports).enumerate() {
             let mut rule = intent.clone();
             rule.match_criteria.dst_ports = chunk.to_vec();
-            intents.push(rule);
+            let mut chunk_selection = selection.clone();
+            chunk_selection.chunk_index = chunk_index;
+            intents.push(SelectedIntent {
+                intent: rule,
+                selection: chunk_selection,
+            });
         }
-        intents.sort_unstable_by_key(|rule| {
+        intents.sort_unstable_by_key(|selected| {
             ranked
                 .iter()
-                .position(|p| rule.match_criteria.dst_ports.contains(p))
+                .position(|p| selected.intent.match_criteria.dst_ports.contains(p))
         });
         Ok(intents)
     }
@@ -290,28 +339,33 @@ impl PolicyEngine {
         playbook: &Playbook,
         step: &PlaybookStep,
         service: &str,
-    ) -> Result<Option<Vec<MitigationIntent>>> {
+        fallback_reason: Option<PolicyFallback>,
+    ) -> Result<Option<Vec<SelectedIntent>>> {
         let event_ports = self.library_ports(event);
         let ranked_ports = event.top_src_ports();
         let mut intents = Vec::new();
         for (k, rule) in step.rules.iter().enumerate() {
-            let port_sets = match &rule.match_criteria.src_ports {
-                None => vec![Vec::new()],
-                Some(SrcPortsSpec::Static(ports)) => vec![canonical_ports(ports)],
+            let port_sets: Vec<(usize, Vec<u16>)> = match &rule.match_criteria.src_ports {
+                None => vec![(0, Vec::new())],
+                Some(SrcPortsSpec::Static(ports)) => vec![(0, canonical_ports(ports))],
                 Some(SrcPortsSpec::FromEvent(_)) if event_ports.is_empty() => return Ok(None),
                 Some(SrcPortsSpec::FromEvent(_)) if scope == EventScope::Prefix => {
+                    // Chunk identity is the fixed library group, kept even when
+                    // other groups are filtered out of this event's selection.
                     canonical_ports(&self.reflector_ports)
                         .chunks(self.max_ports.max(1))
-                        .filter(|group| group.iter().any(|port| event_ports.contains(port)))
-                        .map(<[u16]>::to_vec)
+                        .enumerate()
+                        .filter(|(_, group)| group.iter().any(|port| event_ports.contains(port)))
+                        .map(|(chunk, group)| (chunk, group.to_vec()))
                         .collect()
                 }
                 Some(SrcPortsSpec::FromEvent(_)) => event_ports
                     .chunks(self.max_ports.max(1))
-                    .map(<[u16]>::to_vec)
+                    .enumerate()
+                    .map(|(chunk, group)| (chunk, group.to_vec()))
                     .collect(),
             };
-            for ports in port_sets {
+            for (chunk_index, ports) in port_sets {
                 let reason = format!(
                     "{} to {} (playbook: {}, rule {})",
                     vector, service, playbook.name, k
@@ -334,8 +388,23 @@ impl PolicyEngine {
                     self.timers(playbook, step),
                     reason,
                 )?;
+                let selection = PolicySelection {
+                    playbook: playbook.name.clone(),
+                    step_index: 0,
+                    rule_index: Some(k),
+                    chunk_index,
+                    original_vector: event.attack_vector(),
+                    effective_vector: vector,
+                    fallback_reason,
+                };
                 let original = intents.len();
-                intents.push((intent, from_event, fragment, rank, original));
+                intents.push((
+                    SelectedIntent { intent, selection },
+                    from_event,
+                    fragment,
+                    rank,
+                    original,
+                ));
             }
         }
         // Rank the already-canonical chunks, never repartition them by share:
@@ -360,7 +429,7 @@ impl PolicyEngine {
             });
         }
         Ok(Some(
-            intents.into_iter().map(|(intent, ..)| intent).collect(),
+            intents.into_iter().map(|(selected, ..)| selected).collect(),
         ))
     }
 
@@ -554,7 +623,20 @@ mod tests {
                 ),
             ] {
                 let event = make_event(ip, vector.as_str(), &[]);
-                let intent = engine.evaluate(&event, None).unwrap().intents.remove(0);
+                let selected = engine.evaluate(&event, None).unwrap().intents.remove(0);
+                assert_eq!(
+                    selected.selection,
+                    PolicySelection {
+                        playbook: "udp_flood_police".into(),
+                        step_index: 0,
+                        rule_index: None,
+                        chunk_index: 0,
+                        original_vector: vector,
+                        effective_vector: vector,
+                        fallback_reason: None,
+                    }
+                );
+                let intent = selected.intent;
                 assert_eq!(intent.match_criteria.dst_prefix, prefix);
                 assert_eq!(intent.match_criteria.protocol, Some(protocol));
             }
@@ -586,7 +668,7 @@ mod tests {
         let event = make_event("203.0.113.0/24", "udp_flood", &[53]);
         let decision = engine.evaluate(&event, None).unwrap();
         assert_eq!(decision.vector, AttackVector::UdpFlood);
-        let intent = &decision.intents[0];
+        let intent = &decision.intents[0].intent;
         assert_eq!(intent.match_criteria.dst_prefix, "203.0.113.0/24");
         assert_eq!(intent.match_criteria.protocol, Some(17));
         assert_eq!(intent.match_criteria.dst_ports, vec![53]);
@@ -618,11 +700,17 @@ mod tests {
         let event = make_event("203.0.113.0/24", "udp_flood", &[]);
         let decision = engine.evaluate(&event, None).unwrap();
         assert_eq!(
-            decision.intents[0].match_criteria.dst_prefix,
+            decision.intents[0].intent.match_criteria.dst_prefix,
             "203.0.113.0/24"
         );
-        assert!(decision.intents[0].match_criteria.dst_ports.is_empty());
-        assert_eq!(decision.intents[0].action_type, ActionType::Police);
+        assert!(
+            decision.intents[0]
+                .intent
+                .match_criteria
+                .dst_ports
+                .is_empty()
+        );
+        assert_eq!(decision.intents[0].intent.action_type, ActionType::Police);
     }
 
     #[test]
@@ -722,7 +810,19 @@ mod tests {
         let event = make_event("2001:db8::10", "udp_flood", &[53]);
         let decision = engine.evaluate(&event, Some(&context)).unwrap();
         assert_eq!(decision.intents.len(), 1);
-        let intent = &decision.intents[0];
+        assert_eq!(
+            decision.intents[0].selection,
+            PolicySelection {
+                playbook: "udp_flood_police".into(),
+                step_index: 0,
+                rule_index: None,
+                chunk_index: 0,
+                original_vector: AttackVector::UdpFlood,
+                effective_vector: AttackVector::UdpFlood,
+                fallback_reason: None,
+            }
+        );
+        let intent = &decision.intents[0].intent;
         assert_eq!(intent.action_type, ActionType::Blackhole);
         let criteria = &intent.match_criteria;
         assert_eq!(criteria.dst_prefix, "2001:db8::10/128");
@@ -741,7 +841,12 @@ mod tests {
         let engine = PolicyEngine::new(test_playbooks(), "iad1".to_string(), 120);
         let event = make_event("203.0.113.10", "udp_flood", &[53]);
 
-        let intent = engine.evaluate(&event, None).unwrap().intents.remove(0);
+        let intent = engine
+            .evaluate(&event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
 
         assert_eq!(intent.match_criteria.dst_prefix, "203.0.113.10/32");
         assert_eq!(intent.action_type, ActionType::Police);
@@ -755,7 +860,12 @@ mod tests {
         let engine = PolicyEngine::new(test_playbooks(), "lax1".to_string(), 120);
         let event = make_event("10.0.0.1", "syn_flood", &[443]);
 
-        let intent = engine.evaluate(&event, None).unwrap().intents.remove(0);
+        let intent = engine
+            .evaluate(&event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
 
         assert_eq!(intent.match_criteria.dst_prefix, "10.0.0.1/32");
         assert_eq!(intent.action_type, ActionType::Discard);
@@ -774,7 +884,8 @@ mod tests {
             .evaluate(&event, Some(&context))
             .unwrap()
             .intents
-            .remove(0);
+            .remove(0)
+            .intent;
 
         assert_eq!(intent.customer_id, Some("cust_123".to_string()));
         assert_eq!(intent.service_id, Some("svc_1".to_string()));
@@ -864,7 +975,8 @@ mod tests {
                     .evaluate(&event, Some(&context))
                     .unwrap()
                     .intents
-                    .remove(0);
+                    .remove(0)
+                    .intent;
                 assert_eq!(intent.match_criteria.protocol, vector.to_protocol());
                 assert!(intent.match_criteria.dst_ports.is_empty(), "{intent:?}");
                 assert_eq!(intent.action_type, ActionType::Police);
@@ -946,9 +1058,10 @@ mod tests {
                     let event = make_event(ip, vector.as_str(), &event_ports);
                     let result = engine.evaluate(&event, Some(&context));
                     match expected {
-                        Some(ports) => {
-                            assert_eq!(result.unwrap().intents[0].match_criteria.dst_ports, ports)
-                        }
+                        Some(ports) => assert_eq!(
+                            result.unwrap().intents[0].intent.match_criteria.dst_ports,
+                            ports
+                        ),
                         None => assert!(matches!(
                             result,
                             Err(PrefixdError::GuardrailViolation(
@@ -961,6 +1074,7 @@ mod tests {
                     let event = make_event(ip, vector.as_str(), &ports);
                     assert_eq!(
                         engine.evaluate(&event, None).unwrap().intents[0]
+                            .intent
                             .match_criteria
                             .dst_ports,
                         ports
@@ -980,6 +1094,7 @@ mod tests {
             let event = make_event("203.0.113.10", vector.as_str(), &[80, 443]);
             assert_eq!(
                 engine.evaluate(&event, Some(&context)).unwrap().intents[0]
+                    .intent
                     .match_criteria
                     .dst_ports,
                 [80, 443]
@@ -997,12 +1112,22 @@ mod tests {
 
         // UDP flood should have protocol 17
         let udp_event = make_event("10.0.0.1", "udp_flood", &[53]);
-        let udp_intent = engine.evaluate(&udp_event, None).unwrap().intents.remove(0);
+        let udp_intent = engine
+            .evaluate(&udp_event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
         assert_eq!(udp_intent.match_criteria.protocol, Some(17));
 
         // SYN flood should have protocol 6
         let syn_event = make_event("10.0.0.1", "syn_flood", &[443]);
-        let syn_intent = engine.evaluate(&syn_event, None).unwrap().intents.remove(0);
+        let syn_intent = engine
+            .evaluate(&syn_event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
         assert_eq!(syn_intent.match_criteria.protocol, Some(6));
     }
 
@@ -1036,7 +1161,12 @@ mod tests {
         let engine = PolicyEngine::new(playbooks, "iad1".to_string(), 300);
         let event = make_event("10.0.0.1", "udp_flood", &[53]);
 
-        let intent = engine.evaluate(&event, None).unwrap().intents.remove(0);
+        let intent = engine
+            .evaluate(&event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
         assert_eq!(intent.ttl_seconds, 300); // Uses default
     }
 
@@ -1045,7 +1175,12 @@ mod tests {
         let engine = PolicyEngine::new(test_playbooks(), "iad1".to_string(), 300);
         let event = make_event("10.0.0.1", "udp_flood", &[53]);
 
-        let intent = engine.evaluate(&event, None).unwrap().intents.remove(0);
+        let intent = engine
+            .evaluate(&event, None)
+            .unwrap()
+            .intents
+            .remove(0)
+            .intent;
         assert_eq!(intent.ttl_seconds, 120); // Uses step TTL, not default 300
     }
 
@@ -1057,7 +1192,7 @@ mod tests {
         let decision = engine.evaluate(&event, Some(&context)).unwrap();
         assert!(decision.omitted_dst_ports.is_empty());
         assert_eq!(decision.intents.len(), 1);
-        assert_eq!(decision.intents[0].match_criteria.dst_ports, [53]);
+        assert_eq!(decision.intents[0].intent.match_criteria.dst_ports, [53]);
     }
 
     #[test]
@@ -1071,7 +1206,10 @@ mod tests {
         let context = make_context("cust", vec![7, 8, 9, 10], vec![]);
         let decision = engine.evaluate(&event, Some(&context)).unwrap();
         assert_eq!(decision.intents.len(), 1);
-        assert_eq!(decision.intents[0].match_criteria.dst_ports, [7, 8, 9, 10]);
+        assert_eq!(
+            decision.intents[0].intent.match_criteria.dst_ports,
+            [7, 8, 9, 10]
+        );
         assert!(decision.omitted_dst_ports.is_empty());
     }
 
@@ -1087,9 +1225,12 @@ mod tests {
         let decision = engine.evaluate(&event, Some(&allowed)).unwrap();
         assert_eq!(decision.omitted_dst_ports, [2, 1]);
         assert_eq!(decision.intents.len(), 2);
-        assert_eq!(decision.intents[0].match_criteria.dst_ports, [8, 9, 10]);
         assert_eq!(
-            decision.intents[1].match_criteria.dst_ports,
+            decision.intents[0].intent.match_criteria.dst_ports,
+            [8, 9, 10]
+        );
+        assert_eq!(
+            decision.intents[1].intent.match_criteria.dst_ports,
             [3, 4, 5, 6, 7]
         );
         let none = make_context("cust", vec![53], vec![]);
@@ -1133,7 +1274,8 @@ mod tests {
             let decision = engine.evaluate(&event, None).unwrap();
             assert_eq!(decision.intents.len(), 8_usize.div_ceil(max));
             assert_eq!(decision.omitted_dst_ports, [9]);
-            for intent in decision.intents {
+            for selected in decision.intents {
+                let intent = selected.intent;
                 assert_eq!(intent.action_params.rate_bps, Some(expected));
                 assert!(!intent.match_criteria.dst_ports.is_empty());
                 assert!(intent.match_criteria.dst_ports.len() <= max);
@@ -1174,15 +1316,54 @@ mod tests {
             source
                 .intents
                 .iter()
-                .all(|rule| rule.match_criteria.dst_ports.is_empty()
-                    && rule.action_params.rate_bps == Some(20_000_000))
+                .all(|rule| rule.intent.match_criteria.dst_ports.is_empty()
+                    && rule.intent.action_params.rate_bps == Some(20_000_000))
+        );
+        assert_eq!(
+            source.intents[0].selection,
+            PolicySelection {
+                playbook: "carpet_reflection".into(),
+                step_index: 0,
+                rule_index: Some(0),
+                chunk_index: 1,
+                original_vector: AttackVector::UdpAmplification,
+                effective_vector: AttackVector::UdpAmplification,
+                fallback_reason: None,
+            }
+        );
+        assert_eq!(
+            source.intents[1].selection,
+            PolicySelection {
+                playbook: "carpet_reflection".into(),
+                step_index: 0,
+                rule_index: Some(0),
+                chunk_index: 0,
+                original_vector: AttackVector::UdpAmplification,
+                effective_vector: AttackVector::UdpAmplification,
+                fallback_reason: None,
+            }
         );
         event.top_src_ports_json = None;
         let fallback = engine.evaluate(&event, None).unwrap();
         assert_eq!(fallback.vector, AttackVector::UdpFlood);
+        assert_eq!(
+            fallback.intents[0].selection,
+            PolicySelection {
+                playbook: "carpet_udp".into(),
+                step_index: 0,
+                rule_index: None,
+                chunk_index: 7,
+                original_vector: AttackVector::UdpAmplification,
+                effective_vector: AttackVector::UdpFlood,
+                fallback_reason: Some(PolicyFallback::NoReflectorPorts),
+            }
+        );
         assert_eq!(fallback.intents.len(), 8);
         assert_eq!(fallback.omitted_dst_ports, [1]);
-        for (intent, port) in fallback.intents.iter().zip((2..=9).rev()) {
+        for (selected, port) in fallback.intents.iter().zip((2..=9).rev()) {
+            // Each port has its own chunk in canonical order, starting at port 2.
+            assert_eq!(selected.selection.chunk_index, usize::from(port - 2u16));
+            let intent = &selected.intent;
             assert_eq!(intent.match_criteria.dst_ports, [port]);
             assert_eq!(intent.action_params.rate_bps, Some(6_250_000));
             assert!(intent.match_criteria.src_ports.is_empty());
@@ -1219,12 +1400,12 @@ playbooks:
         assert!(
             first
                 .iter()
-                .all(|rule| rule.match_criteria.dst_ports.is_empty())
+                .all(|rule| rule.intent.match_criteria.dst_ports.is_empty())
         );
         assert_eq!(
             first
                 .iter()
-                .map(|i| i.match_criteria.src_ports.clone())
+                .map(|i| i.intent.match_criteria.src_ports.clone())
                 .collect::<Vec<_>>(),
             [
                 vec![389],
@@ -1236,20 +1417,35 @@ playbooks:
             ]
         );
         assert_eq!(
-            first[1].match_criteria.fragment,
+            first[1].intent.match_criteria.fragment,
             Some(crate::domain::FragmentMatch::NonFirst)
         );
-        let hashes = |intents: &[MitigationIntent]| {
+        let hashes = |intents: &[SelectedIntent]| {
             let mut hashes = intents
                 .iter()
-                .map(|i| i.match_criteria.scope_hash_for(i.action_type))
+                .map(|i| i.intent.match_criteria.scope_hash_for(i.intent.action_type))
                 .collect::<Vec<_>>();
             hashes.sort();
             hashes
         };
+        let expected_selections = [(1, 2), (3, 0), (1, 1), (1, 0), (0, 0), (2, 0)];
+        assert_eq!(
+            first
+                .iter()
+                .map(|i| (i.selection.rule_index.unwrap(), i.selection.chunk_index))
+                .collect::<Vec<_>>(),
+            expected_selections
+        );
         event.top_src_ports_json = Some("[17,19,53,123,389]".into());
         let reranked = engine.evaluate(&event, None).unwrap().intents;
-        assert_eq!(reranked[0].match_criteria.src_ports, [17, 19]);
+        assert_eq!(reranked[0].intent.match_criteria.src_ports, [17, 19]);
+        assert_eq!(
+            reranked
+                .iter()
+                .map(|i| (i.selection.rule_index.unwrap(), i.selection.chunk_index))
+                .collect::<Vec<_>>(),
+            [(1, 0), (3, 0), (1, 1), (1, 2), (0, 0), (2, 0)]
+        );
         assert_eq!(hashes(&first), hashes(&reranked));
 
         // Without detector chunks, all static rules retain playbook order,
@@ -1258,9 +1454,9 @@ playbooks:
         static_only.playbooks[0].steps[0].rules.remove(1);
         let static_engine = PolicyEngine::new(static_only, "iad1".into(), 120);
         let static_intents = static_engine.evaluate(&event, None).unwrap().intents;
-        assert_eq!(static_intents[0].match_criteria.src_ports, [11211]);
-        assert_eq!(static_intents[1].match_criteria.src_ports, [1900]);
-        assert!(static_intents[2].match_criteria.fragment.is_some());
+        assert_eq!(static_intents[0].intent.match_criteria.src_ports, [11211]);
+        assert_eq!(static_intents[1].intent.match_criteria.src_ports, [1900]);
+        assert!(static_intents[2].intent.match_criteria.fragment.is_some());
     }
 
     #[test]
@@ -1278,10 +1474,11 @@ playbooks:
         let ports: Vec<_> = decision
             .intents
             .iter()
-            .map(|i| i.match_criteria.src_ports.clone())
+            .map(|i| i.intent.match_criteria.src_ports.clone())
             .collect();
         assert_eq!(ports, [vec![389], vec![53, 123], vec![17, 19], vec![11211]]);
-        for (k, intent) in decision.intents.iter().enumerate() {
+        for (k, selected) in decision.intents.iter().enumerate() {
+            let intent = &selected.intent;
             // Reflection rules never match the spoofed destination ports.
             assert!(intent.match_criteria.dst_ports.is_empty());
             assert_eq!(intent.match_criteria.dst_prefix, "2001:db8::10/128");
@@ -1294,7 +1491,13 @@ playbooks:
                     .ends_with(&format!("(playbook: amp, rule {rule})"))
             );
         }
-        assert!(decision.intents[3].match_criteria.packet_length.is_some());
+        assert!(
+            decision.intents[3]
+                .intent
+                .match_criteria
+                .packet_length
+                .is_some()
+        );
     }
 
     fn prefix_amplification_playbooks(action: &str) -> Playbooks {
@@ -1343,10 +1546,19 @@ playbooks:
             let ports: Vec<_> = decision
                 .intents
                 .iter()
-                .map(|i| i.match_criteria.src_ports.clone())
+                .map(|i| i.intent.match_criteria.src_ports.clone())
                 .collect();
             assert_eq!(ports, [vec![389], vec![53, 123]]);
-            for intent in &decision.intents {
+            assert_eq!(
+                decision
+                    .intents
+                    .iter()
+                    .map(|i| i.selection.chunk_index)
+                    .collect::<Vec<_>>(),
+                [2, 1]
+            );
+            for selected in &decision.intents {
+                let intent = &selected.intent;
                 assert_eq!(intent.match_criteria.dst_prefix, canonical);
                 assert_eq!(intent.match_criteria.protocol, Some(17));
                 assert!(intent.match_criteria.dst_ports.is_empty());
@@ -1368,7 +1580,19 @@ playbooks:
             .unwrap();
         assert_eq!(decision.vector, AttackVector::UdpFlood);
         assert_eq!(decision.intents.len(), 1);
-        let intent = &decision.intents[0];
+        assert_eq!(
+            decision.intents[0].selection,
+            PolicySelection {
+                playbook: "carpet_udp".into(),
+                step_index: 0,
+                rule_index: None,
+                chunk_index: 0,
+                original_vector: AttackVector::UdpAmplification,
+                effective_vector: AttackVector::UdpFlood,
+                fallback_reason: Some(PolicyFallback::NoReflectorPorts),
+            }
+        );
+        let intent = &decision.intents[0].intent;
         assert!(intent.match_criteria.src_ports.is_empty());
         assert!(intent.match_criteria.dst_ports.is_empty());
         assert_eq!(intent.action_type, ActionType::Police);
@@ -1413,7 +1637,7 @@ playbooks:
         let decision = PolicyEngine::new(host, "iad1".into(), 120)
             .evaluate(&event, None)
             .unwrap();
-        assert_eq!(decision.intents[0].action_type, ActionType::Discard);
+        assert_eq!(decision.intents[0].intent.action_type, ActionType::Discard);
     }
 
     /// Shifting or decoy reflector ports map onto at most ceil(L / max_ports)
@@ -1435,7 +1659,8 @@ playbooks:
             for port in &library {
                 let mut event = make_event(victim, "udp_amplification", &[]);
                 event.top_src_ports_json = Some(format!("[{port}]"));
-                for intent in engine.evaluate(&event, None).unwrap().intents {
+                for selected in engine.evaluate(&event, None).unwrap().intents {
+                    let intent = selected.intent;
                     hashes.insert(intent.match_criteria.scope_hash_for(intent.action_type));
                 }
             }
@@ -1449,5 +1674,122 @@ playbooks:
             identities("203.0.113.10", crate::config::EventScope::Host),
             library.len()
         );
+    }
+
+    #[test]
+    fn amplification_fallback_without_a_matching_playbook_records_the_reason() {
+        let engine = PolicyEngine::new(test_playbooks(), "iad1".into(), 120);
+        let mut event = make_event("203.0.113.10", "udp_amplification", &[53]);
+        event.top_src_ports_json = Some("[53]".into());
+        let decision = engine.evaluate(&event, None).unwrap();
+        assert_eq!(decision.vector, AttackVector::UdpFlood);
+        assert_eq!(decision.intents.len(), 1);
+        assert_eq!(
+            decision.intents[0].selection,
+            PolicySelection {
+                playbook: "udp_flood_police".into(),
+                step_index: 0,
+                rule_index: None,
+                chunk_index: 0,
+                original_vector: AttackVector::UdpAmplification,
+                effective_vector: AttackVector::UdpFlood,
+                fallback_reason: Some(PolicyFallback::NoMatchingPlaybook),
+            }
+        );
+        assert!(
+            decision.intents[0]
+                .intent
+                .reason
+                .ends_with("[udp_amplification fallback: no udp_amplification playbook]"),
+            "{}",
+            decision.intents[0].intent.reason
+        );
+    }
+
+    #[test]
+    fn destination_chunks_keep_value_order_identity_after_ranking() {
+        for victim in ["203.0.113.10", "2001:db8::10"] {
+            let engine = PolicyEngine::new(test_playbooks(), "iad1".into(), 120)
+                .with_amplification(vec![], 3);
+            let event = make_event(victim, "udp_flood", &[9, 8, 7, 6, 5, 4, 3, 2, 1]);
+            let decision = engine.evaluate(&event, None).unwrap();
+            assert_eq!(decision.omitted_dst_ports, [1]);
+            assert_eq!(
+                decision
+                    .intents
+                    .iter()
+                    .map(|i| (
+                        i.intent.match_criteria.dst_ports.clone(),
+                        i.selection.chunk_index,
+                        i.selection.rule_index,
+                    ))
+                    .collect::<Vec<_>>(),
+                [
+                    (vec![8, 9], 2, None),
+                    (vec![5, 6, 7], 1, None),
+                    (vec![2, 3, 4], 0, None),
+                ]
+            );
+            for selected in &decision.intents {
+                assert_eq!(
+                    selected.selection,
+                    PolicySelection {
+                        playbook: "udp_flood_police".into(),
+                        step_index: 0,
+                        rule_index: None,
+                        chunk_index: selected.selection.chunk_index,
+                        original_vector: AttackVector::UdpFlood,
+                        effective_vector: AttackVector::UdpFlood,
+                        fallback_reason: None,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_chunks_keep_playbook_rule_and_chunk_identity_after_ranking() {
+        let playbooks: Playbooks = crate::config::parse_yaml(
+            "playbooks:\n  - name: amp\n    match: {vector: udp_amplification}\n    steps:\n      - ttl_seconds: 120\n        rules:\n          - match: {src_ports: [11211]}\n            action: discard\n          - match: {src_ports: from_event}\n            action: discard\n",
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(playbooks, "iad1".into(), 120)
+            .with_amplification(vec![17, 53, 123, 389], 2);
+        let mut event = make_event("203.0.113.10", "udp_amplification", &[]);
+        event.top_src_ports_json = Some("[389, 17, 123, 53]".into());
+        let decision = engine.evaluate(&event, None).unwrap();
+        assert_eq!(
+            decision
+                .intents
+                .iter()
+                .map(|i| (
+                    i.intent.match_criteria.src_ports.clone(),
+                    i.selection.rule_index,
+                    i.selection.chunk_index,
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (vec![123, 389], Some(1), 1),
+                (vec![17, 53], Some(1), 0),
+                (vec![11211], Some(0), 0),
+            ]
+        );
+        for selected in &decision.intents {
+            assert_eq!(
+                selected.selection.playbook, "amp",
+                "unexpected selection {:?}",
+                selected.selection
+            );
+            assert_eq!(selected.selection.step_index, 0);
+            assert_eq!(
+                selected.selection.original_vector,
+                AttackVector::UdpAmplification
+            );
+            assert_eq!(
+                selected.selection.effective_vector,
+                AttackVector::UdpAmplification
+            );
+            assert_eq!(selected.selection.fallback_reason, None);
+        }
     }
 }

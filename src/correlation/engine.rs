@@ -477,10 +477,15 @@ impl CorrelationEngine {
         let min_sources = config.effective_min_sources(playbook_override);
         let threshold = config.effective_confidence_threshold(playbook_override);
 
-        let source_list: Vec<String> = contributions
+        let limit = crate::domain::MAX_RECORDED_SOURCES;
+        let mut source_list: Vec<String> = contributions
             .iter()
+            .take(limit)
             .map(|c| format!("{}(conf={:.2}, w={:.1})", c.source, c.confidence, c.weight))
             .collect();
+        if contributions.len() > limit {
+            source_list.push(format!("+{} more", contributions.len() - limit));
+        }
 
         let explanation = if group.corroboration_met {
             format!(

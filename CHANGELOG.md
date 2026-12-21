@@ -112,6 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Existing alert destinations receive no new events until they set
   `operations: true`.
   See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
+- **[Upgrade controllers together for migration 032](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
+  Back up PostgreSQL and stop all controllers sharing it first. Downgrading
+  requires a restore. Older rows have no recorded policy decision or
+  correlation explanation.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -206,6 +210,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
+  and `prefixdctl mitigations get` show the original playbook, rule, port
+  group, fallback and correlation evidence, even after withdrawal. List rows
+  and WebSocket mitigation messages carry a `policy_decision` summary. An event
+  that extends a mitigation under another playbook names both playbooks. A
+  decision this controller cannot read has `status: "unreadable"` and never
+  blocks expiry, withdrawal or reconciliation.
 - **See who created a local account.** Admin → Users and `prefixdctl operators
   list` show the recorded creator or **Not recorded**. The audit log now
   records when directory sign-in creates an account or restores one after
@@ -321,6 +332,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixdctl` now escapes control characters in stored text.
 
 ### Changed
+
+- **`correlation` on detector mitigations is the admission snapshot.**
+  Mitigations admitted since migration 032 report the group's confidence and
+  sources as they were at admission, with `corroboration_met: true`, instead of
+  the group's current values. `mitigation_updated` and the other WebSocket
+  mitigation messages now carry `correlation`; before, it was `null`. Detail no
+  longer rebuilds `explanation` for older correlated rows, so it is `null`
+  there. A recorded explanation names at most eight sources, one entry each.
 
 - **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
   blackhole walks share the same 10-second budget, and each walk is sized to

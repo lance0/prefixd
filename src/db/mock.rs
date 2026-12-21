@@ -2620,10 +2620,13 @@ impl RepositoryTrait for MockRepository {
             .iter_mut()
             .find(|x| x.mitigation_id == m.mitigation_id)
         {
-            // Like PostgreSQL, updates never rewrite the admitting mode.
+            // Like PostgreSQL, updates never rewrite the admitting mode or the
+            // recorded policy decision.
             let origin_mode = existing.origin_mode;
+            let policy_decision = existing.policy_decision.take();
             *existing = m.clone();
             existing.origin_mode = origin_mode;
+            existing.policy_decision = policy_decision;
         }
         Ok(())
     }
@@ -2658,9 +2661,11 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         let origin_mode = existing.origin_mode;
+        let policy_decision = existing.policy_decision.take();
         let cleared = expected.deferred_by.clone();
         *existing = m.clone();
         existing.origin_mode = origin_mode;
+        existing.policy_decision = policy_decision;
         if let Some(deferred) = &cleared {
             let (actor_type, actor_id) = match actor {
                 crate::observability::CreationActor::Operator(id) => {
