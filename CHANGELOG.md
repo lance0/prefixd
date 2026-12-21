@@ -554,11 +554,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Slow export speakers keep large walks despite fixed request latency.**
   Export walk sizing now uses a local `overhead + rows × per-row` estimate from
   complete walks whose smaller sample has at most three quarters the larger's
-  rows, capped by both the remaining pass time after overhead and a 2.5-second
-  variable-cost target, with a bounded growth probe when one distinct sample
-  would repeat its size. With negligible per-row cost, a fixed 3-second
-  latency and 20 peers takes three 50-key walks and refreshes 150 rules per
-  pass instead of shrinking to one key. See
+  rows, capped by both the remaining pass time after overhead, a deadline
+  margin, and a 2.5-second variable-cost target, with a bounded growth probe
+  when one distinct sample would repeat its size. A walk cut off after the
+  estimate expected it to fit raises its per-row cost enough to at least halve
+  the next walk. With negligible per-row cost, a fixed 3-second latency and 20
+  peers takes three 50-key walks and refreshes 150 rules per pass instead of
+  shrinking to one key. See
   [export evidence](docs/reference/speaker-backends.md#export-evidence).
 - **A held lease reads `expired` at its estimated deadline.**
   Failed renewals already read `expired` after a lease; a stalled renewal task

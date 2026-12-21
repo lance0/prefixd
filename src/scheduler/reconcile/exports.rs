@@ -101,11 +101,22 @@ impl WalkCost {
     fn observe_cutoff(&mut self, rows: usize, elapsed: std::time::Duration) {
         let rows = rows.max(1) as u64;
         let elapsed_ns = nanos(elapsed);
-        if self.estimate_ns(rows) >= elapsed_ns {
+        if self.overhead_ns == 0 {
+            // Keep the PR 697 zero-overhead per-row update and sequences.
+            if self.estimate_ns(rows) >= elapsed_ns {
+                return;
+            }
+            let per_row = (elapsed_ns / rows).max(1);
+            self.per_row_ns = self.per_row_ns.max(per_row);
             return;
         }
+        if self.estimate_ns(rows) > elapsed_ns {
+            return;
+        }
+        // The estimate said this walk would fit, but it hit the deadline.
+        // Double its elapsed per-row cost so the next walk is at least halved.
         let affordable = elapsed_ns.saturating_sub(self.overhead_ns);
-        let per_row = (affordable / rows).max(1);
+        let per_row = (affordable / (rows / 2).max(1)).max(1);
         self.per_row_ns = self.per_row_ns.max(per_row);
     }
 
@@ -118,11 +129,21 @@ impl WalkCost {
         // Fixed overhead counts against the remaining pass time; the variable
         // per-row part is capped at a quarter of the budget. With no measured
         // overhead this keeps the original quarter-budget target.
-        let fit_rows = if self.overhead_ns == 0 {
-            target_ns / self.per_row_ns
+        let available = if self.overhead_ns == 0 {
+            None
         } else {
-            let available = nanos(remaining).saturating_sub(self.overhead_ns);
-            available.min(target_ns) / self.per_row_ns
+            // ponytail: keep a margin so a walk is not sized to end exactly at
+            // the deadline; 5% of the remaining pass time, at least 100 ms.
+            let slack = (nanos(remaining) / 20).max(100_000_000);
+            Some(
+                nanos(remaining)
+                    .saturating_sub(self.overhead_ns)
+                    .saturating_sub(slack),
+            )
+        };
+        let fit_rows = match available {
+            None => target_ns / self.per_row_ns,
+            Some(available) => available.min(target_ns) / self.per_row_ns,
         };
         let fit = usize::try_from(fit_rows).unwrap_or(usize::MAX);
         let mut keys = (fit.min(EXPORT_PAGE_ROWS) / rows).clamp(1, limit);
@@ -141,7 +162,8 @@ impl WalkCost {
             let growth_limit = if keys < last_keys {
                 keys
             } else {
-                let available = nanos(remaining).saturating_sub(self.overhead_ns);
+                let available =
+                    available.unwrap_or_else(|| nanos(remaining).saturating_sub(self.overhead_ns));
                 usize::try_from(available / self.per_row_ns / rows as u64)
                     .unwrap_or(usize::MAX)
                     .max(1)
@@ -183,7 +205,8 @@ impl Pass<'_> {
     /// the answers to different mitigation IDs, or publish a partial walk.
     /// Raises `roster` to the longest peer list a complete walk listed for a
     /// found key. A complete walk records its cost per row; a cut-off walk
-    /// raises that cost to at least its elapsed time over its estimated rows.
+    /// whose fixed overhead estimate expected it to fit raises that cost
+    /// enough to at least halve the next walk.
     async fn observe(
         &mut self,
         start: usize,
@@ -467,4 +490,29 @@ fn batch_size(observer: &dyn ExportObserver) -> usize {
 /// A JSON object of reason to count, keys sorted; `{}` when there are none.
 fn reason_counts(reasons: &BTreeMap<&'static str, usize>) -> String {
     serde_json::to_string(reasons).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod walk_cost_tests {
+    use super::*;
+
+    #[test]
+    fn close_sizes_with_jitter_do_not_trust_the_slope() {
+        let mut cost = WalkCost::default();
+        cost.observe_complete(49, 980, Duration::from_millis(3000));
+        cost.observe_complete(50, 1000, Duration::from_millis(3200));
+        assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10)), 39);
+    }
+
+    #[test]
+    fn cutoff_of_a_walk_expected_to_fit_halves_the_next_walk() {
+        let mut cost = WalkCost::default();
+        cost.observe_complete(50, 1000, Duration::from_millis(5500));
+        cost.observe_complete(25, 500, Duration::from_millis(4250));
+        // 3 s overhead and 2.5 ms per row: 600 rows were predicted to take
+        // exactly 4.5 s, then hit the deadline at 4.5 s.
+        cost.observe_cutoff(600, Duration::from_millis(4500));
+        assert_eq!(cost.per_row_ns, 5_000_000);
+        assert_eq!(cost.next_keys(20, 1000, Duration::from_secs(10)), 25);
+    }
 }

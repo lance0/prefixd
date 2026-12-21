@@ -1099,25 +1099,31 @@ listed, counting one row for a key with no peer rows. A cut-off walk raises
 the per-row term when the estimate predicts less than its elapsed time, using
 its estimated rows, its keys times `R`, and never lowers the estimate. Once an
 estimate is known, a walk takes no more rows than fit both the remaining pass
-time after fixed overhead and a 2.5-second cap on the per-row part:
-`min(remaining − overhead, 2.5 s) / per-row`, still within one page and at
-least one key. With no measured fixed overhead, this is the original
-2.5-second per-row target. Until then the page and probe rules above apply.
-When only one distinct size is known, a fit that repeats the last size may use
-a bounded growth probe of at most double that size, capped by one page and the
-remaining-time fit, so a roster-less one-key probe can produce a second
-sample. So a walk the budget cuts off makes the next walk smaller, and the
-next complete walk restores the size its measured cost allows. With negligible
-per-row cost, a fixed 3-second request latency and 20 peers takes three 50-key
-walks in the 10-second pass budget and refreshes 150 rules instead of
-shrinking to one key. Recovery needs no pass free of cutoffs. While the
-request overhead and per-row cost stay fixed, the size settles after the
-estimate is fitted and stays there. A stale sample self-corrects within one or
-two walks as a new complete walk replaces it. Walks are never published in
-part, and the cursor and rotation are unchanged. If even a one-key walk cannot
-finish within the budget, nothing is refreshed: each pass cuts off its first
-walk, and every unread key keeps its budget-exhausted cause and counts in
-`flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
+time after fixed overhead and a deadline margin, and a 2.5-second cap on the
+per-row part: `min(remaining − overhead − slack, 2.5 s) / per-row`, where
+`slack` is the larger of 5% of the remaining pass time and 100 ms, still
+within one page and at least one key. With no measured fixed overhead, sizing
+ignores the remaining time and keeps the original 2.5-second per-row target.
+Until then the page and probe rules above apply. When only one distinct size
+is known, a fit that repeats the last size may use a bounded growth probe of
+at most double that size, capped by one page and the remaining-time fit, so a
+roster-less one-key probe can produce a second sample. A cut-off of a walk
+whose fixed overhead estimate expected it to fit raises the per-row term to at
+least `(elapsed − overhead) / max(rows/2, 1)`, so the next walk is at least
+halved; a walk at one key stays there only when even one key cannot fit. With
+no measured fixed overhead, the original per-row update applies. Thus a
+cut-off walk that the estimate expected to fit makes the next walk smaller,
+and the next complete walk restores the size its measured cost allows. With
+negligible per-row cost, a fixed 3-second request latency and 20 peers takes
+three 50-key walks in the 10-second pass budget and refreshes 150 rules
+instead of shrinking to one key. Recovery needs no pass free of cutoffs.
+While the request overhead and per-row cost stay fixed, the size settles after
+the estimate is fitted and stays there. A stale sample self-corrects within
+one or two walks as a new complete walk replaces it. Walks are never published
+in part, and the cursor and rotation are unchanged. If even a one-key walk
+cannot finish within the budget, nothing is refreshed: each pass cuts off its
+first walk, and every unread key keeps its budget-exhausted cause and counts
+in `flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's

@@ -4,8 +4,11 @@ use crate::bgp::{
 };
 use crate::domain::{ExportObservation, FlowSpecNlri};
 use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, atomic::AtomicBool};
 use tokio::sync::Notify;
+
+type PassSummary = (Vec<usize>, usize, usize);
 
 #[derive(Default)]
 struct CountingSpeaker {
@@ -20,6 +23,9 @@ struct CountingSpeaker {
     fixed: Mutex<Duration>,
     /// Time per EXPORT_PAGE_ROWS rows; a walk takes time in proportion to its rows.
     page: Mutex<Duration>,
+    /// Extra time on every other walk to model speaker jitter.
+    jitter: Mutex<Duration>,
+    walks: AtomicUsize,
 }
 
 impl CountingSpeaker {
@@ -56,7 +62,13 @@ impl CountingSpeaker {
         let rows = (keys * self.peers.max(1)) as u32;
         let fixed = *self.fixed.lock().unwrap();
         let page = *self.page.lock().unwrap();
-        tokio::time::sleep(fixed + page * rows / EXPORT_PAGE_ROWS as u32).await;
+        let odd = self.walks.fetch_add(1, SeqCst) % 2 == 1;
+        let jitter = if odd {
+            *self.jitter.lock().unwrap()
+        } else {
+            Duration::ZERO
+        };
+        tokio::time::sleep(fixed + jitter + page * rows / EXPORT_PAGE_ROWS as u32).await;
     }
 }
 
@@ -566,14 +578,13 @@ async fn walks_recover_from_a_stall_without_a_pass_free_of_cutoffs() {
 
 /// 20 peers and 1,000 rules over a fixed-latency overhead sweep. The first
 /// three cases use 1 ms per row (B's table); the rest use negligible row cost
-/// (A's probes). With 1 ms per row, 2.45 s and 2.5 s overhead refresh 132 and
-/// 125 rules in steady state instead of 8 and 101 under the old step rule.
-/// At 8 s overhead a page walk still takes 8 s, so steady passes refresh 50
-/// rules instead of being stuck at one key.
+/// (A's probes). With the deadline margin, 2.45 s and 2.5 s overhead refresh
+/// 124 and 117 rules in steady state instead of 8 and 101 under the old step
+/// rule. At 5 s and 8 s overhead a page walk still fits, so steady passes
+/// refresh 51 and 50 rules instead of being stuck at one key.
 #[tokio::test(start_paused = true)]
 async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
-    type PassSummary = (Vec<usize>, usize, usize);
     let rules: Vec<_> = rules().into_iter().take(1000).collect();
     let roster = sessions(20, SessionState::Idle);
     let cases: [(&str, u64, u64, Vec<PassSummary>); 7] = [
@@ -594,11 +605,11 @@ async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
             2450,
             1000,
             vec![
-                (vec![50, 36, 46, 1], 132, 132),
-                (vec![50, 50, 32, 1], 132, 264),
-                (vec![50, 50, 32, 1], 132, 396),
-                (vec![50, 50, 32, 1], 132, 528),
-                (vec![50, 50, 32, 1], 132, 660),
+                (vec![50, 36, 38, 1], 124, 124),
+                (vec![50, 50, 24, 1], 124, 248),
+                (vec![50, 50, 24, 1], 124, 372),
+                (vec![50, 50, 24, 1], 124, 496),
+                (vec![50, 50, 24, 1], 124, 620),
             ],
         ),
         (
@@ -606,11 +617,11 @@ async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
             2500,
             1000,
             vec![
-                (vec![50, 35, 40], 125, 125),
-                (vec![50, 50, 25], 125, 250),
-                (vec![50, 50, 25], 125, 375),
-                (vec![50, 50, 25], 125, 500),
-                (vec![50, 50, 25], 125, 625),
+                (vec![50, 35, 31, 1], 116, 116),
+                (vec![50, 50, 17, 1], 117, 233),
+                (vec![50, 50, 17, 1], 117, 350),
+                (vec![50, 50, 17, 1], 117, 467),
+                (vec![50, 50, 17, 1], 117, 584),
             ],
         ),
         (
@@ -643,10 +654,10 @@ async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
             0,
             vec![
                 (vec![50, 25], 75, 75),
-                (vec![50, 50], 100, 175),
-                (vec![50, 50], 100, 275),
-                (vec![50, 50], 100, 375),
-                (vec![50, 50], 100, 475),
+                (vec![50, 1], 51, 126),
+                (vec![50, 1], 51, 177),
+                (vec![50, 1], 51, 228),
+                (vec![50, 1], 51, 279),
             ],
         ),
         (
@@ -686,8 +697,8 @@ async fn fixed_overhead_sweep_keeps_continuous_sizing_and_coverage() {
 
 /// 3 s fixed latency plus 2.5 s per 1,000 rows. The first pass learns the
 /// model from the 50-key page walk and a 22-key walk (72 refreshed), then
-/// sizes against the remaining pass time. Steady passes refresh 80 rules
-/// (`50 + 30`) instead of the old step rule's 57 (`50 + 7`).
+/// sizes against the remaining pass time with the deadline margin. Steady
+/// passes refresh 75 rules (`50 + 25`) instead of the old step rule's 57.
 #[tokio::test(start_paused = true)]
 async fn mixed_fixed_latency_and_per_row_cost_sizes_from_remaining_budget() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
@@ -708,10 +719,10 @@ async fn mixed_fixed_latency_and_per_row_cost_sizes_from_remaining_budget() {
         passes,
         [
             (vec![50, 22, 1], 72, 72),
-            (vec![50, 30], 80, 152),
-            (vec![50, 30], 80, 232),
-            (vec![50, 30], 80, 312),
-            (vec![50, 30], 80, 392),
+            (vec![50, 25, 1], 75, 147),
+            (vec![50, 25, 1], 75, 222),
+            (vec![50, 25, 1], 75, 297),
+            (vec![50, 25, 1], 75, 372),
         ]
     );
 }
@@ -767,4 +778,122 @@ async fn failed_session_read_sizes_walks_from_the_probe() {
             (vec![1, 10, 10, 10, 10, 10], 41, 123),
         ]
     );
+}
+
+/// Speaker jitter on every other walk must not change refreshed coverage or
+/// depend on a walk ending exactly at the deadline.
+#[tokio::test(start_paused = true)]
+async fn jitter_on_alternate_walks_keeps_mixed_and_five_second_cases_covered() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let cases: [(&str, u64, u64, Vec<PassSummary>); 2] = [
+        (
+            "mixed + 10 ms jitter",
+            3000,
+            2500,
+            vec![
+                (vec![50, 22, 1], 72, 72),
+                (vec![50, 25, 1], 75, 147),
+                (vec![49, 26, 1], 75, 222),
+                (vec![50, 25, 1], 75, 297),
+                (vec![49, 26, 1], 75, 372),
+            ],
+        ),
+        (
+            "5 s + 10 ms jitter",
+            5000,
+            0,
+            vec![
+                (vec![50, 25], 50, 50),
+                (vec![12, 1], 12, 62),
+                (vec![50, 1], 50, 112),
+                (vec![50, 1], 50, 162),
+                (vec![50, 1], 50, 212),
+            ],
+        ),
+    ];
+    for (name, fixed_ms, page_ms, expected) in cases {
+        let speaker = Arc::new(CountingSpeaker {
+            peers: 20,
+            fixed: Mutex::new(Duration::from_millis(fixed_ms)),
+            page: Mutex::new(Duration::from_millis(page_ms)),
+            jitter: Mutex::new(Duration::from_millis(10)),
+            ..Default::default()
+        });
+        let reconciler = speaker.reconciler();
+        let mut passes = Vec::new();
+        for _ in 0..expected.len() {
+            passes.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
+        }
+        assert_eq!(passes, expected, "{name}");
+    }
+}
+
+/// A speaker that gets 1 ms or 10 ms slower after the fit must keep
+/// refreshing instead of cutting off the same doomed walk forever.
+#[tokio::test(start_paused = true)]
+async fn fixed_latency_drift_keeps_refreshing_without_a_livelock() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let roster = sessions(20, SessionState::Idle);
+    let close_before = vec![
+        (vec![50], 0, 1),
+        (vec![12, 3], 12, 13),
+        (vec![3, 1], 3, 16),
+        (vec![1, 1], 1, 17),
+    ];
+    let close_after = vec![
+        (vec![1, 1], 1, 18),
+        (vec![1, 1], 1, 19),
+        (vec![1, 1], 1, 20),
+        (vec![1, 1], 1, 21),
+        (vec![1, 1], 1, 22),
+        (vec![1, 1], 1, 23),
+    ];
+    let mixed_before = vec![
+        (vec![50], 0, 1),
+        (vec![12, 3], 12, 13),
+        (vec![3, 1], 3, 16),
+        (vec![30, 1], 30, 46),
+    ];
+    let mixed_after = vec![
+        (vec![30, 1], 30, 76),
+        (vec![29, 1], 29, 105),
+        (vec![29, 1], 29, 134),
+        (vec![29, 1], 29, 163),
+        (vec![29, 1], 29, 192),
+        (vec![29, 1], 29, 221),
+    ];
+    type DriftCase = (u64, u64, u64, Vec<PassSummary>, Vec<PassSummary>);
+    let cases: [DriftCase; 4] = [
+        (9500, 1000, 1, close_before.clone(), close_after.clone()),
+        (9500, 1000, 10, close_before, close_after),
+        (8000, 2500, 1, mixed_before.clone(), mixed_after.clone()),
+        (8000, 2500, 10, mixed_before, mixed_after),
+    ];
+    for (fixed_ms, page_ms, drift_ms, before, after) in cases {
+        let speaker = Arc::new(CountingSpeaker {
+            peers: 20,
+            fixed: Mutex::new(Duration::from_millis(fixed_ms)),
+            page: Mutex::new(Duration::from_millis(page_ms)),
+            ..Default::default()
+        });
+        let reconciler = speaker.reconciler();
+        let mut initial = Vec::new();
+        for _ in 0..before.len() {
+            initial.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
+        }
+        assert_eq!(initial, before, "{fixed_ms} ms baseline");
+        *speaker.fixed.lock().unwrap() = Duration::from_millis(fixed_ms + drift_ms);
+        let mut drifted = Vec::new();
+        for _ in 0..after.len() {
+            drifted.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
+        }
+        assert_eq!(drifted, after, "{fixed_ms} ms + {drift_ms} ms drift");
+        assert!(
+            drifted.iter().all(|(_, refreshed, _)| *refreshed > 0),
+            "{fixed_ms} ms + {drift_ms} ms drift stopped refreshing"
+        );
+    }
 }
