@@ -228,6 +228,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warn 14 days before expiry and flag recently used ingest tokens that have
   expired. A separate warning covers missing or stale samples. The counts
   expose no credential identifiers.
+- **The Overview health strip expands per-peer BGP session state for every
+  operator role.** The new authenticated `GET /v1/health/peers` projection
+  reports peer address, FSM state, administrative state and optional session age,
+  while keeping observation unsupported, observation error, a successful empty
+  list and stale data distinct. Peer session health is not mitigation
+  enforcement evidence. See
+  [peer sessions](docs/reference/api.md#peer-sessions-authenticated).
 - **The dashboard shows why the policy engine chose an action.** Hover over
   or focus **View mitigation details** in the list for the reason. The
   **Decision** card shows the selected playbook, step, rule, fallback and
