@@ -162,6 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See why a router peer is disabled or held down.** Health detail, doctor,
+  `prefixdctl status`, `prefixdctl peers` and the dashboard distinguish a
+  rustbgpd operator disable from a configuration disable and identify prefix
+  and crash latches. [Administrative state](docs/reference/api.md#health-detail-authenticated)
+  is separate from the BGP session state. Doctor exit codes are unchanged.
 - **Check FlowSpec bring-up without announcing a route.** `prefixdctl doctor`
   and `GET /v1/doctor` report controller ownership, lease health, peer sessions,
   family negotiation and export evidence. Use `--expect-peer` to catch missing

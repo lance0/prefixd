@@ -19,6 +19,14 @@ hook's time budget. A retried ban needs `duplicate_event` and the recorded
 outcome to confirm prior intent. If you parse retry or error logs, account for
 the new `code=` field.
 
+### Reading peer state across versions
+
+Older controllers omit `router_sessions.admin_state` from health detail
+and `admin_state` from doctor peer checks. Treat a missing field as unavailable,
+not as evidence that a peer is enabled. The [health detail reference](../reference/api.md#health-detail-authenticated)
+lists the values. The `bgp_sessions` map and `prefixd_bgp_session_up` still
+report only the BGP session state.
+
 ### Handle authentication storage failures
 
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of

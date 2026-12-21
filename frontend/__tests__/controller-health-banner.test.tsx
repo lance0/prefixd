@@ -195,6 +195,42 @@ describe("controller health banner", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5, 192.0.2.6, 192.0.2.7, 192.0.2.8, 192.0.2.9, 192.0.2.10, 192.0.2.11, 192.0.2.12, 192.0.2.13, 192.0.2.14, 192.0.2.15, 192.0.2.16, 192.0.2.17, 192.0.2.18, 192.0.2.19, 192.0.2.20, 192.0.2.21, 192.0.2.22, 192.0.2.23, 192.0.2.24, 192.0.2.25, 192.0.2.26, 192.0.2.27, 192.0.2.28, 192.0.2.29, 192.0.2.30, 192.0.2.31, 192.0.2.32, 3 more are not connected.")
   })
 
+  it.each([
+    ["max_prefix_latched", "latched down after reaching its maximum-prefix limit"],
+    ["session_crash_latched", "latched down after a session crash"],
+    ["pfx_ct", "held down by GoBGP at its prefix-count limit"],
+    ["admin_state_unknown", "in an unknown administrative state"],
+  ] as const)("shows a human-readable reason for held peer %s", async (state, phrase) => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [{ peer: "192.0.2.1", state, description: "edge-held" }],
+      admin_state: { "192.0.2.1": state === "admin_state_unknown" ? "unknown" : state },
+    }
+    await show()
+    const banner = screen.getByRole("status")
+    expect(banner).toHaveTextContent(`Router edge-held is ${phrase}. Active rules are not applied there.`)
+    expect(banner).not.toHaveTextContent(state)
+  })
+
+  it("humanizes a latch named by an older controller without admin_state", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [{ peer: "192.0.2.1", state: "max_prefix_latched", description: "edge-held" }],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Router edge-held is latched down after reaching its maximum-prefix limit. Active rules are not applied there.")
+  })
+
   it("shows other degraded reasons without API field paths", async () => {
     served!.status = "degraded"
     served!.reasons = [{ code: "database_unavailable", message: "Active mitigation count could not be read; see database and the controller log." }]

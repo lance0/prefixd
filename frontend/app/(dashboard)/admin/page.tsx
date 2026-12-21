@@ -5,7 +5,8 @@ import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { StatusPill, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
+import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
+import { heldPeerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -53,7 +54,6 @@ import { ApiTokensPanel } from "@/components/dashboard/api-tokens"
 import { SsoAccountsPanel } from "@/components/dashboard/sso-accounts"
 import { UpdateCheck } from "@/components/dashboard/update-check"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { Tag } from "@/components/dashboard/status-pill"
 import { MISSING, formatRelative } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
 
@@ -104,6 +104,36 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
+function PeerStateRow({ peer, name, fsm, fallbackState, admin }: {
+  peer: string
+  name: string
+  fsm?: string
+  fallbackState?: string
+  admin: PeerAdminStateDescription | null
+}) {
+  const shownState = fsm ?? fallbackState
+
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1 text-sm">
+      <dt className="min-w-0">
+        <span className="block font-mono break-all">{name}</span>
+        {name !== peer ? <span className="block font-mono text-xs text-muted-foreground">{peer}</span> : null}
+      </dt>
+      <dd className="flex flex-wrap items-center justify-end gap-1.5">
+        {admin ? (
+          <>
+            {fsm ? <Tag>FSM {fsm}</Tag> : null}
+            <StatusPill tone={admin.tone}>{admin.label}</StatusPill>
+          </>
+        ) : shownState ? (
+          <StatusPill tone={healthTone(shownState)}>{shownState}</StatusPill>
+        ) : null}
+      </dd>
+      {admin ? <dd className="w-full text-xs text-muted-foreground">{admin.reason}</dd> : null}
+    </div>
+  )
+}
+
 const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
 const TABS_WITH_USERS = ["status", "safelist", "users"] as const
 const TABS_BASE = ["status", "safelist"] as const
@@ -121,6 +151,11 @@ export default function AdminPage() {
   const { data: safelist, error: safelistError, isLoading: safelistLoading, mutate: mutateSafelist } = useSafelist()
   const { data: pops, error: popsError, isLoading: popsLoading, mutate: mutatePops } = usePops()
   const { data: operators, error: operatorsError, isLoading: operatorsLoading, mutate: mutateOperators } = useOperators(permissions.canListOperators)
+  const sessionPeers = Object.entries(health?.bgp_sessions ?? {})
+  const routerDown = health?.router_sessions?.down ?? []
+  const adminStates = health?.router_sessions?.admin_state
+  const downByPeer = new Map(routerDown.map(peer => [peer.peer, peer]))
+  const extraDownPeers = routerDown.filter(peer => !Object.hasOwn(health?.bgp_sessions ?? {}, peer.peer))
 
   const [newPrefix, setNewPrefix] = useState("")
   const [newReason, setNewReason] = useState("")
@@ -352,37 +387,34 @@ export default function AdminPage() {
                       <p className="text-sm text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
                     ) : health.gobgp.status !== "connected" ? (
                       <p className="text-sm text-destructive" role="alert">BGP peer observation failed{health.gobgp.error ? `: ${health.gobgp.error}` : ""}</p>
-                    ) : Object.entries(health.bgp_sessions).filter(([peer]) =>
-                      !(health.router_sessions?.down ?? []).some(down => down.peer === peer)
-                    ).length > 0 ? (
+                    ) : sessionPeers.length > 0 || extraDownPeers.length > 0 ? (
                       <dl className="space-y-2">
-                        {Object.entries(health.bgp_sessions).filter(([peer]) =>
-                          !(health.router_sessions?.down ?? []).some(down => down.peer === peer)
-                        ).map(([peer, state]) => (
-                          <div key={peer} className="flex items-center justify-between gap-3 text-sm">
-                            <dt className="font-mono">{peer}</dt>
-                            <dd><StatusPill tone={healthTone(state)}>{state}</StatusPill></dd>
-                          </div>
-                        ))}
+                        {sessionPeers.map(([peer, fsm]) => {
+                          const down = downByPeer.get(peer)
+                          const admin = heldPeerAdminState(adminStates, peer, down?.state)
+                          const description = down?.description?.trim()
+
+                          return (
+                            <PeerStateRow key={peer} peer={peer} name={description || peer} fsm={fsm} admin={admin} />
+                          )
+                        })}
+                        {extraDownPeers.map(peer => {
+                          const admin = heldPeerAdminState(adminStates, peer.peer, peer.state)
+                          const description = peer.description?.trim()
+
+                          return (
+                            <PeerStateRow key={peer.peer} peer={peer.peer} name={description || peer.peer} fallbackState={peer.state} admin={admin} />
+                          )
+                        })}
                       </dl>
-                    ) : (health.router_sessions?.down ?? []).length === 0 ? (
+                    ) : (
                       <p className="text-sm text-muted-foreground">No BGP peers configured</p>
-                    ) : null}
+                    )}
                     {health.router_sessions?.status === "observed"
                       && Math.max(0, (health.router_sessions.configured ?? 0) - (health.router_sessions.disabled ?? 0)) > 0
                       && (health.router_sessions.established ?? 0) === 0 && (
                         <p role="status" className="text-sm text-destructive">No router session established</p>
                       )}
-                    {(health.router_sessions?.down ?? []).length > 0 && (
-                      <ul className="space-y-2 border-t pt-2 text-sm">
-                        {(health.router_sessions?.down ?? []).map(peer => (
-                          <li key={peer.peer} className="flex items-center justify-between gap-3">
-                            <span className="font-mono break-all">{peer.description?.trim() || peer.peer}</span>
-                            <StatusPill tone={healthTone(peer.state)}>{peer.state}</StatusPill>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
                   </CardContent>
                 </Card>
               ) : null}
