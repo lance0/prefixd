@@ -81,28 +81,52 @@ webhook_adapters:
 In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; editing `configs/correlation.yaml` in the checkout has
 no effect. Apply the change with **Config → Correlation** in the dashboard, or
-send the complete configuration as JSON:
+send the complete configuration as JSON. Keep the base file in a private
+temporary directory and capture its revision before editing:
 
 ```bash
-revision=$(curl -sS http://prefixd.example.com/v1/config/correlation \
-  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") | jq -r .revision)
-jq -n --slurpfile config correlation.json --arg revision "$revision" \
-  '{config: $config[0], revision: $revision}' \
-| curl -X PUT http://prefixd.example.com/v1/config/correlation \
+umask 077
+temporary=$(mktemp -d)
+trap 'rm -rf "$temporary"' EXIT
+# Start from the controller's correlation.yaml and keep it before editing.
+# In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
+cp /etc/prefixd/correlation.yaml "$temporary/correlation.yaml"
+curl -fsS http://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+  -o "$temporary/live.json"
+revision=$(jq -er '.revision' "$temporary/live.json")
+python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
+  < "$temporary/correlation.yaml" > "$temporary/correlation.json"
+# Edit $temporary/correlation.json to add the adapter, then build the wrapper.
+jq -n --slurpfile config "$temporary/correlation.json" --arg revision "$revision" \
+  '{config: $config[0], revision: $revision}' > "$temporary/put.json"
+status=$(curl -sS -o "$temporary/reply.json" -w '%{http_code}' \
+  -X PUT http://prefixd.example.com/v1/config/correlation \
   -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
   -H 'Content-Type: application/json' \
-  --data-binary @-
+  --data-binary @"$temporary/put.json")
+case "$status" in
+  200) ;;
+  409) echo "Configuration changed; follow details.reason, then review and retry." >&2; exit 1 ;;
+  *) cat "$temporary/reply.json" >&2; exit 1 ;;
+esac
 ```
 
 The route needs an Admin session or an admin API token in `PREFIXD_TOKEN`.
-The GET's opaque `revision` must accompany the `config` object. A missing
-revision returns `400`; a version or file mismatch, including a controller
-restart, returns `409 conflict_config_revision`. Fetch `GET` again, review the
-new configuration and retry with its current revision.
+The GET's opaque `revision` must accompany the `config` object, but do not
+send the `GET` response back as the PUT body: `GET` omits HMAC adapter
+`secret_env` fields. Edit the controller's `correlation.yaml` copy instead. A
+missing revision returns `400`; a conflict returns `409
+conflict_config_revision` with `details.reason`. Stop and recover from that
+reason: `version_changed` means fetch and review the newer copy;
+`file_changed` means `POST /v1/config/reload`, then fetch; `restart_required`
+means restart the controller or move the alerting you want into
+`alerting.yaml` and reload.
 
 No restart is required, and the request replaces the whole file rather than
 merging with it. If you edit the file in the volume directly,
-`POST /v1/config/reload` re-reads it.
+`POST /v1/config/reload` re-reads it, including the inline `prefixd.yaml`
+correlation fallback when `correlation.yaml` is absent.
 
 ### 3. Configure Radware to POST
 

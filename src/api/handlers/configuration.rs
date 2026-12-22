@@ -12,6 +12,7 @@ use super::ErrorResponse;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
+use crate::config::ConfigWriteError;
 use crate::error::ApiErrorCode;
 use crate::state::{ConfigRevisionError, ReloadError};
 
@@ -34,12 +35,12 @@ fn revision_required() -> Response {
 
 fn config_revision_refused(section: &'static str, error: ConfigRevisionError) -> Response {
     match error {
-        ConfigRevisionError::Conflict => (
+        ConfigRevisionError::Conflict(reason) => (
             ApiErrorCode::ConflictConfigRevision.status(),
-            Json(ErrorResponse::new(
-                ApiErrorCode::ConflictConfigRevision,
-                "configuration changed; reload and retry",
-            )),
+            Json(
+                ErrorResponse::new(ApiErrorCode::ConflictConfigRevision, reason.message())
+                    .with_details(serde_json::json!({ "reason": reason.as_str() })),
+            ),
         )
             .into_response(),
         ConfigRevisionError::Storage(failure) => {
@@ -62,10 +63,17 @@ fn config_save_failed(section: &'static str, error: &anyhow::Error) -> Response 
         ApiErrorCode::InternalError.status(),
         Json(ErrorResponse::new(
             ApiErrorCode::InternalError,
-            "configuration could not be saved; nothing was changed",
+            "configuration could not be saved; the configuration was not changed",
         )),
     )
         .into_response()
+}
+
+fn config_write_refused(section: &'static str, error: ConfigWriteError) -> Response {
+    match error {
+        ConfigWriteError::TooLarge => validation_failed(vec![error.to_string()]),
+        ConfigWriteError::Failed(error) => config_save_failed(section, &error),
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -298,6 +306,7 @@ pub async fn get_config_playbooks(
 pub struct UpdatePlaybooksRequest {
     playbooks: Vec<crate::config::Playbook>,
     #[serde(default)]
+    #[schema(required = true)]
     revision: String,
 }
 
@@ -308,11 +317,11 @@ pub struct UpdatePlaybooksRequest {
     request_body = UpdatePlaybooksRequest,
     responses(
         (status = 200, description = "Updated playbook definitions", body = ConfigPlaybooksResponse),
-        (status = 400, description = "Validation failed or revision is missing"),
+        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, or revision is missing"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "The running config or its file changed; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; nothing was changed", body = ErrorResponse)
+        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_playbooks(
@@ -350,7 +359,9 @@ pub async fn update_playbooks(
     // Serialize concurrent updates and keep in-memory state consistent with disk updates.
     let mut playbooks_guard = state.playbooks.write().await;
     let playbooks_path = state.playbooks_path();
-    if let Err(error) = state.check_config_revision(&revision, &playbooks_guard, &playbooks_path) {
+    if let Err(error) =
+        state.check_config_revision("playbooks", &revision, &playbooks_guard, &playbooks_path)
+    {
         return Ok(config_revision_refused("playbooks", error));
     }
 
@@ -365,10 +376,10 @@ pub async fn update_playbooks(
     let old_count = playbooks_guard.playbooks.len();
     let bytes = match new_playbooks.save_with_bytes(&playbooks_path) {
         Ok(bytes) => bytes,
-        Err(error) => return Ok(config_save_failed("playbooks", &error)),
+        Err(error) => return Ok(config_write_refused("playbooks", error)),
     };
     playbooks_guard.value = new_playbooks.clone();
-    state.record_config_write(&mut playbooks_guard, &bytes, &playbooks_path);
+    state.record_config_write("playbooks", &mut playbooks_guard, &bytes, &playbooks_path);
     let revision = playbooks_guard.revision.clone();
     let loaded_at = chrono::Utc::now();
     *state.playbooks_loaded_at.write().await = loaded_at;
@@ -406,13 +417,23 @@ pub async fn update_playbooks(
     .into_response())
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct ConfigAlertingResponse {
+    /// Destinations with secret values replaced by `***`
+    #[schema(value_type = Vec<crate::alerting::DestinationConfig>)]
+    destinations: Vec<serde_json::Value>,
+    events: Vec<crate::alerting::AlertEventType>,
+    /// Opaque revision the next PUT must send back
+    revision: String,
+}
+
 /// Get alerting configuration (redacted secrets)
 #[utoipa::path(
     get,
     path = "/v1/config/alerting",
     tag = "config",
     responses(
-        (status = 200, description = "Alerting configuration with redacted secrets"),
+        (status = 200, description = "Alerting configuration with redacted secrets", body = ConfigAlertingResponse),
         (status = 401, description = "Not authenticated")
     )
 )]
@@ -429,16 +450,17 @@ pub async fn get_alerting_config(
     let events = config.events.clone();
     let revision = alerting.revision.clone();
 
-    Ok(Json(serde_json::json!({
-        "destinations": destinations,
-        "events": events,
-        "revision": revision,
-    })))
+    Ok(Json(ConfigAlertingResponse {
+        destinations,
+        events,
+        revision,
+    }))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct UpdateAlertingRequest {
     #[serde(default)]
+    #[schema(required = true)]
     pub revision: String,
     #[serde(default)]
     pub destinations: Vec<crate::alerting::DestinationConfig>,
@@ -462,12 +484,12 @@ pub enum AlertingUpdate {
     tag = "config",
     request_body = UpdateAlertingRequest,
     responses(
-        (status = 200, description = "Updated alerting configuration"),
-        (status = 400, description = "Validation error or revision is missing"),
+        (status = 200, description = "Updated alerting configuration", body = ConfigAlertingResponse),
+        (status = 400, description = "Validation error, the serialized configuration exceeds 4 MiB, or revision is missing"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "The running config or its file changed; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; nothing was changed", body = ErrorResponse)
+        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_alerting_config(
@@ -518,7 +540,9 @@ pub async fn update_alerting_config(
     // Serialize concurrent updates and merge from the current in-memory config.
     let mut alerting_guard = state.alerting.write().await;
     let alerting_path = state.alerting_path();
-    if let Err(error) = state.check_config_revision(&revision, &alerting_guard, &alerting_path) {
+    if let Err(error) =
+        state.check_config_revision("alerting", &revision, &alerting_guard, &alerting_path)
+    {
         return Ok(config_revision_refused("alerting", error));
     }
     let current_config = alerting_guard.value.config().clone();
@@ -536,12 +560,12 @@ pub async fn update_alerting_config(
     // Atomic save to alerting.yaml
     let bytes = match new_config.save_with_bytes(&alerting_path) {
         Ok(bytes) => bytes,
-        Err(error) => return Ok(config_save_failed("alerting", &error)),
+        Err(error) => return Ok(config_write_refused("alerting", error)),
     };
     // Rebuild service and hot-swap
     let old_count = current_config.destinations.len();
     alerting_guard.value = alerting_guard.value.reconfigured(new_config.clone());
-    state.record_config_write(&mut alerting_guard, &bytes, &alerting_path);
+    state.record_config_write("alerting", &mut alerting_guard, &bytes, &alerting_path);
     let revision = alerting_guard.revision.clone();
     let loaded_at = chrono::Utc::now();
     *state.alerting_loaded_at.write().await = loaded_at;
@@ -570,11 +594,11 @@ pub async fn update_alerting_config(
         .map(|d| d.redacted())
         .collect();
 
-    Ok(Json(serde_json::json!({
-        "destinations": destinations,
-        "events": new_config.events,
-        "revision": revision,
-    }))
+    Ok(Json(ConfigAlertingResponse {
+        destinations,
+        events: new_config.events,
+        revision,
+    })
     .into_response())
 }
 
@@ -621,13 +645,23 @@ pub async fn test_alerting(
 // Correlation configuration
 // ---------------------------------------------------------------------------
 
+#[derive(Serialize, ToSchema)]
+pub struct ConfigCorrelationResponse {
+    /// Correlation configuration with webhook and source secrets removed
+    #[schema(value_type = crate::correlation::CorrelationConfig)]
+    config: serde_json::Value,
+    loaded_at: String,
+    /// Opaque revision the next PUT must send back
+    revision: String,
+}
+
 /// Get correlation configuration (allowlist-redacted, ADR 014)
 #[utoipa::path(
     get,
     path = "/v1/config/correlation",
     tag = "config",
     responses(
-        (status = 200, description = "Correlation configuration with redacted secrets"),
+        (status = 200, description = "Correlation configuration with redacted secrets", body = ConfigCorrelationResponse),
         (status = 401, description = "Not authenticated")
     )
 )]
@@ -641,17 +675,18 @@ pub async fn get_correlation_config(
     let revision = config.revision.clone();
     let loaded_at = state.correlation_loaded_at.read().await.to_rfc3339();
 
-    Ok(Json(serde_json::json!({
-        "config": config.value.redacted(),
-        "loaded_at": loaded_at,
-        "revision": revision,
-    })))
+    Ok(Json(ConfigCorrelationResponse {
+        config: config.value.redacted(),
+        loaded_at,
+        revision,
+    }))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct UpdateCorrelationRequest {
     pub config: crate::correlation::CorrelationConfig,
     #[serde(default)]
+    #[schema(required = true)]
     pub revision: String,
 }
 
@@ -662,12 +697,12 @@ pub struct UpdateCorrelationRequest {
     tag = "config",
     request_body = UpdateCorrelationRequest,
     responses(
-        (status = 200, description = "Updated correlation configuration"),
-        (status = 400, description = "Validation error or revision is missing"),
+        (status = 200, description = "Updated correlation configuration", body = ConfigCorrelationResponse),
+        (status = 400, description = "Validation error, the serialized configuration exceeds 4 MiB, or revision is missing"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "The running config or its file changed; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; nothing was changed", body = ErrorResponse)
+        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
@@ -699,9 +734,12 @@ pub async fn update_correlation_config(
     // concurrent reload cannot publish the file this edit replaced.
     let mut correlation_guard = state.correlation_config.write().await;
     let correlation_path = state.correlation_path();
-    if let Err(error) =
-        state.check_config_revision(&revision, &correlation_guard, &correlation_path)
-    {
+    if let Err(error) = state.check_config_revision(
+        "correlation",
+        &revision,
+        &correlation_guard,
+        &correlation_path,
+    ) {
         return Ok(config_revision_refused("correlation", error));
     }
 
@@ -714,13 +752,18 @@ pub async fn update_correlation_config(
     // Atomic save to correlation.yaml
     let bytes = match new_config.save_with_bytes(&correlation_path) {
         Ok(bytes) => bytes,
-        Err(error) => return Ok(config_save_failed("correlation", &error)),
+        Err(error) => return Ok(config_write_refused("correlation", error)),
     };
 
     // Hot-swap in-memory config
     let previous_enabled = correlation_guard.value.enabled;
     correlation_guard.value = new_config.clone();
-    state.record_config_write(&mut correlation_guard, &bytes, &correlation_path);
+    state.record_config_write(
+        "correlation",
+        &mut correlation_guard,
+        &bytes,
+        &correlation_path,
+    );
     let revision = correlation_guard.revision.clone();
     let loaded_at = chrono::Utc::now();
     *state.correlation_loaded_at.write().await = loaded_at;
@@ -744,10 +787,177 @@ pub async fn update_correlation_config(
     }
 
     // Return redacted config
-    Ok(Json(serde_json::json!({
-        "config": new_config.redacted(),
-        "loaded_at": loaded_at.to_rfc3339(),
-        "revision": revision,
-    }))
+    Ok(Json(ConfigCorrelationResponse {
+        config: new_config.redacted(),
+        loaded_at: loaded_at.to_rfc3339(),
+        revision,
+    })
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::auth::{AuthPrincipal, Credential, Principal};
+    use crate::api::error::Json as ApiJson;
+    use crate::bgp::MockAnnouncer;
+    use crate::config::{BgpMode, Inventory, Playbooks, Settings};
+    use crate::correlation::CorrelationConfig;
+    use crate::db::MockRepository;
+    use crate::domain::{Operator, OperatorRole};
+    use axum::response::IntoResponse;
+    use std::future::Future;
+
+    fn test_settings() -> Settings {
+        let mut settings: Settings =
+            crate::config::parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings
+    }
+
+    fn admin() -> AuthPrincipal {
+        AuthPrincipal(Some(Principal::Operator(
+            Operator {
+                operator_id: uuid::Uuid::new_v4(),
+                username: "admin".into(),
+                password_hash: Default::default(),
+                role: OperatorRole::Admin,
+                created_at: chrono::Utc::now(),
+                created_by: None,
+                last_login_at: None,
+            },
+            Credential::Token,
+        )))
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            test_settings(),
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        (dir, state)
+    }
+
+    async fn finish<F, R>(future: F) -> (StatusCode, serde_json::Value)
+    where
+        F: Future<Output = Result<R, StatusCode>>,
+        R: IntoResponse,
+    {
+        let response = match future.await {
+            Ok(response) => response.into_response(),
+            Err(status) => status.into_response(),
+        };
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn saves_queue_on_the_section_write_guard_and_both_conflict_after_publish() {
+        let (_dir, state) = test_state();
+        let admin = admin();
+
+        // Playbooks.
+        {
+            let old = state.playbooks.read().await.revision.clone();
+            let playbooks: Playbooks =
+                crate::config::parse_yaml(include_str!("../../../configs/playbooks.yaml")).unwrap();
+            let mut guard = state.playbooks.write().await;
+            let mut first = Box::pin(update_playbooks(
+                State(state.clone()),
+                admin.clone(),
+                Ok(ApiJson(UpdatePlaybooksRequest {
+                    playbooks: playbooks.playbooks.clone(),
+                    revision: old.clone(),
+                })),
+            ));
+            let mut second = Box::pin(update_playbooks(
+                State(state.clone()),
+                admin.clone(),
+                Ok(ApiJson(UpdatePlaybooksRequest {
+                    playbooks: playbooks.playbooks.clone(),
+                    revision: old,
+                })),
+            ));
+            assert!(futures_util::poll!(first.as_mut()).is_pending());
+            assert!(futures_util::poll!(second.as_mut()).is_pending());
+            guard.revision = "published-playbooks".into();
+            drop(guard);
+            for future in [finish(first).await, finish(second).await] {
+                assert_eq!(future.0, StatusCode::CONFLICT, "{future:?}");
+                assert_eq!(future.1["details"]["reason"], "version_changed");
+            }
+        }
+
+        // Alerting.
+        {
+            let old = state.alerting.read().await.revision.clone();
+            let mut guard = state.alerting.write().await;
+            let request = || {
+                Ok(ApiJson(AlertingUpdate::Valid(UpdateAlertingRequest {
+                    revision: old.clone(),
+                    destinations: vec![],
+                    events: vec![],
+                })))
+            };
+            let mut first = Box::pin(update_alerting_config(
+                State(state.clone()),
+                admin.clone(),
+                request(),
+            ));
+            let mut second = Box::pin(update_alerting_config(
+                State(state.clone()),
+                admin.clone(),
+                request(),
+            ));
+            assert!(futures_util::poll!(first.as_mut()).is_pending());
+            assert!(futures_util::poll!(second.as_mut()).is_pending());
+            guard.revision = "published-alerting".into();
+            drop(guard);
+            for future in [finish(first).await, finish(second).await] {
+                assert_eq!(future.0, StatusCode::CONFLICT, "{future:?}");
+                assert_eq!(future.1["details"]["reason"], "version_changed");
+            }
+        }
+
+        // Correlation.
+        {
+            let old = state.correlation_config.read().await.revision.clone();
+            let mut guard = state.correlation_config.write().await;
+            let request = || {
+                Ok(ApiJson(UpdateCorrelationRequest {
+                    config: CorrelationConfig::default(),
+                    revision: old.clone(),
+                }))
+            };
+            let mut first = Box::pin(update_correlation_config(
+                State(state.clone()),
+                admin.clone(),
+                request(),
+            ));
+            let mut second = Box::pin(update_correlation_config(
+                State(state.clone()),
+                admin.clone(),
+                request(),
+            ));
+            assert!(futures_util::poll!(first.as_mut()).is_pending());
+            assert!(futures_util::poll!(second.as_mut()).is_pending());
+            guard.revision = "published-correlation".into();
+            drop(guard);
+            for future in [finish(first).await, finish(second).await] {
+                assert_eq!(future.0, StatusCode::CONFLICT, "{future:?}");
+                assert_eq!(future.1["details"]["reason"], "version_changed");
+            }
+        }
+    }
 }

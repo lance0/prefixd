@@ -885,13 +885,18 @@ impl Playbooks {
 
     /// Save playbooks to a YAML file, creating a .bak backup first.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.save_with_bytes(path).map(|_| ())
+        self.save_with_bytes(path)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
     }
 
     /// Save and return the exact bytes written, for the config revision.
-    pub(crate) fn save_with_bytes<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>> {
+    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
         self.ensure_valid()?;
-        let yaml = serde_saphyr::to_string(self)?;
+        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
         crate::config::write_config_file(path.as_ref(), &yaml)?;
         Ok(yaml.into_bytes())
     }

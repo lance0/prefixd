@@ -2230,18 +2230,24 @@ and must not contain removed keys or events.
 
 - `inventory.yaml`
 - `playbooks.yaml`, validated against the running settings and speaker
-- correlation, from `correlation.yaml` or, without it, the `correlation`
+- correlation, from `correlation.yaml` or, without it, the inline `correlation`
   section of `prefixd.yaml`
-- alerting, from `alerting.yaml` only
+- alerting, from `alerting.yaml`; without it, reload compares inline `alerting`
+  in `prefixd.yaml` with the running copy
 
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`, just
-like startup. Only `alerting.yaml` and `correlation.yaml` may be absent.
-
-A missing directory, dangling symlink or unreadable file stops reload.
+like startup. Only `alerting.yaml` and `correlation.yaml` may be absent. A
+missing directory, dangling symlink or unreadable file stops reload.
 The error names the file and every running section stays
 unchanged. When `correlation.yaml` replaces inline correlation, reload checks
-inline fields but does not look up unused adapter secrets. Every other
-`prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is
+inline fields but does not look up unused adapter secrets. Without
+`alerting.yaml`, equal inline alerting adopts the `prefixd.yaml` revision and
+source so saves keep working; different inline alerting keeps the running copy,
+reports the `alerting` keys in `restart_required`, and makes alerting saves
+return `409 conflict_config_revision` with `details.reason: "restart_required"`.
+Adding `alerting.yaml` and reloading, or restarting the controller, recovers.
+Deleting `alerting.yaml` and reloading follows the same rule, so it never
+leaves alerting pointing at a missing file. Every other `prefixd.yaml` key is
 read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
 the next startup would refuse.
@@ -2278,21 +2284,34 @@ Only `playbooks.yaml`, `alerting.yaml` and `correlation.yaml` have API `PUT`
 routes; inventory is read-only through the API and changes with reload or a
 restart. Each editable section's `GET` returns an opaque `revision`, and its
 `PUT` requires that value in the JSON body (for correlation, beside the
-`config` object). The revision is keyed HMAC-SHA256 of the exact source bytes
-that produced the running copy, including alerting's inline secrets, not a
-plain file hash. The process-local key is random at startup, so every revision
-changes on restart. A missing revision is refused with `400`; a mismatch with
-the running copy or with a hand-edited file that has not been reloaded is
-refused with `409 conflict_config_revision`, and nothing is written, published
-or audited. The refusal never returns the current revision or secrets. A disk
-read failure during the check (missing, unreadable or larger than 4 MiB) is a
-`500`, never "unchanged".
+`config` object). The revision is keyed HMAC-SHA256 over the section name,
+whether the source is inline `prefixd.yaml` or standalone, and the exact source
+bytes that produced the running copy, including alerting's inline secrets. It
+is not a plain file hash; the same bytes in inline and standalone files have
+different revisions. The process-local key is random at startup, so every
+revision changes on restart, while a save that writes identical bytes keeps
+the same revision. Inline correlation also falls back to `prefixd.yaml` when
+`correlation.yaml` is absent.
 
-Alerting `***` sentinels are merged only after the revision matches, so the new
-revision describes the merged file. API writes and reload are serialized, but
-an external editor can still write between the check and the atomic rename and
-be overwritten; use the API or a revision-aware editor when concurrent edits
-matter. See [configuration revisions](api.md#configuration-revisions).
+A missing revision is refused with `400`; a mismatch with the running copy or
+with a hand-edited file that has not been reloaded is refused with `409
+conflict_config_revision` and `details.reason` (`version_changed`,
+`file_changed` or `restart_required`), and nothing is written, published or
+audited. The refusal never returns the current revision or secrets. A disk
+read failure during the check (missing, unreadable, not a regular file or
+larger than 4 MiB) is a `500`, never "unchanged". A serialized save over 4 MiB
+is a `400 validation_failed` before any backup or temporary file is written.
+
+Alerting `***` sentinels are merged after the revision matches and before
+validation, so the new revision describes the merged file. Saves create a
+`0600` temporary file, preserve an existing file's mode before the atomic
+rename, keep a new file at `0600`, tighten an older wider `.bak`, and remove
+the temporary file on failure; a save makes the controller's user the owner.
+API writes and reload are serialized, but an external editor can still write
+between the check and the atomic rename and be overwritten; use the API or a
+revision-aware editor when concurrent edits matter. See
+[configuration revisions](api.md#configuration-revisions) and
+[file mode checks](../how-to/upgrading.md#check-configuration-file-modes-after-upgrading).
 
 ---
 
