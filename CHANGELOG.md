@@ -244,6 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
+  with the standalone `prefixd-router-check` binary. It compares exact UDP
+  host discard rules with read-only route and filter observations on
+  vJunos-router 25.4R1.12.
 - **[Connect Wanguard 9 with a signed webhook](docs/how-to/detectors/wanguard.md).**
   The recipe uses the generic webhook adapter for one incoming victim host in
   dry-run, documents the Wanguard action settings and a signed sample request,

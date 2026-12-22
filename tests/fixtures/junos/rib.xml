@@ -1,0 +1,21 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <instance-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
+    <instance-core>
+      <instance-name>master</instance-name>
+      <instance-rib>
+        <irib-name>inetflow.0</irib-name>
+        <irib-route-count>2</irib-route-count>
+        <irib-active-count>1</irib-active-count>
+        <irib-holddown-count>0</irib-holddown-count>
+        <irib-hidden-count>1</irib-hidden-count>
+      </instance-rib>
+      <instance-rib>
+        <irib-name>inet6flow.0</irib-name>
+        <irib-route-count>2</irib-route-count>
+        <irib-active-count>1</irib-active-count>
+        <irib-holddown-count>0</irib-holddown-count>
+        <irib-hidden-count>1</irib-hidden-count>
+      </instance-rib>
+    </instance-core>
+  </instance-information>
+</rpc-reply>
