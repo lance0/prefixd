@@ -16,26 +16,19 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
-import { useConfigDraft, useStaleConfirmation } from "@/hooks/use-config-draft"
+import { useConfigDraft, useReloadBoundary, type SaveFailure } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { configSignature, correlationReview } from "@/lib/config-change-review"
+import { reportRemovalFailure } from "@/lib/config-removal"
 import { playbookMode } from "@/lib/playbook-mode"
 import type {
   ConfigPlaybook,
   CorrelationConfig,
+  CorrelationConfigResponse,
   MatchDimension,
   SourceConfig,
   SourceMode,
@@ -44,6 +37,7 @@ import { Plus, Pencil, Trash2, Save, Loader2, Link as LinkIcon } from "lucide-re
 import Link from "next/link"
 
 import { SavedUnread } from "@/components/dashboard/config-alerts"
+import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { CorrelationAlerts } from "./correlation-alerts"
 import { WebhookAdaptersEditor } from "./webhook-adapters"
 
@@ -70,6 +64,17 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
   const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const { isAdmin } = usePermissions()
   const [formState, setFormState] = useState<CorrelationConfig | null>(null)
+  const saveButton = useRef<HTMLButtonElement>(null)
+  const baseRevision = useRef<string | undefined>(undefined)
+  baseRevision.current = doc.base?.revision
+
+  const review = useConfigSaveReview<CorrelationConfig>({
+    staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}\u0000${doc.base?.revision ?? ""}`,
+    draftKey: configSignature(formState ?? data?.config ?? null),
+    currentRevision: () => baseRevision.current,
+  })
+
+  useReloadBoundary(review.close)
   const isDirty = formState !== null
   useUnsavedChanges(isDirty)
   useLayoutEffect(() => onDirtyChange(isDirty), [isDirty, onDirtyChange])
@@ -94,12 +99,31 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
   }
 
   const handleSave = async () => {
-    if (!formState || validationErrors.length > 0) return
+    if (!formState || validationErrors.length > 0 || !doc.base) return
+    const reviewData = correlationReview(doc.base.config, formState)
+
+    if (!reviewData.changed) {
+      review.noChange()
+
+      return
+    }
 
     try {
-      if (!(await doc.save((revision) => updateCorrelationConfig(formState, revision)))) return
-      setFormState(null)
-      toast.success("Correlation config saved")
+      await review.request({
+        ...reviewData,
+        revision: doc.base.revision,
+        payload: formState,
+        returnFocus: saveButton,
+        save: async (config) => {
+          const saved = await doc.save((revision) => updateCorrelationConfig(config, revision))
+
+          if (!saved) return { saved: false }
+          setFormState(null)
+          toast.success("Correlation config saved")
+
+          return { saved: true }
+        },
+      })
     } catch (e) {
       toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     }
@@ -207,6 +231,8 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
         {isAdmin && (
           <CorrelationAlerts draft={doc} mine={form} onLoad={discard} />
         )}
+        {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+        {review.dialog}
 
         {isAdmin && isDirty && (
           <div className="flex justify-end gap-2">
@@ -220,6 +246,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
               Cancel
             </Button>
             <Button
+              ref={saveButton}
               size="sm"
               onClick={handleSave}
               disabled={doc.busy || doc.saveBlocked || validationErrors.length > 0}
@@ -250,17 +277,32 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
 function SignalSourceCards({ locked }: { locked: boolean }) {
   const response = useCorrelationConfig()
   const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
-  const { isAdmin } = usePermissions()
-  const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
+  const docRef = useRef(doc)
+  docRef.current = doc
+  const dataRef = useRef(response.data)
+  dataRef.current = response.data
+  const currentRevision = useRef<string | undefined>(undefined)
+  currentRevision.current = doc.base?.revision ?? response.data?.revision
+  const { isAdmin, canReloadConfig } = usePermissions()
+  const [open, setOpen] = useState<{ kind: "add" | "edit"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
 
-  const show = (kind: "add" | "edit" | "remove", name = "") => {
+  const review = useConfigSaveReview<CorrelationConfig>({
+    staleKey: `${response.data?.revision ?? ""}\u0000${response.data?.loaded_at ?? ""}`,
+    draftKey: "",
+    currentRevision: () => currentRevision.current,
+  })
+
+  useReloadBoundary(review.close)
+
+  const show = (kind: "add" | "edit", name = "") => {
     opener.current = document.activeElement
     doc.start()
     setOpen({ kind, name })
   }
 
   const close = () => {
+    review.close()
     doc.end()
     setOpen(null)
   }
@@ -272,29 +314,86 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
     if (opener.current instanceof HTMLElement) opener.current.focus()
   }
 
-  useStaleConfirmation(doc, open?.kind === "remove" ? open.name : null, close)
-
   if (!response.data) return null
 
   const sources = Object.entries(response.data.config.sources ?? {})
-  const base = doc.base?.config
-  const editing = open && base && open.kind !== "remove" ? open : null
+  const base = doc.base?.config ?? response.data.config
+  const editing = open && doc.base?.config ? open : null
+
+  type SourceVersion = { config: CorrelationConfig; revision: string; loaded_at: string }
 
   /** Saves the sources; throws the controller's refusal. */
-  const persist = async (next: Record<string, SourceConfig>, done: string) => {
-    if (!base || !(await doc.save((revision) => updateCorrelationConfig({ ...base, sources: next }, revision)))) return
-    toast.success(done)
-    setOpen(null)
+  const persist = async (
+    version: SourceVersion,
+    next: Record<string, SourceConfig>,
+    done: string,
+    warning?: string,
+    onFailure?: (failure: SaveFailure<CorrelationConfigResponse>) => void,
+  ) => {
+    if (!version.revision || doc.unsupported) return false
+    const nextConfig = { ...version.config, sources: next }
+    const reviewData = correlationReview(version.config, nextConfig)
+
+    if (!reviewData.changed) {
+      review.noChange()
+
+      return false
+    }
+
+    return review.request({
+      ...reviewData,
+      revision: version.revision,
+      payload: nextConfig,
+      warning,
+      save: async (config) => {
+        const ok = await docRef.current.save(
+          (revision) => updateCorrelationConfig(config, revision),
+          version,
+          (failure) => onFailure?.(failure),
+        )
+
+        if (!ok) return { saved: false }
+        toast.success(done)
+        setOpen(null)
+
+        return { saved: true }
+      },
+    })
   }
 
   const handleDeleteSource = async (name: string) => {
-    const next = { ...base?.sources }
+    const version = response.data
+
+    if (!version?.revision || doc.unsupported) return
+    const next = { ...version.config.sources }
     delete next[name]
+    opener.current = document.activeElement
+    let failure: SaveFailure<CorrelationConfigResponse> | null = null
+
+    const report = (error?: Error) => {
+      reportRemovalFailure({
+        name,
+        expectedRevision: version.revision,
+        latestRevision: failure?.latest?.revision ?? dataRef.current?.revision,
+        reason: failure?.reason ?? null,
+        error,
+        canReload: canReloadConfig,
+        reload: () => { void docRef.current.reload() },
+      })
+    }
 
     try {
-      await persist(next, `Removed source "${name}"`)
+      const saved = await persist(
+        { config: version.config, revision: version.revision, loaded_at: version.loaded_at },
+        next,
+        `Removed source "${name}"`,
+        `This will remove the signal source "${name}" and its weight configuration. Events from this source will still be accepted using the default weight.`,
+        (info) => { failure = info },
+      )
+
+      if (!saved) report()
     } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      report(e instanceof Error ? e : new Error("Failed to update correlation configuration"))
     }
   }
 
@@ -329,6 +428,11 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
         {open ? null : <SavedUnread draft={doc} />}
       </CardHeader>
       <CardContent className={sources.length === 0 ? "p-0" : undefined}>
+        {!editing && !review.open ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+        {!editing && !review.open && doc.base ? (
+          <CorrelationAlerts draft={doc} mine={doc.base.config} onLoad={handleLoad} />
+        ) : null}
+        {review.dialog}
         {sources.length === 0 ? (
           <EmptyState
             title="No signal sources configured"
@@ -394,7 +498,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => show("remove", name)}
+                      onClick={() => { void handleDeleteSource(name) }}
                       disabled={locked}
                       className="h-6 text-xs px-2 text-destructive hover:text-destructive"
                     >
@@ -416,6 +520,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
           onClose={close}
           onCloseAutoFocus={returnFocus}
           onSave={(name, source) => persist(
+            { config: base, revision: doc.base?.revision ?? "", loaded_at: doc.base?.loaded_at ?? "" },
             { ...base.sources, [name]: source },
             editing.kind === "add" ? `Added source "${name}"` : `Updated source "${name}"`,
           )}
@@ -425,42 +530,14 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
           isNew={editing.kind === "add"}
           busy={doc.busy}
           saveBlocked={doc.saveBlocked}
+          notice={review.notice}
+          onEdit={review.close}
           alerts={(name, source) => (
             <CorrelationAlerts draft={doc} mine={{ ...base, sources: { ...base.sources, [name]: source } }} onLoad={handleLoad} />
           )}
         />
       ) : null}
 
-      {/* Delete Confirmation Dialog */}
-      <AlertDialog open={open?.kind === "remove"} onOpenChange={(next) => { if (!next && !doc.busy) close() }}>
-        <AlertDialogContent onCloseAutoFocus={returnFocus}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove signal source</AlertDialogTitle>
-            <AlertDialogDescription>
-              This will remove the signal source{" "}
-              <span className="font-mono font-semibold">{open?.name}</span>{" "}
-              and its weight configuration. Events from this source will still be accepted
-              using the default weight.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {base ? <CorrelationAlerts draft={doc} mine={base} onLoad={close} /> : null}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={doc.busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                // The confirmation stays until the controller answers.
-                event.preventDefault()
-
-                if (open) void handleDeleteSource(open.name)
-              }}
-              disabled={doc.busy || doc.saveBlocked}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {doc.busy ? "Removing…" : "Remove"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Card>
   )
 }
@@ -475,17 +552,21 @@ function SourceDialog({
   isNew,
   busy,
   saveBlocked,
+  onEdit,
+  notice,
   alerts,
 }: {
   onClose: () => void
   onCloseAutoFocus: (event: Event) => void
-  onSave: (name: string, config: SourceConfig) => Promise<void>
+  onSave: (name: string, config: SourceConfig) => Promise<boolean | void>
   initialName: string
   initialConfig?: SourceConfig
   existingNames: string[]
   isNew: boolean
   busy: boolean
   saveBlocked: boolean
+  onEdit?: () => void
+  notice?: string | null
   alerts: (name: string, config: SourceConfig) => ReactNode
 }) {
   const id = useId()
@@ -518,6 +599,7 @@ function SourceDialog({
   }
 
   const toggleDimension = (dim: MatchDimension) => {
+    onEdit?.()
     setMatchDims((prev) =>
       prev.includes(dim) ? prev.filter((d) => d !== dim) : [...prev, dim]
     )
@@ -554,6 +636,7 @@ function SourceDialog({
             {isNew ? "Add signal source" : `Edit source: ${initialName}`}
           </DialogTitle>
         </DialogHeader>
+        {notice ? <p role="status" className="text-xs text-muted-foreground">{notice}</p> : null}
         {alerts(name.trim() || "new-source", source)}
         <fieldset disabled={busy} className="min-w-0 space-y-4 py-2 disabled:pointer-events-none">
           <div className="space-y-1.5">
@@ -561,7 +644,7 @@ function SourceDialog({
             <Input
               id={`${id}-name`}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => { onEdit?.(); setName(e.target.value) }}
               disabled={!isNew}
               placeholder="e.g., fastnetmon"
               className="h-8 text-xs font-mono"
@@ -569,7 +652,7 @@ function SourceDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-type`}>Type</Label>
-            <Select value={type} onValueChange={setType}>
+            <Select value={type} onValueChange={(value) => { onEdit?.(); setType(value) }}>
               <SelectTrigger id={`${id}-type`} className="h-8">
                 <SelectValue />
               </SelectTrigger>
@@ -586,7 +669,7 @@ function SourceDialog({
               id={`${id}-weight`}
               type="number"
               value={weight}
-              onChange={(e) => setWeight(e.target.value)}
+              onChange={(e) => { onEdit?.(); setWeight(e.target.value) }}
               className="h-8 text-xs"
               min={0}
               step={0.1}
@@ -598,6 +681,7 @@ function SourceDialog({
               value={mode}
               onValueChange={(v) => {
                 if (v !== "primary" && v !== "corroborating") return
+                onEdit?.()
                 setMode(v)
 
                 if (v === "primary") {

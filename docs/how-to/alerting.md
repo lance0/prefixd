@@ -381,7 +381,8 @@ secrets shown as `***`. Editing and sending a test alert need the admin role.
 3. Choose events per destination, or leave them unset to use the global list.
    Check **Operational incidents** on each destination that should receive
    [operational incidents](#send-operational-incidents).
-4. Select **Save**. The controller merges `***` secrets with the running
+4. Select **Save**, review the masked changes in the dialog, and confirm. The
+   controller merges `***` secrets with the running
    destinations, validates the whole configuration, writes `alerting.yaml` at
    mode `0600` (or preserves the existing file's mode), keeps the previous
    file as `alerting.yaml.bak` without widening its mode, and applies it at

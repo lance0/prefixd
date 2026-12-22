@@ -8,7 +8,7 @@ import { NotificationPreferencesPanel } from "@/components/dashboard/notificatio
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig } from "@/lib/api"
-import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
@@ -139,6 +139,7 @@ describe("operator configuration accessible names", () => {
     expect(label?.control).toBe(second)
     expectUniqueIds()
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
   })
@@ -197,6 +198,7 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByRole("button", { name: "Form" }))
     expect(screen.getByText(/Source: custom.*Customer: east.*≥ 0 pps.*≥ 5,000,000,000 bps/)).toBeVisible()
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
     const saved = JSON.parse(controller.calls("PUT", "/v1/config/playbooks")[0].body ?? "")
     expect(saved.playbooks[0].match).toStrictEqual({ vector: "udp_flood", customer_id: "east", source: "custom", min_pps: 0, min_bps: 5000000000 })
