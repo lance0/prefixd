@@ -749,10 +749,12 @@ enforcement returns; dry-run never supplies a deletion acknowledgement.
 
 Independent housekeeping and peer observations continue after failed mutations.
 Each scheduler mutation rechecks the current row and pending intent under the
-shared lifecycle mutex; the mutex is released before the next rule. Both gRPC adapters
-bound complete mutation responses, including body and trailers, to 30 seconds
-per attempt, with at most three attempts, on the repair path: each reconciliation
-pass retries a failed announce or delete from the durable intent.
+shared lifecycle mutex and releases it before the next rule. On both backends,
+one background add or delete gets 30 seconds in total. Up to three attempts
+share that time, including the wait for a client, the 100 and 200 ms backoffs,
+and the response body and trailers. A quick transient failure can recover in
+the same turn. A silent speaker uses the whole budget on the first attempt.
+Reconciliation retries unfinished work from durable intent on a later pass.
 
 While active, a one-second expiry tick withdraws this POP's due rules without a
 full pass; standby does no expiry work and the tick does not change withdrawal
@@ -830,12 +832,10 @@ A speaker that needs more than three seconds for one mutation now gets these
 outcomes on every interactive call, and its rules are installed or removed by
 reconciliation instead.
 
-TTL expiry, reconciliation repair, the safety rechecks and the lease re-add run
-in the scheduler and keep the durable retry budget. Each holds the lifecycle
-mutex for one rule at a time, so an interactive request that queues behind one
-of them against a wedged speaker can wait for that rule's whole budget: about
-90 seconds with GoBGP (three 30-second attempts) and about 30 seconds with
-rustbgpd, which does not retry an attempt that ran out its own deadline.
+An interactive request queued behind TTL expiry, reconciliation repair, a
+safety recheck or a lease re-add can still wait up to 30 seconds for that
+speaker mutation. This limit applies to the speaker call, not database work,
+other requests ahead in the queue or the whole scheduler pass.
 
 A small window remains when an operator withdraws a rule within seconds of its
 timed-out add. If the delete reaches the speaker first and answers not found,

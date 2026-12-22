@@ -726,6 +726,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A background add or delete now spends at most 30 seconds waiting on the
+  speaker, including retries. A queued withdrawal no longer waits through
+  three separate 30-second timeouts for one change.
 - A multi-rule detector ban no longer holds up withdrawals for one timeout
   per rule. FlowSpec adds stop at the first timeout or after six seconds
   across the event. A slow speaker can still accept eight rules at 500 ms each.

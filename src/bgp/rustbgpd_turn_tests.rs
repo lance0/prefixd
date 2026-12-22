@@ -507,6 +507,117 @@ async fn a_later_owner_mismatch_never_hides_an_ambiguous_attempt() {
     }
 }
 
+#[tokio::test]
+async fn background_budget_releases_queued_withdrawal_after_late_refusal() {
+    let _guard = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let daemon = Daemon::default();
+    daemon.reply.close();
+    daemon
+        .errors
+        .lock()
+        .unwrap()
+        .push_back(Status::unavailable("late"));
+    let (speaker, _server) = speaker(&daemon).await;
+    tokio::time::pause();
+    crate::api::handlers::wedged_speaker_tests::queued_withdrawal(
+        Arc::new(speaker),
+        &daemon.reply.entered,
+        async {
+            tokio::time::advance(Duration::from_millis(29_950)).await;
+            daemon.reply.open();
+        },
+    )
+    .await;
+    assert_eq!(daemon.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn background_budget_covers_all_rustbgpd_mutations() {
+    for op in OPS {
+        let daemon = Daemon::default();
+        let (speaker, _server) = speaker(&daemon).await;
+        let scene = Scene::new(Duration::from_secs(600));
+        tokio::time::pause();
+        daemon
+            .errors
+            .lock()
+            .unwrap()
+            .push_back(Status::unavailable("fast"));
+        let start = tokio::time::Instant::now();
+        within(scene.run(&speaker, op, false, None)).await.unwrap();
+        assert_eq!(daemon.sent().len(), 2, "{op:?}");
+        assert!(
+            (Duration::from_millis(100)..=Duration::from_millis(102)).contains(&start.elapsed())
+        );
+        for ms in [5000, 15000, 25000, 29950] {
+            daemon.reply.close();
+            if ms == 29950 {
+                daemon
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push_back(Status::deadline_exceeded("late"));
+            }
+            let count = daemon.sent().len();
+            let start = tokio::time::Instant::now();
+            let (result, ()) = tokio::join!(scene.run(&speaker, op, false, None), async {
+                within(daemon.reply.entered.notified()).await;
+                tokio::time::advance(Duration::from_millis(ms)).await;
+                daemon.reply.open();
+            });
+            let elapsed = start.elapsed();
+            assert_eq!(daemon.sent().len(), count + 1, "{op:?}: {ms}");
+            if ms == 29950 {
+                assert!(result.unwrap_err().to_string().contains("DeadlineExceeded"));
+                assert!(
+                    elapsed <= Duration::from_millis(30_001),
+                    "{op:?}: {elapsed:?}"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(elapsed, Duration::from_millis(ms));
+            }
+        }
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
+async fn background_budget_clips_rustbgpd_retry_without_losing_ambiguity() {
+    let (speaker, _server) = speaker(&Daemon::default()).await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let mut budgets = Vec::new();
+    let result: Result<()> = speaker
+        .mutation_call(
+            "AddFlowSpec",
+            RetryPolicy::Durable,
+            Mutation::Add(crate::fence::fixture::auth()),
+            |left| {
+                budgets.push(left);
+                let first = budgets.len() == 1;
+                async move {
+                    if first {
+                        tokio::time::advance(Duration::from_secs(20)).await;
+                        Err(Status::unavailable("first"))
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            },
+        )
+        .await;
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("Unavailable"), "{error}");
+    // Pausing after connect can leave the timer wheel between millisecond ticks.
+    assert_eq!(budgets.len(), 2);
+    assert_eq!(budgets[0], Duration::from_secs(30));
+    assert!((Duration::from_millis(9899)..=Duration::from_millis(9900)).contains(&budgets[1]));
+    assert!((Duration::from_secs(30)..=Duration::from_millis(30_001)).contains(&start.elapsed()));
+}
+
 /// With a live turn and lifetime the policies are unchanged: three attempts
 /// 100 and 200 ms apart, one under a bounded policy,
 /// and no retry of a status that says why it refused.

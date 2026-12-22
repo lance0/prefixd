@@ -919,8 +919,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
 }
 
 /// Test speaker that accepts the request and never answers a FlowSpec mutation.
-/// Each attempt models a backend spending its own deadline, so a bounded call
-/// shows one attempt where the retrying path spends the whole budget.
+/// The caller's interactive deadline ends the wait.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct MuteFlowSpec {
@@ -932,17 +931,9 @@ pub struct MuteFlowSpec {
 
 #[cfg(test)]
 impl MuteFlowSpec {
-    /// What one unanswered attempt costs on the retrying path.
-    pub const ATTEMPT: std::time::Duration = std::time::Duration::from_secs(30);
-    /// Attempts one call makes before it reports no answer.
-    pub const ATTEMPTS: usize = 3;
-
     async fn mute(&self, attempts: &std::sync::atomic::AtomicUsize) -> Result<()> {
-        for _ in 0..Self::ATTEMPTS {
-            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tokio::time::sleep(Self::ATTEMPT).await;
-        }
-        Ok(())
+        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
     }
 }
 
@@ -951,17 +942,11 @@ impl MuteFlowSpec {
 impl crate::bgp::FlowSpecWriter for MuteFlowSpec {
     async fn announce(&self, _rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
         auth.ensure()?;
-        self.mute(&self.adds).await?;
-        Err(crate::error::PrefixdError::BgpAnnouncementFailed(
-            "no answer".into(),
-        ))
+        self.mute(&self.adds).await
     }
     async fn withdraw(&self, _rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
         turn.ensure()?;
-        self.mute(&self.deletes).await?;
-        Err(crate::error::PrefixdError::BgpWithdrawalFailed(
-            "no answer".into(),
-        ))
+        self.mute(&self.deletes).await
     }
 }
 

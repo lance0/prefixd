@@ -27,12 +27,12 @@ pub(crate) fn valid_peer_interface(interface: &str) -> bool {
 /// How a mutation may spend time against the speaker, chosen by who is waiting.
 ///
 /// Every intent this controller sends is durable, so a transient failure is
-/// always repairable. The reconciler therefore keeps a retry budget, while a
-/// caller holding the lifecycle mutex makes one bounded attempt and lets
-/// reconciliation finish the job.
+/// always repairable. The reconciler can retry within a mutation's deadline.
+/// Interactive callers make one bounded attempt and leave repair to reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryPolicy {
-    /// Three attempts of up to 30 s each, for callers that may wait.
+    /// Up to three attempts sharing 30 s for a mutation. Ordinary reads
+    /// retain their per-attempt deadlines.
     Durable,
     /// One attempt returning inside [`GUARDED_RPC_DEADLINE`].
     Bounded,

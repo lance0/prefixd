@@ -829,11 +829,13 @@ async fn complete_rpc_deadline_bounds_stalled_response_body() {
             }
         })
         .await
-        .expect("stalled unary body must not outlive all three RPC deadlines");
+        .expect("stalled unary body must not outlive its budget");
         assert!(result.unwrap_err().to_string().contains("DeadlineExceeded"));
-        assert_eq!(headers_sent.load(SeqCst), 3);
-        assert!(start.elapsed() >= Duration::from_secs(90));
-        assert!(start.elapsed() < Duration::from_secs(91));
+        // Only reads retain independent per-attempt deadlines.
+        let attempts = if daemon { 3 } else { 1 };
+        assert_eq!(headers_sent.load(SeqCst), attempts);
+        let budget = Duration::from_secs(30 * attempts as u64);
+        assert!((budget..budget + Duration::from_secs(1)).contains(&start.elapsed()));
     }
     tokio::time::resume();
     server.abort();
