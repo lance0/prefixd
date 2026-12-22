@@ -371,6 +371,21 @@ there that prefixd doesn't use counts too. The corroborator route refuses a blan
 `source` and a NUL in any text field. A `source` with leading or trailing spaces
 is accepted as sent and counts as a different source.
 
+#### Operator text
+
+Every write route refuses a NUL character in operator-supplied text before it
+stores a row or sends a speaker change. This covers `reason` on manual and VPN
+mitigation creation, lifetime extension, single and bulk withdrawal, safelist
+additions, automation pause and resume, and diversion creation and withdrawal,
+plus the safelist `prefix` and VPN `scope` paths. The answer is
+`400 validation_failed` with
+`invalid request: <field> must not contain a NUL character`; withdrawal routes
+keep their `"withdrawal": "not_saved"` body. The message names the field and
+never the value. NUL is checked before length limits. Usernames, token names,
+token sources and POPs already use restricted character sets that exclude NUL.
+Configuration files and saves refuse NUL in stored configuration text as
+described under [configuration validation](configuration.md#validation).
+
 Confidence validation includes adapter-mapped events, after their existing
 confidence normalization. Generic webhook adapters
 retain their configured scaling and clamping to 0–1. Rejected confidence does not consume the external event ID; corrected
@@ -1224,9 +1239,9 @@ Authorization: Bearer <token>
 | Param | Type | Description |
 |-------|------|-------------|
 | `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses, like any other multi-value status filter: `status=withdrawing` alone selects only rows with a pending request, and `status=active,withdrawing` selects rows whose stored status is `active` or that have a pending request |
-| `customer_id` | string | Filter by customer |
+| `customer_id` | string | Exact case-sensitive customer ID without NUL |
 | `q` | string | Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; at most 256 UTF-8 bytes and no NUL. Empty matches every row; `%`, `_` and backslash have no wildcard meaning |
-| `victim_ip` | string | Filter by target: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
+| `victim_ip` | string | Filter by target without NUL: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
@@ -1236,7 +1251,9 @@ Authorization: Bearer <token>
 
 `q` combines with the other filters before ordering, cursor continuation and page limits.
 It searches persisted rows, including customer IDs no longer in the current inventory.
-Oversized searches and searches containing NUL return `400`.
+Oversized searches and searches containing NUL return `400`. `customer_id` and
+`victim_ip` containing NUL return `400`; ordinary exact matches, including
+`victim_ip=any`, are unchanged.
 
 A concrete `pop` filters rows before ordering, cursor continuation and page limits.
 Identifiers match stored values exactly, including case, spaces and Unicode;
@@ -1606,9 +1623,10 @@ up to 1,024 UTF-8 bytes. Manual creation and safelist additions accept an empty
 string; a withdrawal reason must contain non-whitespace text. Manual creation and
 withdrawal require a string `reason`; safelist additions also accept an omitted
 or `null` reason. Authorized requests with an overlong reason, or a withdrawal
-with a blank one, return `400`; a missing or non-string required reason returns
-`422`. Withdrawal records add the authenticated actor prefix after checking the
-submitted reason.
+with a blank one, return `400`; a NUL returns `400 validation_failed` naming
+`reason` as described under [operator text](#operator-text); a missing or
+non-string required reason returns `422`. Withdrawal records add the
+authenticated actor prefix after checking the submitted reason.
 
 Policing rates must round-trip exactly through the speaker's `f32` bytes/second
 encoding. Rates of 1, 7, 8 and 9 bits/second are supported, including fractional
@@ -1957,8 +1975,8 @@ Content-Type: application/json
 ```
 
 Requires Operator or Admin access. `reason` must contain non-whitespace text and
-fit within 1,024 UTF-8 bytes; the actor comes from authentication. Unknown fields
-are refused. `ttl_seconds` must be positive and within the current effective TTL
+fit within 1,024 UTF-8 bytes without NUL; the actor comes from authentication.
+Unknown fields are refused. `ttl_seconds` must be positive and within the current effective TTL
 bounds, including when `guardrails.require_ttl` is false. It means remaining
 lifetime from the database update time, **not** seconds added to the old expiry.
 The update is monotonic: an already sufficient expiry returns `extended: false`
@@ -2176,7 +2194,9 @@ Content-Type: application/json
 or overlong reason returns `400` with a withdrawal error body: code
 `invalid_reason`, `"withdrawal": "not_saved"`, and
 `"error": "invalid request: reason must contain text and be at most 1024 UTF-8 bytes"`.
-A reason with a NUL character gets the same answer: PostgreSQL cannot store it.
+A reason with a NUL character returns `400` with code `validation_failed`,
+`"withdrawal": "not_saved"`, and
+`"error": "invalid request: reason must not contain a NUL character"`.
 
 **Response (200 OK):**
 
@@ -2299,7 +2319,7 @@ Content-Type: application/json
 |---|---|---|---|
 | `mitigation_ids` | array of UUIDs | yes | Up to 100 mitigation IDs to withdraw |
 | `operator_id` | string | no | Legacy field, ignored; authenticated operator identity is authoritative |
-| `reason` | string | yes | Non-whitespace reason for withdrawal, at most 1,024 UTF-8 bytes; blank returns `400` |
+| `reason` | string | yes | Non-whitespace reason for withdrawal, 1,024 UTF-8 bytes at most and without NUL; blank or NUL returns `400` |
 
 **Response (200 OK):**
 
@@ -2420,7 +2440,7 @@ Authorization: Bearer <token>
 | Param | Type | Description |
 |-------|------|-------------|
 | `status` | string | Filter by status: `open`, `resolved`, `expired` |
-| `vector` | string | Filter by attack vector |
+| `vector` | string | Exact case-sensitive attack vector without NUL; a value containing NUL returns `400` |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `s1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -3086,7 +3106,8 @@ that ingests heavily but never seems to attach.
 **Query parameters:**
 
 - `limit` *(optional, default 100, range 1–1000)* — Page size.
-- `source` *(optional)* — Filter by signal source name.
+- `source` *(optional)* — Exact case-sensitive signal source name without NUL;
+  a value containing NUL returns `400`.
 
 **Response:**
 
@@ -3176,7 +3197,8 @@ Content-Type: application/json
 ```
 
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
-IPv4 form, because it would never protect the IPv4 host.
+IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
+`reason` returns `400 validation_failed` naming that field.
 
 Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
@@ -3273,6 +3295,9 @@ The row carries the authenticated operator, the prefix as `target_id`, and
 rolls the delete back. The delete takes the controller lifecycle lock and
 checks a fresh fence turn immediately before commit.
 
+**Response (400 Bad Request)** — the path prefix is over 1,024 bytes or contains
+a NUL; nothing is deleted or audited.
+
 **Response (404 Not Found)** — prefix is not in the safelist; no audit row is
 written.
 
@@ -3329,8 +3354,11 @@ and a `suppressed` count. It never logs the attempted username or password, and
 an unknown username looks the same as a wrong password. See
 [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
-**Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
-request is rejected before operator lookup or the username login throttle.
+**Response (403 Forbidden):** `http.auth.mode: none` disables named login with
+`login_disabled`; `http.auth.mode: mtls` disables it with `login_disabled_mtls`
+because clients authenticate by certificate and a session would be unused. The
+request is rejected before operator lookup, the username login throttle, or any
+session write.
 
 **Response (503 Service Unavailable):** `lookup_unavailable` means the
 controller could not read the session or operator. `storage_unavailable`
@@ -4895,7 +4923,11 @@ before the atomic rename, leave a new file at `0600`, and replace a `.yaml.bak`
 copy through a private temporary file whose mode is never wider than the file.
 The temporary file is removed on failure. A save makes the controller's user
 the file owner and its primary group the group owner unless the directory is
-setgid. See
+setgid. Configuration text that can reach PostgreSQL or a mitigation reason
+refuses NUL on startup, reload, `prefixd --check`, saves and event preview
+drafts, with `400 validation_failed` and `details.errors` naming the position
+or field and never the value; see
+[configuration validation](configuration.md#validation). See
 [keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
 
 ### Config Playbooks
@@ -6003,6 +6035,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `token_pop_mismatch` | 403 | API token is bound to another POP |
 | `source_not_bound` | 403 | Ingest credential is not bound to the claimed source |
 | `login_disabled` | 403 | Password login is disabled in auth mode `none` |
+| `login_disabled_mtls` | 403 | Password login is disabled in auth mode `mtls`; use a client certificate |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
 | `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
@@ -6387,9 +6420,9 @@ withdraw, a timeout before the withdrawal is saved returns `503`
 is saved returns `500` with `"withdrawal": "pending"`.
 
 Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
-at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
-or overlong reason returns `400` with a JSON error and an omitted reason (`{}`)
-`422`. A request with no body and no JSON content type returns `415`, and an
+at most 1,024 UTF-8 bytes without NUL, sent with `Content-Type: application/json`.
+A blank or overlong reason returns `400` with a JSON error and an omitted reason
+(`{}`) `422`; a NUL reason returns `400 validation_failed` naming `reason`. A request with no body and no JSON content type returns `415`, and an
 empty body with that content type `400`; both return JSON errors in the
 withdrawal route's documented shape. The first withdrawal reason and requester are immutable; a
 later request, or a controller latch that already recorded a reason, keeps

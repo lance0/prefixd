@@ -24,6 +24,7 @@ struct MockLeases {
 #[derive(Debug, Default)]
 pub struct MockAnnouncer {
     rules: Arc<RwLock<Vec<FlowSpecRule>>>,
+    mutations: Arc<std::sync::atomic::AtomicUsize>,
     blackholes: RwLock<Vec<BlackholeRoute>>,
     leases: std::sync::Mutex<MockLeases>,
     peers: std::sync::Mutex<Vec<PeerStatus>>,
@@ -49,6 +50,7 @@ impl MockAnnouncer {
     pub fn new() -> Self {
         Self {
             rules: Arc::new(RwLock::new(Vec::new())),
+            mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             blackholes: RwLock::default(),
             leases: Default::default(),
             peers: std::sync::Mutex::new(vec![PeerStatus {
@@ -76,6 +78,7 @@ impl MockAnnouncer {
     pub fn with_peers(peers: Vec<PeerStatus>) -> Self {
         Self {
             rules: Arc::new(RwLock::new(Vec::new())),
+            mutations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             blackholes: RwLock::default(),
             leases: Default::default(),
             peers: std::sync::Mutex::new(peers),
@@ -140,6 +143,15 @@ impl MockAnnouncer {
 
     pub async fn announced_count(&self) -> usize {
         self.rules.read().await.len()
+    }
+
+    pub fn mutation_calls(&self) -> usize {
+        self.mutations.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn record_mutation(&self) {
+        self.mutations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The owner's lease deadline passed: the daemon withdraws everything it added.
@@ -231,6 +243,7 @@ impl FlowSpecWriter for MockAnnouncer {
     }
 
     async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+        self.record_mutation();
         self.validate_flowspec_key(&rule.nlri)?;
         super::announcer::validate_add_scope(rule)?;
         for action in &rule.actions {
@@ -268,6 +281,7 @@ impl FlowSpecWriter for MockAnnouncer {
         lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
+        self.record_mutation();
         self.validate_flowspec_key(&rule.nlri)?;
         super::announcer::validate_add_scope(rule)?;
         for action in &rule.actions {
@@ -297,6 +311,7 @@ impl FlowSpecWriter for MockAnnouncer {
         Ok(generation)
     }
     async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+        self.record_mutation();
         self.validate_flowspec_key(&rule.nlri)?;
         let mut rules = self.rules.write().await;
         turn.ensure()?;
@@ -355,6 +370,7 @@ impl BlackholeSpeaker for MockAnnouncer {
         route: &BlackholeRoute,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<AddOutcome> {
+        self.record_mutation();
         let mut routes = self.blackholes.write().await;
         auth.ensure()?;
         if !route.owner().is_empty()
@@ -378,6 +394,7 @@ impl BlackholeSpeaker for MockAnnouncer {
         lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
+        self.record_mutation();
         let mut routes = self.blackholes.write().await;
         auth.ensure()?;
         if route.owner().is_empty()
@@ -402,6 +419,7 @@ impl BlackholeSpeaker for MockAnnouncer {
         owner: &str,
         turn: &crate::fence::Turn,
     ) -> Result<()> {
+        self.record_mutation();
         super::require_host_route(prefix)?;
         let mut routes = self.blackholes.write().await;
         turn.ensure()?;
@@ -442,6 +460,7 @@ impl InjectionLeases for MockAnnouncer {
         generation: LeaseGeneration,
         lease_seconds: u32,
     ) -> Result<bool> {
+        self.record_mutation();
         let mut leases = self.leases.lock().unwrap();
         let Some(lease) = leases
             .live

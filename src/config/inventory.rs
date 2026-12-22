@@ -103,12 +103,37 @@ impl Inventory {
     /// Reject prefixes and asset addresses that lookups would otherwise skip.
     /// Whole-prefix ownership needs every customer's networks to judge overlap.
     pub fn validate(&self) -> crate::error::Result<()> {
-        for customer in &self.customers {
+        let nul = |path: String| {
+            crate::error::PrefixdError::Config(format!("{path} must not contain a NUL character"))
+        };
+        for (ci, customer) in self.customers.iter().enumerate() {
+            if customer.customer_id.contains('\0') {
+                return Err(nul(format!("inventory customer[{ci}].customer_id")));
+            }
             for prefix in &customer.prefixes {
                 parse_prefix(&customer.customer_id, prefix)?;
             }
-            for asset in customer.services.iter().flat_map(|service| &service.assets) {
-                parse_asset(&customer.customer_id, &asset.ip)?;
+            for (si, service) in customer.services.iter().enumerate() {
+                if service.service_id.contains('\0') {
+                    return Err(nul(format!(
+                        "inventory customer[{ci}] service[{si}].service_id"
+                    )));
+                }
+                if service.name.contains('\0') {
+                    return Err(nul(format!("inventory customer[{ci}] service[{si}].name")));
+                }
+                for (ai, asset) in service.assets.iter().enumerate() {
+                    if asset
+                        .interface
+                        .as_deref()
+                        .is_some_and(|value| value.contains('\0'))
+                    {
+                        return Err(nul(format!(
+                            "inventory customer[{ci}] service[{si}] asset[{ai}].interface"
+                        )));
+                    }
+                    parse_asset(&customer.customer_id, &asset.ip)?;
+                }
             }
         }
         Ok(())
@@ -369,6 +394,58 @@ mod prefix_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn nul_in_inventory_stored_text_is_refused_without_echoing_it() {
+        let marker = "seed-nul-inventory";
+        let bad = format!("bad\0{marker}");
+        let mut cases: Vec<(Inventory, &str)> = Vec::new();
+
+        let mut customer_id = customer("c", &["203.0.113.0/24"]);
+        customer_id.customer_id = bad.clone();
+        cases.push((Inventory::new(vec![customer_id]), "customer_id"));
+
+        let mut service_id = customer("c", &["203.0.113.0/24"]);
+        service_id.services.push(Service {
+            service_id: bad.clone(),
+            name: "web".into(),
+            assets: vec![],
+            allowed_ports: AllowedPorts::default(),
+        });
+        cases.push((Inventory::new(vec![service_id]), "service_id"));
+
+        let mut service_name = customer("c", &["203.0.113.0/24"]);
+        service_name.services.push(Service {
+            service_id: "web".into(),
+            name: bad.clone(),
+            assets: vec![],
+            allowed_ports: AllowedPorts::default(),
+        });
+        cases.push((Inventory::new(vec![service_name]), "name"));
+
+        let mut interface = customer("c", &["203.0.113.0/24"]);
+        interface.services.push(Service {
+            service_id: "web".into(),
+            name: "web".into(),
+            assets: vec![Asset {
+                ip: "203.0.113.10".into(),
+                role: None,
+                interface: Some(bad.clone()),
+            }],
+            allowed_ports: AllowedPorts::default(),
+        });
+        cases.push((Inventory::new(vec![interface]), "interface"));
+
+        for (inventory, field) in cases {
+            let error = inventory.validate().unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+            assert!(
+                error.contains("must not contain a NUL character"),
+                "{field}: {error}"
+            );
+            assert!(!error.contains(marker), "{field}: {error}");
+        }
     }
 
     #[test]

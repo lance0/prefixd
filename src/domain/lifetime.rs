@@ -100,11 +100,13 @@ pub async fn extend_flowspec_lifetime(
     actor: String,
     reason: String,
 ) -> Result<LifetimeExtensionOutcome> {
+    super::refuse_nul("reason", Some(&reason))?;
     if reason.trim().is_empty() || reason.len() > 1024 {
         return Err(PrefixdError::InvalidRequest(
             "reason must contain text and be at most 1024 UTF-8 bytes".into(),
         ));
     }
+    super::validate_string_len(&reason, "reason", super::MAX_STRING_LEN)?;
     // The queue, reads and write preparation share one cutoff. Keep the guard
     // through COMMIT, which is outside the cancellable work.
     let start = tokio::time::Instant::now();

@@ -17,7 +17,7 @@ fn validate_cidr(prefix: &str) -> Result<ipnet::IpNet, PrefixdError> {
     prefix
         .parse::<ipnet::IpNet>()
         .or_else(|_| prefix.parse::<IpAddr>().map(ipnet::IpNet::from))
-        .map_err(|_| PrefixdError::InvalidRequest(format!("invalid prefix: '{}'", prefix)))
+        .map_err(|_| PrefixdError::InvalidRequest("invalid prefix".into()))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -28,7 +28,9 @@ pub struct AddSafelistRequest {
         reason = "Caller-supplied actor is ignored; request authentication determines the actor"
     )]
     operator_id: String,
+    /// IPv4 or IPv6 address or CIDR to protect, without NUL
     prefix: String,
+    /// Optional explanation, at most 1,024 UTF-8 bytes without NUL
     #[serde(default)]
     reason: Option<String>,
 }
@@ -309,7 +311,7 @@ pub async fn list_safelist(
     request_body = AddSafelistRequest,
     responses(
         (status = 201, description = "Safelist entry created; lists overlapping mitigations this request finished withdrawing and reports incomplete work in withdrawal_error", body = AddSafelistResponse),
-        (status = 400, description = "Invalid prefix"),
+        (status = 400, description = "Invalid prefix or a NUL in prefix or reason"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Storage error or unknown safelist commit outcome; check the safelist and active mitigations before retrying"),
@@ -329,16 +331,22 @@ pub async fn add_safelist(
         .begin_turn()
         .map_err(|error| error.status_code())?;
 
+    if let Err(error) = validate_string_len(&req.prefix, "prefix", MAX_STRING_LEN) {
+        return Ok(super::AppError(error).into_response());
+    }
     let prefix = validate_cidr(&req.prefix).map_err(|_| StatusCode::BAD_REQUEST)?;
     // A mapped entry would never protect the IPv4 host it names.
     if let Err(message) = crate::domain::refuse_ipv4_mapped(&prefix) {
         return Ok(super::AppError(PrefixdError::InvalidRequest(message)).into_response());
     }
-    validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if let Some(ref reason) = req.reason {
-        validate_string_len(reason, "reason", MAX_STRING_LEN)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Err(error) =
+        validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).and_then(|()| {
+            req.reason.as_deref().map_or(Ok(()), |reason| {
+                validate_string_len(reason, "reason", MAX_STRING_LEN)
+            })
+        })
+    {
+        return Ok(super::AppError(error).into_response());
     }
 
     let (mut response, saved) = {
@@ -391,6 +399,7 @@ pub async fn add_safelist(
     ),
     responses(
         (status = 204, description = "Safelist entry removed"),
+        (status = 400, description = "Invalid prefix or a NUL in the path prefix"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Prefix not in safelist"),
@@ -402,10 +411,13 @@ pub async fn remove_safelist(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(prefix): Path<String>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Admin)?;
     let operator_id = operator.username;
+    if let Err(error) = validate_string_len(&prefix, "prefix", MAX_STRING_LEN) {
+        return Ok(super::AppError(error).into_response());
+    }
     let turn = state
         .fence
         .begin_turn()
@@ -438,7 +450,7 @@ pub async fn remove_safelist(
         })?;
     if removed {
         tracing::info!(target: "prefixd::api::handlers", prefix = %prefix, operator = %operator_id, "safelist entry removed");
-        Ok(StatusCode::NO_CONTENT)
+        Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(StatusCode::NOT_FOUND)
     }
