@@ -240,6 +240,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Try prefixd with FastNetMon Community on one machine](docs/tutorials/fastnetmon-starter.md).**
+  `docker-compose.fastnetmon.yml` adds FastNetMon Community to the local stack
+  in dry-run, with no router. `scripts/fastnetmon-demo.sh` sends a synthetic
+  flood and shows the event, the rule and FastNetMon's own unban withdrawing
+  it. The normal stack is unchanged unless you select the file.
 - A `possible late add` warning names the matching withdrawal when an
   unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
   expiry. The rule stays in the unknown count. See

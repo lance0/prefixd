@@ -1,0 +1,47 @@
+# Optional FastNetMon Community for the shipped Compose stack: an evaluation kit
+# that always runs in dry-run, with no router. Enable explicitly on a fresh
+# stack with COMPOSE_FILE=docker-compose.yml:docker-compose.fastnetmon.yml; the
+# default stack never reads this file. See docs/tutorials/fastnetmon-starter.md.
+#
+# Never add it to a stack that has announced rules. It switches the controller
+# to dry-run, so leased rules lapse, and it unpublishes BGP port 179.
+# rustbgpd profile only.
+services:
+  fastnetmon:
+    build:
+      context: ./lab/interop
+      dockerfile: fastnetmon.Dockerfile
+    environment:
+      # The notify script's settings. The token itself stays in the mounted file.
+      PREFIXD_API: http://prefixd:8080
+      PREFIXD_TOKEN_FILE: /etc/prefixd/fastnetmon.token
+    ports:
+      # NetFlow and sFlow. Loopback unless FASTNETMON_LISTEN names an address
+      # that your routers can reach.
+      - "${FASTNETMON_LISTEN:-127.0.0.1}:2055:2055/udp"
+      - "${FASTNETMON_LISTEN:-127.0.0.1}:6343:6343/udp"
+    volumes:
+      - ${FASTNETMON_CONF:-./lab/interop/configs/fastnetmon.conf}:/etc/fastnetmon.conf:ro
+      - ${FASTNETMON_NETWORKS:-./lab/interop/configs/fastnetmon-networks}:/etc/networks_list:ro
+      - ./scripts/prefixd-fastnetmon.sh:/usr/local/bin/prefixd-fastnetmon.sh:ro
+      # Written by scripts/compose-bootstrap.sh rustbgpd. Without it, this
+      # service fails to start instead of running without a token.
+      - type: bind
+        source: ./.prefixd/fastnetmon.token
+        target: /etc/prefixd/fastnetmon.token
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+    restart: unless-stopped
+
+  prefixd-rustbgpd:
+    volumes:
+      - ./lab/compose/prefixd-dry-run.yaml:/etc/prefixd/prefixd.yaml:ro
+
+  rustbgpd:
+    ports: !reset []
