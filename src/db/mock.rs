@@ -656,6 +656,13 @@ impl MockRepository {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn age_events(&self, seconds: i64) {
+        for event in self.events.lock().unwrap().iter_mut() {
+            event.ingested_at -= chrono::Duration::seconds(seconds);
+        }
+    }
+
     fn automation_row(&self, pop: &str) -> AutomationControl {
         self.automation
             .lock()
@@ -801,6 +808,58 @@ fn insert_api_token(
     }
     tokens.push((token.clone(), *token_hash));
     Ok(())
+}
+
+impl MockRepository {
+    fn merge_group(
+        &self,
+        group: &SignalGroup,
+        fingerprint: Option<&[u8; 32]>,
+        gates: Option<&[AutomationGate<'_>]>,
+    ) -> Result<()> {
+        let mut groups = self.signal_groups.lock().unwrap();
+        let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) else {
+            return Ok(());
+        };
+        if group.status == SignalGroupStatus::Resolved {
+            existing.status = SignalGroupStatus::Resolved;
+        } else if existing.status == SignalGroupStatus::Open {
+            if let Some(gates) = gates
+                && existing
+                    .primary_dimensions
+                    .pops
+                    .iter()
+                    .any(|pop| !gates.iter().any(|gate| gate.pop == pop))
+            {
+                return Err(PrefixdError::AutomationChanged);
+            }
+            if !existing.corroboration_met && existing.playbook_name.is_none() {
+                existing.playbook_name.clone_from(&group.playbook_name);
+            }
+            if let Some(key) = fingerprint
+                && existing.playbook_name == group.playbook_name
+                && existing.pass_stamp == group.pass_stamp
+            {
+                existing.corroboration_met = true;
+                existing.pass_stamp = Some(SignalGroup::stamp(key));
+            }
+            existing.source_count = group.source_count;
+            existing.derived_confidence = group.derived_confidence;
+            existing.status = group.status;
+            let union = |stored: &mut Vec<String>, incoming: &[String]| {
+                stored.extend_from_slice(incoming);
+                stored.sort();
+                stored.dedup();
+            };
+            let stored = &mut existing.primary_dimensions;
+            let incoming = &group.primary_dimensions;
+            union(&mut stored.customer_ids, &incoming.customer_ids);
+            union(&mut stored.pops, &incoming.pops);
+            union(&mut stored.service_ids, &incoming.service_ids);
+            union(&mut stored.interfaces, &incoming.interfaces);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3820,8 +3879,10 @@ impl RepositoryTrait for MockRepository {
             groups[index].status = SignalGroupStatus::Expired;
             super::record_group_timeout(&groups[index]);
         }
-        groups.push(group.clone());
-        Ok(group.clone())
+        let mut inserted = group.clone();
+        inserted.pass_stamp = None;
+        groups.push(inserted.clone());
+        Ok(inserted)
     }
 
     async fn update_signal_group(
@@ -3834,46 +3895,13 @@ impl RepositoryTrait for MockRepository {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        let mut groups = self.signal_groups.lock().unwrap();
-        if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
-            if group.status == SignalGroupStatus::Resolved {
-                existing.status = SignalGroupStatus::Resolved;
-            } else if existing.status == SignalGroupStatus::Open {
-                let met = existing.corroboration_met;
-                let named = existing.playbook_name.clone();
-                let stored = &existing.primary_dimensions;
-                let union = |stored: &[String], incoming: &[String]| {
-                    let mut values: Vec<String> =
-                        stored.iter().chain(incoming.iter()).cloned().collect();
-                    values.sort();
-                    values.dedup();
-                    values
-                };
-                let mut primary_dimensions = group.primary_dimensions.clone();
-                primary_dimensions.customer_ids =
-                    union(&stored.customer_ids, &group.primary_dimensions.customer_ids);
-                primary_dimensions.pops = union(&stored.pops, &group.primary_dimensions.pops);
-                primary_dimensions.service_ids =
-                    union(&stored.service_ids, &group.primary_dimensions.service_ids);
-                primary_dimensions.interfaces =
-                    union(&stored.interfaces, &group.primary_dimensions.interfaces);
-                *existing = group.clone();
-                // As in PostgreSQL: the first name stays, an unnamed group that
-                // passed gains none, and only the group's playbook sets the pass.
-                if met || named.is_some() {
-                    existing.playbook_name = named;
-                }
-                existing.corroboration_met = met
-                    || (group.corroboration_met && existing.playbook_name == group.playbook_name);
-                existing.primary_dimensions = primary_dimensions;
-            }
-        }
-        Ok(())
+        self.merge_group(group, None, None)
     }
 
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
@@ -3881,25 +3909,10 @@ impl RepositoryTrait for MockRepository {
         #[cfg(test)]
         self.attempted_write();
         self.hold_automation(gates)?;
-        let uncovered = |stored: &SignalGroup| {
-            stored.status == SignalGroupStatus::Open
-                && stored
-                    .primary_dimensions
-                    .pops
-                    .iter()
-                    .any(|pop| !gates.iter().any(|gate| gate.pop == pop))
-        };
-        if whole_group
-            && self
-                .signal_groups
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|stored| stored.group_id == group.group_id && uncovered(stored))
-        {
-            return Err(PrefixdError::AutomationChanged);
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
         }
-        self.update_signal_group(group, fence).await
+        self.merge_group(group, Some(fingerprint), whole_group.then_some(gates))
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {
@@ -4354,12 +4367,11 @@ mod unban_plan_tests {
     #[tokio::test]
     async fn corroboration_stays_met_like_postgres() {
         let repo = MockRepository::new();
-        let mut group =
-            crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        let group = crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
         repo.insert_signal_group(&group, None).await.unwrap();
-        group.corroboration_met = true;
-        repo.update_signal_group(&group, None).await.unwrap();
-        group.corroboration_met = false;
+        repo.corroborate_signal_group(&group, &[1; 32], &[], false, None)
+            .await
+            .unwrap();
         repo.update_signal_group(&group, None).await.unwrap();
         let stored = repo
             .get_signal_group(group.group_id)

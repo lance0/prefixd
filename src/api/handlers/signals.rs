@@ -1016,7 +1016,15 @@ async fn ingest_fastnetmon_inner(
     // Delegate to the existing event ingestion pipeline
     match input.action.as_str() {
         "unban" => handle_unban(state.clone(), &grant, input).await,
-        _ => handle_ban(state.clone(), &grant, input).await,
+        _ => {
+            super::handle_ban_with_adapter(
+                state,
+                &grant,
+                input,
+                super::BanMapping::FastNetMon(&payload.action),
+            )
+            .await
+        }
     }
 }
 
@@ -1130,7 +1138,13 @@ async fn ingest_fastnetmon_hostgroup(
             input.victim_ip = fastnetmon_hostgroup_network(payload.hostgroup_networks.as_deref())
                 .map_err(AppError)?;
             input.vector = classify_fastnetmon_hostgroup(details).map_err(AppError)?;
-            handle_ban(state, grant, input).await
+            super::handle_ban_with_adapter(
+                state,
+                grant,
+                input,
+                super::BanMapping::FastNetMon(&payload.action),
+            )
+            .await
         }
         "unban" => {
             // The ban lookup below reads the ID before the shared unban path does.
@@ -1479,7 +1493,7 @@ async fn ingest_webhook_inner(
                     state.clone(),
                     &grant,
                     input,
-                    Some(&compiled),
+                    super::BanMapping::Webhook(&adapter, &compiled),
                 )
                 .await
                 {
@@ -1967,16 +1981,7 @@ pub async fn list_cached_corroborators_handler(
     .into_response())
 }
 
-/// Recompute a signal group's derived_confidence, source_count and
-/// corroboration_met flag from its events (including corroborators).
-///
-/// PR B: this path now re-resolves the playbook-specific correlation
-/// override using the stored `playbook_name` on the group, and is
-/// allowed to flip `corroboration_met` from false→true even when the
-/// triggering ingest was a corroborator. We deliberately do NOT
-/// actuate a mitigation from here — the next primary-path event will
-/// pick up the flipped flag and trigger normally. This keeps mitigation
-/// actuation single-sourced through `handle_ban`.
+/// A late signal may earn the named policy's pass. Only a primary can act on it.
 async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Result<(), AppError> {
     // A POP that joined the group after its read needs a gate too: read it
     // again. Twice in a row, the group stays as stored, and the next signal or
@@ -2016,76 +2021,48 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
 
     let has_primary = events.iter().any(|e| !e.is_corroborating);
 
-    // Resolve the playbook override using the group's stored playbook_name.
-    // If the group was created before PR B (playbook_name is NULL) or the
-    // playbook has since been removed, fall back to the conservative
-    // pre-PR-B behavior: aggregates update, but we don't flip
-    // corroboration_met → true on the corroborator path.
-    let was_met = group.corroboration_met;
-    let mut newly_met = false;
-    let correlation_config = state.correlation_config.read().await.clone();
-    let playbooks = state.playbooks.read().await.clone();
-    let resolved_playbook = group
-        .playbook_name
-        .as_deref()
-        .and_then(|name| playbooks.enforced_named(name));
-    let playbook_override_for_decay = resolved_playbook.and_then(|p| p.correlation.as_ref());
-    let half_life = correlation_config.effective_decay_half_life(playbook_override_for_decay);
-    let triples: Vec<crate::correlation::ConfidenceTriple> = events
-        .iter()
-        .map(|e| (e.confidence, e.source_weight, e.ingested_at))
-        .collect();
-    let derived = CorrelationEngine::compute_derived_confidence_decayed(
-        &triples,
-        chrono::Utc::now(),
-        half_life,
-    );
+    // Same snapshot and lock order as primary admission.
+    let (derived, earned) = {
+        let playbooks = state.playbooks.read().await;
+        let correlation_config = state.correlation_config.read().await;
+        let resolved_playbook = group
+            .playbook_name
+            .as_deref()
+            .and_then(|name| playbooks.enforced_named(name));
+        let playbook_override_for_decay = resolved_playbook.and_then(|p| p.correlation.as_ref());
+        let half_life = correlation_config.effective_decay_half_life(playbook_override_for_decay);
+        let triples: Vec<crate::correlation::ConfidenceTriple> = events
+            .iter()
+            .map(|e| (e.confidence, e.source_weight, e.ingested_at))
+            .collect();
+        let derived = CorrelationEngine::compute_derived_confidence_decayed(
+            &triples,
+            chrono::Utc::now(),
+            half_life,
+        );
 
-    let new_met = if has_primary {
-        let override_ = playbook_override_for_decay;
-        match (resolved_playbook, group.playbook_name.as_deref()) {
-            (Some(_), _) => {
-                let met = CorrelationEngine::check_corroboration_with_primary(
+        let earned = resolved_playbook.filter(|_| {
+            correlation_config.enabled
+                && CorrelationEngine::check_corroboration_with_primary(
                     count,
                     derived,
                     has_primary,
                     &correlation_config,
-                    override_,
-                );
-                if met && !was_met {
-                    newly_met = true;
-                }
-                // ADR 022 one-shot semantics: corroboration_met is sticky
-                // once true. Decay can lower derived_confidence below the
-                // threshold but must not undo a mitigation decision that
-                // already triggered.
-                met || was_met
-            }
-            (None, Some(missing)) => {
-                tracing::debug!(target: "prefixd::api::handlers",
-                    group_id = %group_id,
-                    playbook = %missing,
-                    "stored playbook_name no longer resolves; keeping previous corroboration_met"
-                );
-                was_met
-            }
-            (None, None) => {
-                // Pre-PR-B group with no resolved playbook yet — preserve
-                // previous behavior.
-                was_met
-            }
-        }
-    } else {
-        // No primary event yet → invariant: corroboration cannot be met
-        // unless it was already true (sticky).
-        was_met
+                    playbook_override_for_decay,
+                )
+        });
+        (
+            derived,
+            earned
+                .map(|book| crate::correlation::pass_fingerprint(&correlation_config, Some(book))),
+        )
     };
-
     let mut updated = group;
     updated.derived_confidence = derived;
     updated.source_count = count;
-    updated.corroboration_met = new_met;
-    if newly_met {
+    if let Some(key) = earned
+        && !updated.passed_under(&key)
+    {
         // No group becomes corroborated while one of its POPs is paused
         // (ADR 039 section 3). The signals still count after resume.
         // The group's own POPs, not this controller's: a pause elsewhere holds
@@ -2105,7 +2082,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
             .collect();
         match state
             .repo
-            .corroborate_signal_group(&updated, &gates, true, None)
+            .corroborate_signal_group(&updated, &key, &gates, true, None)
             .await
         {
             Ok(()) => {
@@ -2121,7 +2098,6 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
             Err(PrefixdError::AutomationPaused) => {
                 tracing::info!(target: "prefixd::api::handlers", group_id = %group_id,
                     "signal group is over its corroboration threshold but automatic mitigations are paused; keeping it open");
-                updated.corroboration_met = was_met;
             }
             Err(error) => return Err(AppError(error)),
         }

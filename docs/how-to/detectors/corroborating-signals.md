@@ -207,17 +207,15 @@ def post_cpu_alert(pop: str, utilization: float):
 All five PR B follow-ups from the ADR 021 review shipped in v0.17.0.
 A few residual operator notes:
 
-- **Mitigation still actuates from the primary path.** A late
-  corroborator can flip `corroboration_met` to true on its own (using
-  the playbook override stored on the group), but the FlowSpec
-  announcement is still triggered by the next primary event for that
-  group. Do not retry a primary event that returned `awaiting_corroboration`.
+- **Only a primary event can trigger mitigation.** A late corroborator
+  can set `corroboration_met` to true. You can see that immediately on
+  `GET /v1/signal-groups/{id}` and on the dashboard. The next matching
+  primary event can use that pass only if the playbook and correlation
+  policy have not changed. Otherwise the group must qualify again.
+  Do not retry a primary event that returned `awaiting_corroboration`.
   If the outcome was saved, `/v1/events` returns `409` for the same source
   and event ID. If the write failed, the ban can be evaluated again.
-  A later primary event has its own response and outcome. The flag is visible on
-  `GET /v1/signal-groups/{id}` and on the dashboard immediately; the
-  mitigation lands when a matching primary ingest happens (which, given the
-  corroborator just confirmed the group, is usually within seconds).
+  A later primary event has its own response and outcome.
 - **Stale playbook names are conservative.** If an operator removed a
   playbook between group creation and a late corroborator landing,
   recompute will keep the v0.16.0 no-flip behavior. Re-add the

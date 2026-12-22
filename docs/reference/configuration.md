@@ -1021,9 +1021,25 @@ Values are weighted by each source's weight and, when
 `confidence_decay_half_life_seconds` is enabled, by event age. Events with null
 or missing confidence contribute 0.0, as do events that sent an explicit 0.0.
 
-`corroboration_met` is sticky: once a group meets `min_sources` and the
-effective `confidence_threshold`, later decay below the threshold does not
-revoke authorization for that group's lifetime.
+`corroboration_met` means the group passed at least once. A pass survives
+decay, a restart and an equivalent save within the open window. It counts
+only for the same named playbook, policy, effective thresholds, half-life
+and source settings. A fresh pass replaces it, even when another POP earned
+the previous pass. Switching to observe and back can reuse an unchanged
+pass if nothing replaced it.
+
+Any change to `sources`, even for an unrelated detector, makes open groups
+qualify again. Existing members keep their original weights and roles until
+the window ends. Changing a webhook adapter's name, `root_path`,
+`fields.confidence`, `transforms.confidence` or `confidence_scale` also
+requires a fresh check. Changing `window_seconds` alone does not: open
+groups keep their deadlines.
+
+Saving withdraws nothing. The next new report uses the new rules. Loosening
+a gate can let that report through. Tightening it can stop a live rule from
+being extended, so the rule expires at its TTL. Check expiry before saving.
+Repeating an event ID that prefixd has already answered does not run the
+gate again.
 
 Until the group qualifies, a ban returns `awaiting_corroboration` with a
 [reason](api.md#ingest-attack-event) comparing the group's score or source
@@ -1752,9 +1768,9 @@ playbooks apply their own matchers to the event.
 With correlation enabled, the selected playbook's
 [overrides](#per-playbook-correlation-overrides) gate the event. If a signal
 group passed under one playbook, an event that selects another playbook must
-pass that playbook's own gate. The pass is tied to the playbook's name, so
-raising thresholds under the same name does not revoke a pass in an open group;
-reordering playbooks is fine.
+pass that playbook's own gate. Raising thresholds under the same name also
+requires a fresh check. Reordering playbooks alone does not invalidate a
+pass if the same playbook still wins.
 
 An admitted event for a rule that already exists extends it, even if the event
 selects a different playbook. The action, rate and [recorded decision](api.md#get-mitigation)
