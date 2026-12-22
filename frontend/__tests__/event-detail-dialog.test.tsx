@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import type { Event } from "@/lib/api"
-import { json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { json, renderApp, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -27,7 +27,7 @@ async function openByKeyboard(index: number) {
   const opener = (await screen.findAllByRole("button", { name: "View event details" }))[index]
   opener.focus()
   fireEvent.click(opener)
-  await settle()
+  await waitFor(() => expect(screen.getByRole("button", { name: "Close panel" })).toHaveFocus())
 
   return opener
 }
@@ -47,9 +47,18 @@ describe("event detail dialog", () => {
     const first = within(dialog).getByRole("link", { name: "203.0.113.2" })
     const last = within(dialog).getByRole("link", { name: /View mitigations for 203.0.113.2/ })
     last.focus()
-    fireEvent.keyDown(last, { key: "Tab" })
+
+    // jsdom dispatches Tab but does not advance focus into the adjacent focus guard.
+    if (fireEvent.keyDown(last, { key: "Tab" }) && dialog.nextElementSibling instanceof HTMLElement) {
+      dialog.nextElementSibling.focus()
+    }
+
     expect(first).toHaveFocus()
-    fireEvent.keyDown(first, { key: "Tab", shiftKey: true })
+
+    if (fireEvent.keyDown(first, { key: "Tab", shiftKey: true }) && dialog.previousElementSibling instanceof HTMLElement) {
+      dialog.previousElementSibling.focus()
+    }
+
     expect(last).toHaveFocus()
 
     fireEvent.keyDown(last, { key: "Escape" })

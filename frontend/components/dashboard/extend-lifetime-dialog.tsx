@@ -102,8 +102,8 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
 
   if (!eligible && !open) return null
 
-  return <Dialog open={open} onOpenChange={(value) => {
-    if (busy) return
+  return <Dialog open={open} onOpenChange={(value, details) => {
+    if (busy) return details.cancel()
 
     if (value) {
       setTtlInput(String(Math.min(maximum, Math.max(minimum, Math.ceil((Date.parse(mitigation.expires_at) - Date.now()) / 1000) + 300))))
@@ -113,7 +113,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
 
     setOpen(value)
   }}>
-    {eligible && <DialogTrigger asChild><Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button></DialogTrigger>}
+    {eligible && <DialogTrigger render={<Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button>} />}
     <DialogContent showCloseButton={!busy} className="max-h-[90dvh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>Extend saved FlowSpec lifetime</DialogTitle>

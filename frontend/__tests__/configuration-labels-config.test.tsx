@@ -1,3 +1,4 @@
+import { choose } from "./support/native-select"
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
@@ -7,7 +8,7 @@ import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import type { AlertingDestination, ConfigPlaybook } from "@/lib/api"
 import { confirmSaveReview, json, renderApp, useFakeController } from "./support/fake-controller"
-import { choose, expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
+import { expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
 
 const controller = useFakeController()
 
@@ -37,9 +38,9 @@ describe("operator configuration accessible names", () => {
     expect(dialog.getByRole("textbox", { name: "victim_ip *" })).toHaveAccessibleDescription('REQUIRED; e.g. "$.target.ip"')
     expect(dialog.getByRole("textbox", { name: /^vector_map/ })).toBeVisible()
     const authentication = dialog.getByRole("combobox", { name: "Authentication" })
-    expect(authentication).toHaveTextContent("HMAC-SHA256")
+    expect(within(authentication).getByRole("option", { selected: true })).toHaveTextContent("HMAC-SHA256")
     await choose(authentication, "Bearer token")
-    expect(dialog.getByRole("combobox", { name: "Authentication" })).toHaveTextContent("Bearer token")
+    expect(within(dialog.getByRole("combobox", { name: "Authentication" })).getByRole("option", { selected: true })).toHaveTextContent("Bearer token")
     expect(dialog.queryByRole("textbox", { name: "Secret env var" })).toBeNull()
     expectUniqueIds()
   })
@@ -50,9 +51,9 @@ describe("operator configuration accessible names", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Add signal source" }))
     expect(dialog.getByRole("textbox", { name: "Name" })).toBeVisible()
     expect(dialog.getByRole("spinbutton", { name: "Weight" })).toHaveValue(1)
-    expect(dialog.getByRole("combobox", { name: "Type" })).toHaveTextContent("Detector")
+    expect(within(dialog.getByRole("combobox", { name: "Type" })).getByRole("option", { selected: true })).toHaveTextContent("Detector")
     await choose(dialog.getByRole("combobox", { name: "Mode" }), "Corroborating (strengthens other sources only)")
-    expect(dialog.getByRole("combobox", { name: "Mode" })).toHaveTextContent("Corroborating")
+    expect(within(dialog.getByRole("combobox", { name: "Mode" })).getByRole("option", { selected: true })).toHaveTextContent("Corroborating")
     expect(dialog.getByRole("button", { name: "customer_id" })).toBeVisible()
   })
 
@@ -77,7 +78,7 @@ describe("operator configuration accessible names", () => {
     expect(masked).toHaveLength(1)
     expect(masked[0]).toHaveAttribute("type", "password")
 
-    if (destination.type === "opsgenie") expect(screen.getByRole("combobox", { name: "Region" })).toHaveTextContent("EU")
+    if (destination.type === "opsgenie") expect(within(screen.getByRole("combobox", { name: "Region" })).getByRole("option", { selected: true })).toHaveTextContent("EU")
     expect(screen.getByRole("button", { name: `Remove ${label} destination 1` })).toBeVisible()
     expectUniqueIds()
   })
@@ -128,7 +129,7 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByLabelText("Service"))
     expect(screen.getByRole("option", { name: "dns" })).toBeVisible()
     expect(screen.queryByRole("option", { name: "web" })).toBeNull()
-    fireEvent.click(screen.getByRole("option", { name: "Any service" }))
+    await choose(screen.getByLabelText("Service"), "Any service")
     fireEvent.change(screen.getByLabelText("Source"), { target: { value: "custom" } })
     fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
     fireEvent.click(screen.getByRole("button", { name: "YAML" }))
@@ -156,7 +157,7 @@ describe("operator configuration accessible names", () => {
     renderApp(<PlaybookEditor playbooks={playbooks} onSave={vi.fn()} saving={false} />)
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("udp")
-    expect(screen.getByRole("combobox", { name: "Vector" })).toHaveTextContent("udp_flood")
+    expect(within(screen.getByRole("combobox", { name: "Vector" })).getByRole("option", { selected: true })).toHaveTextContent("udp_flood")
     expect(screen.getAllByRole("spinbutton", { name: "Rate (bps)" })).toHaveLength(2)
     expect(screen.getByRole("spinbutton", { name: "Min confidence" })).toHaveValue(0.8)
     expect(screen.getByRole("spinbutton", { name: "Min persist (s)" })).toHaveValue(30)

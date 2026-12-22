@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { choose } from "./support/native-select"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { FlowSpecRuleDialog, validateRule, toRequest, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { createSourceOnlyVpn, createVpnFlowSpec, DEFAULT_REQUEST_TIMEOUT_MS, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
@@ -6,8 +7,6 @@ import { compactDestinationPorts, formatFlowSpecRule } from "@/components/dashbo
 import { deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
 const scope: VpnScopeSnapshot = { name: "TRANSIT", identity: { family: "ipv4", rd: "64500:40" }, route_targets: ["64500:777"] }
 const rule = { victim_ip: "203.0.113.10", protocol: "udp", action: "discard" as const, ttl_seconds: 30, reason: "pilot attack" }
 const policy = { family: "ipv4" as const, rd: "64500:40", route_targets: ["64500:777"], allow_source_only: true, min_source_prefix_length: 24, max_source_only_ttl_seconds: 60, max_source_only_active: 10 }
@@ -33,15 +32,6 @@ function preview(vpnScope = scope, sourceOnly = false): JsonValue {
 
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
-})
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
 })
 
 describe("VPN admission boundary", () => {
@@ -97,8 +87,7 @@ describe("VPN admission boundary", () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { bgp: { default_scope: "TRANSIT", vpn_scopes: { TRANSIT: policy } } }, loaded_at: "2026-11-08T12:00:00Z" }))
     const view = renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    await choose(screen.getByRole("combobox", { name: "Routing scope" }), "TRANSIT (VPNv4)")
     fireEvent.change(screen.getByLabelText("Destination IP or CIDR"), { target: { value: "203.0.113.10" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot attack" } })
 
@@ -196,8 +185,7 @@ describe("source-only operator form", { timeout: 10_000 }, () => {
     controller.route("POST", "/v1/vpn/source-rules", () => json({ mitigation_id: "source-only" }))
     const { router } = renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    await choose(screen.getByRole("combobox", { name: "Routing scope" }), "TRANSIT (VPNv4)")
     fireEvent.click(screen.getByRole("checkbox", { name: /Source-only rule/ }))
     expect(screen.getByText(/including safelisted destinations/)).toBeInTheDocument()
     expect(screen.queryByLabelText("Destination IP or CIDR")).not.toBeInTheDocument()
@@ -216,8 +204,7 @@ describe("source-only operator form", { timeout: 10_000 }, () => {
     controller.route("POST", "/v1/vpn/source-rules", () => new Response(body, { status: 200 }))
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    await choose(screen.getByRole("combobox", { name: "Routing scope" }), "TRANSIT (VPNv4)")
     fireEvent.click(screen.getByRole("checkbox", { name: /Source-only rule/ }))
     fireEvent.change(screen.getByLabelText("Source prefix (required)"), { target: { value: "198.51.100.0/24" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot attack" } })
@@ -232,8 +219,7 @@ describe("source-only operator form", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { bgp: { default_scope: "TRANSIT", vpn_scopes: { TRANSIT: policy } }, guardrails: { allow_src_prefix_match: true } }, loaded_at: "2026-11-08T12:00:00Z" }))
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} canSourceOnly={false} />, { withoutAuth: true })
     await settle()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    await choose(screen.getByRole("combobox", { name: "Routing scope" }), "TRANSIT (VPNv4)")
     expect(screen.queryByRole("checkbox", { name: /Source-only rule/ })).not.toBeInTheDocument()
     expect(screen.getByText("Source-only rules require an administrator.")).toBeInTheDocument()
   })
@@ -247,7 +233,6 @@ describe("source-only operator form", { timeout: 10_000 }, () => {
     expect(validateRule(form, { maxPorts: 5, vpnScope: ipv6 })).toHaveProperty("srcPrefix")
   })
 })
-
 
 describe("VPN marking", () => {
   function markedPreview(dscp: number): JsonValue {
@@ -278,10 +263,8 @@ describe("VPN marking", () => {
     controller.route("POST", "/v1/vpn/mitigations/preview", () => json(markedPreview(0)))
     renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     await settle()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Action" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "mark DSCP" }))
+    await choose(screen.getByRole("combobox", { name: "Routing scope" }), "TRANSIT (VPNv4)")
+    await choose(screen.getByRole("combobox", { name: "Action" }), "mark DSCP")
     fireEvent.change(screen.getByLabelText("Destination IP or CIDR"), { target: { value: "203.0.113.10" } })
     fireEvent.change(screen.getByLabelText("DSCP (0–63)"), { target: { value: "0" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot mark" } })

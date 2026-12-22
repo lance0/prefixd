@@ -27,13 +27,8 @@ export const lengthRule = rule("00000000-0000-4000-8000-000000000010", {
   src_ports: [11211], packet_length: { min: 1000, max: 65535 }, triggering_event_id: "event-other",
 })
 
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
 export function installAmplificationEnvironment(controller: FakeController) {
   beforeEach(() => {
-    for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
     vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
     vi.stubGlobal("ResizeObserver", class {
       observe = vi.fn()
@@ -44,12 +39,7 @@ export function installAmplificationEnvironment(controller: FakeController) {
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [sourcePortRule, fragmentRule, lengthRule], count: 3, next_cursor: null, has_more: false }))
   })
 
-  afterEach(() => {
-    for (const [name, descriptor] of originals) {
-      if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-      else Reflect.deleteProperty(Element.prototype, name)
-    }
-  })
+  afterEach(() => vi.unstubAllGlobals())
 }
 
 export const validForm: RuleForm = {

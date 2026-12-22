@@ -1,9 +1,10 @@
+import { choose } from "./support/native-select"
 import { fireEvent, screen, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { json, operatorResponse, renderApp, useFakeController } from "./support/fake-controller"
-import { choose, expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
+import { expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
 
 const controller = useFakeController()
 
@@ -17,7 +18,7 @@ describe("operator configuration accessible names", () => {
     const create = within(await screen.findByRole("dialog", { name: "Create operator" }))
     expect(create.getByLabelText("Username", { exact: true })).toBeVisible()
     expect(create.getByLabelText("Password", { exact: true })).toHaveAttribute("type", "password")
-    expect(create.getByRole("combobox", { name: "Role" })).toHaveTextContent("Operator")
+    expect(within(create.getByRole("combobox", { name: "Role" })).getByRole("option", { selected: true })).toHaveTextContent("Operator")
     fireEvent.click(create.getByRole("button", { name: "Cancel" }))
     fireEvent.click(screen.getByRole("button", { name: "Change password for alice" }))
     const password = within(await screen.findByRole("dialog", { name: "Change password" }))
@@ -40,11 +41,11 @@ describe("operator configuration accessible names", () => {
     renderApp(<NotificationPreferencesPanel />)
     const start = await screen.findByRole("combobox", { name: "Quiet hours start (UTC)" })
     const startId = start.id
-    expect(start).toHaveTextContent("Off")
+    expect(within(start).getByRole("option", { selected: true })).toHaveTextContent("Off")
     await choose(start, "22:00")
-    expect(screen.getByRole("combobox", { name: "Quiet hours start (UTC)" })).toHaveTextContent("22:00")
+    expect(within(screen.getByRole("combobox", { name: "Quiet hours start (UTC)" })).getByRole("option", { selected: true })).toHaveTextContent("22:00")
     expect(screen.getByRole("combobox", { name: "Quiet hours start (UTC)" }).id).toBe(startId)
-    expect(screen.getByRole("combobox", { name: "Quiet hours end (UTC)" })).toHaveTextContent("08:00")
+    expect(within(screen.getByRole("combobox", { name: "Quiet hours end (UTC)" })).getByRole("option", { selected: true })).toHaveTextContent("08:00")
     expectUniqueIds()
   })
 })

@@ -48,7 +48,11 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
 
       // The modal owns keyboard interaction, including when a child control
       // moves focus into a portal. The palette must not stack a second form.
-      if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[data-state="open"]')) return
+      if (document.querySelector(':is([role="dialog"], [role="alertdialog"], [role="menu"])[data-open]')) {
+        gPressedRef.current = false
+
+        return
+      }
 
       // Cmd/Ctrl + K for command palette
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {

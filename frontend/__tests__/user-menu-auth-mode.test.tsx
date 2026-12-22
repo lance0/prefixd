@@ -28,7 +28,10 @@ function session({ mode = "credentials", health = "ok", auth = "ok", operator = 
 }
 
 async function openMenu() {
-  fireEvent.keyDown(await screen.findByRole("button", { name: "Operator menu for alice" }), { key: "Enter" })
+  const trigger = await screen.findByRole("button", { name: "Operator menu for alice" })
+
+  // jsdom does not synthesize a native button click from Enter.
+  if (fireEvent.keyDown(trigger, { key: "Enter" })) fireEvent.click(trigger)
   // Let the auth-loading render's effect cleanup run, and finish any sonner
   // dismissal frames left by the previous test, before a toast can exist.
   await settle()

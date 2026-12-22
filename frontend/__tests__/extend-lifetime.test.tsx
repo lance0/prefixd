@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
+import { Dialog } from "@/components/ui/dialog"
 import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
@@ -23,7 +24,7 @@ function setup(role: "viewer" | "operator" = "operator", fields: Partial<Mitigat
     pop: "test-pop", mode, guardrails: { min_ttl_seconds: minimum, max_ttl_seconds: 1800 },
   }, loaded_at: new Date(now).toISOString() }))
   const onUpdated = vi.fn(async () => {})
-  const view = renderApp(<ExtendLifetimeDialog mitigation={{ ...mitigation, ...fields }} now={now} onUpdated={onUpdated} />)
+  const view = renderApp(<Dialog><ExtendLifetimeDialog mitigation={{ ...mitigation, ...fields }} now={now} onUpdated={onUpdated} /></Dialog>)
 
   return { ...view, onUpdated }
 }
@@ -79,6 +80,27 @@ describe("operator lifetime extension", () => {
     response.resolve(json({ extended: true, previous_expires_at: mitigation.expires_at, mitigation: { ...mitigation, expires_at: new Date(now + 600000).toISOString() } }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(refresh).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the extension open on Escape and outside press until the request finishes", async () => {
+    const response = deferred<Response>()
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => response.promise)
+    setup()
+    await open()
+    const dialog = screen.getByRole("dialog")
+    const backdrop = document.querySelector('[data-slot="dialog-overlay"]')
+    expect(backdrop).toBeVisible()
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
+    await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
+    fireEvent.pointerDown(backdrop!, { button: 0, pointerType: "mouse" })
+    fireEvent.mouseDown(backdrop!)
+    fireEvent.click(backdrop!)
+    expect(screen.getByRole("dialog")).toBe(dialog)
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    expect(screen.getByRole("dialog")).toBe(dialog)
+    response.resolve(json({ extended: true, previous_expires_at: mitigation.expires_at, mitigation }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
   it("shows an explicit unchanged horizon and no-op confirmation", async () => {
@@ -147,7 +169,7 @@ describe("operator lifetime extension", () => {
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
-    view.rerender(<ExtendLifetimeDialog mitigation={mitigation} now={Date.parse(mitigation.expires_at) + 1} onUpdated={view.onUpdated} />)
+    view.rerender(<Dialog><ExtendLifetimeDialog mitigation={mitigation} now={Date.parse(mitigation.expires_at) + 1} onUpdated={view.onUpdated} /></Dialog>)
     expect(screen.getByRole("dialog")).toBeVisible()
     expect(screen.getByRole("status")).toHaveTextContent("no longer eligible")
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
@@ -169,7 +191,7 @@ describe("operator lifetime extension", () => {
     controller.route("POST", "/v1/mitigations/rule-1/extend", () => response.promise)
     const view = setup()
     view.onUpdated.mockImplementation(async () => {
-      view.rerender(<ExtendLifetimeDialog mitigation={{ ...mitigation, status: "withdrawn", withdrawn_at: new Date(now).toISOString() }} now={now} onUpdated={view.onUpdated} />)
+      view.rerender(<Dialog><ExtendLifetimeDialog mitigation={{ ...mitigation, status: "withdrawn", withdrawn_at: new Date(now).toISOString() }} now={now} onUpdated={view.onUpdated} /></Dialog>)
     })
 
     await open()

@@ -1,5 +1,6 @@
+import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { ScrubbersContent } from "@/components/dashboard/scrubbers-content"
 import { Sidebar } from "@/components/dashboard/sidebar"
 import { Dialog } from "@/components/ui/dialog"
@@ -8,21 +9,6 @@ import type { OperatorRole } from "@/lib/auth"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
-
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map(name => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
-beforeEach(() => {
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
-})
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
-})
 
 function result(dryRun = false): DiversionPreview {
   return {
@@ -80,15 +66,14 @@ async function setup(dryRun = false, routingScope?: string) {
   controller.route("POST", "/v1/diversions", () => json({ ...result(dryRun).candidate, status: dryRun ? "simulated" : "active" }, 202))
   renderApp(<ScrubbersContent />, { url: "/scrubbers" })
   await screen.findByText("New diversion")
-  fireEvent.keyDown(screen.getByRole("combobox", { name: "Profile" }), { key: "Enter" })
-  fireEvent.click(await screen.findByRole("option", { name: "a" }))
+  await choose(screen.getByRole("combobox", { name: "Profile" }), "a")
   fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.20/32" } })
   fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "198.51.100.0/24" } })
   fireEvent.change(screen.getByLabelText("Destination ports (optional)"), { target: { value: "443" } })
   fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Investigated attack" } })
 }
 
-// Real Radix form interactions on throttled runners; see CONTRIBUTING.md.
+// Real form interactions on throttled runners; see CONTRIBUTING.md.
 describe("manual scrubber workflow", { timeout: 10_000 }, () => {
   it("requires explicit match/target confirmation and preserves the source selector", async () => {
     await setup()
@@ -133,8 +118,7 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
 
   it("previews the protocol chosen from the select and treats Any as no protocol", async () => {
     await setup()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Protocol" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "Any" }))
+    await choose(screen.getByRole("combobox", { name: "Protocol" }), "Any")
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/diversions/preview")[0].body ?? "{}").scope.protocol).toBeNull()
@@ -215,14 +199,12 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
   it("offers source ports only for UDP and never sends them for TCP", async () => {
     await setup()
     expect(screen.queryByLabelText("Source ports (optional)")).not.toBeInTheDocument()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Protocol" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP" }))
+    await choose(screen.getByRole("combobox", { name: "Protocol" }), "UDP")
     fireEvent.change(screen.getByLabelText("Source ports (optional)"), { target: { value: "53, 123" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/diversions/preview")[0].body ?? "{}").scope).toMatchObject({ protocol: 17, src_ports: [53, 123] })
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Protocol" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "TCP" }))
+    await choose(screen.getByRole("combobox", { name: "Protocol" }), "TCP")
     expect(screen.queryByLabelText("Source ports (optional)")).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(2))
@@ -241,16 +223,14 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/diversions", () => json([]))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
     await screen.findByText("New diversion")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Profile" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "a" }))
+    await choose(screen.getByRole("combobox", { name: "Profile" }), "a")
     fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.20/32" } })
     fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "198.51.100.0/24" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Investigated attack" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     expect(await screen.findByText("A TCP diversion through this profile cannot select a source prefix.")).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "" } })
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Protocol" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "Any" }))
+    await choose(screen.getByRole("combobox", { name: "Protocol" }), "Any")
     expect(await screen.findByText("This profile's return leg needs a protocol. Choose TCP or UDP.")).toBeInTheDocument()
     await settle()
     expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(0)
@@ -260,8 +240,7 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     await setup()
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Protocol" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP" }))
+    await choose(screen.getByRole("combobox", { name: "Protocol" }), "UDP")
     await waitFor(() => expect(screen.queryByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })).not.toBeInTheDocument())
   })
 })
@@ -689,7 +668,6 @@ describe("VPN diversion boundary", { timeout: 10_000 }, () => {
     expect(controller.calls("POST", "/v1/diversions")).toHaveLength(0)
   })
 })
-
 
 describe("configured VRF redirect target", { timeout: 10_000 }, () => {
   it("shows the action RT separately from scope RTs in preview and withdrawal", async () => {

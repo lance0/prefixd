@@ -1,3 +1,4 @@
+import { choose } from "./support/native-select"
 import { Suspense } from "react"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
@@ -225,6 +226,8 @@ describe("manual rule dialog", () => {
       expect(close).toHaveBeenCalledWith(false)
     } finally {
       timeout.mockRestore()
+      // Let jsdom finish the pending render frame before replacing its clock.
+      await act(() => vi.runOnlyPendingTimersAsync())
       vi.clearAllTimers()
       vi.useRealTimers()
     }
@@ -273,7 +276,7 @@ describe("manual rule dialog", () => {
     const dialog = await screen.findByRole("dialog", { name: "Create FlowSpec rule" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Destination IP or CIDR/)).toHaveFocus())
-    const order = Array.from(dialog.querySelectorAll<HTMLElement>("input, button")).filter((element) => element.tabIndex >= 0)
+    const order = Array.from(dialog.querySelectorAll<HTMLElement>("input, button, select")).filter((element) => element.tabIndex >= 0)
     expect(order.map((element) => element.getAttribute("id") ?? element.textContent?.trim())).toEqual([
       "fs-ip", "fs-src-prefix", "fs-protocol", "fs-action", "fs-dst", "fs-src", "fs-fragment", "fs-length-min", "fs-length-max",
       "fs-ttl", "fs-reason", "Check admission", "Cancel", "Create rule", "Close",
@@ -311,8 +314,7 @@ describe("manual rule dialog", () => {
     fill(/^Destination IP or CIDR/, "203.0.112.0/22")
     fill(/^Destination ports/, "443")
     fill(/^Reason/, "UDP port 443 subnet attack")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Action" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "police" }))
+    await choose(screen.getByRole("combobox", { name: "Action" }), "police")
     fill(/^Rate/, "8000000")
     const preview = screen.getByRole("region", { name: "Rule preview" })
     expect(preview).toHaveTextContent("match destination 203.0.112.0/22 protocol udp destination-port 443 then rate-limit 8.0 Mbps")

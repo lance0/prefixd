@@ -1,3 +1,4 @@
+import { choose } from "./support/native-select"
 import { act } from "react"
 import { describe, expect, it, vi } from "vitest"
 import { fireEvent, render, screen } from "@testing-library/react"
@@ -30,10 +31,7 @@ describe("browser display timezone", () => {
 
   it("selects a supported timezone through the labelled preference control", async () => {
     render(<TimeZoneProvider><DisplayPreferencesPanel /><TimeReadout /></TimeZoneProvider>)
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Display timezone" }), { key: "Enter" })
-    const option = await screen.findByRole("option", { name: "America/New_York" })
-    option.focus()
-    fireEvent.keyDown(option, { key: "Enter" })
+    await choose(screen.getByRole("combobox", { name: "Display timezone" }), "America/New_York")
     expect(screen.getByLabelText("Display time")).toHaveTextContent("01:30:00 UTC-05:00")
     expect(localStorage.getItem(TIME_ZONE_STORAGE_KEY)).toBe("America/New_York")
   })
