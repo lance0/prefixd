@@ -37,6 +37,9 @@ Then open the dashboard at <http://localhost> in a browser, for example with
 There is no default or shared credential; the bootstrap script creates each
 one.
 
+- **PostgreSQL.** First setup records `PREFIXD_POSTGRES_MAJOR=18` in `.env`.
+  Existing installations without that line stay on 16. Follow the
+  [migration guide](../how-to/upgrading.md#postgresql-16-to-18) to switch.
 - **Database password.** Compose refuses to start without
   `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` writes a
   random one into `.env`, mode 0600, before the first start. It keeps a

@@ -19,8 +19,12 @@ exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager
 
 Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
 directory. Run one block at a time in the same shell. **Stop on any error.**
-Keep the old controller running through preflight. Stage the target Compose
-file in the same deployment directory without replacing your configuration.
+Keep the old controller running through preflight. Stage `docker-compose.yml`,
+`docker-compose.postgres.yml` and `scripts/postgres-guard.sh` together in
+the deployment directory without replacing your configuration. The changed
+service recreates the database container once on the next full `up`. With no
+`PREFIXD_POSTGRES_MAJOR` it keeps 16 and the same data. [Moving to 18](#postgresql-16-to-18)
+is a separate maintenance window, not part of the controller upgrade.
 
 For a release, [verify the upgrade](#verify-before-upgrading) and
 [verify the signed release](#verify-a-signed-release). Set `manifest` to the
@@ -205,6 +209,89 @@ GoBGP, recreate the namespace owner and controller together with
 Do not enable both profiles. Older deployments with the `prefixd` service and
 `./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);
 named volumes do not import their configuration.
+
+## PostgreSQL 16 to 18
+
+**Before.** Use the same release, project, POP, mode, speaker and password
+throughout. This is for the shipped single database and an unused
+`postgres18-data`. Rehearse first. Allow room for both clusters and a private
+backup off the volume. Freeze inputs and retries, record installed rules and
+pending withdrawals, and stop all other controllers, including standbys.
+Leave the speaker running. Without renewal rustbgpd withdraws leased rules
+within the remaining lease. Only still-eligible rules can return. Unleased
+rules, including GoBGP's, can outlive their TTL. Postpone if that is unsafe.
+
+**Move.** Run in Bash from the checkout. Stop on any error. For GoBGP set
+`controller=prefixd-gobgp` instead. Keep this shell open.
+
+```bash
+set -eo pipefail
+controller=prefixd-rustbgpd
+umask 077
+backup=$(mktemp -d "$HOME/prefixd-pg16.XXXXXXXX")
+echo "$backup"
+docker compose stop "$controller"
+rows() {
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
+SELECT max(version) FROM schema_migrations;
+SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM public.%I t ORDER BY 2',
+              tablename, tablename)
+FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C" \gexec
+SQL
+}
+rows > "$backup/before"
+docker compose exec -T postgres pg_dump -Fc -U prefixd prefixd > "$backup/final.dump"
+test -s "$backup/final.dump"
+docker compose stop postgres
+```
+
+Set `PREFIXD_POSTGRES_MAJOR=18` in `.env` (one line, not exported). The
+one-off restore has no TCP listener. It marks the new volume complete only
+after the transaction succeeds and the temporary server stops.
+
+```bash
+docker compose run --rm --no-deps -T -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump"
+docker compose up -d --wait postgres
+rows > "$backup/after"
+cmp "$backup/before" "$backup/after"
+```
+
+**Check.** Require a silent `cmp` (schema version and per-table row hashes).
+A restart [re-adds unchanged leased rules](#lease-re-adds-and-repairs);
+that is not a repair. A pending withdrawal must never be re-announced.
+**Starting any controller on 18 ends the way back**, even with inputs frozen:
+reconciliation alone can change state. Start one controller. Check readiness,
+tokens, lease renewal, pending cleanup and receiving routers against the
+[preflight](#controller-restart) before resuming inputs.
+
+```bash
+docker compose start "$controller"
+```
+
+**Go back instead.** Only before starting a controller on 18, stop any
+restore process. With 18 still selected, invalidate the restored copy so it
+cannot later replace newer intent. This leaves both volumes in place.
+
+```bash
+docker compose stop postgres
+docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
+  cd /var/lib/postgresql
+  if test -f .restored; then mv .restored .restoring; fi'
+```
+
+Set `PREFIXD_POSTGRES_MAJOR=16` in `.env`, then:
+
+```bash
+docker compose up -d --wait postgres
+rows > "$backup/back"
+cmp "$backup/before" "$backup/back"
+docker compose start "$controller"
+```
+
+Repeat the same operational checks. Keep interrupted or rejected 18 storage
+isolated; retry only with a verified unused destination. Never use `down -v`.
+After a controller starts on 18, recover on 18: the 16 copy can now resurrect
+withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
@@ -3225,7 +3312,8 @@ routine undo step for a speaker switch.
 For later releases that add migrations, rehearse a restore, not an in-place
 downgrade. Run `python3 scripts/test-restore-live.py v0.30.0` for the first
 such release after 0.30.0. For subsequent migrations pass the previous
-release tag. The script builds that tag and the candidate commit, uses a
+release tag. Repeat with `--postgres-major 18` to exercise the other Compose
+pin. The script builds that tag and the candidate commit, uses a
 private PostgreSQL container and runs controllers in dry-run mode with the
 in-process speaker. It prints the directory containing the logs.
 

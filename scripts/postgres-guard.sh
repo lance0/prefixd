@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -eu
+fail() {
+    echo "$1 See docs/how-to/upgrading.md: PostgreSQL 16 to 18. Never use down -v." >&2
+    exit 1
+}
+root=/var/lib/postgresql
+case "$PG_MAJOR:$PGDATA" in
+    16:"$root"/data) root=$PGDATA ;;
+    18:"$root"/18/docker) ;;
+    *) fail 'Restore the shipped PostgreSQL image and PGDATA.' ;;
+esac
+# An anonymous image VOLUME can be a perfectly good mount at the expected path.
+if [[ ! $root -ef /pg$PG_MAJOR ]] || grep -q " $root/" /proc/self/mountinfo; then
+    fail 'Restore the named PostgreSQL volume and remove nested mounts.'
+fi
+if [[ $PG_MAJOR == 16 ]]; then
+    [[ -z ${PREFIXD_PG_RESTORE:-} && ! -e /pg18/.restored &&
+       ( -s $PGDATA/PG_VERSION || ! -s /pg18/18/docker/PG_VERSION ) ]] ||
+        fail 'PostgreSQL 18 exists. Restore PREFIXD_POSTGRES_MAJOR=18 or follow Go back.'
+elif [[ ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
+    [[ -s /pg16/PG_VERSION && ! -e $PGDATA ]] || fail 'Restore requires a source and an unused destination.'
+    touch "$root/.restoring"
+    docker-enforce-initdb.sh </dev/null
+    gosu postgres pg_ctl -w start -o "-c listen_addresses=''"
+    pg_restore --exit-on-error --single-transaction -U prefixd -d prefixd
+    gosu postgres pg_ctl -w stop
+    mv "$root/.restoring" "$root/.restored"
+    exit 0
+elif [[ -e /pg18/.restoring || ( -e /pg18/.restored && ! -s $PGDATA/PG_VERSION ) ||
+        ( -s /pg16/PG_VERSION && ! -e /pg18/.restored ) ]]; then
+    fail 'PostgreSQL 18 restore incomplete. Select 16 again or complete the move.'
+fi
+exec docker-entrypoint.sh postgres
