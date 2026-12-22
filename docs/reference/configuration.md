@@ -772,13 +772,15 @@ the first step's `ttl_seconds` and, for a blackhole step,
 accepted and warned about; the hold then lasts until expiry.
 
 While the active controller runs, a one-second check withdraws rules for this
-POP from the speaker whose expiry is at or before now. A long reconciliation
-pass also runs that check between repair candidates, at most once per second
-and outside the lifecycle mutex, so slow repairs do not hold expiry until the
-pass ends. Normally a rule is withdrawn from the speaker within about two
-seconds of its expiry. The lifecycle mutex, database lock and statement waits,
-and the speaker call or retry can still delay it; a rule that expires during a
-speaker call is withdrawn at the next repair boundary or expiry tick. A failed
+POP from the speaker whose expiry is at or before now. A long FlowSpec or
+blackhole repair pass also runs that check between repair candidates, at most
+once per second and outside the lifecycle mutex, so slow repairs do not hold
+expiry until the pass ends. Orphan cleanup does not run the check, so its
+deletes can delay expiry by their own mutation budget. Normally a rule is
+withdrawn from the speaker within about two seconds of its expiry. The
+lifecycle mutex, database lock and statement waits, and the speaker call or
+retry can still delay it; the one-second gate can skip a repair boundary, and a
+due rule is withdrawn by the expiry tick or a later repair candidate. A failed
 read or delete stops further checks for that pass and pauses expiry ticks until
 the next normal pass; a failed save leaves that row for the next pass. Standby
 does not check.

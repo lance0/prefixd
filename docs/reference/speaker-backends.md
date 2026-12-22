@@ -757,12 +757,14 @@ the same turn. A silent speaker uses the whole budget on the first attempt.
 Reconciliation retries unfinished work from durable intent on a later pass.
 
 While active, a one-second expiry tick withdraws this POP's due rules without a
-full pass. During a long repair pass, the same check also runs between repair
-candidates, at most once per second and outside the lifecycle mutex, so a slow
-speaker does not hold expiry until the pass ends; standby does no expiry work
-and these checks do not change withdrawal retry or attribution. A failed read
-or delete stops further checks for that pass and pauses expiry ticks until the
-next normal pass, while a failed save skips only that row.
+full pass. During a long FlowSpec or blackhole repair pass, the same check also
+runs between repair candidates, at most once per second and outside the
+lifecycle mutex, so a slow speaker does not hold expiry until the pass ends.
+Orphan cleanup does not run the check, so its deletes can delay expiry by their
+own mutation budget. Standby does no expiry work and these checks do not change
+withdrawal retry or attribution. A failed read or delete stops further checks
+for that pass and pauses expiry ticks until the next normal pass, while a
+failed save skips only that row.
 
 ### Scheduler database waits
 

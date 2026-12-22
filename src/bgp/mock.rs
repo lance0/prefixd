@@ -593,6 +593,30 @@ impl PeerObserver for MockAnnouncer {
 /// Test speaker with injectable faults: `fail_adds` covers blackhole and FlowSpec
 /// adds, and the other blackhole faults leave FlowSpec alone.
 #[cfg(test)]
+#[derive(Default)]
+pub struct ReadHook(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for ReadHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ReadHook")
+    }
+}
+
+#[cfg(test)]
+impl ReadHook {
+    pub fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        if let Some(hook) = self.0.lock().unwrap().take() {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FaultyBlackholes {
     pub inner: MockAnnouncer,
@@ -628,6 +652,8 @@ pub struct FaultyBlackholes {
     pub leased_adds: std::sync::atomic::AtomicUsize,
     /// The owner every delete passed, in order.
     pub delete_owners: std::sync::Mutex<Vec<String>>,
+    /// The prefix every blackhole delete passed, in order.
+    pub blackhole_delete_prefixes: std::sync::Mutex<Vec<String>>,
     /// `lease_seconds` of every leased add and renewal, in order.
     pub lease_seconds: std::sync::Mutex<Vec<u32>>,
     /// Every renewal fails with a transport error.
@@ -655,6 +681,10 @@ pub struct FaultyBlackholes {
     /// Lost and taken back once the next mutation applied, before its reply.
     pub flicker_before_reply:
         std::sync::Mutex<Option<std::sync::Arc<crate::fence::ControllerFence>>>,
+    /// Runs once before the next FlowSpec inventory snapshot.
+    pub before_flowspec_read: ReadHook,
+    /// Runs once before the next blackhole inventory snapshot.
+    pub before_blackhole_read: ReadHook,
 }
 
 #[cfg(test)]
@@ -876,6 +906,7 @@ impl FlowSpecReader for FaultyBlackholes {
                 "FlowSpec read failed".into(),
             ));
         }
+        self.before_flowspec_read.run();
         self.inner.list_active().await
     }
 }
@@ -935,6 +966,10 @@ impl BlackholeSpeaker for FaultyBlackholes {
         use std::sync::atomic::Ordering::SeqCst;
         let delete = self.deletes.fetch_add(1, SeqCst) + 1;
         self.delete_owners.lock().unwrap().push(owner.into());
+        self.blackhole_delete_prefixes
+            .lock()
+            .unwrap()
+            .push(prefix.to_string());
         if self.fail_delete_at.load(SeqCst) == delete {
             return Err(crate::error::PrefixdError::BgpWithdrawalFailed(
                 "delete failed".into(),
@@ -961,6 +996,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
                 "ABORTED: local intent changed during the read".into(),
             ));
         }
+        self.before_blackhole_read.run();
         let mut inventory = self.inner.list_blackholes().await?;
         inventory.unrecognized = self.unrecognized.lock().unwrap().clone();
         inventory.expired = self.expired.lock().unwrap().clone();
