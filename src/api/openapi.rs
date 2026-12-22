@@ -702,6 +702,18 @@ mod tests {
     }
 
     #[test]
+    fn preview_documents_ports_the_service_does_not_allow() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let field = &schemas["PolicyPreview"]["properties"]["disallowed_dst_ports"];
+        assert_eq!(field["type"], "array", "{field}");
+        assert!(field.to_string().contains("inventory"), "{field}");
+        let protocol = &schemas["PolicyPreview"]["properties"]["disallowed_protocol"];
+        assert_eq!(protocol["type"], serde_json::json!(["string", "null"]));
+        assert!(schemas["Attempt"]["properties"]["disallowed"].is_null());
+    }
+
+    #[test]
     fn vpn_family_capabilities_document_the_check_time() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let family = &doc["components"]["schemas"]["VpnFamilyCapability"];

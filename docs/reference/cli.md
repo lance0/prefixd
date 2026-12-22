@@ -924,6 +924,12 @@ Rules, in admission order:
 Not checked: quotas, safelist, pause, existing rules, pending rules, diversions, correlation group, detector credentials, adapter mapping, duplicates, speaker, router
 ```
 
+If the service's [allowed ports](configuration.md#allowed-ports) in the inventory
+leave out some of the sample's destination ports, the output lists them with the
+protocol, such as `Ports not allowed for UDP by this service's inventory: 443`.
+`Ports left out` lists allowed ports over the limit of eight. If no port is allowed, the output says that
+prefixd refuses such a ban and never makes a rule for all ports instead.
+
 The command sends the file as written, up to 1 MiB, in one request. `-f json`
 prints the controller's whole report.
 

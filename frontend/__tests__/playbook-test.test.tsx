@@ -52,6 +52,8 @@ function report(kind: "draft" | "loaded", winner = "edge"): EventPreview {
         action_type: "police", rate_bps: 8_333_332, ttl_seconds: 120, unban_hold_seconds: 0, check: "passed", code: null,
       }],
       omitted_dst_ports: [],
+      disallowed_dst_ports: [],
+      disallowed_protocol: null,
       correlation_enabled: false,
       corroborating_only: false,
       thresholds: null,
@@ -148,6 +150,32 @@ describe("testing a sample attack", () => {
     press()
     expect(within(await screen.findByRole("list", { name: "Rules" })).getByText("Not checked")).toBeVisible()
     expect(screen.queryByText(/passed/)).toBeNull()
+  })
+
+  it("lists ports the service does not allow apart from those over the limit", async () => {
+    controller.route("POST", PREVIEW, () => {
+      const answer = report("draft")
+
+      return json({ ...answer, policy: { ...answer.policy, omitted_dst_ports: [9], disallowed_dst_ports: [80, 123], disallowed_protocol: "udp" } })
+    })
+    await open()
+    press()
+    expect(await screen.findByText("Destination ports not allowed for UDP by this service's inventory: 80, 123")).toBeVisible()
+    expect(screen.getByText("Destination ports left out, over the limit: 9")).toBeVisible()
+  })
+
+  it.each([
+    ["no_allowed_ports", "edge wins, but this service's inventory allows none of the sample's destination ports for TCP. prefixd refuses such a ban. It never makes a rule for all ports instead."],
+    ["too_many_ports", "edge wins, but its rules are refused: too many ports."],
+  ])("explains a refusal with %s", async (code, message) => {
+    controller.route("POST", PREVIEW, () => {
+      const answer = report("draft")
+
+      return json({ ...answer, policy: { ...answer.policy, status: "refused", code, rules: [], disallowed_dst_ports: [80], disallowed_protocol: "tcp" } })
+    })
+    await open()
+    press()
+    await waitFor(() => expect(status()).toHaveTextContent(message))
   })
 
   it("asks for a retry when the controller does not answer", async () => {
