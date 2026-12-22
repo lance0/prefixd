@@ -1104,6 +1104,23 @@ fn flowspec_rule_for_admission(
     Ok(rule)
 }
 
+/// Only speaker dispatch stops. Admission, including its final outcome write,
+/// still runs in priority order under the same lifecycle guard.
+#[derive(Default)]
+struct EventAdds {
+    end: Option<tokio::time::Instant>,
+}
+
+impl EventAdds {
+    fn next_deadline(&mut self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        let end = *self
+            .end
+            .get_or_insert(now + std::time::Duration::from_secs(6));
+        (now < end).then_some(end.min(now + crate::bgp::GUARDED_RPC_DEADLINE))
+    }
+}
+
 /// Caller holds the lifecycle mutex; commit desired state before any speaker mutation.
 /// The announcement makes one bounded attempt: a wedged speaker returns an
 /// unconfirmed outcome that reconciliation repairs from the persisted intent.
@@ -1116,6 +1133,7 @@ async fn persist_new_mitigation(
     actor: &CreationActor,
     turn: &Turn,
     saved_error: Option<fn(Uuid) -> PrefixdError>,
+    mut adds: Option<&mut EventAdds>,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
     turn.ensure()?;
@@ -1172,12 +1190,19 @@ async fn persist_new_mitigation(
             "mitigation expired during persistence; announcement skipped");
         return Ok(Some(AnnouncementOutcome::Unconfirmed));
     }
+    let mut auth = crate::bgp::AddAuth::new(turn, mitigation.expires_at, state.clock.as_ref());
+    if let Some(window) = adds.as_deref_mut() {
+        let Some(end) = window.next_deadline() else {
+            return Ok(Some(AnnouncementOutcome::Unconfirmed));
+        };
+        auth = auth.with_cutoff(end);
+    }
     match crate::domain::announce_flowspec(
         state.announcer.as_ref(),
         &rule,
         state.lease.as_deref(),
         crate::bgp::RetryPolicy::Bounded,
-        crate::bgp::AddAuth::new(turn, mitigation.expires_at, state.clock.as_ref()),
+        auth,
     )
     .await
     {
@@ -1232,6 +1257,9 @@ async fn persist_new_mitigation(
             )));
         }
         Err(error) => {
+            if let (Some(window), PrefixdError::BgpAddTimeout(_)) = (adds, &error) {
+                window.end = Some(tokio::time::Instant::now());
+            }
             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                 "mitigation intent retained after unconfirmed BGP announcement");
             return Ok(Some(AnnouncementOutcome::Unconfirmed));
@@ -3065,6 +3093,7 @@ async fn admit_ban(
     let mut rules = Vec::with_capacity(decision.intents.len());
     let mut errors = Vec::new();
     let mut created_any = false;
+    let mut adds = EventAdds::default();
     for (selected, owner) in decision.intents.into_iter().zip(owners) {
         let crate::policy::SelectedIntent { intent, selection } = selected;
         let scope = intent.match_criteria.clone();
@@ -3190,9 +3219,16 @@ async fn admit_ban(
                     state.settings.guardrails.max_lifetime_seconds,
                 )?;
                 mitigation.record_policy(decision_record());
-                let announcement_outcome =
-                    persist_new_mitigation(&state, repo, &mut mitigation, &actor, turn, None)
-                        .await?;
+                let announcement_outcome = persist_new_mitigation(
+                    &state,
+                    repo,
+                    &mut mitigation,
+                    &actor,
+                    turn,
+                    None,
+                    Some(&mut adds),
+                )
+                .await?;
                 (mitigation, announcement_outcome)
             };
 
@@ -4344,6 +4380,7 @@ pub async fn create_mitigation(
         &actor,
         &turn,
         Some(crate::error::manual_saved_unconfirmed),
+        None,
     )
     .await
     {
@@ -5401,6 +5438,7 @@ mod tests {
                     &CreationActor::detector("test"),
                     &state.fence.begin_turn().unwrap(),
                     None,
+                    None,
                 )
                 .await;
                 let persisted = repo.get_mitigation(mitigation.mitigation_id).await.unwrap();
@@ -5495,6 +5533,7 @@ mod tests {
                         &mut mitigation,
                         &CreationActor::detector("test"),
                         &state.fence.begin_turn().unwrap(),
+                        None,
                         None,
                     )
                     .await
@@ -8228,6 +8267,7 @@ playbooks:
         f.repo.get_mitigation(id).await.unwrap().unwrap()
     }
 
+    mod add_window;
     mod preview;
     mod waiting;
 
@@ -10028,6 +10068,7 @@ mod wedged_speaker_tests {
                 &CreationActor::detector("amp-test"),
                 &state.fence.begin_turn().unwrap(),
                 None,
+                Some(&mut super::EventAdds::default()),
             )
             .await
             .unwrap();
@@ -11247,6 +11288,7 @@ mod unban_hold_tests {
             &mut late,
             &CreationActor::Operator("admin".into()),
             &f.state.fence.begin_turn().unwrap(),
+            None,
             None,
         )
         .await

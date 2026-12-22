@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Check each rule in multi-rule ban responses.** Some saved rules can now
+  return `unconfirmed` sooner, without an add attempt. The next successful
+  reconciliation pass can install missing rules that are still eligible.
+  See [Interactive speaker deadline](docs/reference/speaker-backends.md#interactive-speaker-deadline).
 - **Add configuration revisions to every config `PUT`.** `GET
   /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
   now return an opaque top-level `revision`, and their `PUT` requests must send
@@ -722,6 +726,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A multi-rule detector ban no longer holds up withdrawals for one timeout
+  per rule. FlowSpec adds stop at the first timeout or after six seconds
+  across the event. A slow speaker can still accept eight rules at 500 ms each.
 - **Bad detector values get a `400` instead of a rule or an endless retry.**
   Every ingest route refuses a blank source, a ban with a negative `bps` or
   `pps`, and a NUL character, which PostgreSQL can't store and which used to

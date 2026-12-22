@@ -619,7 +619,7 @@ pub struct FaultyBlackholes {
     pub leased_flowspec_adds: std::sync::atomic::AtomicUsize,
     /// The owner every FlowSpec delete passed, in order.
     pub flowspec_delete_owners: std::sync::Mutex<Vec<String>>,
-    /// The next leased FlowSpec add waits for `release_flowspec_add`.
+    /// The next FlowSpec add waits for `release_flowspec_add`.
     pub block_flowspec_adds: std::sync::atomic::AtomicBool,
     pub flowspec_add_entered: tokio::sync::Notify,
     pub release_flowspec_add: tokio::sync::Notify,
@@ -643,6 +643,16 @@ impl FaultyBlackholes {
             self.release_lease_reply.notified().await;
         }
         self.reply(result)
+    }
+
+    async fn pause_flowspec_add(&self) {
+        if self
+            .block_flowspec_adds
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.flowspec_add_entered.notify_one();
+            self.release_flowspec_add.notified().await;
+        }
     }
 
     async fn pause_delete(&self) {
@@ -763,6 +773,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.flowspec_adds.fetch_add(1, SeqCst);
+        self.pause_flowspec_add().await;
         if self.fail_adds.load(SeqCst) {
             return Err(PrefixdError::BgpAnnouncementFailed("add failed".into()));
         }
@@ -778,10 +789,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_flowspec_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
-        if self.block_flowspec_adds.swap(false, SeqCst) {
-            self.flowspec_add_entered.notify_one();
-            self.release_flowspec_add.notified().await;
-        }
+        self.pause_flowspec_add().await;
         if self.fail_adds.load(SeqCst) {
             // As UNIMPLEMENTED from a rolled-back daemon: nothing is created.
             return Err(PrefixdError::BgpAnnouncementFailed(

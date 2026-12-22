@@ -795,11 +795,20 @@ receives when that time runs out.
 ### Interactive speaker deadline
 
 A caller holding the lifecycle mutex cannot wait for that budget, so admission,
-manual creation, operator single and bulk withdrawal, detector unban and the
-safelist withdrawal make one speaker attempt bounded by a fixed three-second
-deadline. The deadline is not configurable. A speaker that accepts connections
-and never answers therefore costs an accepted request one short wait instead of
-a retry storm that would freeze ingest, withdrawals and expiry for minutes.
+manual creation, operator single and bulk withdrawal, detector unban and
+safelist withdrawal make at most one attempt per mutation, with a fixed
+three-second deadline.
+
+For a detector ban, all FlowSpec adds for one event share a six-second window
+from the first dispatch. Each call gets at most three seconds or the time left,
+whichever is shorter. After the first timeout or the end of the window, prefixd
+continues admitting rules in order but sends no more adds for that event.
+A definite failure such as a refused connection does not close the window.
+Each event in a batch or signal adapter gets its own window.
+
+This limits speaker waits, not the whole request or lifecycle lock. Work between
+adds consumes elapsed time, but the cutoff never cancels a database read or
+commit. It does not apply to manual creation, unban, blackholes or the scheduler.
 
 - A timed-out add keeps the persisted row and returns `202` with
   `"announcement_outcome": "unconfirmed"`. Reconciliation repairs it from the
@@ -809,7 +818,7 @@ a retry storm that would freeze ingest, withdrawals and expiry for minutes.
   detector unban and safelist withdrawal keep their existing error contracts.
   The pending request blocks re-announcement, and reconciliation completes that
   original operation.
-- The unleased blackhole admission pre-read shares the same deadline. A read
+- The unleased blackhole admission pre-read has its own three-second limit. A read
   that errors or does not answer in time refuses the admission and adds nothing;
   it is never treated as an empty inventory.
 - A safelist addition records intent for every covered withdrawal before any

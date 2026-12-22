@@ -96,9 +96,15 @@ impl GoBgpAnnouncer {
         F: FnMut(GoBgpServiceClient<Channel>, Duration) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let deadline_exceeded = || PrefixdError::BgpSessionError {
-            peer: "gobgp".to_string(),
-            error: format!("{operation} RPC deadline exceeded"),
+        let deadline_exceeded = || {
+            if policy == RetryPolicy::Bounded && mutation.is_event_add() {
+                PrefixdError::BgpAddTimeout("AddPath")
+            } else {
+                PrefixdError::BgpSessionError {
+                    peer: "gobgp".to_string(),
+                    error: format!("{operation} RPC deadline exceeded"),
+                }
+            }
         };
         let mut attempts = Attempts::new(mutation);
         // The last error after a send. A later local refusal or failed client
@@ -108,7 +114,7 @@ impl GoBgpAnnouncer {
         let mut backoff = INITIAL_BACKOFF;
 
         for attempt in 1..=policy.attempts() {
-            let end = tokio::time::Instant::now() + policy.attempt_deadline();
+            let end = mutation.attempt_end(policy);
             let client = match attempts.prepare(end, self.get_client()).await {
                 Ok(client) => client,
                 Err(Stop::Budget) => Err(deadline_exceeded()),
@@ -585,6 +591,12 @@ impl GoBgpAnnouncer {
                 let request = request.clone();
                 async move {
                     client.add_path(request).await.map_err(|e| {
+                        if policy == RetryPolicy::Bounded
+                            && Mutation::Add(auth).is_event_add()
+                            && super::announcer::rpc_timed_out(&e)
+                        {
+                            return PrefixdError::BgpAddTimeout("AddPath");
+                        }
                         PrefixdError::BgpAnnouncementFailed(format!(
                             "GoBGP AddPath failed: {:?}",
                             e.code()

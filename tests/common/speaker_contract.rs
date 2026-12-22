@@ -662,6 +662,42 @@ pub async fn run_action_reconciliation_contract(
             AttackVector::UdpFlood,
         );
         owner.activate();
+        // An event can commit this key without ever dispatching its add.
+        // Withdraw the saved intent against an empty RIB before any repair.
+        let mut skipped = owner.clone();
+        skipped.mitigation_id = uuid::Uuid::new_v4();
+        skipped.match_criteria.dst_ports = vec![123];
+        skipped.scope_hash = skipped.match_criteria.compute_scope_hash();
+        repo.insert_mitigation(&skipped).await?;
+        let request = request_withdrawal(
+            repo.as_ref(),
+            &skipped,
+            false,
+            "operator",
+            "contract",
+            "withdraw before first dispatch".into(),
+            true,
+            Some(&binding),
+        )
+        .await?;
+        execute_withdrawal(
+            repo.as_ref(),
+            speaker.as_ref(),
+            false,
+            &request,
+            Some(&binding),
+            prefixd::bgp::RetryPolicy::Bounded,
+            super::authority::turn(),
+        )
+        .await?;
+        ensure!(
+            !repo
+                .get_mitigation(skipped.mitigation_id)
+                .await?
+                .unwrap()
+                .is_active(),
+            "never-sent rule must finish withdrawal"
+        );
         repo.insert_mitigation(&owner).await?;
         let mut foreign_owner = owner.clone();
         foreign_owner.mitigation_id = uuid::Uuid::new_v4();

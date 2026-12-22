@@ -900,6 +900,15 @@ The controller retains that intent for readable reconciliation and TTL/withdrawa
 cleanup. This request did not receive a successful speaker reply; the rule may
 already exist remotely.
 
+For a multi-rule FlowSpec ban, the first add timeout or six seconds from the
+first dispatch stops further adds for that event. Admission continues. Each
+newly saved rule that prefixd skipped also has `announcement_outcome:
+"unconfirmed"` in `rules`, and the response carries the same flag if any rule
+is unconfirmed. Check the individual rules rather than resending the event.
+The next successful reconciliation with a complete inventory can install
+missing rules that are still live and safe to announce. A withdrawal can
+cancel saved intent before repair. See [Interactive speaker deadline](speaker-backends.md#interactive-speaker-deadline).
+
 `announcement_outcome` is optional and request-local. It is omitted for ordinary
 success, dry-run, responses that did not create a rule, and subsequent list/detail
 reads. Omission does not prove speaker acceptance or router enforcement. The

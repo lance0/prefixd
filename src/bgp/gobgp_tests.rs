@@ -1487,12 +1487,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     mute.store(true, SeqCst);
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    assert!(
-        speaker
-            .announce_bounded(&wanted, crate::fence::fixture::auth())
-            .await
-            .is_err()
-    );
+    let auth =
+        crate::fence::fixture::auth().with_cutoff(started + crate::bgp::GUARDED_RPC_DEADLINE);
+    assert!(matches!(
+        speaker.announce_bounded(&wanted, auth).await,
+        Err(PrefixdError::BgpAddTimeout(_))
+    ));
     let bounded = started.elapsed();
     assert!(
         bounded <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(1),
