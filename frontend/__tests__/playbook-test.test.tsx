@@ -351,6 +351,16 @@ describe("a result belongs to one draft and one sample", () => {
     expect(status()).toHaveTextContent(DROPPED)
   })
 
+  it("goes out of date for an operator when someone else reloads", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    const app = await open()
+    press()
+    await screen.findByText("Tested the loaded playbooks")
+    running = { ...running, loaded_at: "2026-12-21T09:00:00Z" }
+    await act(async () => { await app.mutate()("config-playbooks") })
+    expect(status()).toHaveTextContent(STALE)
+  })
+
   it("goes out of date when a test overlaps a reload that fails", async () => {
     const reload = deferred<Response>()
     controller.route("POST", "/v1/config/reload", () => reload.promise)
