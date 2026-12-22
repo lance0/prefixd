@@ -26,7 +26,7 @@ const SYNC_PROBE_APP: &str = "prefixd-sync-rep-probe";
 /// A migrated database. Dropping the container removes it.
 pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
     let container = Postgres::default()
-        .with_tag("16-alpine")
+        .with_tag(crate::db::test_postgres_tag())
         .with_startup_timeout(Duration::from_secs(60))
         .with_host_config_modifier(|config| {
             config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();

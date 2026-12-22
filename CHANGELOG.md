@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
   shows how to carry roles and settings before the restore. Changing the
   selector alone does not migrate data.
+- **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
+  PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
+  prefixd does not check the server version and still starts against 14 or 15;
+  stop the controller, back up with `pg_dump`, restore into 16 or 18, compare
+  the restored data, and point the controller at it.
 - **[Check expiry before migration 033](docs/how-to/upgrading.md#corroboration-and-migration-033).**
   The next new report must meet the current corroboration gate. Older
   passes do not identify the policy that earned them.

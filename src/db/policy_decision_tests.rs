@@ -508,7 +508,7 @@ async fn migration_032_upgrades_031_with_active_pending_and_legacy_rows() {
 
 async fn postgres_at_031() -> (ContainerAsync<Postgres>, PgPool) {
     let container = Postgres::default()
-        .with_tag("16-alpine")
+        .with_tag(crate::db::test_postgres_tag())
         .with_startup_timeout(std::time::Duration::from_secs(60))
         .with_host_config_modifier(|config| {
             config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();

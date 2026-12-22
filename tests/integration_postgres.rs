@@ -10,6 +10,25 @@ use prefixd::clock::Clock;
 use prefixd::domain::MitigationStatus;
 
 #[tokio::test]
+async fn fixture_postgres_version_matches_configured_tag() {
+    let ctx = TestContext::new().await;
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    let tag = common::postgres_tag();
+    println!("PREFIXD_TEST_POSTGRES_TAG={tag} server_version_num={version}");
+    let digits: String = tag.chars().take_while(char::is_ascii_digit).collect();
+    if let Ok(major) = digits.parse::<i32>() {
+        assert_eq!(
+            version / 10_000,
+            major,
+            "{tag}: server_version_num={version}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn schema_health_tracks_live_migrations_on_active_and_standby() {
     use prefixd::db::migrate::LATEST_VERSION;
     use serde_json::{Value, json};
