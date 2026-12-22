@@ -75,10 +75,12 @@ describe("menu", () => {
     await open("/events")
     const sidebar = screen.getByRole("complementary", { name: "Menu" })
     const button = screen.getByRole("button", { name: "Menu labels" })
+
     const click = (element: Element, to = 0) => {
       fireEvent.pointerDown(element, { clientX: 0, clientY: 0 })
       fireEvent.click(element, { clientX: 0, clientY: to })
     }
+
     const before = button.getAttribute("aria-pressed")
     const after = String(before !== "true")
 
