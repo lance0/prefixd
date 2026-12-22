@@ -780,11 +780,20 @@ fn clamp_limit(limit: u32) -> u32 {
 
 use crate::domain::{MAX_STRING_LEN, MAX_USERNAME_LEN, validate_string_len};
 
-/// A withdrawal or a pause records why the operator acted, so its reason must
-/// contain text.
-fn valid_withdrawal_reason(reason: &str) -> bool {
-    // PostgreSQL text cannot hold NUL, so a resend would fail the same way.
-    !reason.trim().is_empty() && reason.len() <= MAX_STRING_LEN && !reason.contains('\0')
+/// A withdrawal records why the operator acted, so its reason must contain
+/// text and fit the shared text limits before the lifecycle lock is taken.
+fn validate_withdrawal_reason(reason: &str) -> std::result::Result<(), WithdrawalError> {
+    if validate_string_len(reason, "reason", MAX_STRING_LEN).is_err() {
+        return Err(if reason.contains('\0') {
+            WithdrawalError::reason_nul()
+        } else {
+            WithdrawalError::reason()
+        });
+    }
+    if reason.trim().is_empty() {
+        return Err(WithdrawalError::reason());
+    }
+    Ok(())
 }
 
 fn validate_ip(ip: &str) -> Result<IpAddr, PrefixdError> {
@@ -945,6 +954,7 @@ pub struct CreateMitigationRequest {
         reason = "Caller-supplied actor is ignored; request authentication determines the actor"
     )]
     operator_id: String,
+    /// Why the mitigation is created, at most 1,024 UTF-8 bytes without NUL
     reason: String,
     /// Destination address or exact network CIDR for discard/police. Non-host
     /// networks need relaxed destination prefix bounds and unambiguous inventory
@@ -1013,8 +1023,8 @@ pub struct WithdrawRequest {
         reason = "Caller-supplied actor is ignored; request authentication determines the actor"
     )]
     operator_id: String,
-    /// Why the mitigation is withdrawn: nonblank, at most 1,024 UTF-8 bytes;
-    /// retained with the withdrawal intent and audit entry
+    /// Why the mitigation is withdrawn: nonblank, at most 1,024 UTF-8 bytes
+    /// without NUL; retained with the withdrawal intent and audit entry
     reason: String,
 }
 // Handlers
@@ -1060,10 +1070,9 @@ pub async fn ingest_event(
         "ban" => handle_ban(state, &grant, input).await,
         unknown => {
             tracing::warn!(action = %unknown, "unknown action type");
-            Err(AppError(PrefixdError::InvalidRequest(format!(
-                "unknown action: '{}', expected 'ban' or 'unban'",
-                unknown
-            ))))
+            Err(AppError(PrefixdError::InvalidRequest(
+                "unknown action; expected 'ban' or 'unban'".into(),
+            )))
         }
     }
 }
@@ -4208,7 +4217,7 @@ pub async fn get_mitigation(
     responses(
         (status = 201, description = "Mitigation intent created", body = MitigationResponse),
         (status = 202, description = "Intent created; announcement unconfirmed for this request", body = MitigationResponse),
-        (status = 400, description = "Invalid input, including malformed or unaligned destination CIDRs, ambiguous or incomplete subnet ownership, an unsupported action/rate, protocol/address-family mismatch, a match component the selected speaker cannot encode, or a blackhole whose confirmation differs or that carries match fields"),
+        (status = 400, description = "Invalid input, including a NUL in reason, malformed or unaligned destination CIDRs, ambiguous or incomplete subnet ownership, an unsupported action/rate, protocol/address-family mismatch, a match component the selected speaker cannot encode, or a blackhole whose confirmation differs or that carries match fields"),
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
         (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
@@ -4589,8 +4598,8 @@ pub async fn withdraw_mitigation(
     if validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !valid_withdrawal_reason(&req.reason) {
-        return Ok(WithdrawalError::reason().into_response());
+    if let Err(error) = validate_withdrawal_reason(&req.reason) {
+        return Ok(error.into_response());
     }
     Ok(
         match withdraw_one(&state, id, &operator_id, &req.reason, &turn).await {
@@ -4613,6 +4622,7 @@ pub struct BulkWithdrawRequest {
     )]
     operator_id: String,
     /// Why the mitigations are withdrawn: nonblank, at most 1,024 UTF-8 bytes
+    /// without NUL
     reason: String,
 }
 
@@ -4652,8 +4662,8 @@ pub async fn bulk_withdraw_mitigations(
     if validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !valid_withdrawal_reason(&req.reason) {
-        return Ok(WithdrawalError::reason().into_response());
+    if let Err(error) = validate_withdrawal_reason(&req.reason) {
+        return Ok(error.into_response());
     }
 
     let mut response = BulkWithdrawResponse {
@@ -4940,10 +4950,9 @@ pub async fn ingest_events_batch(
         let result = match action.as_str() {
             "unban" => handle_unban(state.clone(), &grant, input).await,
             "ban" => handle_ban(state.clone(), &grant, input).await,
-            unknown => Err(AppError(PrefixdError::InvalidRequest(format!(
-                "unknown action: '{}', expected 'ban' or 'unban'",
-                unknown
-            )))),
+            _ => Err(AppError(PrefixdError::InvalidRequest(
+                "unknown action; expected 'ban' or 'unban'".into(),
+            ))),
         };
 
         match result {

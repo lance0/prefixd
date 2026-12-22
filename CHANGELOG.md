@@ -74,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A ban with a blank source, a negative `bps` or `pps`, a NUL character or an
   adapter event ID over 1024 bytes is now refused, with `400` or as a failed
   item. Detectors don't resend it, so fix the sender first.
+- **Send operator text without NUL, and use certificates in mTLS mode.** A NUL
+  in a mitigation reason, withdrawal or extension reason, safelist prefix or
+  reason, automation reason or diversion reason now gets
+  `400 validation_failed` naming the field, and nothing is stored or sent to the
+  speaker. `POST /v1/auth/login` now returns `403 login_disabled_mtls` in mTLS
+  mode without creating a session. See
+  [operator text](docs/reference/api.md#operator-text) and
+  [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
@@ -662,6 +670,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Operator text with a NUL character gets a `400` instead of a `500` or a
+  stored row.** Manual, VPN and source-only mitigation creation, safelist
+  additions and removals answered `500`; lifetime extension stored the escaped
+  value in audit details, diversions accepted it, and withdrawals and automation
+  used a generic reason error. Every route now returns `400 validation_failed`
+  naming the field and never the value before any write or speaker call. See
+  [operator text](docs/reference/api.md#operator-text).
+- **Password login is refused in mTLS mode with its own cause.** The old route
+  verified a local password, stamped `last_login_at` and created a session that
+  mTLS requests ignore. It now returns `403 login_disabled_mtls` before any
+  lookup or write. `none` mode keeps `login_disabled`; credentials mode is
+  unchanged. See
+  [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
 - **Bad detector values get a `400` instead of a rule or an endless retry.**
   Every ingest route refuses a blank source, a ban with a negative `bps` or
   `pps`, and a NUL character, which PostgreSQL can't store and which used to

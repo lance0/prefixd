@@ -44,6 +44,31 @@ Include `sso_account.create` and `sso_account.restore` in
 [account audit reports](../reference/api.md#account-actions). Earlier directory
 sign-ins are not backfilled.
 
+### Check operator text for NUL
+
+A NUL character in operator-supplied text now returns `400 validation_failed`
+naming the field and stores nothing; the message never repeats the value. This
+covers the `reason` of manual and VPN mitigation creation, lifetime extension,
+single and bulk withdrawal, safelist additions, automation pause and resume,
+and diversion creation and withdrawal, plus the safelist `prefix` path.
+Withdrawal routes keep `"withdrawal": "not_saved"`. Earlier releases answered
+`500` for manual, VPN and safelist writes, accepted some escaped NUL values in
+audit or diversion snapshots and lifetime extensions, and gave a generic
+`invalid_reason` or reason-text error on withdrawals and automation. Check
+operator tooling and scripts that pass free text, and treat the field-named
+`400` as permanent rather than retrying it.
+
+### Password login is refused in mTLS mode
+
+`POST /v1/auth/login` now returns `403 login_disabled_mtls` in
+`http.auth.mode: mtls`. mTLS clients authenticate by certificate, and a
+password session is never used in that mode; no session row, cookie or
+`last_login_at` update is written. Use a client certificate for API access and
+switch to `http.auth.mode: credentials` for the dashboard. `none` mode keeps
+`login_disabled`, and credentials-mode password login is unchanged. See
+[login](../reference/api.md#login) and
+[authentication modes](../reference/api.md#authentication).
+
 ### Reading peer state across versions
 
 Older controllers omit `router_sessions.admin_state` from health detail

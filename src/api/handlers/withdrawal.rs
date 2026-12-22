@@ -175,6 +175,14 @@ impl WithdrawalError {
         )
     }
 
+    pub(super) fn reason_nul() -> Self {
+        Self::refused(
+            StatusCode::BAD_REQUEST,
+            ApiErrorCode::ValidationFailed,
+            "invalid request: reason must not contain a NUL character",
+        )
+    }
+
     fn unknown(status: StatusCode, code: ApiErrorCode, error: &'static str) -> Self {
         debug_assert!(
             code.allows_status(status),

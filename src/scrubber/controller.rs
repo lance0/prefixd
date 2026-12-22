@@ -843,6 +843,7 @@ impl ScrubberController {
                 "invalid diversion host, lifetime or reason".into(),
             ));
         }
+        validate_string_len(&req.reason, "reason", MAX_STRING_LEN)?;
         nlri.dst_ports = canonical_ports(&nlri.dst_ports);
         nlri.src_ports = canonical_ports(&nlri.src_ports);
         nlri.src_prefix = nlri
@@ -1092,6 +1093,8 @@ impl ScrubberController {
                 ),
             ));
         }
+        validate_string_len(&reason, "reason", MAX_STRING_LEN)
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
         let mut runtime = self.runtime.lock().await;
         let turn = state
             .fence
