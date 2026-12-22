@@ -2,8 +2,7 @@
 
 ## Status
 
-Accepted 2026-12-22. The setting, its safety checks and recording are built.
-Totals per playbook are planned.
+Accepted 2026-12-22. The setting, its safety checks, recording and totals are built.
 
 ## Context
 
@@ -127,10 +126,18 @@ insert first removes the oldest rows it needs the room of, in the order of the
 decisions. Removal by age goes by the time in the row, so rows from a clock that
 was ahead do not hold it up.
 
+**Totals compare policies, not names.** A rename keeps the same totals. A
+policy edit starts new ones. One PostgreSQL statement counts the events and
+rule decisions in the window and merges the times of proposed new rules for
+each policy and match. An extension adds no rule. An unban shortens only the
+marked times, and never past a hold. Overlapping reports from another source
+can therefore keep the same rule running. This estimate does not replay the
+maximum lifetime across repeats or bring in rules started before the window.
+Totals and the list share two read permits and the same three-second limit.
+
 ## Not built yet
 
-Nothing adds up the records into totals per playbook, such as how many rules
-there would have been and for how long. The queue is lost when the process ends.
+The queue is lost when the process ends.
 
 ## Alternatives
 

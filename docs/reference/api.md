@@ -1278,6 +1278,53 @@ They appear only in the audit log; see [event refusal audit](#event-refusal-audi
 
 ---
 
+### Observed Playbook Totals
+
+```http
+GET /v1/playbooks/observations?playbook=udp_flood_tuned
+Authorization: Bearer <token>
+```
+
+Would the playbook have acted on events that went unprotected? Compare
+`real_outcomes` with the proposed rules. These are estimates, not evidence
+that a router installed a rule or stopped an attack. Access is the same as for
+[observed rules](#list-observed-rules).
+
+`start` (inclusive) and `end` (exclusive) are RFC3339 timestamps. `end`
+defaults to now and `start` to seven days before `end`. `playbook` filters
+by exact name at observation time, before grouping. A blank name, a NUL,
+more than 128 bytes, an invalid timestamp or `start >= end` gets `400`.
+
+The answer gives `pop`, `start`, `end` and `oldest_kept` (the first retained
+decision's time at this POP regardless of filters, or null). `playbooks`
+lists up to 100 policy versions by newest decision first. If `has_more` is
+true, narrow the window or select a name. `observing_without_records` lists
+current observing names matching the filter whose policies have no matching
+records, even after checking versions beyond the first 100.
+
+| Field per version | Meaning |
+|---|---|
+| `playbook`, `playbook_hash` | Name at the newest decision and the policy it used. Renames stay together; edits start another version |
+| `observing` | A playbook observes with this exact policy now, under any name |
+| `first_observed_at`, `last_observed_at` | Earliest and latest observation timestamps in the window |
+| `events` | Distinct event IDs |
+| `results` | Row counts for `would_apply`, `refused`, `awaiting_corroboration` and `not_evaluated`, including zeros |
+| `refusals` | Refused and not evaluated rows by code |
+| `real_outcomes` | Distinct event IDs per actual outcome among `would_apply` rows. Two rules for one event count once per outcome |
+| `added_rules`, `added_rule_seconds` | Number and combined duration of separate runs of new rules, including fractional seconds |
+
+Only `would_apply` rows with `effect: create` add rules. Each starts at
+`observed_at` and stops at expiry, `end` or now, whichever comes first.
+An unban can shorten it, but not before the hold ends. A clock step that
+puts the stop before the start contributes nothing. Overlapping or touching
+times for the same policy and match count as one run, even across sources.
+One source's unban does not end another's run.
+
+`not_checked` includes [the list's limits](#list-observed-rules) plus
+`max_lifetime_across_repeats` (repeats can merge past the lifetime cap)
+and `started_before_window` (earlier starts contribute nothing, even if
+still running). Both endpoints share the read limit below.
+
 ### List Observed Rules
 
 ```http
@@ -1409,7 +1456,7 @@ Not checked, in any row:
 | `rule_end_after_unban` | Whether the reported unban would have ended the rule |
 | `speaker`, `router` | Whether the rule would be accepted, installed or effective |
 
-Two lists can run at a time, each for at most 3 seconds. Another one, and one that
+Two reads (lists or totals) can run at a time, each for at most 3 seconds. Another one, and one that
 takes longer, gets `503 storage_unavailable`; try again. `400` names an invalid
 filter, `limit` or cursor.
 
