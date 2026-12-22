@@ -17,30 +17,6 @@ as_postgres() {
         "$@"
     fi
 }
-# Docker provides the entrypoint helpers; only functions are needed here.
-# shellcheck source=/dev/null
-source /usr/local/bin/docker-entrypoint.sh
-restore_init() {
-    docker_setup_env
-    docker_create_db_directories
-    if [[ $(id -u) == 0 ]]; then
-        gosu postgres bash "$0" --restore-init
-        return
-    fi
-    docker_verify_minimum_env
-    docker_error_old_databases
-    docker_init_database_dir
-    pg_setup_hba_conf postgres
-    export PGPASSWORD="${PGPASSWORD:-$POSTGRES_PASSWORD}"
-    docker_temp_server_start postgres
-    docker_setup_db
-    docker_temp_server_stop
-    unset PGPASSWORD
-}
-if [[ ${1:-} == --restore-init ]]; then
-    restore_init
-    exit 0
-fi
 # Existing installations may have their own storage. Never initialize there.
 if [[ ! -s $PGDATA/PG_VERSION || ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
     [[ $PGDATA == "$data" ]] || fail 'Restore the shipped PGDATA.'
@@ -62,7 +38,13 @@ if [[ $PG_MAJOR == 16 ]]; then
 elif [[ ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
     [[ -s /pg16/PG_VERSION && ! -e $PGDATA ]] || fail 'Restore requires a source and an unused destination.'
     touch "$root/.restoring"
-    restore_init
+    init_steps="source /usr/local/bin/docker-entrypoint.sh; docker_setup_env; docker_create_db_directories; docker_verify_minimum_env; docker_error_old_databases; docker_init_database_dir; pg_setup_hba_conf postgres; export PGPASSWORD=\"\${PGPASSWORD:-\$POSTGRES_PASSWORD}\"; docker_temp_server_start postgres; docker_setup_db; docker_temp_server_stop; unset PGPASSWORD"
+    if [[ $(id -u) == 0 ]]; then
+        bash -euo pipefail -c 'source /usr/local/bin/docker-entrypoint.sh; docker_setup_env; docker_create_db_directories'
+        as_postgres bash -euo pipefail -c "$init_steps"
+    else
+        bash -euo pipefail -c "$init_steps"
+    fi
     as_postgres pg_ctl -w start -o "-c listen_addresses=''"
     if [[ -s /tmp/prefixd-pre-restore.sql ]]; then
         as_postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd < /tmp/prefixd-pre-restore.sql

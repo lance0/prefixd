@@ -706,6 +706,19 @@ class PostgresCompose(unittest.TestCase):
         self.healthy("postgres")
         self.assertEqual(self.sql("show listen_addresses"), "postgres")
 
+    def test_move_with_private_guard_and_postgres_compose_modes(self):
+        self.project()
+        (self.root / "scripts/postgres-guard.sh").chmod(0o700)
+        (self.root / "docker-compose.postgres.yml").chmod(0o600)
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        guide(self.root, self.env, "rustbgpd", BEFORE, SELECT, RESTORE)
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+        self.assertEqual(self.sql("select value from proof"), "orig")
+
     def test_move_with_init_script_does_not_run_it_in_restore(self):
         self.project()
         init = self.root / "init.sql"
