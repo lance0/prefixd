@@ -34,6 +34,20 @@ every ban, or prefixd refuses the payload.
 [Preview](../../reference/api.md#preview-an-attack-event) doesn't save or
 announce anything. **Policy and current checks only. Ingest checks again.**
 
+## Start in dry-run
+
+Set `mode: dry-run` in `prefixd.yaml` and restart the controller; reloading
+`correlation.yaml` does not change the mode. Confirm with:
+
+```bash
+prefixdctl status | grep '^Mode:'
+```
+
+It must say `Mode: dry-run`. Stop if it says `enforced` or `unavailable`, and follow the
+[dry-run rollout](../../cookbook/dry-run-rollout.md), including its warning that an
+existing enforced deployment with active rules must clear them first. In dry-run, ingest
+still stores events and creates audited mitigations, but sends nothing to the speaker.
+
 ## End-to-end example: Radware DefensePro
 
 This walkthrough integrates a hypothetical Radware DefensePro alert stream. Radware posts signed JSON with an HMAC-SHA256 signature in the `X-Signature-SHA256` header.

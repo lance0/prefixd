@@ -565,9 +565,18 @@ A blackhole step takes no `rate_bps` and matches only the victim's `/32` or
 `blackhole.max_ttl_seconds` from now. The script's unban withdraws blackholes
 like any other mitigation that `fastnetmon` created for the victim.
 
-**Rehearse in dry-run first.** In `mode: dry-run`, the same configuration
-creates and audits the blackhole, shows it in the dashboard and API, and sends
-nothing to the speaker.
+**Rehearse in dry-run first.** Set `mode: dry-run` in `prefixd.yaml` and restart the
+controller; reloading playbooks or `correlation.yaml` does not change the mode. Confirm:
+
+```bash
+prefixdctl status | grep '^Mode:'
+```
+
+It must say `Mode: dry-run`. Stop if it says `enforced` or `unavailable`, and follow the
+[dry-run rollout](../../cookbook/dry-run-rollout.md), including its warning that an
+existing enforced deployment with active rules must clear them first. In `mode:
+dry-run`, the same configuration creates and audits the blackhole, shows it in the
+dashboard and API, and sends nothing to the speaker.
 
 **Enforced mode and the injection lease.** The rustbgpd injection lease lets
 the speaker remove a dead controller's routes on its own. With rustbgpd, set

@@ -4,6 +4,13 @@ This recipe connects a Kentik **Custom Webhook** notification channel to prefixd
 [generic webhook adapter](generic-webhook.md) for one incoming victim host, ban only,
 starting in dry-run. It maps an active alarm to a ban and filters cleared alarms.
 
+**Cleared alarms answer HTTP 400 by design.** The template omits cleared alarms and
+`root_path` accepts only `IsActive: true`, so a cleared alarm selects no event, stores
+nothing, and gets `400 validation_failed` (`no events extracted from payload`). Kentik's
+[Notification Channels](https://kb.kentik.com/docs/notification-channel) page documents
+manual enable/disable only and does not say whether repeated `400` responses disable or
+delay a channel; because that is undocumented, both guards are kept.
+
 **Scope:** one victim host (IPv4 /32 or IPv6 /128) in one alert policy keyed only by
 **Destination IP/CIDR**; ban only. It does not cover prefixes or subnets, source-keyed
 or outgoing policies, event-end messages, or unbans. Kentik's alarm payload has no
@@ -67,9 +74,11 @@ policies.
 ```go-template
 {
   "Events": [
-    {{- range $index, $event := .Events -}}
-      {{- if and $event.IsAlarm ($event.Details.Has "AlarmID") ($event.Details.Has "IP_dst") ($event.Details.Has "bits") ($event.Details.Has "packets") -}}
-        {{- join $index -}}
+    {{- $emitted := false -}}
+    {{- range $event := .Events -}}
+      {{- if and $event.IsAlarm $event.IsActive ($event.Details.Has "AlarmID") ($event.Details.Has "IP_dst") ($event.Details.Has "bits") ($event.Details.Has "packets") -}}
+        {{- if $emitted }},{{ end -}}
+        {{- $emitted = true -}}
         {
           "AlarmID": "{{ $event.Details.GetValue "AlarmID" }}",
           "IsActive": {{ $event.IsActive }},
@@ -83,11 +92,12 @@ policies.
 }
 ```
 
-The template keeps `IsActive` for cleared alerts so prefixd can reject them; it omits
-non-alarm events and events without the required fields. `confidence` is a fixed value
-you choose, not `AlarmSeverity`: severity labels are not confidence. The adapter config
-also reads `$.confidence`; set the value here to the confidence you want and keep the
-correlation threshold aligned.
+The template emits only active alarm events with the required fields; it omits cleared
+and non-alarm events, so an all-cleared delivery has an empty `Events` array. The
+emitted-comma flag keeps that array valid JSON when an earlier event is skipped.
+`confidence` is a fixed value you choose, not `AlarmSeverity`: severity labels are not
+confidence. The adapter config also reads `$.confidence`; set the value here to the
+confidence you want and keep the correlation threshold aligned.
 
 ## 3. Add the prefixd adapter
 
@@ -133,9 +143,9 @@ webhook_adapters:
 <!-- /kentik-adapter-config -->
 
 `root_path` selects only events with `IsActive: true`; the field paths are relative to
-that event. A cleared alarm (`IsActive: false`) maps no event: HTTP 400
-`code: "validation_failed"`, `error: "invalid request: no events extracted from
-payload"`, storing nothing. An event without `IP_dst` (for example a source-keyed alarm)
+that event. It is a second guard after the template. A cleared delivery produces no
+events: HTTP 400 `code: "validation_failed"`, `error: "invalid request: no events
+extracted from payload"`, storing nothing. An event without `IP_dst` (for example a source-keyed alarm)
 is missing the required victim field. A CIDR in `IP_dst` fails victim parsing. The
 mapped event ID is `kentik-<AlarmID>`, so a repeated active alarm is a duplicate, and a
 new alarm ID for the same victim and vector extends the existing rule.
@@ -182,12 +192,13 @@ inventory address `203.0.113.10` in place of its `209.50.158.100`) as `kentik-al
 }
 ```
 
-Send it with the Kentik ingest token; the token is read from a file into an environment
-variable and passed to curl through a config file so it stays off the command line:
+Send it with the Kentik ingest token in a separate variable, so the operator token
+used by `prefixdctl` stays intact; the token is passed to curl through a config file so
+it stays off the command line:
 
 ```bash
-PREFIXD_TOKEN="$(cat kentik.token)"
-printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+KENTIK_TOKEN="$(cat kentik.token)"
+printf 'header = "Authorization: Bearer %s"\n' "$KENTIK_TOKEN" |
 curl -K - -X POST "https://prefixd.example.com/v1/signals/webhook/kentik" \
   -H 'Content-Type: application/json' --data-binary @kentik-alarm.json
 ```
@@ -214,10 +225,9 @@ call or router rule is made; the dashboard shows the same records.
 - **Source-keyed or missing victim:** replace `Dimensions` with `{"IP_src":
   "203.0.113.10"}`; HTTP 200 `processed: 0`, `failed: 1`, `code: "validation_failed"`,
   `error: "required field 'victim_ip' missing from payload"`, storing nothing.
-- **Cleared alarm:** set `IsActive: false`; `root_path` selects nothing, so HTTP 400
-  `code: "validation_failed"`, `error: "invalid request: no events extracted from
-  payload"`, storing nothing. Removing the `root_path` active filter would map the
-  cleared object as a ban; keep it and test this control.
+- **Cleared alarm:** set `IsActive: false`; the template omits it and `root_path`
+  selects nothing, so HTTP 400 `code: "validation_failed"`, `error: "invalid request:
+  no events extracted from payload"`, storing nothing. Keep both guards.
 - **Subnet:** set `IP_dst` to `203.0.113.0/24`; HTTP 200 `processed: 0`, `failed: 1`,
   per-event `code: "validation_failed"`, `error: "invalid IP address in victim_ip"`,
   storing nothing.

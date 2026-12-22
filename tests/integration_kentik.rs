@@ -21,6 +21,8 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 const FIXTURE: &str = include_str!("fixtures/kentik/kentik-alarm.json");
+const SKIPPED_FIRST_FIXTURE: &str = include_str!("fixtures/kentik/kentik-alarm-skipped-first.json");
+const ALL_SKIPPED_FIXTURE: &str = include_str!("fixtures/kentik/kentik-alarm-all-skipped.json");
 const PAGE: &str = include_str!("../docs/how-to/detectors/kentik.md");
 const TOKEN: &str = "prefixd_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 const OTHER_TOKEN: &str = "prefixd_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -233,4 +235,48 @@ async fn kentik_published_fixture_builds_a_dry_run_rule_and_filters_cleared() {
     );
     assert_eq!(speaker.announced_count().await, 0);
     assert!(speaker.list_active().await.unwrap().is_empty());
+
+    // A skipped first event must still render valid JSON with the second event.
+    let (status, body) = post(
+        &app,
+        SKIPPED_FIRST_FIXTURE.as_bytes(),
+        Some(&format!("Bearer {TOKEN}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    let events = repo.list_events(&list_events()).await.unwrap();
+    assert_eq!(events.len(), 2, "the second event was stored");
+    let skipped_first = events
+        .iter()
+        .find(|event| event.victim_ip == "203.0.113.11")
+        .expect("the active second event");
+    assert_eq!(
+        skipped_first.external_event_id.as_deref(),
+        Some("kentik-0190db1d-5d37-70a8-95bd-4092c918ecbf")
+    );
+
+    // An all-skipped render has an empty Events array and stores nothing new.
+    let (status, body) = post(
+        &app,
+        ALL_SKIPPED_FIXTURE.as_bytes(),
+        Some(&format!("Bearer {TOKEN}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: no events extracted from payload",
+        "{body}"
+    );
+    assert_eq!(repo.list_events(&list_events()).await.unwrap().len(), 2);
+    assert_eq!(
+        repo.list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }
