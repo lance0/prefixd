@@ -331,16 +331,16 @@ response, measured from browser receipt:
 | Status | Meaning |
 | --- | --- |
 | **Connecting** | No API response yet, for up to 15 seconds after the page opens. |
-| **Live** | The feed is connected and an API response arrived within 15 seconds. |
+| **Connected** | The feed is connected and an API response arrived within 15 seconds. |
 | **Polling** | The feed is unavailable and an API response arrived within 15 seconds. |
 | **Stale** | No API response for more than 15 seconds, for example while requests hang. |
 | **No answer** | No API response for more than 15 seconds and the latest request failed. |
 
 While the status is **Stale** or **No answer**, every dashboard page also shows
 a notice with the time of the last update, because lists, counts and expiry
-times on screen have not refreshed. A connected feed never shows **Live** over
+times on screen have not refreshed. A connected feed never shows **Connected** over
 failing requests for more than 15 seconds: a failure after a recent success
-keeps the current status until that success is 15 seconds old, so **Live** and
+keeps the current status until that success is 15 seconds old, so **Connected** and
 **Polling** do not prove that the latest request succeeded. Select the status for the time of the last update, the
 state of the speaker, routers, database and automation, and the feed
 requirements. Failed handshakes, including ones pending

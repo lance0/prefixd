@@ -325,7 +325,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acted on by outcome, why it refused others, and how many new rules it would
   have added and for how long. The default window is seven days.
 - **Choose observe or enforce for a playbook in the dashboard.** In
-  **Settings → Playbooks**, Admins choose **Mode** per playbook; new
+  **Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
   counts observing playbooks and notes that their records are only in the API.
@@ -350,7 +350,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists observing playbooks; reload status reports observe switches and an
   incomplete switch list, and the correlation settings label observing
   overrides.
-- **Test playbooks before you save them.** In **Settings → Playbooks**,
+- **Test playbooks before you save them.** In **Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning
   playbook, its rules and why the others didn't win. Operators can test the
@@ -399,7 +399,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination ports that the service's allowed UDP or TCP ports in the inventory
   leave out. The dashboard and `prefixdctl` explain a sample refused because none
   are allowed.
-- In **Settings → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
+- In **Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
 - **Choose playbooks by detector, customer and attack size.** `match` accepts
@@ -580,22 +580,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **The dashboard has a new layout and menu.** A bar at the top replaces the
-  sidebar, with **Now**, **History** and **Settings**; on a phone it is at the
-  bottom. **Now** counts the addresses that need a person and shows `?` when
-  that count could not be read. One line under the bar shows the most serious
-  controller warning and how many more there are. It now also says that
-  automation is paused, who paused it and why, or that the state is unknown.
-  The connection status opens the state of the speaker, routers, database and
-  automation. Old links keep working. Signal groups moved to **History →
-  Groups**, alerting to **Settings → Alerts**, and the running settings to
-  **Settings → System**.
+- **The dashboard has a new look, menu and main page.** The menu at the side
+  has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
+  **Settings**. It folds to icons, and on a phone it opens as a drawer. The
+  main page has two views, **Overview** and **Live**; the browser remembers the
+  last one, and `/?view=live` opens Live directly.
+  - Both views list what needs a person first: rules that are missing in the
+    speaker or not removed, and attacks that have no rule. If that could not be
+    read, the page says so.
+  - **Overview** has the reported traffic, the attacks, the active rules and
+    the connected routers as numbers, a chart by attack, and a table of rules.
+    **Live** is for a screen on a wall: the traffic from edge to edge with a
+    marker for each added rule, a card for each attack, and the rules on a time
+    line.
+  - A click, or `J` and `K`, opens the details of a rule beside the list with
+    everything that its own page shows. `Enter` opens that page and `W`
+    withdraws the rule.
+  - The chart shows the rates that detectors reported. If the loaded reports do
+    not cover the whole time, the chart is shorter and says where it begins. The
+    charts for 24 hours and 7 days and the activity feed are gone from the main
+    page; **History → Reports** has all reports.
+  - One line under the top bar shows the most serious controller warning on
+    every page, and how many more there are. It now also says that automation is
+    paused, who paused it and why, or that the state is unknown. The connection
+    status opens the state of the speaker, routers, database and automation.
+  - Old links keep working. Signal groups are now **Attacks**, events, the audit
+    log and the address history are in **History**, alerting is **Settings →
+    Alerts**, and the running settings, the speaker and its peers are in
+    **Settings → System**.
+- **Clearer forms to add a rule.** **Add rule**, the custom rule and the
+  blackhole say in plain words what will be added, for how long, and what
+  happens to the traffic. **Mitigate now** is now **Add rule**.
 - **Dashboard shortcuts.** `/` opens the search as well as `Ctrl K`, `n` opens
-  the rule form on the page you are on, and `g s` and `g y` open Scrubbers and
-  System. `Ctrl B` is gone with the sidebar.
+  the rule form on every page, and `g s` and `g y` open Scrubbers and System.
+  `Ctrl B` is gone; the button at the left of the top bar folds the menu.
 - **The withdrawal dialog names the address and says what withdrawing does.**
   Its buttons are now **Withdraw rule** and **Keep rule**. Dashboard errors and
-  warnings stay on screen until you dismiss them.
+  warnings stay on screen until they are dismissed.
 - **Compose ships rustbgpd 0.89.1.** After a planned speaker restart with
   Graceful Restart on, a removed FlowSpec rule or blackhole no longer stays at a
   slow or reconnecting router until the restart wait ends. prefixd still starts

@@ -1814,8 +1814,8 @@ Content-Type: application/json
 ```
 
 Directly create a mitigation with the exact parameters provided, skipping playbook
-evaluation. The dashboard's "Rule" and "Mitigate now" forms post here; "Mitigate
-now" prefills the form from the first playbook for the chosen attack vector that sets
+evaluation. The dashboard's "Add rule" and "Custom rule" forms post here; "Add
+rule" is filled in from the first playbook for the chosen attack vector that sets
 no source, customer, service or size matcher, and posts no event, so the rule is audited under the operator who submitted it.
 
 **Request:**

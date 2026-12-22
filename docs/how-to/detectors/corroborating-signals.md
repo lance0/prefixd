@@ -171,7 +171,7 @@ def post_cpu_alert(pop: str, utilization: float):
 ## 5. Verify
 
 - Dashboard ▸ Settings ▸ Detectors ▸ Signals — shows incoming signals.
-- Dashboard ▸ History ▸ Groups ▸ *<group>* — contributing events
+- Dashboard ▸ Attacks ▸ *<group>* — contributing events
   now render with a `corroborating` badge when sourced from a
   corroborating signal.
 - Metrics: `prefixd_corroborator_ingested_total{source="router-cpu"}`,

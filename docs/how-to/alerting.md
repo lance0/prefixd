@@ -123,7 +123,7 @@ Read the running file back with
 `docker compose exec -T prefixd-rustbgpd cat /etc/prefixd/alerting.yaml`.
 
 If you changed only the file and every variable it names is already set, apply
-it with **Settings** > **Playbooks** > **Reload** in the dashboard or `prefixdctl reload`. If you
+it with **Playbooks** > **Reload** in the dashboard or `prefixdctl reload`. If you
 added a variable, recreate the controller instead.
 
 ### Pass variables with Compose
