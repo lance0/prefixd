@@ -32,25 +32,34 @@ Read from the vendor's latest documentation on 2026-12-22:
   threshold, **not** confidence.
 - The sample's `time` is Unix seconds; prefixd expects RFC 3339 `timestamp`, so it is unmapped and receipt time is used.
 
-## 1. Set the Wanguard Response action
+## 1. Start in dry-run
+
+Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading `correlation.yaml` does not change the mode. Confirm:
+
+```bash
+prefixdctl status | grep '^Mode:'
+```
+
+It must say `Mode: dry-run`. Stop if it says `enforced` or `unavailable`, and follow the
+[dry-run rollout](../../cookbook/dry-run-rollout.md), including its warning that an existing
+enforced deployment with active rules must clear them first.
+
+## 2. Set the Wanguard Response action
 
 Add one **Webhook** action to **When an anomaly is detected…** in the Response used by your
 host anomaly thresholds. Leave **When an anomaly expires…** empty.
 
 | Setting | Value |
 |---|---|
-| URL | `https://prefixd.example.com/v1/signals/webhook/wanguard` |
-| Method | `POST` |
+| URL / Method | `POST https://prefixd.example.com/v1/signals/webhook/wanguard` |
 | Body | `JSON object` for the sample; see [long attacks](#long-attacks-and-confidence) for `Message as body` |
-| Message | Leave empty (sent as `message`; not mapped) |
-| Headers | Leave empty |
+| Message / Headers | Leave empty (message is sent but not mapped) |
 | Secret | Same value as `PREFIXD_WEBHOOK_WANGUARD_SECRET` in prefixd's environment |
 | Verify TLS Certificate | Keep enabled |
 | Manual Execution | Disabled |
 | Execution Policy | `Precondition expression is true` |
 | Precondition Expression | `{direction} = "incoming" and ({cidr} = 32 or {cidr} = 128)` |
 | Periodic Execution | Disabled with `JSON object`; see below |
-| Record Execution | Optional |
 
 The adapter config's `root_path` filter also accepts only incoming anomalies, so this
 precondition is not the only direction guard. Keep it anyway: it stops Wanguard from
@@ -71,7 +80,7 @@ delayed clear could withdraw a newer ban. Rules end by TTL when updates stop; us
 [dry-run rollout](../../cookbook/dry-run-rollout.md) or a manual prefixd withdrawal to
 remove a rehearsal rule early.
 
-## 2. Add the prefixd adapter
+## 3. Add the prefixd adapter
 
 Generate a secret of at least 32 bytes, set it in the controller environment and enter the
 same value in Wanguard's **Secret** field. The variable name must start with
@@ -133,7 +142,7 @@ threshold and is not mapped. The shipped `unknown_conservative` playbook has no 
 override, so `confidence_threshold: 0.0` lets this dry-run sample reach a rule; change it
 before leaving dry-run.
 
-## 3. Preview one sample
+## 4. Preview one sample
 
 Use an Operator or Admin token. Preview takes a normalized event and does not read the
 adapter mapping; check inventory and policy first:
@@ -150,7 +159,7 @@ With the sample inventory and shipped playbooks, expect `policy.status: "selecte
 thresholds until it matches. Preview checks policy and current guardrails only; ingest
 checks again.
 
-## 4. Send one signed sample
+## 5. Send one signed sample
 
 Save the published JSON object sample (with `203.0.113.10` in place of the vendor's
 `192.0.2.10`) as `wanguard-sample.json`:
@@ -160,11 +169,9 @@ Save the published JSON object sample (with `203.0.113.10` in place of the vendo
   "event": "anomaly", "time": 1796550075, "message": "NTP attack on 203.0.113.10",
   "anomaly": {
     "anomaly_id": 4711, "prefix": "203.0.113.10", "ip_group": "Customer-A", "anomaly": "NTP pkts/s > 100000",
-    "direction": "incoming", "domain": "internal IP", "class": "threshold", "unit": "pkts/s", "rule_value": 100000,
-    "sensor": "Edge-1 [et-0/0/1]", "ipzone": "Main IP Zone", "response": "Mitigation",
-    "anomaly_pps": 1843200, "anomaly_bps": 9437184000, "value": 1843200, "severity": 18.43, "link_severity": 9,
-    "from_unixtime": 1796550065, "until_unixtime": 1796550075, "duration": 10, "total_pps": 1851000,
-    "total_bps": 9480000000, "filters": 0, "filtering_rules": 0
+    "direction": "incoming", "domain": "internal IP", "class": "threshold", "unit": "pkts/s", "rule_value": 100000, "sensor": "Edge-1 [et-0/0/1]",
+    "ipzone": "Main IP Zone", "response": "Mitigation", "anomaly_pps": 1843200, "anomaly_bps": 9437184000, "value": 1843200, "severity": 18.43, "link_severity": 9,
+    "from_unixtime": 1796550065, "until_unixtime": 1796550075, "duration": 10, "total_pps": 1851000, "total_bps": 9480000000, "filters": 0, "filtering_rules": 0
   }
 }
 ```
@@ -178,10 +185,8 @@ body = open("wanguard-sample.json", "rb").read()
 secret = os.environ["PREFIXD_WEBHOOK_WANGUARD_SECRET"].encode()
 signature = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
 headers = {"Content-Type": "application/json", "X-Wanguard-Signature": signature}
-request = urllib.request.Request("https://prefixd.example.com/v1/signals/webhook/wanguard",
-                                 data=body, headers=headers, method="POST")
-with urllib.request.urlopen(request) as response:
-    print(response.read().decode())
+request = urllib.request.Request("https://prefixd.example.com/v1/signals/webhook/wanguard", data=body, headers=headers, method="POST")
+with urllib.request.urlopen(request) as response: print(response.read().decode())
 PY
 ```
 
@@ -199,7 +204,7 @@ prefixdctl mitigations list --status active
 The event outcome is `dry_run`; the mitigation has `origin_mode: dry-run`. No speaker call
 or router rule is made; the dashboard shows the same records.
 
-## 5. Controls and long attacks
+## 6. Controls and long attacks
 
 - **Wrong signature:** changed byte or secret gives HTTP 401 `code: "webhook_signature_invalid"`, storing nothing.
 - **Missing victim:** removing `anomaly.prefix` gives HTTP 200 `processed: 0`, `failed: 1`, `code: "validation_failed"`,
@@ -221,29 +226,18 @@ periodic refreshes and nonzero confidence, use **Message as body** with Content-
 ```json
 {
   "anomaly": {
-    "anomaly_id": "{anomaly_id}:{duration}", "prefix": "{prefix}", "direction": "incoming",
-    "anomaly_bps": {latest_anomaly_bps}, "anomaly_pps": {latest_anomaly_pps}, "confidence": 0.8
+    "anomaly_id": "{anomaly_id}:{duration}", "prefix": "{prefix}", "direction": "{direction}", "anomaly_bps": {latest_anomaly_bps}, "anomaly_pps": {latest_anomaly_pps}, "confidence": 0.8
   }
 }
 ```
 
-This locally rendered body keeps the selected `anomaly` paths; `direction` must be present
-or `root_path` selects nothing. Set `confidence` to the value you want (not `{severity}`)
-and raise `confidence_threshold` above 0.0 before enforcement. Each periodic update should
-have a new `{duration}` and event ID, extending the rule until updates stop and the TTL
-ends. Check Wanguard's execution log that `duration` advances; a repeated duration is a
-duplicate and does not extend the TTL. Wanguard does not escape tokens in `Message as body`,
-so keep the numeric tokens and host-only precondition and no free-text tokens. Set TTL
-longer than the periodic cadence plus delivery margin (5 seconds for Packet Sensor, 5–60
-for Flow Sensor, 30-second timeout). The dry-run sample uses the shipped 60-second policy;
-choose a playbook and TTL for your attack duration.
+This locally rendered body keeps the selected `anomaly` paths; `{direction}` must stay a token, not a literal, or outgoing refreshes match `root_path` and become bans. Set `confidence` to the value you want (not `{severity}`) and raise `confidence_threshold` above 0.0 before enforcement. A new `{duration}` gives a new event ID and extends the rule until updates stop and the TTL ends. Check Wanguard's execution log that `duration` advances; a repeated duration is a duplicate and does not extend the TTL. Wanguard does not escape tokens in `Message as body`, so keep numeric tokens and the host-only precondition, no free-text tokens. Set TTL longer than periodic cadence plus delivery margin (5 seconds Packet Sensor, 5–60 Flow Sensor, 30-second timeout); the dry-run sample uses the shipped 60-second policy.
 
 ## Before leaving dry-run
 
 - Confirm the Wanguard action is only in **When an anomaly is detected…**, with the incoming host precondition and no expiry-panel webhook.
 - Raise `confidence_threshold` from 0.0 and send a real `anomaly.confidence` or add corroboration.
 - Review the matched playbook, host-wide police rate, TTL and policy omissions in the preview and dashboard; the adapter reports no ports or protocol decoders, so it cannot narrow by port.
-- Clear rehearsal mitigations and follow the [dry-run rollout](../../cookbook/dry-run-rollout.md)
-  before switching to enforced mode. Wanguard-side configuration and delivery remain untested here.
+- Clear rehearsal mitigations and follow the [dry-run rollout](../../cookbook/dry-run-rollout.md) before switching to enforced mode; Wanguard-side delivery remains untested here.
 
 Schema: [generic webhook adapters](../../reference/configuration.md#generic-webhook-adapters) · [Generic Webhook Adapter](generic-webhook.md).

@@ -43,6 +43,35 @@ fn adapter_config_from_page() -> String {
     body[..body_end].to_string()
 }
 
+fn message_template_from_page() -> String {
+    let marker = "{anomaly_id}:{duration}";
+    let index = PAGE
+        .find(marker)
+        .expect("the page has a Message as body template");
+    let start = PAGE[..index]
+        .rfind("```json\n")
+        .expect("the template is a JSON block")
+        + "```json\n".len();
+    let end = PAGE[index..]
+        .find("\n```")
+        .expect("the template JSON block closes")
+        + index;
+    PAGE[start..end].to_string()
+}
+
+fn expand_message_template(template: &str, direction: &str, duration: &str) -> Vec<u8> {
+    let expanded = template
+        .replace("{anomaly_id}", "4711")
+        .replace("{duration}", duration)
+        .replace("{prefix}", "203.0.113.10")
+        .replace("{direction}", direction)
+        .replace("{latest_anomaly_bps}", "1200000000")
+        .replace("{latest_anomaly_pps}", "900000");
+    serde_json::from_str::<Value>(&expanded)
+        .unwrap_or_else(|error| panic!("expanded template is not JSON: {error}: {expanded}"));
+    expanded.into_bytes()
+}
+
 fn signature(secret: &str, body: &[u8]) -> String {
     use hmac::{KeyInit, Mac};
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
@@ -304,23 +333,14 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     );
 
     // The page's Message as body template, after Wanguard expands its tokens.
-    let follow_up = serde_json::to_vec(&serde_json::json!({
-        "anomaly": {
-            "anomaly_id": "4711:10",
-            "prefix": "203.0.113.10",
-            "direction": "incoming",
-            "anomaly_bps": 1_200_000_000i64,
-            "anomaly_pps": 900_000i64,
-            "confidence": 0.8,
-        }
-    }))
-    .unwrap();
-    let (status, body) = post_signed(&app, &follow_up, &signature(SECRET, &follow_up)).await;
+    let template = message_template_from_page();
+    let incoming = expand_message_template(&template, "incoming", "10");
+    let (status, body) = post_signed(&app, &incoming, &signature(SECRET, &incoming)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["processed"], 1, "{body}");
     assert_eq!(body["results"][0]["status"], "extended", "{body}");
     let events = repo.list_events(&list_events()).await.unwrap();
-    assert_eq!(events.len(), 2, "the refresh adds a new event");
+    assert_eq!(events.len(), 2, "the incoming refresh adds a new event");
     let refresh = events
         .iter()
         .find(|event| event.external_event_id.as_deref() == Some("wanguard-4711:10"))
@@ -331,7 +351,29 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
         .await
         .unwrap();
     assert_eq!(mitigations.len(), 1, "the refresh extends the same rule");
-    assert!(mitigations[0].expires_at > initial_expiry);
+    let refreshed_expiry = mitigations[0].expires_at;
+    assert!(refreshed_expiry > initial_expiry);
+
+    // The same page template with an outgoing direction selects no root_path node.
+    let outgoing = expand_message_template(&template, "outgoing", "20");
+    let (status, body) = post_signed(&app, &outgoing, &signature(SECRET, &outgoing)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: no events extracted from payload",
+        "{body}"
+    );
+    assert_eq!(
+        repo.list_events(&list_events()).await.unwrap().len(),
+        2,
+        "the outgoing refresh stores no event"
+    );
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 1, "the outgoing refresh stores no rule");
+    assert_eq!(mitigations[0].expires_at, refreshed_expiry);
     assert_eq!(speaker.announced_count().await, 0);
     assert!(speaker.list_active().await.unwrap().is_empty());
 
