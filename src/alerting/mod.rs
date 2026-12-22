@@ -6,7 +6,8 @@ mod slack;
 mod teams;
 mod telegram;
 
-use crate::domain::Mitigation;
+use crate::domain::{Mitigation, WithdrawalRequest};
+use crate::observability::{ActorType, CreationActor};
 use anyhow::Result;
 use futures_util::future::join_all;
 use prometheus::CounterVec;
@@ -210,6 +211,10 @@ pub struct Alert {
     pub opened_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -217,67 +222,79 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Alert {
-    pub fn mitigation_created(m: &Mitigation) -> Self {
-        Self {
-            event_type: AlertEventType::MitigationCreated,
-            severity: AlertSeverity::Warning,
-            title: "Mitigation Created".into(),
-            message: format!(
+    pub fn mitigation_created(m: &Mitigation, actor: &CreationActor) -> Self {
+        // The bound source identifies a detector, not its submitting credential.
+        let (kind, name) = match actor {
+            CreationActor::Operator(id) => (ActorType::Operator, id),
+            CreationActor::Detector { source, .. } => (ActorType::Detector, source),
+        };
+        Self::lifecycle(
+            m,
+            AlertEventType::MitigationCreated,
+            AlertSeverity::Warning,
+            "Mitigation Created",
+            format!(
                 "{} mitigation for {} ({}) in {}",
                 m.action_type, m.victim_ip, m.vector, m.pop
             ),
-            source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
+            kind,
+            name,
+        )
+    }
+
+    pub fn mitigation_ended(m: &Mitigation, request: &WithdrawalRequest) -> Self {
+        let (kind, name) = match &request.detector_source {
+            Some(source) => (ActorType::Detector, source),
+            None => (
+                ActorType::from_recorded(&request.actor_type),
+                &request.actor,
+            ),
+        };
+        let (event, title, message) = if request.is_expiry() {
+            (
+                AlertEventType::MitigationExpired,
+                "Mitigation Expired",
+                format!("TTL expired for {} ({})", m.victim_ip, m.vector),
+            )
+        } else {
+            (
+                AlertEventType::MitigationWithdrawn,
+                "Mitigation Withdrawn",
+                format!("Withdrawn {} for {}", m.action_type, m.victim_ip),
+            )
+        };
+        Self::lifecycle(m, event, AlertSeverity::Info, title, message, kind, name)
+    }
+
+    fn lifecycle(
+        m: &Mitigation,
+        event_type: AlertEventType,
+        severity: AlertSeverity,
+        title: &str,
+        message: String,
+        kind: ActorType,
+        name: &str,
+    ) -> Self {
+        Self {
+            event_type,
+            severity,
+            title: title.into(),
+            message,
+            actor_type: Some(kind.as_str().into()),
+            actor_id: Some(actor_name(name)),
             mitigation_id: Some(m.mitigation_id.to_string()),
             victim_ip: Some(m.victim_ip.clone()),
             customer_id: m.customer_id.clone(),
             vector: Some(m.vector.to_string()),
             action_type: Some(m.action_type.to_string()),
             pop: Some(m.pop.clone()),
-            dry_run: false,
             ..Self::empty()
         }
         .mark_dry_run(m.is_dry_run_origin())
     }
 
-    pub fn mitigation_withdrawn(m: &Mitigation) -> Self {
-        Self {
-            event_type: AlertEventType::MitigationWithdrawn,
-            severity: AlertSeverity::Info,
-            title: "Mitigation Withdrawn".into(),
-            message: format!("Withdrawn {} for {}", m.action_type, m.victim_ip),
-            source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
-            mitigation_id: Some(m.mitigation_id.to_string()),
-            victim_ip: Some(m.victim_ip.clone()),
-            customer_id: m.customer_id.clone(),
-            vector: Some(m.vector.to_string()),
-            action_type: Some(m.action_type.to_string()),
-            pop: Some(m.pop.clone()),
-            dry_run: false,
-            ..Self::empty()
-        }
-        .mark_dry_run(m.is_dry_run_origin())
-    }
-
-    pub fn mitigation_expired(m: &Mitigation) -> Self {
-        Self {
-            event_type: AlertEventType::MitigationExpired,
-            severity: AlertSeverity::Info,
-            title: "Mitigation Expired".into(),
-            message: format!("TTL expired for {} ({})", m.victim_ip, m.vector),
-            source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
-            mitigation_id: Some(m.mitigation_id.to_string()),
-            victim_ip: Some(m.victim_ip.clone()),
-            customer_id: m.customer_id.clone(),
-            vector: Some(m.vector.to_string()),
-            action_type: Some(m.action_type.to_string()),
-            pop: Some(m.pop.clone()),
-            dry_run: false,
-            ..Self::empty()
-        }
-        .mark_dry_run(m.is_dry_run_origin())
+    fn actor(&self) -> Option<(&str, &str)> {
+        Some((self.actor_id.as_deref()?, self.actor_type.as_deref()?))
     }
 
     /// Marks a simulated mitigation in the title and text as well as the
@@ -331,6 +348,8 @@ impl Alert {
             causes_text: Vec::new(),
             opened_at: None,
             resolved_at: None,
+            actor_type: None,
+            actor_id: None,
         }
     }
 
@@ -2099,8 +2118,18 @@ fn is_resolve_alert(alert: &Alert) -> bool {
     alert.resolves()
 }
 
-/// The operational incident fields a provider's detail map carries.
-fn operations_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json::Value)) {
+// Detector sources have the largest input budget. Escape only at the renderer.
+fn actor_name(name: &str) -> String {
+    let mut text = name[..name.floor_char_boundary(crate::domain::MAX_STRING_LEN)].to_owned();
+    text.retain(|ch| !ch.is_control());
+    text
+}
+
+fn provider_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json::Value)) {
+    if let Some((id, kind)) = alert.actor() {
+        put("actor_type", kind.into());
+        put("actor_id", id.into());
+    }
     let Some(incident_id) = &alert.incident_id else {
         return;
     };
@@ -2560,13 +2589,306 @@ mod tests {
         mitigation
     }
 
+    fn end_request(m: &Mitigation, expired: bool) -> WithdrawalRequest {
+        let (kind, actor) = if expired {
+            ("system", "scheduler")
+        } else {
+            ("operator", "alice")
+        };
+        WithdrawalRequest::new(m, expired, kind, actor, "test".into(), false).unwrap()
+    }
+
+    #[test]
+    fn origin_matches_admission_and_completion_audits() {
+        use crate::observability::AuditEntry;
+        let mut m = dry_run_mitigation();
+        m.activate();
+        let mut cases = Vec::new();
+        for actor in [
+            CreationActor::Operator("token:noc".into()),
+            CreationActor::Detector {
+                source: "edge".into(),
+                actor_type: ActorType::Detector,
+                actor_id: "token:ingest".into(),
+                automation_revision: 0,
+            },
+        ] {
+            cases.push((
+                Alert::mitigation_created(&m, &actor),
+                AuditEntry::mitigation_created(&m, &actor),
+            ));
+        }
+        let unban = crate::domain::prepare_detector_withdrawal_at(
+            std::slice::from_ref(&m),
+            &m,
+            "edge",
+            "operator",
+            "admin",
+            "unban".into(),
+            false,
+            None,
+            m.created_at,
+        )
+        .unwrap()
+        .request;
+        let mut held = m.clone();
+        held.deferred_by = Some(crate::domain::DeferredUnban {
+            operation_id: uuid::Uuid::new_v4(),
+            event_id: m.triggering_event_id,
+            source: "alertmanager".into(),
+            actor_type: "detector".into(),
+            actor: "webhook:alerts".into(),
+            reason: "resolved".into(),
+            deferred_at: m.created_at,
+        });
+        let repair = |actor| {
+            WithdrawalRequest::new(&m, false, "system", actor, "unsafe".into(), false).unwrap()
+        };
+        for request in [
+            end_request(&m, false),
+            end_request(&m, true),
+            unban,
+            crate::domain::deferred_withdrawal_request(&held, false).unwrap(),
+            crate::domain::safelisted_withdrawal_request(&m, true, None).unwrap(),
+            repair("source-safety-recheck"),
+            repair("inventory-recheck"),
+        ] {
+            cases.push((
+                Alert::mitigation_ended(&m, &request),
+                request.audit_entry(&m),
+            ));
+        }
+        for (alert, audit) in cases {
+            let (kind, id) = match audit.details["source"].as_str() {
+                Some(source) => ("detector", source),
+                None => (
+                    audit.actor_type.as_str(),
+                    audit.actor_id.as_deref().unwrap(),
+                ),
+            };
+            assert_eq!(alert.actor_type.as_deref(), Some(kind), "{id}");
+            assert_eq!(alert.actor_id.as_deref(), Some(id));
+            let expected = match audit.action.as_str() {
+                "create" => AlertEventType::MitigationCreated,
+                "withdraw" => AlertEventType::MitigationWithdrawn,
+                "expire" => AlertEventType::MitigationExpired,
+                action => panic!("unexpected audit action {action}"),
+            };
+            assert_eq!(alert.event_type, expected);
+        }
+    }
+
+    const HOSTILE: &str = "noc@channel<!here><@123>`[x](https://a.example)\n&</code>\\_*";
+    const CLEAN: &str = "noc@channel<!here><@123>`[x](https://a.example)&</code>\\_*";
+
+    fn actor_alerts() -> impl Iterator<Item = (Alert, &'static str)> {
+        let m = dry_run_mitigation();
+        ["jane.doe@example.org", "token:noc", "José García", HOSTILE]
+            .into_iter()
+            .map(move |name| {
+                let actor = CreationActor::Operator(name.into());
+                let audit = crate::observability::AuditEntry::mitigation_created(&m, &actor);
+                assert_eq!(audit.actor_id.as_deref(), Some(name));
+                (
+                    Alert::mitigation_created(&m, &actor),
+                    if name == HOSTILE { CLEAN } else { name },
+                )
+            })
+    }
+
+    #[test]
+    fn actor_display_generic() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(serde_json::to_value(alert).unwrap()["actor_id"], name);
+        }
+    }
+
+    #[test]
+    fn actor_display_pagerduty() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(
+                pagerduty::build_payload(&alert, "key")["payload"]["custom_details"]["actor_id"],
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_opsgenie() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(opsgenie::build_payload(&alert)["details"]["actor_id"], name);
+        }
+    }
+
+    #[test]
+    fn actor_display_close_note() {
+        let m = dry_run_mitigation();
+        for (created, name) in actor_alerts() {
+            let request = WithdrawalRequest::new(
+                &m,
+                false,
+                "operator",
+                created.actor_id.as_deref().unwrap(),
+                "test".into(),
+                false,
+            )
+            .unwrap();
+            let end = Alert::mitigation_ended(&m, &request);
+            assert_eq!(
+                opsgenie::build_close_payload(&end)["note"],
+                format!("{}: {}. By {name} (operator).", end.title, end.message)
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_slack() {
+        for (alert, name) in actor_alerts() {
+            let payload = slack::build_payload(&alert, None);
+            assert_eq!(
+                payload["blocks"][2]["fields"][2],
+                serde_json::json!({
+                    "type": "plain_text", "text": format!("By {name} (operator)")
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_slack_fallback() {
+        for (alert, name) in actor_alerts() {
+            let payload = slack::build_payload(&alert, None);
+            let expected = if name == CLEAN {
+                "noc@channel&lt;!here&gt;&lt;@123&gt;ˋ[x](https://a.example)&amp;&lt;/code&gt;\\_*"
+            } else {
+                name
+            };
+            assert_eq!(
+                payload["text"],
+                format!(
+                    "{}: {}. By `{expected} (operator)`",
+                    alert.title, alert.message
+                )
+            );
+            assert_eq!(payload["parse"], "none");
+            assert!(payload.get("link_names").is_none());
+        }
+    }
+
+    #[test]
+    fn actor_display_discord() {
+        for (alert, name) in actor_alerts() {
+            let payload = discord::build_payload(&alert);
+            let field = &payload["embeds"][0]["fields"][0];
+            assert_eq!(field["name"], "By");
+            let text = field["value"].as_str().unwrap();
+            assert_eq!(text, format!("`{} (operator)`", name.replace('`', "ˋ")));
+            assert_eq!(text.matches('`').count(), 2);
+            assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn actor_display_telegram() {
+        for (alert, name) in actor_alerts() {
+            let expected = if name == CLEAN {
+                "noc@channel&lt;!here&gt;&lt;@123&gt;`[x](https://a.example)&amp;&lt;/code&gt;\\_*"
+            } else {
+                name
+            };
+            assert!(
+                telegram::build_message(&alert)
+                    .lines()
+                    .any(|line| line == format!("<b>By</b> <code>{expected} (operator)</code>"))
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_teams() {
+        for (alert, name) in actor_alerts() {
+            let expected = match name {
+                CLEAN => {
+                    r"noc\@channel\<\!here\>\<\@123\>\`\[x\]\(https:\/\/a\.example\)\&\<\/code\>\\\_\*"
+                }
+                "jane.doe@example.org" => r"jane\.doe\@example\.org",
+                other => other,
+            };
+            let card = teams::build_payload(&alert);
+            let fact = &card["attachments"][0]["content"]["body"][2]["facts"][2];
+            assert_eq!(fact["title"], "By");
+            assert_eq!(fact["value"], format!("{expected} (operator)"));
+        }
+    }
+
+    #[test]
+    fn actor_display_source_limits() {
+        let m = dry_run_mitigation();
+        let source = "é".repeat(crate::domain::MAX_STRING_LEN / 2);
+        for name in [source.clone(), format!("{source}extra")] {
+            let alert = Alert::mitigation_created(&m, &CreationActor::detector(&name));
+            assert_eq!(alert.actor_id.as_deref(), Some(source.as_str()));
+        }
+        let source = "a".repeat(crate::domain::MAX_STRING_LEN);
+        let alert = Alert::mitigation_created(&m, &CreationActor::detector(&source));
+        assert_eq!(alert.actor_id.as_deref(), Some(source.as_str()));
+        let payload = discord::build_payload(&alert);
+        let text = payload["embeds"][0]["fields"][0]["value"].as_str().unwrap();
+        assert!(text.ends_with("… (detector)`") && text.encode_utf16().count() <= 1024);
+    }
+
+    #[test]
+    fn origin_does_not_change_incident_keys() {
+        let m = dry_run_mitigation();
+        let created = Alert::mitigation_created(&m, &CreationActor::detector("edge"));
+        let trigger = pagerduty::build_payload(&created, "key");
+        let open = opsgenie::build_payload(&created);
+        let id = m.mitigation_id.to_string();
+        assert_eq!(trigger["dedup_key"], id);
+        assert_eq!(open["alias"], id);
+        for expired in [false, true] {
+            let end = Alert::mitigation_ended(&m, &end_request(&m, expired));
+            let resolve = pagerduty::build_payload(&end, "key");
+            assert_eq!(resolve["event_action"], "resolve");
+            assert_eq!(resolve["dedup_key"], trigger["dedup_key"]);
+            let close = opsgenie::build_requests(&end, "us");
+            assert_eq!(
+                close[0].url,
+                format!("https://api.opsgenie.com/v2/alerts/{id}/close?identifierType=alias")
+            );
+            let actor = if expired { "scheduler" } else { "alice" };
+            assert!(close[0].payload["note"].as_str().unwrap().contains(actor));
+            assert_eq!(resolve["payload"]["custom_details"]["actor_id"], actor);
+        }
+    }
+
+    #[test]
+    fn origin_only_appends_two_keys_to_legacy_json() {
+        let mut m = dry_run_mitigation();
+        m.origin_mode = None;
+        m.mitigation_id = uuid::Uuid::nil();
+        let mut alert = Alert::mitigation_created(&m, &CreationActor::Operator("alice".into()));
+        alert.timestamp = chrono::DateTime::UNIX_EPOCH;
+        let legacy = r#"{"event_type":"mitigation.created","severity":"warning","title":"Mitigation Created","message":"discard mitigation for 203.0.113.10 (udp_flood) in iad1","source":"prefixd","timestamp":"1970-01-01T00:00:00Z","mitigation_id":"00000000-0000-0000-0000-000000000000","victim_ip":"203.0.113.10","customer_id":"cust_example","vector":"udp_flood","action_type":"discard","pop":"iad1"}"#;
+        let old: Alert = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+        let encoded = serde_json::to_string(&alert).unwrap();
+        assert_eq!(
+            encoded,
+            format!(
+                r#"{},"actor_type":"operator","actor_id":"alice"}}"#,
+                legacy.trim_end_matches('}')
+            )
+        );
+    }
+
     #[test]
     fn dry_run_mitigation_alerts_are_marked_in_every_field() {
         let mut mitigation = dry_run_mitigation();
         for alert in [
-            Alert::mitigation_created(&mitigation),
-            Alert::mitigation_withdrawn(&mitigation),
-            Alert::mitigation_expired(&mitigation),
+            Alert::mitigation_created(&mitigation, &CreationActor::detector("edge")),
+            Alert::mitigation_ended(&mitigation, &end_request(&mitigation, false)),
+            Alert::mitigation_ended(&mitigation, &end_request(&mitigation, true)),
         ] {
             assert!(alert.dry_run);
             assert!(alert.title.starts_with("Dry Run: "), "{}", alert.title);
@@ -2577,7 +2899,7 @@ mod tests {
 
         // An enforced mitigation keeps the unchanged title, text and payload.
         mitigation.origin_mode = None;
-        let alert = Alert::mitigation_created(&mitigation);
+        let alert = Alert::mitigation_created(&mitigation, &CreationActor::detector("edge"));
         assert!(!alert.dry_run);
         assert_eq!(alert.title, "Mitigation Created");
         assert!(
@@ -2590,7 +2912,8 @@ mod tests {
 
     #[test]
     fn slack_payload_annotates_dry_run_alerts() {
-        let alert = Alert::mitigation_created(&dry_run_mitigation());
+        let alert =
+            Alert::mitigation_created(&dry_run_mitigation(), &CreationActor::detector("edge"));
         let payload = slack::build_payload(&alert, None);
         let fields = payload["blocks"][2]["fields"].as_array().unwrap();
         assert!(
@@ -2607,7 +2930,7 @@ mod tests {
             if !dry_run {
                 mitigation.origin_mode = None;
             }
-            let alert = Alert::mitigation_created(&mitigation);
+            let alert = Alert::mitigation_created(&mitigation, &CreationActor::detector("edge"));
             for payload in [
                 slack::build_payload(&alert, None).to_string(),
                 discord::build_payload(&alert).to_string(),
