@@ -857,6 +857,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The blackhole dialog asks for the address again after Cancel.** It kept both
+  entries, so the next blackhole could be sent without typing the address twice.
+- **The dashboard shows a rule change at once.** After a withdrawal or a message
+  from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially
   fail.** When an amplification step had equal matches, a healthy database
   still answered `202` with a partial-admission warning and rejected one rule
