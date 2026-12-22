@@ -88,10 +88,12 @@ operations as such, not as empty replies. The IPv6 reads are inventory only.
 new documents from selected elements, not search-and-replace on raw files.
 Keep namespaces, model/build, permission flags, relative times, session state,
 master table counts, test path, programming state and matching filter names.
-Use one private mapping across all phases. For example, map the speaker to
-`198.51.100.10` in the address before `+port`, peer ID and gateway, and the
-victim to `203.0.113.10` in both the route and counter strings. Map distinct
-ASNs to distinct documentation ASNs. Keep prefix lengths and operators.
+Use one private mapping across all phases. For example, map the speaker's
+transport address to `198.51.100.10` before `+port` and in the gateway.
+If its BGP router ID differs, use a different alias such as `192.0.2.42` in
+both neighbor and route `peer-id`. Map the victim to `203.0.113.10` in both
+route and counter strings. Map distinct ASNs to distinct documentation ASNs.
+Keep prefix lengths and operators.
 Drop unrelated rows, comments, usernames, serials, free text, raw errors and
 unreviewed attributes. Label omissions separately so nobody treats excerpts
 as complete inventories. Reparse locally, check the joins and have a second
