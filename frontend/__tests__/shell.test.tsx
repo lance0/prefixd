@@ -197,7 +197,7 @@ describe("Add rule in the bar", () => {
     }
 
     fireEvent.click(button!)
-    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
   })
 })
 
@@ -255,7 +255,7 @@ describe("Add rule from any page", () => {
     await open("/events", "operator")
     expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(0)
     fireEvent.keyDown(window, { key: "n" })
-    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
     await waitFor(() => expect(controller.calls("GET", "/v1/config/settings").length).toBeGreaterThan(0))
   })
 

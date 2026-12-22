@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useRouter } from "next/navigation"
 import { Autocomplete } from "@base-ui/react/autocomplete"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
+import { Address } from "@/components/dashboard/rule-parts"
 import { useEvents, useMitigations } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
@@ -59,7 +60,7 @@ function Line({ main, detail, end }: { main: ReactNode; detail?: ReactNode; end?
   return (
     <>
       <span className="min-w-0 wrap-anywhere">{main}{detail ? <span className="text-muted-foreground"> {detail}</span> : null}</span>
-      {end ? <span className="shrink-0 text-sm text-muted-foreground">{end}</span> : null}
+      {end ? <span className="shrink-0 text-xs text-muted-foreground">{end}</span> : null}
     </>
   )
 }
@@ -101,6 +102,19 @@ function SearchBody({ close }: { close: () => void }) {
         close()
         openAddRule()
       },
+    }, {
+      id: "custom-rule", label: "Add a custom rule", also: "flowspec create", content: <Line main="Add a custom rule" />,
+      open: () => {
+        close()
+        openAddRule("rule")
+      },
+    }] : []),
+    ...(permissions.isAdmin ? [{
+      id: "blackhole", label: "Blackhole an address", also: "rtbh null route", content: <Line main="Blackhole an address" />,
+      open: () => {
+        close()
+        openAddRule("blackhole")
+      },
     }] : []),
     {
       id: "active", label: "View active rules", also: "mitigations", content: <Line main="View active rules" />,
@@ -127,7 +141,7 @@ function SearchBody({ close }: { close: () => void }) {
       items: (answered ? rules.data?.mitigations ?? [] : []).map((rule) => ({
         id: rule.mitigation_id,
         label: `${rule.victim_ip} ${rule.status}`,
-        content: <Line main={rule.victim_ip} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rule.status} />,
+        content: <Line main={<Address>{rule.victim_ip}</Address>} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rule.status} />,
         open: () => goTo(`/mitigations/${rule.mitigation_id}`),
       })),
     },
@@ -136,7 +150,7 @@ function SearchBody({ close }: { close: () => void }) {
       items: (answered ? reports.data?.events ?? [] : []).map((report) => ({
         id: report.event_id,
         label: report.victim_ip,
-        content: <Line main={report.victim_ip} detail={`${plain(report.vector)}, ${report.source}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
+        content: <Line main={<Address>{report.victim_ip}</Address>} detail={`${plain(report.vector)}, ${report.source}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
         open: () => goTo(`/events?id=${encodeURIComponent(report.event_id)}`),
       })),
     },
@@ -167,20 +181,20 @@ function SearchBody({ close }: { close: () => void }) {
         aria-label="Search"
         placeholder="Address, rule, report or page"
         maxLength={MAX_BYTES}
-        className="h-14 w-full shrink-0 border-b bg-transparent pr-14 pl-6 outline-hidden placeholder:text-muted-foreground max-md:pl-4"
+        className="h-12 w-full shrink-0 border-b bg-transparent pr-14 pl-4 text-base outline-hidden placeholder:text-muted-foreground"
       />
-      <Autocomplete.Status className="px-6 text-sm text-muted-foreground not-empty:pt-4 max-md:px-4">{status}</Autocomplete.Status>
-      <Autocomplete.List className="min-h-0 flex-1 overflow-y-auto pb-2">
+      <Autocomplete.Status className="px-4 text-muted-foreground not-empty:pt-4">{status}</Autocomplete.Status>
+      <Autocomplete.List className="min-h-0 flex-1 overflow-y-auto p-2 pt-0">
         {(group: ResultGroup) => (
           <Autocomplete.Group key={group.value} items={group.items}>
-            <Autocomplete.GroupLabel className="px-6 pt-4 pb-1 text-sm text-muted-foreground max-md:px-4">{group.value}</Autocomplete.GroupLabel>
+            <Autocomplete.GroupLabel className="px-2 pt-3 pb-1 text-xs text-muted-foreground">{group.value}</Autocomplete.GroupLabel>
             <Autocomplete.Collection>
               {(item: Result) => (
                 <Autocomplete.Item
                   key={item.id}
                   value={item}
                   onClick={item.open}
-                  className="flex min-h-10 cursor-pointer scroll-my-2 items-center justify-between gap-4 px-6 py-2 data-highlighted:bg-muted dark:data-highlighted:bg-border max-md:min-h-11 max-md:px-4"
+                  className="flex min-h-9 cursor-pointer scroll-my-2 items-center justify-between gap-4 rounded-md px-2 py-1.5 data-highlighted:bg-accent max-md:min-h-11"
                 >
                   {item.content}
                 </Autocomplete.Item>

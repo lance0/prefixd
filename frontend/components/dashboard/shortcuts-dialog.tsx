@@ -1,6 +1,7 @@
 "use client"
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Kbd } from "@/components/ui/kbd"
 import { usePermissions } from "@/hooks/use-permissions"
 import { ALL_PAGES, pagesFor } from "@/lib/navigation"
 
@@ -17,7 +18,7 @@ function ShortcutList({ title, shortcuts }: { title: string; shortcuts: Shortcut
         {shortcuts.map(({ keys, does }) => (
           <div key={keys} className="contents">
             <dt>{does}</dt>
-            <dd className="flex justify-end gap-1">{keys.split(" ").map((key) => <kbd key={key} className="kbd">{key}</kbd>)}</dd>
+            <dd className="flex justify-end gap-1">{keys.split(" ").map((key) => <Kbd key={key}>{key}</Kbd>)}</dd>
           </div>
         ))}
       </dl>
@@ -40,6 +41,14 @@ export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
       <DialogContent aria-describedby={undefined}>
         <DialogHeader><DialogTitle>Keyboard shortcuts</DialogTitle></DialogHeader>
         <ShortcutList title="Press one key, then the other" shortcuts={pages} />
+        <ShortcutList
+          title="On Overview and Live"
+          shortcuts={[
+            { keys: "j k", does: "Next and previous attack or rule" },
+            { keys: "Enter", does: "Open its page" },
+            ...(permissions.canWithdraw ? [{ keys: "w", does: "Withdraw the rule" }] : []),
+          ]}
+        />
         <ShortcutList
           title="Everywhere"
           shortcuts={[

@@ -153,7 +153,7 @@ describe("optional controller admission check", () => {
   it("shows the exact server police rate alongside its readable shorthand", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, candidate: { ...result.candidate, action: { action_type: "police", rate_bps: 1048576 } } }))
     await openForm()
-    await choose(screen.getByRole("combobox", { name: "Action" }), "police")
+    await choose(screen.getByRole("combobox", { name: "Action" }), "Limit (police)")
     fill(/^Rate/, "1048576")
     fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
     const region = screen.getByRole("region", { name: "Controller admission" })

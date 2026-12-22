@@ -53,12 +53,17 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+/** The shell shows this button on every page. */
+function AddRule() {
+  return <button data-add-rule onClick={() => openAddRule()}>Add rule</button>
+}
+
 async function openAs(role: "admin" | "operator" | "viewer", url = "/mitigations") {
   signIn(controller, "credentials", operatorResponse(role))
   const initialSearch = new URL(url, "http://dashboard.test").searchParams.get("ip")
   let handles!: ReturnType<typeof renderApp>
   await act(async () => {
-    handles = renderApp(<><MitigationsContentLive initialSearch={initialSearch} /><AddRuleForms /></>, { url })
+    handles = renderApp(<><AddRule /><MitigationsContentLive initialSearch={initialSearch} /><AddRuleForms /></>, { url })
   })
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
   await settle()
@@ -69,8 +74,8 @@ async function openAs(role: "admin" | "operator" | "viewer", url = "/mitigations
 describe("mitigate now", { timeout: 10_000 }, () => {
   it("opens the manual FlowSpec dialog prefilled from the vector's playbook and posts /v1/mitigations", async () => {
     const { router } = await openAs("operator")
-    fireEvent.click(screen.getByRole("button", { name: "Mitigate now" }))
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     expect(dialog.getByText(/audited under your account/)).toBeInTheDocument()
 
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
@@ -113,8 +118,8 @@ describe("mitigate now", { timeout: 10_000 }, () => {
       failed_check: null, reason: null, warning,
     }))
     const { router } = await openAs("operator")
-    fireEvent.click(screen.getByRole("button", { name: "Mitigate now" }))
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    fireEvent.click(screen.getByRole("button", { name: "Add rule" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
@@ -130,7 +135,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
   it("follows the destination and ports entered below the picker, keeping the operator's own edits", async () => {
     const { router } = await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
 
@@ -170,7 +175,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
   it("keeps an operator's own reason when the vector changes", async () => {
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "NOC ticket 4411" } })
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
@@ -180,7 +185,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
   it("keeps an edited reason that still starts like the picker's across vector changes", async () => {
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -194,14 +199,14 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
   it("is not offered to a viewer, even from the mitigate link", async () => {
     await openAs("viewer", "/mitigations?mitigate=true")
-    expect(screen.queryByRole("button", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add a custom rule" })).not.toBeInTheDocument()
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/config/playbooks")).toHaveLength(0)
   })
 
   it("consumes a mitigate link without dropping filters or leaving it in history", async () => {
     const { router } = await openAs("operator", "/mitigations?ip=203.0.113.10&mitigate=true")
-    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
     expect(screen.getByLabelText("Search mitigations")).toHaveValue("203.0.113.10")
     expect(router.replace).toHaveBeenCalledWith("/mitigations?ip=203.0.113.10", { scroll: false })
     expect(router.push).not.toHaveBeenCalled()
@@ -217,7 +222,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const list = [observing, ...playbooks]
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -238,7 +243,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [observing], total_playbooks: 1, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -263,7 +268,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     let list = [discard]
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -307,7 +312,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     let list = [discard]
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -331,7 +336,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     let list = playbooks
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
@@ -371,8 +376,8 @@ function Shortcuts({ children }: { children?: ReactNode }) {
 describe("mitigate now shortcut", () => {
   it.each(["n", "search"])("reopens from %s without resetting the search or adding history", async (trigger) => {
     signIn(controller, "credentials", operatorResponse("operator"))
-    const { router } = renderApp(<Shortcuts><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
-    await screen.findByRole("button", { name: "Mitigate now" })
+    const { router } = renderApp(<Shortcuts><AddRule /><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
+    await screen.findByRole("button", { name: "Add rule" })
     const search = screen.getByLabelText("Search mitigations")
     fireEvent.change(search, { target: { value: "203.0.113.10" } })
 
@@ -384,7 +389,7 @@ describe("mitigate now shortcut", () => {
         fireEvent.click(await screen.findByRole("option", { name: /Add rule/ }))
       }
 
-      const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+      const dialog = await screen.findByRole("dialog", { name: "Add rule" })
       fireEvent.keyDown(dialog, { key: "Escape" })
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
       expect(screen.getByLabelText("Search mitigations")).toHaveValue("203.0.113.10")
@@ -399,7 +404,7 @@ describe("mitigate now shortcut", () => {
     const { router } = renderApp(<Shortcuts><main><h1 tabIndex={-1}>Reports</h1></main></Shortcuts>, { url: "/events" })
     await settle()
     fireEvent.keyDown(window, { key: "n" })
-    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    const dialog = await screen.findByRole("dialog", { name: "Add rule" })
     expect(router.push).not.toHaveBeenCalled()
     fireEvent.keyDown(dialog, { key: "Escape" })
     // Nothing opened it and this page has no Add rule button.
@@ -419,8 +424,8 @@ describe("mitigate now shortcut", () => {
 
 async function renderShortcutPage() {
   signIn(controller, "credentials", operatorResponse("operator"))
-  const handles = renderApp(<Shortcuts><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
-  await screen.findByRole("button", { name: "Mitigate now" })
+  const handles = renderApp(<Shortcuts><AddRule /><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
+  await screen.findByRole("button", { name: "Add rule" })
   await settle()
 
   return handles
@@ -430,8 +435,8 @@ describe("mitigate now dialog stacking and focus", () => {
   it.each([{ key: "n" }, { key: "k", ctrlKey: true }, { key: "k", metaKey: true }])("keeps the rule dialog in control for %o", async (shortcut) => {
     await renderShortcutPage()
 
-    fireEvent.click(screen.getByRole("button", { name: "Create FlowSpec rule" }))
-    const dialog = await screen.findByRole("dialog", { name: "Create FlowSpec rule" })
+    fireEvent.click(screen.getByRole("button", { name: "Add a custom rule" }))
+    const dialog = await screen.findByRole("dialog", { name: "Add a custom rule" })
     const cancel = within(dialog).getByRole("button", { name: "Cancel" })
 
     act(() => cancel.focus())
@@ -439,8 +444,8 @@ describe("mitigate now dialog stacking and focus", () => {
     await act(async () => {})
 
     expect(screen.queryByRole("option", { name: /Add rule/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
-    expect(screen.getByRole("dialog", { name: "Create FlowSpec rule" })).toBeInTheDocument()
+    expect(screen.queryByRole("dialog", { name: "Add rule" })).not.toBeInTheDocument()
+    expect(screen.getByRole("dialog", { name: "Add a custom rule" })).toBeInTheDocument()
   })
 
   it("ignores n while an alertdialog has focus", async () => {
@@ -455,7 +460,7 @@ describe("mitigate now dialog stacking and focus", () => {
     fireEvent.keyDown(cancel, { key: "n" })
     await act(async () => {})
 
-    expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("dialog", { name: "Add rule" })).not.toBeInTheDocument()
     expect(screen.getByRole("alertdialog", { name: /^Withdraw the rule for / })).toBeInTheDocument()
   })
 
@@ -479,14 +484,14 @@ describe("mitigate now dialog stacking and focus", () => {
     }
 
     renderApp(<AddRuleForms />, { url: "/mitigations?ip=203.0.113.10" })
-    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
   })
 
   it("does not show a form to the next person", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     const first = renderApp(<AddRuleForms />, { url: "/events" })
     act(() => openAddRule())
-    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
     first.unmount()
     renderApp(<AddRuleForms />, { url: "/events" })
     await settle()
@@ -501,32 +506,32 @@ describe("mitigate now dialog stacking and focus", () => {
     expect(filter).toHaveFocus()
 
     fireEvent.keyDown(filter, { key: "n" })
-    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    const dialog = await screen.findByRole("dialog", { name: "Add rule" })
     fireEvent.keyDown(dialog, { key: "Escape" })
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add rule" })).not.toBeInTheDocument())
     await waitFor(() => expect(filter).toHaveFocus())
   })
 
-  it("focuses the page Mitigate now button after Search opens the dialog", async () => {
+  it("focuses the page Add rule button after Search opens the dialog", async () => {
     await renderShortcutPage()
-    const button = screen.getByRole("button", { name: "Mitigate now" })
+    const button = screen.getByRole("button", { name: "Add rule" })
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true })
     fireEvent.click(await screen.findByRole("option", { name: /Add rule/ }))
-    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    const dialog = await screen.findByRole("dialog", { name: "Add rule" })
     fireEvent.keyDown(dialog, { key: "Escape" })
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add rule" })).not.toBeInTheDocument())
     await waitFor(() => expect(button).toHaveFocus())
   })
 
   it("does not return focus to the page after creating a rule navigates away", async () => {
     const { router } = await openAs("operator")
-    const trigger = screen.getByRole("button", { name: "Mitigate now" })
+    const trigger = screen.getByRole("button", { name: "Add rule" })
     act(() => trigger.focus())
     fireEvent.click(trigger)
-    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
 
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "incident 42" } })
@@ -534,7 +539,7 @@ describe("mitigate now dialog stacking and focus", () => {
     fireEvent.click(await dialog.findByRole("button", { name: "Create anyway" }))
 
     await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add rule" })).not.toBeInTheDocument())
     // Let the focus scope's close timer run before asserting it was skipped.
     const closed = Promise.withResolvers<void>()
     setTimeout(closed.resolve, 0)

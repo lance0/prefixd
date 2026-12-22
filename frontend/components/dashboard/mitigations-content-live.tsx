@@ -5,7 +5,7 @@ import Link from "next/link"
 import { mitigationTargetHref } from "@/lib/destination"
 import { decisionReason } from "@/lib/decision"
 import { useRouter, useSearchParams } from "next/navigation"
-import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Plus, Download, Trash2 } from "lucide-react"
+import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Download, Trash2 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { StatusBadge } from "@/components/dashboard/status-badge"
 import { OriginTag } from "@/components/dashboard/status-pill"
@@ -789,26 +789,14 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
           </div>
           {permissions.canWithdraw && (
             <Button
-              data-add-rule
-              size="sm"
-              className="h-9 shrink-0"
-              onClick={() => openAddRule()}
-              aria-label="Mitigate now"
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Mitigate now</span>
-            </Button>
-          )}
-          {permissions.canWithdraw && (
-            <Button
               variant="outline"
               size="sm"
               className="h-9 shrink-0"
               onClick={() => openAddRule("rule")}
-              aria-label="Create FlowSpec rule"
+              aria-label="Add a custom rule"
             >
               <ShieldPlus className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Rule</span>
+              <span className="hidden sm:inline">Custom rule</span>
             </Button>
           )}
           {permissions.isAdmin && (
@@ -817,7 +805,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
               size="sm"
               className="h-9 shrink-0 text-destructive"
               onClick={() => openAddRule("blackhole")}
-              aria-label="Blackhole a host"
+              aria-label="Blackhole an address"
             >
               <Ban className="size-4" aria-hidden="true" />
               <span className="hidden sm:inline">Blackhole</span>
@@ -1013,7 +1001,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                         <Link
                           href={mitigationTargetHref(mitigation)}
                           onClick={(e) => e.stopPropagation()}
-                          className="break-all rounded-sm font-mono font-medium hover:underline"
+                          className="inline-block min-w-32 break-all rounded-sm font-mono font-medium hover:underline"
                         >
                           {mitigation.victim_ip}
                         </Link>

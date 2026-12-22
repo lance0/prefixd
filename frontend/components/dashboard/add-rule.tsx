@@ -1,11 +1,14 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import dynamic from "next/dynamic"
 import { usePathname, useRouter, useSearchParams } from "next/navigation"
-import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
-import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule, useAddRuleForm, type AddRuleForm } from "@/lib/add-rule"
+
+// Few visits add a rule, so no page waits for the forms.
+const BlackholeDialog = dynamic(() => import("@/components/dashboard/blackhole-dialog").then((module) => module.BlackholeDialog))
+const FlowSpecRuleDialog = dynamic(() => import("@/components/dashboard/flowspec-rule-dialog").then((module) => module.FlowSpecRuleDialog))
 
 /** Where the focus goes when the control that opened the form is gone: the page's own Add rule button, or its title. */
 function pageFocus(): HTMLElement | null {

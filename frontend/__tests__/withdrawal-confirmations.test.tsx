@@ -1105,7 +1105,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Withdraw selected/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Withdraw mitigation" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add a custom rule" })).not.toBeInTheDocument()
   })
 
   it.each([502, 504])("treats HTTP %i as an outcome unknown and does not label it failed or withdrawn", async (status) => {

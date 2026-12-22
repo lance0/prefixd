@@ -93,6 +93,7 @@ describe("the markers of added rules", () => {
 
     expect(Math.min(...times.slice(1).map((t, index) => t - times[index]))).toBeGreaterThanOrEqual(gap * 0.6)
     expect(times.length).toBeLessThanOrEqual(21)
+    expect(markers.every((marker) => marker.rows.every((row) => Math.abs(row.start - marker.t) <= gap))).toBe(true)
     // Only the edge, where a marker would be cut off, has none.
     expect(markers.flatMap((marker) => marker.rows).length).toBeGreaterThanOrEqual(58)
     expect(Math.max(...times)).toBeLessThanOrEqual(end - gap / 3)
