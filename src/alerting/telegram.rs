@@ -54,10 +54,10 @@ pub fn build_message(alert: &Alert) -> String {
         String::new(),
     ];
 
-    if let Some(actor) = alert.actor_label() {
+    if let Some((name, kind)) = alert.actor() {
         lines.push(format!(
-            "<b>Actor:</b> <code>{}</code>",
-            html_escape(&actor)
+            "<b>By</b> <code>{} ({kind})</code>",
+            html_escape(name)
         ));
     }
     if alert.dry_run {

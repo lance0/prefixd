@@ -296,8 +296,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
-  Alerts name the operator, detector source or controller task in `actor_type`
-  and `actor_id`. A retried withdrawal keeps the original requester.
+  Chat shows who acted, for example `By alice (operator)`. Webhooks and
+  incident details include `actor_type` and `actor_id` with searchable names.
+  A retried withdrawal keeps the original requester.
 - **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
   `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
   recorded operation ID and victim address, and accept literal searches.

@@ -246,9 +246,9 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
 
 pub fn build_close_payload(alert: &Alert) -> serde_json::Value {
     let mut note = format!("{}: {}", alert.title, alert.message);
-    if let Some(actor) = alert.actor_label() {
-        note.push_str(" — Actor: ");
-        note.push_str(&actor);
+    if let Some((name, kind)) = alert.actor() {
+        use std::fmt::Write;
+        write!(note, ". By {name} ({kind}).").unwrap();
     }
     serde_json::json!({
         "source": alert.source,

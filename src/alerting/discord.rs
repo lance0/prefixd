@@ -25,10 +25,26 @@ pub async fn send(
 pub fn build_payload(alert: &Alert) -> serde_json::Value {
     let mut fields = Vec::new();
 
-    if let Some(actor) = alert.actor_label() {
-        fields.push(
-            serde_json::json!({"name": "Actor", "value": format!("`{actor}`"), "inline": true}),
-        );
+    if let Some((name, kind)) = alert.actor() {
+        // Reserve both backticks, the space and parentheses. Keep the kind
+        // visible even for an event source filling the entire field budget.
+        let mut remaining = 1024 - kind.len() - 5;
+        let mut value = String::with_capacity(name.len() + kind.len() + 5);
+        value.push('`');
+        for ch in name.chars() {
+            if ch.len_utf16() > remaining {
+                if remaining == 0 {
+                    value.pop();
+                }
+                value.push('…');
+                break;
+            }
+            remaining -= ch.len_utf16();
+            value.push(if ch == '`' { 'ˋ' } else { ch });
+        }
+        use std::fmt::Write;
+        write!(value, " ({kind})`").unwrap();
+        fields.push(serde_json::json!({"name": "By", "value": value, "inline": true}));
     }
     if alert.dry_run {
         fields.push(
@@ -65,10 +81,14 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         "timestamp": alert.timestamp.to_rfc3339(),
     });
 
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "username": "prefixd",
         "embeds": [embed],
-    })
+    });
+    if alert.actor().is_some() {
+        payload["allowed_mentions"] = serde_json::json!({"parse": []});
+    }
+    payload
 }
 
 #[cfg(test)]

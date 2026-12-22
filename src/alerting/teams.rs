@@ -29,8 +29,19 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         serde_json::json!({"title": "Event", "value": alert.event_type.to_string()}),
     ];
 
-    if let Some(actor) = alert.actor_label() {
-        facts.push(serde_json::json!({"title": "Actor", "value": actor.replace('_', "\\_")}));
+    if let Some((name, kind)) = alert.actor() {
+        use std::fmt::Write;
+        // Fact values parse Markdown. Escape link delimiters, including bare
+        // addresses, as well as backslashes supplied by the sender.
+        let mut value = String::with_capacity(name.len() + kind.len() + 3);
+        for ch in name.chars() {
+            if r"\`*_{}[]()<>#+-.!|~@&/".contains(ch) {
+                value.push('\\');
+            }
+            value.push(ch);
+        }
+        write!(value, " ({kind})").unwrap();
+        facts.push(serde_json::json!({"title": "By", "value": value}));
     }
     if alert.dry_run {
         facts.push(serde_json::json!({"title": "Mode", "value": "dry run, not announced"}));

@@ -293,12 +293,8 @@ impl Alert {
         .mark_dry_run(m.is_dry_run_origin())
     }
 
-    fn actor_label(&self) -> Option<String> {
-        Some(format!(
-            "{}: {}",
-            self.actor_type.as_ref()?,
-            self.actor_id.as_ref()?
-        ))
+    fn actor(&self) -> Option<(&str, &str)> {
+        Some((self.actor_id.as_deref()?, self.actor_type.as_deref()?))
     }
 
     /// Marks a simulated mitigation in the title and text as well as the
@@ -2122,36 +2118,17 @@ fn is_resolve_alert(alert: &Alert) -> bool {
     alert.resolves()
 }
 
-// Use the same bounded, inert spelling even for webhooks forwarded into chat.
-// Encode punctuation rather than dropping it and conflating distinct names.
+// Detector sources have the largest input budget. Escape only at the renderer.
 fn actor_name(name: &str) -> String {
-    use std::fmt::Write;
-    // Even 64 four-byte characters escaped as %XX fit Discord's 1024 limit.
-    const LIMIT: usize = 64;
-    let mut text = String::with_capacity(name.len().min(LIMIT));
-    for (i, ch) in name.chars().enumerate() {
-        if i == LIMIT {
-            text.push('…');
-            break;
-        }
-        if ch.is_alphanumeric()
-            || matches!(ch, '-' | '_' | ' ')
-            || (ch == ':' && name.starts_with("token:") && i == 5)
-        {
-            text.push(ch);
-        } else {
-            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
-                write!(text, "%{byte:02X}").unwrap();
-            }
-        }
-    }
+    let mut text = name[..name.floor_char_boundary(crate::domain::MAX_STRING_LEN)].to_owned();
+    text.retain(|ch| !ch.is_control());
     text
 }
 
 fn provider_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json::Value)) {
-    if let (Some(kind), Some(id)) = (&alert.actor_type, &alert.actor_id) {
-        put("actor_type", kind.as_str().into());
-        put("actor_id", id.as_str().into());
+    if let Some((id, kind)) = alert.actor() {
+        put("actor_type", kind.into());
+        put("actor_id", id.into());
     }
     let Some(incident_id) = &alert.incident_id else {
         return;
@@ -2701,45 +2678,163 @@ mod tests {
         }
     }
 
-    #[test]
-    fn origin_is_inert_and_bounded_in_every_destination() {
+    const HOSTILE: &str = "noc@channel<!here><@123>`[x](https://a.example)\n&</code>\\_*";
+    const CLEAN: &str = "noc@channel<!here><@123>`[x](https://a.example)&</code>\\_*";
+
+    fn actor_alerts() -> impl Iterator<Item = (Alert, &'static str)> {
         let m = dry_run_mitigation();
-        let name = format!(
-            "noc@channel<!here><@123>`[x](https://a.example)\n&{}ENDMARK",
-            "界".repeat(80)
-        );
-        let alert = Alert::mitigation_created(&m, &CreationActor::Operator(name.clone()));
-        let request =
-            WithdrawalRequest::new(&m, false, "operator", &name, "test".into(), false).unwrap();
-        let end = Alert::mitigation_ended(&m, &request);
-        for payload in [
-            slack::build_payload(&alert, None).to_string(),
-            discord::build_payload(&alert).to_string(),
-            teams::build_payload(&alert).to_string(),
-            telegram::build_message(&alert),
-            pagerduty::build_payload(&alert, "key").to_string(),
-            opsgenie::build_payload(&alert).to_string(),
-            opsgenie::build_close_payload(&end).to_string(),
-            serde_json::to_string(&alert).unwrap(),
-        ] {
-            assert!(
-                payload.contains("operator") && payload.contains("noc%40channel%3C%21here%3E"),
-                "{payload}"
-            );
-            assert!(payload.contains("界…"), "{payload}");
-            for unsafe_text in [
-                "@",
-                "<!here>",
-                "https:",
-                "a.example",
-                "[x]",
-                "ENDMARK",
-                "`[",
-                "\n&",
-            ] {
-                assert!(!payload.contains(unsafe_text), "{payload}");
-            }
+        ["jane.doe@example.org", "token:noc", "José García", HOSTILE]
+            .into_iter()
+            .map(move |name| {
+                let actor = CreationActor::Operator(name.into());
+                let audit = crate::observability::AuditEntry::mitigation_created(&m, &actor);
+                assert_eq!(audit.actor_id.as_deref(), Some(name));
+                (
+                    Alert::mitigation_created(&m, &actor),
+                    if name == HOSTILE { CLEAN } else { name },
+                )
+            })
+    }
+
+    #[test]
+    fn actor_display_generic() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(serde_json::to_value(alert).unwrap()["actor_id"], name);
         }
+    }
+
+    #[test]
+    fn actor_display_pagerduty() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(
+                pagerduty::build_payload(&alert, "key")["payload"]["custom_details"]["actor_id"],
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_opsgenie() {
+        for (alert, name) in actor_alerts() {
+            assert_eq!(opsgenie::build_payload(&alert)["details"]["actor_id"], name);
+        }
+    }
+
+    #[test]
+    fn actor_display_close_note() {
+        let m = dry_run_mitigation();
+        for (created, name) in actor_alerts() {
+            let request = WithdrawalRequest::new(
+                &m,
+                false,
+                "operator",
+                created.actor_id.as_deref().unwrap(),
+                "test".into(),
+                false,
+            )
+            .unwrap();
+            let end = Alert::mitigation_ended(&m, &request);
+            assert_eq!(
+                opsgenie::build_close_payload(&end)["note"],
+                format!("{}: {}. By {name} (operator).", end.title, end.message)
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_slack() {
+        for (alert, name) in actor_alerts() {
+            let payload = slack::build_payload(&alert, None);
+            assert_eq!(
+                payload["blocks"][2]["fields"][2],
+                serde_json::json!({
+                    "type": "plain_text", "text": format!("By {name} (operator)")
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_slack_fallback() {
+        for (alert, name) in actor_alerts() {
+            let payload = slack::build_payload(&alert, None);
+            let expected = if name == CLEAN {
+                "noc@channel&lt;!here&gt;&lt;@123&gt;ˋ[x](https://a.example)&amp;&lt;/code&gt;\\_*"
+            } else {
+                name
+            };
+            assert_eq!(
+                payload["text"],
+                format!(
+                    "{}: {}. By `{expected} (operator)`",
+                    alert.title, alert.message
+                )
+            );
+            assert_eq!(payload["parse"], "none");
+            assert!(payload.get("link_names").is_none());
+        }
+    }
+
+    #[test]
+    fn actor_display_discord() {
+        for (alert, name) in actor_alerts() {
+            let payload = discord::build_payload(&alert);
+            let field = &payload["embeds"][0]["fields"][0];
+            assert_eq!(field["name"], "By");
+            let text = field["value"].as_str().unwrap();
+            assert_eq!(text, format!("`{} (operator)`", name.replace('`', "ˋ")));
+            assert_eq!(text.matches('`').count(), 2);
+            assert_eq!(payload["allowed_mentions"]["parse"], serde_json::json!([]));
+        }
+    }
+
+    #[test]
+    fn actor_display_telegram() {
+        for (alert, name) in actor_alerts() {
+            let expected = if name == CLEAN {
+                "noc@channel&lt;!here&gt;&lt;@123&gt;`[x](https://a.example)&amp;&lt;/code&gt;\\_*"
+            } else {
+                name
+            };
+            assert!(
+                telegram::build_message(&alert)
+                    .lines()
+                    .any(|line| line == format!("<b>By</b> <code>{expected} (operator)</code>"))
+            );
+        }
+    }
+
+    #[test]
+    fn actor_display_teams() {
+        for (alert, name) in actor_alerts() {
+            let expected = match name {
+                CLEAN => {
+                    r"noc\@channel\<\!here\>\<\@123\>\`\[x\]\(https:\/\/a\.example\)\&\<\/code\>\\\_\*"
+                }
+                "jane.doe@example.org" => r"jane\.doe\@example\.org",
+                other => other,
+            };
+            let card = teams::build_payload(&alert);
+            let fact = &card["attachments"][0]["content"]["body"][2]["facts"][2];
+            assert_eq!(fact["title"], "By");
+            assert_eq!(fact["value"], format!("{expected} (operator)"));
+        }
+    }
+
+    #[test]
+    fn actor_display_source_limits() {
+        let m = dry_run_mitigation();
+        let source = "é".repeat(crate::domain::MAX_STRING_LEN / 2);
+        for name in [source.clone(), format!("{source}extra")] {
+            let alert = Alert::mitigation_created(&m, &CreationActor::detector(&name));
+            assert_eq!(alert.actor_id.as_deref(), Some(source.as_str()));
+        }
+        let source = "a".repeat(crate::domain::MAX_STRING_LEN);
+        let alert = Alert::mitigation_created(&m, &CreationActor::detector(&source));
+        assert_eq!(alert.actor_id.as_deref(), Some(source.as_str()));
+        let payload = discord::build_payload(&alert);
+        let text = payload["embeds"][0]["fields"][0]["value"].as_str().unwrap();
+        assert!(text.ends_with("… (detector)`") && text.encode_utf16().count() <= 1024);
     }
 
     #[test]

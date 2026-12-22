@@ -35,8 +35,23 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         }),
     ];
 
-    if let Some(actor) = alert.actor_label() {
-        fields.push(serde_json::json!({"type": "plain_text", "text": format!("Actor: {actor}")}));
+    let mut fallback = format!("{}: {}", alert.title, alert.message);
+    if let Some((name, kind)) = alert.actor() {
+        use std::fmt::Write;
+        fields
+            .push(serde_json::json!({"type": "plain_text", "text": format!("By {name} ({kind})")}));
+        // Screen readers use top-level text, where Slack parses mrkdwn.
+        fallback.push_str(". By `");
+        for ch in name.chars() {
+            match ch {
+                '&' => fallback.push_str("&amp;"),
+                '<' => fallback.push_str("&lt;"),
+                '>' => fallback.push_str("&gt;"),
+                '`' => fallback.push('ˋ'),
+                _ => fallback.push(ch),
+            }
+        }
+        write!(fallback, " ({kind})`").unwrap();
     }
     if alert.dry_run {
         fields.push(serde_json::json!({
@@ -123,9 +138,12 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
     }
 
     let mut payload = serde_json::json!({
-        "text": format!("{}: {}", alert.title, alert.message),
+        "text": fallback,
         "blocks": blocks,
     });
+    if alert.actor().is_some() {
+        payload["parse"] = serde_json::json!("none");
+    }
 
     if let Some(ch) = channel {
         payload["channel"] = serde_json::json!(ch);
