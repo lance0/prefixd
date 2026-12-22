@@ -1354,7 +1354,7 @@ event, pass its `event_id`.
       "effective_unban_hold_until": null,
       "event_outcome": "extended",
       "event_mitigation_ids": ["3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"],
-      "unbanned_at": null
+      "unban_reported_at": null
     }
   ],
   "count": 1,
@@ -1362,7 +1362,8 @@ event, pass its `event_id`.
   "oldest_kept": "2026-12-20T09:41:12.004511Z",
   "not_checked": ["blackhole_quotas", "quotas_across_observed_events", "scrubber_diversions",
     "group_corroboration_already_met", "group_evidence_of_refused_events",
-    "signal_groups_over_1000_signals", "unbans_across_sources", "speaker", "router"]
+    "signal_groups_over_1000_signals", "smaller_rule_renewals", "pauses_between_rules",
+    "rule_end_after_unban", "speaker", "router"]
 }
 ```
 
@@ -1370,7 +1371,7 @@ event, pass its `event_id`.
   enforce mode would give for this event. Its `refusal_scope` is `event` when the
   whole event would be refused, and `rule` when other rules of it could still
   apply. `not_evaluated` is not a refusal: the rule could not be judged.
-- `observed_at` is the time of the real decision. `checked_at` is when live
+- `observed_at` is when prefixd began to admit the event's rules, or refused it. `checked_at` is when live
   rules, quotas and the safelist were read for the comparison, usually
   milliseconds later. When a record waited more than 10 seconds, nothing is
   compared: the result is `not_evaluated` and `checked_at` is null.
@@ -1393,8 +1394,10 @@ event, pass its `event_id`.
   empty, when policy refused before it made a rule.
 - `playbook_hash` changes when the playbook is edited, not when it is renamed or
   switched.
-- `unbanned_at` is when the detector's unban would have reached the rule. With
-  a hold, the rule would have stayed until the hold ended.
+- `unban_reported_at` is when a matching unban report of the same source arrived.
+  It does not say that the rule would have ended: a hold keeps it until the hold
+  ends, and another report of the same source that extended the rule can have kept
+  it. Null also when the report was not recorded.
 - `sequence` is the order of the decisions, also when the clock stepped back. It
   has gaps. Pages follow it.
 - `oldest_kept` is the `observed_at` of the oldest row that is still stored for
@@ -1409,9 +1412,11 @@ Not checked, in any row:
 | `quotas_across_observed_events` | Observed rules use no quota, so many events together may exceed one |
 | `scrubber_diversions` | Whether a diversion of the victim is active |
 | `group_corroboration_already_met` | An earlier event of the group may have met the thresholds |
-| `group_evidence_of_refused_events` | A ban refused before its group was read is judged alone |
+| `group_evidence_of_refused_events` | A ban refused before its group was read is judged alone. A second source already in the group can change that answer |
 | `signal_groups_over_1000_signals` | The rows are `not_evaluated` |
-| `unbans_across_sources` | An unban by one source of a rule that another source extended |
+| `smaller_rule_renewals` | While a larger playbook waits or is refused, enforce mode can [renew the smaller rule](#rule-renewed-after-a-refusal). The row does not show that |
+| `pauses_between_rules` | An automation pause that begins between two rules of the event stops the later ones |
+| `rule_end_after_unban` | Whether the reported unban would have ended the rule |
 | `speaker`, `router` | Whether the rule would be accepted, installed or effective |
 
 Two lists can run at a time, each for at most 3 seconds. Another one, and one that
@@ -5991,8 +5996,9 @@ peers are not displayed from historical samples.
 names are in the health detail, not in labels.
 `prefixd_observed_rules_total{result}` counts the rules recorded for them; none
 was installed. `prefixd_observations_dropped_total{reason}` counts the bans and
-unbans that were not recorded: `queue_full`, `failed` after four attempts, or
-`stale_turn` when the controller fence was lost. Real rules are unaffected.
+unbans that were not recorded: `queue_full`, `too_large` with port lists over
+16 KiB, `failed` after four attempts, or `stale_turn` when the controller fence
+was lost. Real rules are unaffected.
 `prefixd_observation_queue_length` is the number that wait.
 
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's

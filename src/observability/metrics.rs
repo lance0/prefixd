@@ -1031,7 +1031,7 @@ pub fn init_metrics(pop: &str) {
     for result in crate::domain::ObservedResult::ALL {
         OBSERVED_RULES.with_label_values(&[result.as_str()]);
     }
-    for reason in ["queue_full", "failed", "stale_turn"] {
+    for reason in ["queue_full", "too_large", "failed", "stale_turn"] {
         OBSERVATIONS_DROPPED.with_label_values(&[reason]);
     }
     Lazy::force(&OBSERVATION_QUEUE);

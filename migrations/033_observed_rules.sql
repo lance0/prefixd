@@ -2,7 +2,7 @@
 --
 -- One row per ban, playbook and rule. A row is a record, never intent: no
 -- quota, reconciliation, expiry or startup check reads this table. Only
--- unbanned_at is ever set later. event_id has no foreign key, because an event
+-- unban_reported_at is ever set later. event_id has no foreign key, because an event
 -- refused before storage is observed too, and no unique index, because a stored
 -- event that failed can be tried again. A new table takes no lock on events or
 -- mitigations.
@@ -46,13 +46,15 @@ CREATE TABLE IF NOT EXISTS observed_rules (
     -- What prefixd really decided about the event.
     event_outcome TEXT NOT NULL,
     event_mitigation_ids UUID[] NOT NULL,
-    unbanned_at TIMESTAMPTZ
+    unban_reported_at TIMESTAMPTZ
 );
 
--- Listing, the cursor and removal of the oldest rows.
+-- Listing, the cursor and removal of the oldest rows over the limit.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_observed_rules_sequence
     ON observed_rules (pop, sequence);
+-- Removal by age. The clock can step, so this is not the order above.
+CREATE INDEX IF NOT EXISTS idx_observed_rules_age ON observed_rules (pop, observed_at);
 CREATE INDEX IF NOT EXISTS idx_observed_rules_event ON observed_rules (event_id);
 CREATE INDEX IF NOT EXISTS idx_observed_rules_unban
     ON observed_rules (pop, source, victim_ip, effective_expires_at)
-    WHERE unbanned_at IS NULL AND result = 'would_apply';
+    WHERE unban_reported_at IS NULL AND result = 'would_apply';

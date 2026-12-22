@@ -1834,19 +1834,25 @@ checked:
 - for a ban refused before its signal group was read, the other events of that
   group. The event is judged alone;
 - a signal group with more than 1,000 signals;
-- an unban by one source of a rule that another source extended.
+- the smaller rule that enforce mode [keeps](api.md#rule-renewed-after-a-refusal)
+  while a larger playbook waits or is refused. The row shows only the larger one;
+- an automation pause that begins between two rules of one event;
+- whether a rule really ended when an unban was reported. A hold, or another
+  report of the same or another source, can keep it.
 
 Recording never changes, delays or refuses a real rule. A ban or unban only adds
 a job to a queue in memory. One worker handles the queue on two PostgreSQL
 connections of its own, which `storage.max_connections` does not include. It
 compares each playbook with the live rules, quotas and safelist of that moment,
-which `checked_at` names, not with those of the decision.
+which `checked_at` names, not with those of the decision. The list reads the
+records on the same two connections; its login check uses the normal pool, like
+every request.
 
 Records can be missing. `prefixd_observations_dropped_total` counts the bans and
-unbans lost to a full queue, a failed write or a lost controller fence. A restart
+unbans lost to a full queue, port lists over 16 KiB, a failed write or a lost
+controller fence. A restart
 loses what is still queued, usually nothing, and is not counted. An unban whose
-commit reply was lost is not marked. A missing unban leaves a rule looking longer
-than it would have been.
+commit reply was lost is not marked.
 
 prefixd records nothing for a paused ban, a victim outside the inventory, a
 prefix event that [`guardrails`](#guardrails) refuses before any playbook is tried,

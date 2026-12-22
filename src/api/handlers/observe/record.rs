@@ -17,6 +17,8 @@ const QUEUE: usize = 256;
 pub(super) const MAX_AGE: Duration = Duration::from_secs(10);
 /// Scores of a signal group that one job may hold.
 const MAX_SCORES: usize = 1_000;
+/// Bytes of port lists one job may hold. The detector sets their length.
+const MAX_PORT_LISTS: usize = 16 * 1024;
 /// One attempt, with its COMMIT. An attempt given up on still holds the POP's
 /// write lock until PostgreSQL finishes it, so the next one waits its turn.
 const WRITE_LIMIT: Duration = Duration::from_secs(6);
@@ -34,7 +36,7 @@ pub(crate) struct Observer {
     jobs: mpsc::Sender<Job>,
     queued: tokio::sync::Mutex<mpsc::Receiver<Job>>,
     /// The loaded list, copied only when it changes.
-    playbooks: std::sync::Mutex<Option<Arc<Playbooks>>>,
+    pub(in crate::api::handlers) playbooks: std::sync::Mutex<Option<Arc<Playbooks>>>,
 }
 
 struct Job {
@@ -48,37 +50,108 @@ enum Work {
     Unban(ObservedUnban),
 }
 
+/// Room in the queue, taken before anything is copied for a job, and every
+/// playbook from the read that gave the ban its enforced ones.
+pub(in crate::api::handlers) struct Reserved {
+    slot: mpsc::OwnedPermit<Job>,
+    playbooks: Arc<Playbooks>,
+}
+
 /// What a ban read for its own decision, collected while it runs.
 pub(in crate::api::handlers) struct Observing {
-    /// Every playbook, from the read that gave the ban its enforced ones.
-    pub playbooks: Arc<Playbooks>,
-    pub context: Option<crate::config::IpContext>,
+    slot: Option<mpsc::OwnedPermit<Job>>,
+    pub(super) playbooks: Arc<Playbooks>,
+    pub(super) correlation: Arc<crate::correlation::CorrelationConfig>,
+    pub(super) context: Option<crate::config::IpContext>,
+    /// When the ban began to admit rules, or was refused before that. A slow
+    /// real rule must not shorten what a trial would have had.
+    pub at: DateTime<Utc>,
     /// `None` when the ban ended before it read its signal group.
     pub evidence: Option<Evidence>,
-    /// Live rules as they were before this ban extended any of them.
-    pub before: Vec<OwnerTimes>,
+    /// Every live rule this ban extended, in order.
+    pub extended: Vec<Extension>,
+}
+
+impl Observing {
+    /// `None`, and counted, when the ban cannot be recorded.
+    pub fn begin(
+        reserved: Option<Reserved>,
+        event: &AttackEvent,
+        context: Option<&crate::config::IpContext>,
+        correlation: &Arc<crate::correlation::CorrelationConfig>,
+        at: DateTime<Utc>,
+    ) -> Option<Self> {
+        let Some(Reserved { slot, playbooks }) = reserved else {
+            dropped("queue_full");
+            return None;
+        };
+        let src_ports = event.top_src_ports_json.as_ref().map_or(0, String::len);
+        if event.top_dst_ports_json.len() + src_ports > MAX_PORT_LISTS {
+            dropped("too_large");
+            return None;
+        }
+        Some(Self {
+            slot: Some(slot),
+            playbooks,
+            correlation: correlation.clone(),
+            context: context.cloned(),
+            at,
+            evidence: None,
+            extended: Vec::new(),
+        })
+    }
 }
 
 /// The raw scores, so each playbook applies its own decay at the same instant.
 pub(in crate::api::handlers) struct Evidence {
-    /// Empty in a job when the group had more than [`MAX_SCORES`].
-    pub scores: Arc<Vec<ConfidenceTriple>>,
-    pub sources: i32,
-    pub at: DateTime<Utc>,
+    /// Empty when the group had more than [`MAX_SCORES`].
+    pub(super) scores: Arc<Vec<ConfidenceTriple>>,
+    pub(super) sources: i32,
+    pub(super) at: DateTime<Utc>,
 }
 
-pub(in crate::api::handlers) struct OwnerTimes {
-    pub(super) mitigation_id: Uuid,
-    pub(super) expires_at: DateTime<Utc>,
-    pub(super) unban_hold_until: Option<DateTime<Utc>>,
-}
-
-impl OwnerTimes {
-    pub fn of(rule: &Mitigation) -> Self {
+impl Evidence {
+    pub fn new(scores: &Arc<Vec<ConfidenceTriple>>, sources: i32, at: DateTime<Utc>) -> Self {
+        let scores = (scores.len() <= MAX_SCORES).then(|| scores.clone());
         Self {
-            mitigation_id: rule.mitigation_id,
-            expires_at: rule.expires_at,
-            unban_hold_until: rule.unban_hold_until,
+            scores: scores.unwrap_or_default(),
+            sources,
+            at,
+        }
+    }
+}
+
+/// One extension by the ban that is recorded, to undo it in the live state.
+pub(in crate::api::handlers) struct Extension {
+    mitigation_id: Uuid,
+    before: Times,
+    after: Times,
+}
+
+/// Expiry and hold.
+type Times = (DateTime<Utc>, Option<DateTime<Utc>>);
+
+impl Extension {
+    pub fn of(before: &Mitigation, after: &Mitigation) -> Self {
+        let times = |rule: &Mitigation| (rule.expires_at, rule.unban_hold_until);
+        Self {
+            mitigation_id: before.mitigation_id,
+            before: times(before),
+            after: times(after),
+        }
+    }
+
+    /// Unless something changed the rule since, which then stands.
+    pub(super) fn undo(&self, rule: &mut Mitigation) {
+        // PostgreSQL keeps microseconds.
+        let stored = |(expiry, hold): Times| {
+            let hold = hold.map(|at| at.timestamp_micros());
+            (expiry.timestamp_micros(), hold)
+        };
+        if rule.mitigation_id == self.mitigation_id
+            && stored((rule.expires_at, rule.unban_hold_until)) == stored(self.after)
+        {
+            (rule.expires_at, rule.unban_hold_until) = self.before;
         }
     }
 }
@@ -86,9 +159,7 @@ impl OwnerTimes {
 /// A ban whose local decision is final.
 pub(in crate::api::handlers) struct ObservedBan {
     pub observing: Observing,
-    pub policy: Arc<BanPolicy>,
     pub event: AttackEvent,
-    pub decided_at: DateTime<Utc>,
     pub outcome: EventOutcome,
     pub mitigation_ids: Vec<Uuid>,
 }
@@ -134,51 +205,48 @@ impl Observer {
         }
     }
 
-    /// The whole list, shared, or `None` when no playbook observes.
-    pub(in crate::api::handlers) fn playbooks(&self, loaded: &Playbooks) -> Option<Arc<Playbooks>> {
+    /// `None` when no playbook observes, `Some(None)` when the queue is full.
+    /// Never waits: the caller has the lifecycle lock.
+    pub(in crate::api::handlers) fn reserve(&self, loaded: &Playbooks) -> Option<Option<Reserved>> {
         loaded.observing().next()?;
-        let mut shared = self.playbooks.lock().unwrap();
-        let same = |shared: &&mut Arc<Playbooks>| shared.playbooks == loaded.playbooks;
-        if let Some(shared) = shared.as_mut().filter(same) {
-            return Some(shared.clone());
-        }
-        Some(shared.insert(Arc::new(loaded.clone())).clone())
+        let slot = self.jobs.clone().try_reserve_owned().ok();
+        Some(slot.map(|slot| {
+            let mut shared = self.playbooks.lock().unwrap();
+            if !(shared.as_ref()).is_some_and(|shared| shared.playbooks == loaded.playbooks) {
+                *shared = Some(Arc::new(loaded.clone()));
+            }
+            let playbooks = shared.clone().expect("set above");
+            Reserved { slot, playbooks }
+        }))
     }
 
-    /// The caller holds the lifecycle lock. `ban` runs only when there is room.
-    pub(in crate::api::handlers) fn queue_ban(
-        &self,
-        turn: Turn,
-        ban: impl FnOnce() -> ObservedBan,
-    ) {
-        self.queue(turn, || {
-            let mut ban = Box::new(ban());
-            if let Some(evidence) = &mut ban.observing.evidence
-                && evidence.scores.len() > MAX_SCORES
-            {
-                evidence.scores = Default::default();
-            }
-            Work::Ban(ban)
-        });
+    /// The caller holds the lifecycle lock, so queue order is decision order.
+    pub(in crate::api::handlers) fn queue_ban(&self, turn: Turn, mut ban: ObservedBan) {
+        if let Some(slot) = ban.observing.slot.take() {
+            send(slot, turn, Work::Ban(Box::new(ban)));
+        }
     }
 
     /// The caller holds the lifecycle lock, and the unban is committed.
-    pub(in crate::api::handlers) fn queue_unban(&self, unban: ObservedUnban, turn: Turn) {
-        self.queue(turn, || Work::Unban(unban));
+    pub(in crate::api::handlers) fn queue_unban(
+        &self,
+        turn: Turn,
+        unban: impl FnOnce() -> ObservedUnban,
+    ) {
+        match self.jobs.clone().try_reserve_owned() {
+            Ok(slot) => send(slot, turn, Work::Unban(unban())),
+            Err(_) => dropped("queue_full"),
+        }
     }
+}
 
-    fn queue(&self, turn: Turn, work: impl FnOnce() -> Work) {
-        // Never waits: the real decision has the lifecycle lock.
-        let Ok(slot) = self.jobs.try_reserve() else {
-            return dropped("queue_full");
-        };
-        slot.send(Job {
-            turn,
-            queued: Instant::now(),
-            work: work(),
-        });
-        metrics::OBSERVATION_QUEUE.inc();
-    }
+fn send(slot: mpsc::OwnedPermit<Job>, turn: Turn, work: Work) {
+    slot.send(Job {
+        turn,
+        queued: Instant::now(),
+        work,
+    });
+    metrics::OBSERVATION_QUEUE.inc();
 }
 
 /// Record the queued bans and unbans in order, and remove old records. The queue
@@ -265,7 +333,6 @@ async fn record(
     let live = if queued.elapsed() > MAX_AGE {
         None
     } else {
-        let checked_at = state.clock.now();
         let context = ban.observing.context.as_ref();
         let scope = ObservationScope {
             pop: &state.settings.pop,
@@ -274,7 +341,8 @@ async fn record(
             event_id: ban.event.event_id,
         };
         match repo.observation_snapshot(scope).await {
-            Ok(snapshot) => Some((snapshot, checked_at)),
+            // The read can have waited for a connection, so look again.
+            Ok(snapshot) => (queued.elapsed() <= MAX_AGE).then_some(snapshot),
             Err(error) => {
                 tracing::warn!(%error, "live state for an observation could not be read");
                 return Err("failed");

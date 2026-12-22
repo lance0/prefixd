@@ -233,6 +233,9 @@ playbooks:
             .into_iter()
             .map(|row| {
                 assert_eq!(row.result == ObservedResult::WouldApply, row.code.is_none());
+                if case.victim == PREFIX {
+                    assert_eq!(row.refusal_scope, Some(RefusalScope::Event), "{row:?}");
+                }
                 (text(row.code), row.reason)
             })
             .collect();
@@ -469,7 +472,7 @@ async fn a_failed_write_is_retried_three_times_and_then_dropped() {
     assert_eq!(unban(&f, "u1", |_| {}).await.status, "withdrawn");
     let rows = seen(&f).await;
     assert_eq!(dropped("failed"), lost + 2.0);
-    assert!(rows.iter().all(|row| row.unbanned_at.is_none()));
+    assert!(rows.iter().all(|row| row.unban_reported_at.is_none()));
 }
 
 /// Several bans in one request, for each route that takes them.
@@ -528,7 +531,7 @@ async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
         soon(pause.entered.notified()).await;
         let turn = f.state.fence.begin_turn().unwrap();
         for _ in 0..256 {
-            let unban = crate::domain::ObservedUnban {
+            let unban = || crate::domain::ObservedUnban {
                 pop: "none".into(),
                 source: "a".into(),
                 victim_ip: VICTIM.into(),
@@ -536,10 +539,11 @@ async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
                 episode: None,
                 at: chrono::Utc::now(),
             };
-            f.state.observer.queue_unban(unban, turn.clone());
+            f.state.observer.queue_unban(turn.clone(), unban);
         }
         assert_eq!(OBSERVATION_QUEUE.get(), empty + 256.0);
         let lost = dropped("queue_full");
+        *f.state.observer.playbooks.lock().unwrap() = None;
         let answer = soon(post(&f, path, many(path, "m"))).await;
         for item in answer["results"].as_array().unwrap() {
             assert_eq!(item["status"], "accepted", "{path}: {answer}");
@@ -547,6 +551,8 @@ async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
         assert_eq!(rows(&f).await.len(), 4, "{path}");
         assert_eq!(f.speaker.announced_count().await, 4, "{path}");
         assert_eq!(dropped("queue_full"), lost + 3.0, "{path}");
+        let copied = f.state.observer.playbooks.lock().unwrap().is_some();
+        assert!(!copied, "a ban without a place copies nothing");
         assert!(recorded(&f).is_empty(), "the worker is still blocked");
         pause.release.notify_one();
         f.state.trigger_shutdown();
@@ -580,13 +586,13 @@ async fn an_unban_whose_client_left_is_marked_and_a_replay_is_not() {
     // The detached commit holds the lock until it has queued the mark.
     drop(soon(f.state.mitigation_lock.lock()).await);
     let rows = seen(&f).await;
-    assert!(rows[0].unbanned_at.is_some(), "{rows:?}");
+    assert!(rows[0].unban_reported_at.is_some(), "{rows:?}");
 
     ban(&f, sized_event("b2", "a", Some(5))).await.unwrap();
     unban(&f, "u1", |_| {}).await;
     let rows = seen(&f).await;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].unbanned_at, None, "{:?}", rows[1]);
+    assert_eq!(rows[1].unban_reported_at, None, "{:?}", rows[1]);
 }
 
 /// `trial` would discard, but the small rule is live with the same match. The
@@ -642,6 +648,185 @@ playbooks:
     assert!(expected.1.is_some() && expected.3.is_some());
     assert_eq!(effective, expected);
     assert_ne!(stored.expires_at, get(&observing, live[0]).await.expires_at);
+}
+
+/// The detector chooses how many ports it sends. The real rule gets them all.
+#[tokio::test]
+async fn a_ban_with_long_port_lists_is_admitted_and_not_recorded() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let mut results = Vec::new();
+    for observers in [&[][..], &[LOOSE]] {
+        let f = loaded(&books(&[observers, &[REAL]].concat()));
+        let (large, waiting) = (dropped("too_large"), OBSERVATION_QUEUE.get());
+        let mut input = sized_event("e1", "a", Some(5));
+        input.top_dst_ports = Some(vec![53; 6_000]);
+        let answer = ban(&f, input).await.unwrap();
+        assert_eq!(answer.status, "accepted");
+        results.push(real_result(&f, &answer).await);
+        assert_eq!(OBSERVATION_QUEUE.get(), waiting);
+        assert_eq!(dropped("too_large"), large + observers.len() as f64);
+        assert!(seen(&f).await.is_empty());
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+fn with_ttl(text: &str, old: u32, new: u32) -> String {
+    text.replace(
+        &format!("ttl_seconds: {old}"),
+        &format!("ttl_seconds: {new}"),
+    )
+}
+
+/// The real extension takes two seconds. The trial's own one, from when the ban
+/// began to admit rules, still ends exactly at the lifetime cap.
+#[tokio::test]
+async fn a_slow_real_rule_takes_no_time_from_a_trial() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let text = books(&[&with_ttl(LOOSE, 100, 60), &with_ttl(REAL, 120, 50)]);
+    let (f, clock) = waiting(&text, |s| {
+        s.correlation.enabled = false;
+        s.guardrails.max_lifetime_seconds = Some(100);
+    });
+    let start = clock.now();
+    ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    advance(&clock, 40);
+    let slow = clock.clone();
+    *f.repo.before_extension_commit.lock().unwrap() =
+        Some(Box::new(move || slow.advance(Duration::seconds(2))));
+    let answer = ban(&f, sized_event("e2", "a", Some(5))).await.unwrap();
+    assert_eq!(answer.status, "extended");
+    assert_eq!(clock.now(), start + Duration::seconds(42));
+    let row = seen(&f).await.pop().unwrap();
+    assert_eq!(row.effect, Some(ObservedEffect::Extend), "{row:?}");
+    assert_eq!(row.observed_at, start + Duration::seconds(40));
+    let end = start + Duration::seconds(100);
+    assert_eq!(row.effective_expires_at, Some(end));
+}
+
+/// The worker is behind: a later ban extended the rule again. Only a ban's own
+/// extension is undone, and only while it is the rule's current value.
+#[tokio::test]
+async fn a_later_extension_is_not_undone() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let text = books(&[&with_ttl(LOOSE, 100, 30), &with_ttl(REAL, 120, 50)]);
+    let (f, clock) = waiting(&text, |s| s.correlation.enabled = false);
+    let start = clock.now();
+    for id in ["e1", "e2", "e3"] {
+        ban(&f, sized_event(id, "a", Some(5))).await.unwrap();
+        advance(&clock, 10);
+    }
+    let ends: Vec<_> = (seen(&f).await.iter())
+        .map(|row| (row.effective_expires_at.unwrap() - start).num_seconds())
+        .collect();
+    // Without any real rule, with e3's extension, and without it.
+    assert_eq!(ends, [30, 70, 60]);
+}
+
+/// The wait for the live read counts too, and `checked_at` is after it.
+#[tokio::test(start_paused = true)]
+async fn a_slow_live_read_makes_a_job_late() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE, REAL]));
+    for (waited, expected) in [
+        (0, ObservedResult::WouldApply),
+        (9, ObservedResult::NotEvaluated),
+    ] {
+        ban(&f, sized_event(&format!("e{waited}"), "a", Some(5)))
+            .await
+            .unwrap();
+        tokio::time::advance(Wait::from_secs(waited)).await;
+        let pause = Arc::new(MockPause::default());
+        *f.repo.before_observation.lock().unwrap() = Some(pause.clone());
+        let slow = async {
+            pause.entered.notified().await;
+            tokio::time::advance(Wait::from_secs(2)).await;
+            let read = chrono::Utc::now();
+            pause.release.notify_one();
+            read
+        };
+        let (rows, read) = tokio::join!(seen(&f), slow);
+        let row = rows.last().unwrap();
+        assert_eq!(row.result, expected, "{row:?}");
+        assert_eq!(row.checked_at.is_some(), waited == 0);
+        assert!(row.checked_at.is_none_or(|at| at >= read), "{row:?}");
+    }
+}
+
+/// The hold is the playbook's own, also when the rule ends before it.
+#[tokio::test]
+async fn a_row_keeps_the_proposed_hold() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let text = with_ttl(LOOSE, 100, 60).replace("    unban_hold_seconds: 30\n", "");
+    let f = fixture(OperationMode::Enforced, |settings, playbooks| {
+        settings.timers.unban_hold_seconds = 90;
+        *playbooks = Playbooks::from_yaml(&books(&[&text])).unwrap();
+    });
+    ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    let row = seen(&f).await.remove(0);
+    assert_eq!((row.ttl_seconds, row.unban_hold_seconds), (60, 90));
+    assert_eq!(row.effective_unban_hold_until, row.effective_expires_at);
+}
+
+/// Rows from a clock that was ahead do not keep an older one.
+async fn assert_age_ignores_storage_order(repo: &dyn RepositoryTrait) {
+    let f = loaded(&books(&[LOOSE]));
+    ban(&f, sized_event("base", "a", Some(5))).await.unwrap();
+    let base = seen(&f).await.remove(0);
+    let now = base.observed_at;
+    let mut rows = vec![base.clone(); 1_002];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.observation_id = Uuid::new_v4();
+        row.observed_at = now + Duration::days(if i < 1_000 { 1 } else { -1 });
+    }
+    rows[1_001].pop = "elsewhere".into();
+    for rows in [&rows[..1_001], &rows[1_001..]] {
+        repo.insert_observed_rules(rows, None, None).await.unwrap();
+    }
+    for expected in [1, 0] {
+        let removed = repo.prune_observed_rules(&base.pop, now, None).await;
+        assert_eq!(removed.unwrap(), expected);
+    }
+    let params = crate::db::ObservedListParams {
+        pop: "elsewhere".into(),
+        limit: 10,
+        ..Default::default()
+    };
+    assert_eq!(
+        repo.list_observed_rules(&params).await.unwrap().rows.len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_mock_keeps_the_same_limits() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let repo = MockRepository::new();
+    assert_age_ignores_storage_order(&repo).await;
+    let mut stored = std::mem::take(&mut *repo.observed_rules.lock().unwrap());
+    let other = stored.pop().unwrap();
+    let row = stored.remove(0);
+    drop(stored);
+    let full = crate::domain::MAX_OBSERVED_RULES;
+    let mut all = vec![other];
+    all.extend((1..=full).map(|sequence| ObservedRule {
+        sequence,
+        ..row.clone()
+    }));
+    *repo.observed_rules.lock().unwrap() = all;
+    let added: [_; 3] = std::array::from_fn(|_| ObservedRule {
+        observation_id: Uuid::new_v4(),
+        ..row.clone()
+    });
+    for _ in 0..2 {
+        let kept = repo.insert_observed_rules(&added, Some(full), None).await;
+        assert_eq!(kept.unwrap(), full);
+        let stored = repo.observed_rules.lock().unwrap();
+        assert_eq!(stored.len() as i64, full + 1, "the other POP's stays");
+        assert_eq!(
+            (stored[1].sequence, stored.last().unwrap().sequence),
+            (4, full + 3)
+        );
+    }
 }
 
 /// A job that waited too long is not compared with live state that moved on.
@@ -710,7 +895,7 @@ async fn a_lost_and_regained_fence_writes_nothing_from_before() {
     f.state.fence.set(true);
     let rows = seen(&f).await;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].unbanned_at, None);
+    assert_eq!(rows[0].unban_reported_at, None);
     assert_eq!(dropped("stale_turn"), stale + 2.0);
 
     // Lost while the live state is read: after the check at the start.
@@ -840,7 +1025,7 @@ async fn an_unban_marks_exactly_the_rules_it_would_have_ended() {
         let rows = seen(&f).await;
         let marks: Vec<_> = rows
             .iter()
-            .map(|row| row.unbanned_at.map(|at| (at - start).num_seconds()))
+            .map(|row| row.unban_reported_at.map(|at| (at - start).num_seconds()))
             .collect();
         assert_eq!(marks.split_last(), Some((&None, expected)), "{name}");
         for (row, at) in rows.iter().zip(bans) {
@@ -861,6 +1046,6 @@ async fn a_resolved_alert_marks_only_its_own_firing() {
     }
     let seen = seen(&f).await;
     assert_eq!(seen.len(), 2);
-    assert!(seen[0].unbanned_at.is_some(), "{:?}", seen[0]);
-    assert_eq!(seen[1].unbanned_at, None);
+    assert!(seen[0].unban_reported_at.is_some(), "{:?}", seen[0]);
+    assert_eq!(seen[1].unban_reported_at, None);
 }

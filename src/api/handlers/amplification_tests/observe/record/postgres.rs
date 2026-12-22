@@ -93,7 +93,7 @@ async fn postgres_marks_the_rows_the_rule_selects() {
         Box::new(|r| r.vector = AttackVector::SynFlood),
         Box::new(|r| r.vector = AttackVector::Unknown),
         Box::new(|r| r.result = ObservedResult::Refused),
-        Box::new(|r| r.unbanned_at = Some(r.observed_at)),
+        Box::new(|r| r.unban_reported_at = Some(r.observed_at)),
         Box::new(move |r| r.effective_expires_at = Some(at(0))),
         Box::new(move |r| r.effective_expires_at = Some(at(1))),
         Box::new(move |r| r.observed_at = at(500)),
@@ -131,7 +131,7 @@ async fn postgres_marks_the_rows_the_rule_selects() {
         f.repo.mark_observed_unban(&unban, None).await.unwrap();
         for id in rows.iter().map(|row| row.observation_id) {
             let stored: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-                "SELECT unbanned_at FROM observed_rules WHERE observation_id = $1",
+                "SELECT unban_reported_at FROM observed_rules WHERE observation_id = $1",
             )
             .bind(id)
             .fetch_one(&pool)
@@ -139,10 +139,15 @@ async fn postgres_marks_the_rows_the_rule_selects() {
             .unwrap();
             let mock = recorded(&f);
             let mock = mock.iter().find(|row| row.observation_id == id).unwrap();
-            assert_eq!(stored, mock.unbanned_at, "{vector:?} {episode:?} {mock:?}");
+            assert_eq!(
+                stored, mock.unban_reported_at,
+                "{vector:?} {episode:?} {mock:?}"
+            );
         }
         let marked = recorded(&f);
-        let marked = marked.iter().filter(|row| row.unbanned_at == Some(now));
+        let marked = marked
+            .iter()
+            .filter(|row| row.unban_reported_at == Some(now));
         assert_eq!(marked.count(), expected, "{vector:?} {episode:?}");
     }
 }
@@ -203,11 +208,12 @@ async fn a_mark_and_a_retry_wait_for_an_insert_whose_reply_is_lost() {
     marked.unwrap();
     let kept = writer.insert_observed_rules(&rows, None, None).await;
     assert_eq!(kept.unwrap(), 2);
-    let marked: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM observed_rules WHERE unbanned_at IS NOT NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM observed_rules WHERE unban_reported_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!((count(&pool).await, marked), (2, 2));
 }
 
@@ -330,6 +336,64 @@ async fn the_cap_and_the_age_limit_hold() {
         2_049,
         "the new rows and the other POP's"
     );
+}
+
+#[tokio::test]
+async fn postgres_removes_old_rows_whatever_their_order() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    assert_age_ignores_storage_order(&Repository::new(pool)).await;
+}
+
+/// A row that commits while the list runs is in both parts of the answer or in
+/// neither. The view holds each reading statement after its snapshot.
+#[tokio::test]
+async fn a_page_and_its_oldest_row_come_from_one_snapshot() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let row = sample().await;
+    let writer = Repository::new(pool.clone());
+    let rows = copies(&row, 1);
+    writer
+        .insert_observed_rules(&rows, None, None)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE kept AS SELECT * FROM observed_rules;
+         ALTER TABLE observed_rules RENAME TO stored;
+         TRUNCATE stored;
+         CREATE FUNCTION gate() RETURNS boolean LANGUAGE plpgsql STABLE AS
+             $$ BEGIN PERFORM pg_advisory_lock_shared(4152); RETURN true; END $$;
+         CREATE VIEW observed_rules AS SELECT * FROM stored WHERE gate();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(4152)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let params = ObservedListParams {
+        pop: row.pop.clone(),
+        limit: 10,
+        ..Default::default()
+    };
+    let list = writer.list_observed_rules(&params);
+    let commit = async {
+        lock_waiter(&pool, "%observed_rules%").await;
+        sqlx::query("INSERT INTO stored OVERRIDING USER VALUE SELECT * FROM kept")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_unlock(4152)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+    };
+    let (page, ()) = tokio::join!(list, commit);
+    let page = page.unwrap();
+    assert_eq!(page.rows.is_empty(), page.oldest_kept.is_none(), "{page:?}");
 }
 
 /// What a ban stored comes back whole from the list, also a rate that does not

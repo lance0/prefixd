@@ -2731,6 +2731,8 @@ impl RepositoryTrait for Repository {
                 .await?;
             self.limit_transaction(&mut tx, 1000, 3000).await?;
             let pop = scope.pop;
+            // The first statement takes the snapshot.
+            let read_at = Utc::now();
             let pending = sqlx::query_as::<_, WithdrawalRequest>(PENDING_WITHDRAWALS)
                 .bind(pop)
                 .fetch_all(&mut *tx)
@@ -2769,11 +2771,12 @@ impl RepositoryTrait for Repository {
                       + (SELECT COUNT(*) FROM scrubber_diversions WHERE pop = $1 AND created_at > $2)",
             )
             .bind(pop)
-            .bind(Utc::now() - NEW_MITIGATION_WINDOW)
+            .bind(read_at - NEW_MITIGATION_WINDOW)
             .bind(scope.event_id)
             .fetch_one(&mut *tx)
             .await?;
             Ok(crate::domain::ObservationSnapshot {
+                read_at,
                 pending,
                 active: active
                     .into_iter()
@@ -2861,9 +2864,9 @@ impl RepositoryTrait for Repository {
         let (tx, ()) = self
             .observed_write(&unban.pop, async |tx| {
                 sqlx::query(
-                    "UPDATE observed_rules SET unbanned_at = $4
+                    "UPDATE observed_rules SET unban_reported_at = $4
                      WHERE pop = $1 AND source = $2 AND victim_ip = $3
-                       AND result = 'would_apply' AND unbanned_at IS NULL
+                       AND result = 'would_apply' AND unban_reported_at IS NULL
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
                        AND ($6::text IS NULL OR external_event_id = $6)",
@@ -2892,10 +2895,9 @@ impl RepositoryTrait for Repository {
             .observed_write(pop, async |tx| {
                 Ok(sqlx::query(
                     "DELETE FROM observed_rules WHERE pop = $1 AND sequence IN (
-                         SELECT sequence FROM (
-                             SELECT sequence, observed_at FROM observed_rules
-                             WHERE pop = $1 ORDER BY sequence LIMIT $2) AS oldest
-                         WHERE observed_at < $3)",
+                         SELECT sequence FROM observed_rules
+                         WHERE pop = $1 AND observed_at < $3
+                         ORDER BY observed_at LIMIT $2)",
                 )
                 .bind(pop)
                 .bind(crate::domain::OBSERVED_BATCH)
@@ -2914,23 +2916,21 @@ impl RepositoryTrait for Repository {
         filters: &super::ObservedListParams,
     ) -> Result<super::ObservedPage> {
         let mut connection = self.bounded_read_connection().await?;
-        let oldest_kept = sqlx::query_scalar(
-            "SELECT observed_at FROM observed_rules WHERE pop = $1 ORDER BY sequence LIMIT 1",
-        )
-        .bind(&filters.pop)
-        .fetch_optional(&mut *connection)
-        .await?;
-        let rows: Vec<sqlx::types::Json<crate::domain::ObservedRule>> = sqlx::query_scalar(
+        // One statement, so both parts come from one snapshot.
+        let (oldest_kept, rows): (_, sqlx::types::Json<_>) = sqlx::query_as(
             r#"
-            SELECT to_jsonb(o) FROM observed_rules o
-            WHERE pop = $1
-              AND ($3::bigint IS NULL OR sequence < $3)
-              AND ($4::timestamptz IS NULL OR observed_at >= $4)
-              AND ($5::timestamptz IS NULL OR observed_at < $5)
-              AND ($6::text IS NULL OR playbook = $6)
-              AND ($7::uuid IS NULL OR event_id = $7)
-              AND ($8::text IS NULL OR result = $8)
-            ORDER BY sequence DESC LIMIT $2
+            SELECT (SELECT observed_at FROM observed_rules WHERE pop = $1
+                    ORDER BY sequence LIMIT 1),
+                   COALESCE(jsonb_agg(page ORDER BY sequence DESC), '[]')
+            FROM (SELECT * FROM observed_rules
+                  WHERE pop = $1
+                    AND ($3::bigint IS NULL OR sequence < $3)
+                    AND ($4::timestamptz IS NULL OR observed_at >= $4)
+                    AND ($5::timestamptz IS NULL OR observed_at < $5)
+                    AND ($6::text IS NULL OR playbook = $6)
+                    AND ($7::uuid IS NULL OR event_id = $7)
+                    AND ($8::text IS NULL OR result = $8)
+                  ORDER BY sequence DESC LIMIT $2) AS page
             "#,
         )
         .bind(&filters.pop)
@@ -2941,10 +2941,10 @@ impl RepositoryTrait for Repository {
         .bind(&filters.playbook)
         .bind(filters.event_id)
         .bind(filters.result.map(crate::domain::ObservedResult::as_str))
-        .fetch_all(&mut *connection)
+        .fetch_one(&mut *connection)
         .await?;
         Ok(super::ObservedPage {
-            rows: rows.into_iter().map(|row| row.0).collect(),
+            rows: rows.0,
             oldest_kept,
         })
     }

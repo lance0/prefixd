@@ -83,7 +83,7 @@ pub struct ObservedRule {
     pub victim_ip: String,
     /// The vector the rule would have recorded, after any amplification fallback.
     pub vector: AttackVector,
-    /// When the real decision was made.
+    /// When prefixd began to admit the event's rules, or refused it.
     pub observed_at: DateTime<Utc>,
     /// When live rules, quotas and the safelist were read, which is later. Null
     /// when they were not read.
@@ -121,8 +121,9 @@ pub struct ObservedRule {
     pub event_outcome: EventOutcome,
     /// The real rules the event created, extended or kept after a refusal.
     pub event_mitigation_ids: Vec<Uuid>,
-    /// When the detector's unban would have reached the rule.
-    pub unbanned_at: Option<DateTime<Utc>>,
+    /// When a matching unban report of the same source arrived. Not proof that the
+    /// rule would have ended: a hold, or another report, can have kept it.
+    pub unban_reported_at: Option<DateTime<Utc>>,
 }
 
 /// The unban that marks observed rules.
@@ -160,7 +161,7 @@ impl ObservedUnban {
             && row.source == self.source
             && row.victim_ip == self.victim_ip
             && row.result == ObservedResult::WouldApply
-            && row.unbanned_at.is_none()
+            && row.unban_reported_at.is_none()
             && self.vector.unban_selects(row.vector)
             && (self.episode.is_none() || self.episode == row.external_event_id)
             && row.effective_expires_at.is_some_and(|end| end > self.at)
@@ -170,6 +171,8 @@ impl ObservedUnban {
 /// The live state one ban's observations are judged against, from one snapshot.
 #[derive(Clone, Debug)]
 pub struct ObservationSnapshot {
+    /// When the snapshot was taken, after any wait for a connection.
+    pub read_at: DateTime<Utc>,
     pub pending: Vec<WithdrawalRequest>,
     pub active: Vec<Mitigation>,
     pub safelisted: bool,

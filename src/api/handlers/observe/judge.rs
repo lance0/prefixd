@@ -14,10 +14,9 @@ use std::collections::{BTreeSet, HashMap};
 pub(super) fn judge(
     state: &AppState,
     ban: &ObservedBan,
-    live: Option<(ObservationSnapshot, DateTime<Utc>)>,
+    live: Option<ObservationSnapshot>,
 ) -> Vec<ObservedRule> {
-    let checked_at = live.as_ref().map(|(_, at)| *at);
-    let snapshot = live.map(|(snapshot, _)| without_this_ban(snapshot, ban));
+    let snapshot = live.map(|snapshot| without_this_ban(snapshot, ban));
     let live = snapshot.as_ref().map(Live::index);
     crate::policy::observe(
         &ban.observing.playbooks,
@@ -26,7 +25,7 @@ pub(super) fn judge(
         ban.observing.context.as_ref(),
     )
     .into_iter()
-    .flat_map(|found| judge_playbook(state, ban, live.as_ref(), checked_at, found))
+    .flat_map(|found| judge_playbook(state, ban, live.as_ref(), found))
     .collect()
 }
 
@@ -52,10 +51,8 @@ fn without_this_ban(mut live: ObservationSnapshot, ban: &ObservedBan) -> Observa
         }
     }
     for rule in &mut live.active {
-        let before = &ban.observing.before;
-        if let Some(times) = (before.iter()).find(|t| t.mitigation_id == rule.mitigation_id) {
-            rule.expires_at = times.expires_at;
-            rule.unban_hold_until = times.unban_hold_until;
+        for extension in ban.observing.extended.iter().rev() {
+            extension.undo(rule);
         }
     }
     live
@@ -144,7 +141,6 @@ fn judge_playbook(
     state: &AppState,
     ban: &ObservedBan,
     live: Option<&Live>,
-    checked_at: Option<DateTime<Utc>>,
     found: ObservedPlaybook<'_>,
 ) -> Vec<ObservedRule> {
     let event = &ban.event;
@@ -158,8 +154,8 @@ fn judge_playbook(
         victim_ip: crate::domain::canonical_destination(&event.victim_ip)
             .unwrap_or_else(|_| event.victim_ip.clone()),
         vector: event.attack_vector(),
-        observed_at: ban.decided_at,
-        checked_at,
+        observed_at: ban.observing.at,
+        checked_at: live.map(|live| live.now.read_at),
         playbook: found.playbook.name.clone(),
         playbook_hash: found.playbook.policy_hash(),
         selection: None,
@@ -181,7 +177,7 @@ fn judge_playbook(
         effective_unban_hold_until: None,
         event_outcome: ban.outcome,
         event_mitigation_ids: ban.mitigation_ids.clone(),
-        unbanned_at: None,
+        unban_reported_at: None,
     };
     let row = || ObservedRule {
         observation_id: Uuid::new_v4(),
@@ -231,7 +227,7 @@ fn judge_playbook(
                 action_type: Some(intent.action_type),
                 rate_bps: intent.action_params.rate_bps,
                 ttl_seconds: intent.ttl_seconds,
-                unban_hold_seconds: intent.unban_hold_seconds.min(intent.ttl_seconds),
+                unban_hold_seconds: intent.unban_hold_seconds,
                 match_criteria: Some(intent.match_criteria),
                 ..row()
             }
@@ -388,7 +384,7 @@ fn unmet_gate(
     ban: &ObservedBan,
     gate: Option<&crate::correlation::PlaybookCorrelationOverride>,
 ) -> Result<(), Stopped> {
-    let (event, config) = (&ban.event, &ban.policy.1);
+    let (event, config) = (&ban.event, &ban.observing.correlation);
     if !config.enabled {
         return Ok(());
     }
@@ -450,14 +446,14 @@ fn extend(
             &mut rule,
             intent.ttl_seconds,
             event.event_id,
-            ban.decided_at,
+            ban.observing.at,
             intent.unban_hold_seconds,
         )?;
     } else {
         rule.extend_ttl(
             intent.ttl_seconds,
             event.event_id,
-            ban.decided_at,
+            ban.observing.at,
             intent.unban_hold_seconds,
         );
         if rule.expires_at > owner.expires_at {
@@ -482,7 +478,7 @@ fn new_rule(
         intent.clone(),
         ban.event.victim_ip.clone(),
         vector,
-        ban.decided_at,
+        ban.observing.at,
     )
 }
 

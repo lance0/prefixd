@@ -1824,7 +1824,8 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<crate::domain::ObservationSnapshot> {
         #[cfg(test)]
         pause_once(&self.before_observation).await;
-        let since = Utc::now() - super::repository::NEW_MITIGATION_WINDOW;
+        let read_at = Utc::now();
+        let since = read_at - super::repository::NEW_MITIGATION_WINDOW;
         let (mut customer, mut prefix) = (None, None);
         if let Some(id) = scope.customer_id {
             customer = Some(self.count_active_flowspec_by_customer(id).await?);
@@ -1842,6 +1843,7 @@ impl RepositoryTrait for MockRepository {
             })
             .count() as u32;
         Ok(crate::domain::ObservationSnapshot {
+            read_at,
             pending: self.pending_withdrawals(Some(scope.pop)).await?,
             active: self.active_mitigations_for_pop(scope.pop).await?,
             safelisted: self.is_safelisted(scope.victim_ip).await?,
@@ -1861,19 +1863,33 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<i64> {
         self.observed_write(fence)?;
         let mut stored = self.observed_rules.lock().unwrap();
-        for row in rows {
-            if stored
-                .iter()
-                .all(|old| old.observation_id != row.observation_id)
-            {
-                let sequence = stored.last().map_or(1, |last| last.sequence + 1);
-                stored.push(crate::domain::ObservedRule {
-                    sequence,
-                    ..row.clone()
-                });
-            }
+        let Some(first) = rows.first() else {
+            return Err(PrefixdError::Internal("no observed rules to store".into()));
+        };
+        let of_pop = |stored: &[crate::domain::ObservedRule]| {
+            stored.iter().filter(|row| row.pop == first.pop).count()
+        };
+        if stored
+            .iter()
+            .any(|old| old.observation_id == first.observation_id)
+        {
+            return Ok(of_pop(&stored) as i64);
         }
-        Ok(stored.len() as i64)
+        let room = crate::domain::MAX_OBSERVED_RULES as usize - rows.len();
+        let mut excess = of_pop(&stored).saturating_sub(room);
+        stored.retain(|row| {
+            let goes = row.pop == first.pop && excess > 0;
+            excess -= usize::from(goes);
+            !goes
+        });
+        for row in rows {
+            let sequence = stored.last().map_or(1, |last| last.sequence + 1);
+            stored.push(crate::domain::ObservedRule {
+                sequence,
+                ..row.clone()
+            });
+        }
+        Ok(of_pop(&stored) as i64)
     }
 
     async fn mark_observed_unban(
@@ -1884,7 +1900,7 @@ impl RepositoryTrait for MockRepository {
         self.observed_write(fence)?;
         let mut stored = self.observed_rules.lock().unwrap();
         for row in stored.iter_mut().filter(|row| unban.selects(row)) {
-            row.unbanned_at = Some(unban.at);
+            row.unban_reported_at = Some(unban.at);
         }
         Ok(())
     }
@@ -1897,9 +1913,14 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<u64> {
         self.observed_write(fence)?;
         let mut stored = self.observed_rules.lock().unwrap();
-        let before = stored.len();
-        stored.retain(|row| row.pop != pop || row.observed_at >= cutoff);
-        Ok((before - stored.len()) as u64)
+        let old = |row: &crate::domain::ObservedRule| row.pop == pop && row.observed_at < cutoff;
+        let mut times: Vec<_> = (stored.iter().filter(|row| old(row)))
+            .map(|row| (row.observed_at, row.sequence))
+            .collect();
+        times.sort_unstable();
+        times.truncate(crate::domain::OBSERVED_BATCH as usize);
+        stored.retain(|row| (times.binary_search(&(row.observed_at, row.sequence))).is_err());
+        Ok(times.len() as u64)
     }
 
     async fn list_observed_rules(

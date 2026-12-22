@@ -15,7 +15,9 @@ const NOT_CHECKED: &[&str] = &[
     "group_corroboration_already_met",
     "group_evidence_of_refused_events",
     "signal_groups_over_1000_signals",
-    "unbans_across_sources",
+    "smaller_rule_renewals",
+    "pauses_between_rules",
+    "rule_end_after_unban",
     "speaker",
     "router",
 ];

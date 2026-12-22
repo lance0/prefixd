@@ -65,12 +65,14 @@ Observed decisions raise no alerts. At most eight playbooks can observe.
 **Observations have their own table.** `observed_rules` holds one row per event,
 observing playbook and rule. A row is never a mitigation: one marked as observed
 would take a rule's place in ownership, quotas and startup checks. Only
-`unbanned_at` changes later.
+`unban_reported_at` changes later.
 
 **A queue and one worker record.** A ban or unban whose local decision is final
 adds a job to a queue in memory, without waiting, while it still holds the
 lifecycle lock. So the queue has the order of the decisions, also when the clock
 steps back. The queue holds 256 jobs; a full one drops the job and counts it.
+A ban takes its place before it copies anything for the job, and a job with very
+long port lists is dropped too, because the detector sets their length.
 Nothing else about recording runs in the path of a real decision. An earlier
 draft recorded inside the ban: one slow table then held up the later events of
 a batch, and an unban could overtake the ban before it.
@@ -78,12 +80,16 @@ a batch, and an unban could overtake the ban before it.
 One read of the configuration gives the ban its enforced playbooks and the job
 its observing ones. The job also carries what the ban read for its own decision:
 the inventory entry, the raw scores of its signal group with the instant of the
-gate, and the times of the live rules before it extended them.
+gate, and the times of the rules it extended before and after. A trial counts
+its TTL and lifetime from when the ban began to admit rules, so a slow real rule
+does not shorten it.
 
 **The live state is a later estimate.** The worker reads live rules, quotas and
 the safelist in one snapshot, and stores its time as `checked_at`. It takes out
 what this ban itself created or extended, because that would not have happened.
-A job that waited more than 10 seconds is stored as `not_evaluated`.
+An extension that something else changed since stays.
+A job that waited more than 10 seconds, with the wait for this read, is stored
+as `not_evaluated`.
 
 **A row shows what would really have been installed.** A rule that matches a live
 one extends it and keeps its action and rate, in observe as in enforce. The
@@ -95,8 +101,10 @@ before storage is recorded too: a working police playbook beside a refused
 discard is a main reason to observe. The row records the local decision. A
 controller that loses its fence just after it can still answer `503`.
 
-**An unban marks the rules it would have reached.** The task that commits the
-unban queues the mark, so a client that disconnects cannot lose it. A replay
+**An unban report marks the rules it matches.** `unban_reported_at` is when it
+arrived, not when a rule would have ended. A hold, or another report of the same
+source that extended the rule, can have kept it. The task that commits the unban
+queues the mark, so a client that disconnects cannot lose it. A replay
 marks nothing. When the reply to the commit is lost, prefixd does not know the
 result, and no mark is made.
 
@@ -114,7 +122,9 @@ queries on observations are apart: a list request still checks its token on the
 main pool, like every request.
 
 **The table is bounded.** Each POP keeps at most 200,000 rows and 30 days. An
-insert first removes the oldest rows it needs the room of.
+insert first removes the oldest rows it needs the room of, in the order of the
+decisions. Removal by age goes by the time in the row, so rows from a clock that
+was ahead do not hold it up.
 
 ## Not built yet
 

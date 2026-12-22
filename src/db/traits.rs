@@ -513,7 +513,7 @@ pub trait RepositoryTrait: Send + Sync {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
-    /// Remove observed rules from before `cutoff` among the oldest
+    /// Remove observed rules from before `cutoff`, at most
     /// [`crate::domain::OBSERVED_BATCH`], and return how many went.
     async fn prune_observed_rules(
         &self,

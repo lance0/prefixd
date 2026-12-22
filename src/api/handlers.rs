@@ -79,7 +79,7 @@ mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 pub(crate) use observe::Observer;
 pub use observe::{__path_list_observed_rules, list_observed_rules, run_observer};
-use observe::{Evidence, ObservedBan, Observing, OwnerTimes};
+use observe::{Evidence, Extension, ObservedBan, Observing};
 
 mod health;
 pub use health::{
@@ -1451,18 +1451,7 @@ pub(crate) async fn handle_unban_with_selection(
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
-    let mut observed = crate::domain::ObservedUnban {
-        pop: state.settings.pop.clone(),
-        source: input.source.clone(),
-        victim_ip: victim.clone(),
-        vector: input.vector,
-        episode: match selection {
-            UnbanSelection::Victim => None,
-            UnbanSelection::Episode => input.event_id.clone(),
-        },
-        at: Utc::now(),
-    };
-
+    let (vector, episode) = (input.vector, matches!(selection, UnbanSelection::Episode));
     let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
     let binding = state.verified_speaker_binding().map_err(AppError)?;
     // A controller that lost the fence decides nothing, not even a refusal.
@@ -1519,8 +1508,16 @@ pub(crate) async fn handle_unban_with_selection(
             // Here, so a client that disconnects cannot lose the mark. A replay
             // is not `Committed`, and an unknown COMMIT returned above.
             if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
-                observed.at = now;
-                state.observer.queue_unban(observed, turn);
+                state
+                    .observer
+                    .queue_unban(turn, || crate::domain::ObservedUnban {
+                        pop: state.settings.pop.clone(),
+                        source: event.source,
+                        victim_ip: event.victim_ip,
+                        vector,
+                        episode: event.external_event_id.filter(|_| episode),
+                        at: now,
+                    });
             }
             Ok((outcome, mitigation_guard))
         }
@@ -2041,7 +2038,7 @@ const REFUSAL_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Playbooks and correlation settings that were in force together.
 type BanPolicy = (
     crate::config::Playbooks,
-    crate::correlation::CorrelationConfig,
+    Arc<crate::correlation::CorrelationConfig>,
 );
 
 /// What a ban did, for recording its outcome after any return.
@@ -2130,10 +2127,10 @@ async fn handle_ban_with_adapter(
     {
         let actor = grant.creation_actor(trace.automation_revision);
         match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
-            Ok(Some((rule, before))) => {
+            Ok(Some((rule, extension))) => {
                 renewed = Some(rule);
                 if let Some(observing) = &mut trace.observing {
-                    observing.before.push(before);
+                    observing.extended.push(extension);
                 }
             }
             Ok(None) => {}
@@ -2160,10 +2157,8 @@ async fn handle_ban_with_adapter(
         && !trace.paused
         && error.is_none_or(|error| !error.status_code().is_server_error())
     {
-        state.observer.queue_ban(turn.clone(), || ObservedBan {
-            policy: policy.clone(),
+        let ban = ObservedBan {
             event: observe::without_payload(event),
-            decided_at: state.clock.now(),
             // A prefix refusal keeps its own label, whatever its error.
             outcome: if trace.refusal.is_some() && record.outcome == EventOutcome::Failed {
                 EventOutcome::GuardrailRejected
@@ -2179,7 +2174,8 @@ async fn handle_ban_with_adapter(
                 )
                 .collect(),
             observing,
-        });
+        };
+        state.observer.queue_ban(turn.clone(), ban);
     }
     if trace.stored {
         if let Some(record) = &mut record {
@@ -2512,8 +2508,11 @@ async fn admit_ban(
         // rule, also after a refusal, name a signal group or pass one (ADR 044).
         // The full list is kept only to record what they would have done.
         (
-            Arc::new((playbooks.value.clone().enforced(), correlation.clone())),
-            state.observer.playbooks(&playbooks),
+            Arc::new((
+                playbooks.value.clone().enforced(),
+                Arc::new(correlation.clone()),
+            )),
+            state.observer.reserve(&playbooks),
         )
     };
     trace.policy = Some(snapshot.clone());
@@ -2608,11 +2607,9 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
-    trace.observing = observers.filter(|_| is_owned).map(|playbooks| Observing {
-        playbooks,
-        context: context.clone(),
-        evidence: None,
-        before: Vec::new(),
+    trace.observing = observers.filter(|_| is_owned).and_then(|reserved| {
+        let now = state.clock.now();
+        Observing::begin(reserved, &event, context.as_ref(), correlation_config, now)
     });
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
@@ -2690,12 +2687,6 @@ async fn admit_ban(
         for selected in &decision.intents {
             let owner = rule_owner(&state, repo, &selected.intent).await;
             owners.push(owner.map_err(ban_storage_error));
-        }
-        if let Some(observing) = &mut trace.observing {
-            let owners = owners
-                .iter()
-                .filter_map(|owner| owner.as_ref().ok()?.as_ref());
-            observing.before.extend(owners.map(OwnerTimes::of));
         }
         if owners.iter().all(Result::is_err) {
             // Every refusal has to qualify, not only the one that is answered.
@@ -2970,11 +2961,7 @@ async fn admit_ban(
             .collect();
         let source_count = CorrelationEngine::count_distinct_sources(&source_names);
         if let Some(observing) = &mut trace.observing {
-            observing.evidence = Some(Evidence {
-                scores: confidence_triples.clone(),
-                sources: source_count,
-                at: gate_at,
-            });
+            observing.evidence = Some(Evidence::new(&confidence_triples, source_count, gate_at));
         }
 
         // ADR 022: once corroboration is met, it stays met for the group and
@@ -3084,9 +3071,9 @@ async fn admit_ban(
                 )
                 .await
                 {
-                    Ok(Some((rule, before, earned, omitted))) => {
+                    Ok(Some((rule, extension, earned, omitted))) => {
                         if let Some(observing) = &mut trace.observing {
-                            observing.before.push(before);
+                            observing.extended.push(extension);
                         }
                         let unmet = reason.trim_start_matches("No mitigation: ");
                         let reason = format!(
@@ -3250,6 +3237,9 @@ async fn admit_ban(
     let mut errors = Vec::new();
     let mut created_any = false;
     let mut adds = EventAdds::default();
+    if let Some(observing) = &mut trace.observing {
+        observing.at = state.clock.now();
+    }
     for (selected, owner) in decision.intents.into_iter().zip(owners) {
         let crate::policy::SelectedIntent { intent, selection } = selected;
         let scope = intent.match_criteria.clone();
@@ -3294,6 +3284,10 @@ async fn admit_ban(
                             state.settings.guardrails.max_lifetime_seconds,
                         )?;
                     }
+                }
+                if let Some(observing) = &mut trace.observing {
+                    // Also right when the write fails: it undoes only what is stored.
+                    observing.extended.push(Extension::of(&expected, &existing));
                 }
                 repo.extend_mitigation_for_event(
                     &expected,
@@ -3773,7 +3767,7 @@ async fn renew_after_refusal(
     (playbooks, correlation): &BanPolicy,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
-) -> crate::error::Result<Option<(serde_json::Value, OwnerTimes)>> {
+) -> crate::error::Result<Option<(serde_json::Value, Extension)>> {
     let destination = validate_event_destination(&event.victim_ip)?;
     if state.is_shutting_down() || EventScope::for_destination(&destination) == EventScope::Prefix {
         return Ok(None);
@@ -3857,7 +3851,7 @@ async fn renew_after_refusal(
         turn,
     )
     .await?;
-    Ok(renewed.map(|(rule, before, playbook, _)| {
+    Ok(renewed.map(|(rule, extension, playbook, _)| {
         let answer = serde_json::json!({
             "mitigation_id": rule.mitigation_id,
             "action_type": rule.action_type,
@@ -3865,7 +3859,7 @@ async fn renew_after_refusal(
             "expires_at": rule.expires_at.to_rfc3339(),
             "playbook": playbook,
         });
-        (answer, before)
+        (answer, extension)
     }))
 }
 
@@ -3888,7 +3882,7 @@ async fn live_rules(
 /// a smaller size. Never creates a rule. `passes` is the earning playbook's own
 /// gate, `None` with correlation off: then no gate had to be passed either.
 /// `waiting` is the stored event to link to the rule. `None` wrote nothing; the
-/// times are the rule's before the renewal, the name is the playbook that earned
+/// extension has the rule's times before and after, the name is the playbook that earned
 /// the rule, and the ports are the ones it omitted.
 #[allow(
     clippy::too_many_arguments,
@@ -3906,7 +3900,7 @@ async fn renew_earned_rule(
     guardrails: &Guardrails,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
-) -> crate::error::Result<Option<(Mitigation, OwnerTimes, String, Vec<u16>)>> {
+) -> crate::error::Result<Option<(Mitigation, Extension, String, Vec<u16>)>> {
     let now = state.clock.now();
     let renewable = |rule: &Mitigation| {
         let record = rule.policy_record()?;
@@ -3999,7 +3993,8 @@ async fn renew_earned_rule(
         refused = waiting.is_none(),
         "renewed an earned rule while the selected playbook waits or was refused"
     );
-    Ok(Some((renewed, OwnerTimes::of(&rule), earned, omitted)))
+    let extension = Extension::of(&rule, &renewed);
+    Ok(Some((renewed, extension, earned, omitted)))
 }
 
 /// Answer and record a ban that only renewed an earned rule.
