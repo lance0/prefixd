@@ -366,6 +366,52 @@ async fn the_last_event_must_be_from_the_same_source() {
     assert_eq!(live.len(), 1);
 }
 
+#[tokio::test]
+async fn an_operator_extension_does_not_reopen_a_resolved_episode() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    assert_a_resolved_rule_is_not_renewed(&controller(&pool, None, BOOKS)).await;
+}
+
+/// The SQL copy of the vector rule agrees with the one unbans use.
+#[tokio::test]
+async fn sql_and_unbans_agree_on_every_vector_pair() {
+    use AttackVector::*;
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let state = controller(&pool, None, BOOKS);
+    send(&state, "s1", 5, "ban").await.unwrap();
+    let all = [
+        UdpFlood,
+        SynFlood,
+        AckFlood,
+        IcmpFlood,
+        UdpAmplification,
+        Unknown,
+    ];
+    for last in all {
+        for rule in all {
+            for (update, vector) in [
+                ("UPDATE events SET vector = $1", last),
+                ("UPDATE mitigations SET vector = $1", rule),
+            ] {
+                sqlx::query(update)
+                    .bind(vector.as_str())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let pop = &state.settings.pop;
+            let live = state
+                .repo
+                .list_live_by_victim_and_source(VICTIM, pop, "a", true)
+                .await
+                .unwrap();
+            assert_eq!(live.len() == 1, last.unban_selects(rule), "{last} {rule}");
+        }
+    }
+}
+
 /// The candidate read counts against the ban's database budget, so a locked
 /// table cannot hold the lifecycle mutex.
 #[tokio::test]

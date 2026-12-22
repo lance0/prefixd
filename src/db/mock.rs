@@ -2826,7 +2826,7 @@ impl RepositoryTrait for MockRepository {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        extended_last: bool,
+        resolvable: bool,
     ) -> Result<Vec<Mitigation>> {
         if self
             .fail_unban_reads
@@ -2835,26 +2835,39 @@ impl RepositoryTrait for MockRepository {
             return Err(PrefixdError::Internal("seeded unban read failure".into()));
         }
         // One lock at a time, so no lock order can deadlock another method.
-        let from_source: std::collections::HashSet<Uuid> = self
+        let from_source: std::collections::HashMap<Uuid, _> = self
             .events
             .lock()
             .unwrap()
             .iter()
             .filter(|e| e.source == source)
-            .map(|e| e.event_id)
+            .map(|e| (e.event_id, (e.attack_vector(), e.external_event_id.clone())))
             .collect();
-        let mitigations = self.mitigations.lock().unwrap();
-        let mut found: Vec<_> = mitigations
+        let mut found: Vec<_> = self
+            .mitigations
+            .lock()
+            .unwrap()
             .iter()
             .filter(|m| {
                 crate::domain::same_victim(&m.victim_ip, victim_ip)
                     && m.pop == pop
                     && m.is_active()
-                    && from_source.contains(&m.triggering_event_id)
-                    && (!extended_last || from_source.contains(&m.last_event_id))
+                    && from_source.contains_key(&m.triggering_event_id)
             })
             .cloned()
             .collect();
+        if resolvable {
+            found.retain(|m| {
+                from_source
+                    .get(&m.last_event_id)
+                    .is_some_and(|(vector, id)| {
+                        vector.unban_selects(m.vector)
+                            && id
+                                .as_deref()
+                                .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
+                    })
+            });
+        }
         found.sort_by_key(|m| (m.created_at, m.mitigation_id));
         Ok(found)
     }

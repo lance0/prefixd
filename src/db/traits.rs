@@ -539,13 +539,16 @@ pub trait RepositoryTrait: Send + Sync {
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering
     /// event came from `source`, oldest first: what a detector unban withdraws.
     /// Manual mitigations have no triggering event and never match.
-    /// `extended_last` also requires the row's last event to be from `source`.
+    /// `resolvable` keeps only rows that resolving their last event would still
+    /// end: that event is from `source`, its vector passes
+    /// `AttackVector::unban_selects`, and no unban with its external ID is
+    /// recorded on `pop`, since a repeat of one selects nothing.
     async fn list_live_by_victim_and_source(
         &self,
         victim_ip: &str,
         pop: &str,
         source: &str,
-        extended_last: bool,
+        resolvable: bool,
     ) -> Result<Vec<Mitigation>>;
     /// One page of mitigations with each row's pending withdrawal, in one query.
     async fn list_mitigations_with_pending(

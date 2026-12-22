@@ -556,8 +556,11 @@ for any [split report](#destination-ports-and-splitting).
 
 A rule that had already changed, ended or gained a pending withdrawal when
 prefixd read it is not renewed, and the event answers `awaiting_corroboration`.
-If the rule changes between that read and the write, or a read or write fails,
-the answer is `5xx` and the same event ID can be sent again. A row deleted from
+So does a rule that changes while prefixd reads it, such as by a bulk
+acknowledgment. That answer is final for the event ID: resending it does not
+renew the rule, but a new event can. If the rule changes after the reads and
+before the write, or a read or write fails, the answer is `5xx` and the same
+event ID can be sent again. A row deleted from
 the database by hand in that interval answers `404`.
 
 `awaiting_corroboration` records the event without creating or extending a

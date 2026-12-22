@@ -3639,7 +3639,7 @@ impl RepositoryTrait for Repository {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        extended_last: bool,
+        resolvable: bool,
     ) -> Result<Vec<Mitigation>> {
         self.read_phase("list_live_by_victim_and_source", async |db| {
             let mut connection = db.bounded_read_connection().await?;
@@ -3660,7 +3660,16 @@ impl RepositoryTrait for Repository {
               AND m.pop = $2 AND e.source = $3
               AND m.status IN ('active', 'escalated')
               AND (NOT $5 OR EXISTS (
-                  SELECT 1 FROM events l WHERE l.event_id = m.last_event_id AND l.source = $3))
+                  SELECT 1 FROM events l
+                  WHERE l.event_id = m.last_event_id AND l.source = $3
+                    AND (l.vector IN ('unknown', m.vector)
+                      OR (l.vector IN ('udp_flood', 'udp_amplification')
+                        AND m.vector IN ('udp_flood', 'udp_amplification')))
+                    AND NOT EXISTS (
+                      SELECT 1 FROM events u
+                      WHERE u.source = $3 AND u.external_event_id = l.external_event_id
+                        AND u.action = 'unban' AND u.unban_pop = $2
+                        AND u.unban_target_ids IS NOT NULL)))
             ORDER BY m.created_at, m.mitigation_id
             "#,
             )
@@ -3668,7 +3677,7 @@ impl RepositoryTrait for Repository {
             .bind(pop)
             .bind(source)
             .bind(crate::domain::victim_lookup_keys(victim_ip))
-            .bind(extended_last)
+            .bind(resolvable)
             .fetch_all(&mut *connection)
             .await?;
             rows.into_iter().map(Mitigation::from_row).collect()

@@ -734,12 +734,16 @@ async fn a_later_correlation_edit_does_not_change_the_gate() {
 }
 
 async fn post(f: &Fixture, path: &str, body: Value) -> Value {
+    post_to(&f.state, path, body).await
+}
+
+async fn post_to(state: &Arc<AppState>, path: &str, body: Value) -> Value {
     use tower::ServiceExt;
     let request = axum::http::Request::post(path)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))
         .unwrap();
-    let response = crate::api::create_test_router(f.state.clone())
+    let response = crate::api::create_test_router(state.clone())
         .oneshot(request)
         .await
         .unwrap();
@@ -751,10 +755,14 @@ async fn post(f: &Fixture, path: &str, body: Value) -> Value {
 }
 
 fn alert(id: &str, status: &str, bps: i64) -> Value {
+    vector_alert(id, status, "udp_flood", bps)
+}
+
+fn vector_alert(id: &str, status: &str, vector: &str, bps: i64) -> Value {
     json!({"version": "4", "status": status, "groupLabels": {}, "commonLabels": {},
         "commonAnnotations": {}, "externalURL": "https://alertmanager.example.com",
         "alerts": [{"status": status, "fingerprint": id, "startsAt": "2026-11-16T00:00:00Z",
-            "labels": {"victim_ip": VICTIM, "vector": "udp_flood", "severity": "critical"},
+            "labels": {"victim_ip": VICTIM, "vector": vector, "severity": "critical"},
             "annotations": {"bps": bps.to_string()}}]})
 }
 
@@ -888,6 +896,87 @@ async fn a_rule_another_source_extended_last_is_not_renewed() {
     }
     assert_eq!(rows(&f).await, before);
     assert_eq!(before[0].status, MitigationStatus::Active);
+}
+
+/// SYN and ACK rules have the same match, so an ACK alert can extend a SYN rule,
+/// but its resolution selects only ACK rules. Nothing then ends the rule early,
+/// so a waiting SYN alert does not prolong it, before or after they resolve.
+#[tokio::test]
+async fn a_rule_extended_last_for_another_vector_is_not_renewed() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ack = "  - name: ack\n    match: {vector: ack_flood}\n    correlation: {min_sources: 1}\n    unban_hold_seconds: 0\n    steps: [{action: police, rate_bps: 2000000, ttl_seconds: 120}]\n";
+    let books = BOOKS
+        .replace("udp_flood", "syn_flood")
+        .replace("unban_hold_seconds: 60", "unban_hold_seconds: 0")
+        .replace("unban_hold_seconds: 30", "unban_hold_seconds: 0")
+        + ack;
+    let path = "/v1/signals/alertmanager";
+    for other_source in [false, true] {
+        let (f, clock) = waiting(&books, |_| {});
+        let send = async |id: &str, status: &str, vector: &str, bps, expected: &str| {
+            let answer = post(&f, path, vector_alert(id, status, vector, bps)).await;
+            let status = &answer["results"][0]["status"];
+            assert_eq!(status, expected, "{id}, {other_source}: {answer}");
+        };
+        send("syn", "firing", "syn_flood", 5, "accepted").await;
+        send("early", "firing", "syn_flood", 5000, "extended").await;
+        if other_source {
+            let mut input = event("b1", "syn_flood", None);
+            input.source = "b".into();
+            input.bps = Some(5);
+            assert_eq!(ban(&f, input).await.unwrap().status, "extended");
+        }
+        send("ack", "firing", "ack_flood", 5, "extended").await;
+        let before = rows(&f).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].vector, AttackVector::SynFlood);
+        advance(&clock, 30);
+        let waits = "awaiting_corroboration";
+        send("while-firing", "firing", "syn_flood", 5000, waits).await;
+        for (id, vector) in [("syn", "syn_flood"), ("ack", "ack_flood")] {
+            send(id, "resolved", vector, 5, "no_active_mitigation").await;
+        }
+        advance(&clock, 30);
+        send("resolved", "firing", "syn_flood", 5000, waits).await;
+        assert_eq!(rows(&f).await, before);
+    }
+}
+
+/// An operator extension clears an unban's deferral but not the last event,
+/// whose alert has resolved: a repeat of that unban selects nothing.
+async fn assert_a_resolved_rule_is_not_renewed(state: &Arc<AppState>) {
+    let path = "/v1/signals/alertmanager";
+    let mut id = String::new();
+    for (name, status, bps, expected) in [
+        ("small", "firing", 5, "accepted"),
+        ("large", "firing", 5000, "extended"),
+        ("small", "resolved", 5, "unban_deferred"),
+    ] {
+        let answer = post_to(state, path, alert(name, status, bps)).await;
+        let result = &answer["results"][0];
+        assert_eq!(result["status"], expected, "{answer}");
+        id = result["mitigation_id"].as_str().unwrap().into();
+    }
+    let body = json!({"ttl_seconds": 600, "reason": "watching"});
+    let answer = post_to(state, &format!("/v1/mitigations/{id}/extend"), body).await;
+    assert_eq!(answer["extended"], true, "{answer}");
+    let id = id.parse().unwrap();
+    let before = state.repo.get_mitigation(id).await.unwrap().unwrap();
+    assert!(before.deferred_by.is_none() && before.is_active());
+    let answer = post_to(state, path, alert("later", "firing", 5000)).await;
+    assert_eq!(
+        answer["results"][0]["status"], "awaiting_corroboration",
+        "{answer}"
+    );
+    let after = state.repo.get_mitigation(id).await.unwrap().unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn an_operator_extension_does_not_reopen_a_resolved_episode() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, _) = waiting(BOOKS, |_| {});
+    assert_a_resolved_rule_is_not_renewed(&f.state).await;
 }
 
 #[cfg(feature = "test-utils")]

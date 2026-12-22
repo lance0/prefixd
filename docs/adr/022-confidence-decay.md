@@ -168,9 +168,10 @@ waits for corroboration, its events used to renew nothing, so the rule the
 attack had earned at a smaller size expired in the middle of the attack.
 
 A waiting event now extends at most one rule: a live host `police` rule that
-the same source created and last extended for the same victim and vector at this
-POP, with a recorded pass. The authority is not new. The source could renew that rule by
-reporting a smaller size, and the check is exactly that:
+the same source created for the same victim and vector at this POP, with a
+recorded pass. Resolving the rule's last event must still end it. The authority
+is not new. The source could renew that rule by reporting a smaller size, and
+the check is exactly that:
 
 - Policy runs again on an in-memory copy of the event whose `pps` and `bps` are
   lowered to the floors of the playbook that earned the rule, or to 0 where it
@@ -190,10 +191,17 @@ The rule keeps its action, rate and `last_event_id`. Moving `last_event_id`
 would give a waiting alert the episode, and its resolution would withdraw a rule
 that the smaller alert still needs. The reverse also holds: if the smaller alert
 resolves first, its rule is withdrawn, after any unban hold, while the larger
-alert still waits, because that alert has earned nothing. When another source
-extended the rule last, the source that created it can no longer withdraw it by
-resolving an alert, so it does not renew it either. The waiting playbook is not
-weakened: it creates nothing until its own gate passes.
+alert still waits, because that alert has earned nothing.
+
+A rule that resolving its last event would not end has no alert to end it early,
+so a waiting event does not prolong it. The conditions are the ones an unban
+uses. Another source extended the rule last. Or the last event has a vector whose
+unban does not select the rule: SYN and ACK floods produce the same match, so an
+ACK alert can extend a SYN rule. Or that event's unban is already recorded, and
+an operator extension or a refused withdrawal kept the rule.
+
+The waiting playbook is not weakened: it creates nothing until its own gate
+passes.
 
 Only the playbook that earned the rule is limited to a single `police` action;
 the waiting one can have any. Not renewed: `discard` and blackhole rules, prefix

@@ -1703,17 +1703,10 @@ async fn plan_unban(
     // Every live rule the source created for the victim: one ban can create
     // several (ADR 028), and a re-ban extends rather than adds. A real vector
     // narrows the unban to that attack, so a resolved alert for one vector
-    // leaves the source's other mitigations for the victim. UDP floods and
-    // amplification are one family either way, because a ban's vector can
-    // fall back between them. `unknown` keeps the whole victim, as the
-    // FastNetMon unbans, which carry no reliable attack details, need.
+    // leaves the source's other mitigations for the victim. `unknown` keeps the
+    // whole victim, as the FastNetMon unbans, which carry no reliable attack
+    // details, need.
     let vector = input.vector;
-    let udp = |vector: crate::domain::AttackVector| {
-        matches!(
-            vector,
-            crate::domain::AttackVector::UdpFlood | crate::domain::AttackVector::UdpAmplification
-        )
-    };
     let mitigations: Vec<_> = repo
         .list_live_by_victim_and_source(victim, pop, grant.source(), false)
         .await?
@@ -1722,11 +1715,7 @@ async fn plan_unban(
             UnbanSelection::Victim => true,
             UnbanSelection::Episode => episode == Some(mitigation.last_event_id),
         })
-        .filter(|mitigation| {
-            vector == crate::domain::AttackVector::Unknown
-                || mitigation.vector == vector
-                || (udp(vector) && udp(mitigation.vector))
-        })
+        .filter(|mitigation| vector.unban_selects(mitigation.vector))
         .collect();
     // One snapshot for every target's ownership check and for the lease bound.
     // The lifecycle mutex covers local writers, and the commit repeats the
@@ -3587,8 +3576,8 @@ async fn renew_while_waiting(
     actor: &crate::observability::CreationActor,
     turn: &Turn,
 ) -> crate::error::Result<Option<(Mitigation, String, Vec<u16>)>> {
-    // Not after another source extended the rule last: its resolution no longer
-    // withdraws this rule, so a renewal could outlive every alert.
+    // Only while resolving the rule's last event would still end it. Otherwise
+    // no alert owns the rule, and renewals could outlive every alert.
     let candidates = repo
         .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
         .await?;

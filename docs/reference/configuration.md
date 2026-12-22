@@ -1717,8 +1717,12 @@ a floor into a playbook with stricter thresholds, the police rule it already
 earned is renewed while the larger playbook waits, if all of these hold:
 
 - The same source created the rule for the same host and vector at this POP,
-  with correlation enabled, and no other source extended it last. The rule is
-  still live, with no unban or withdrawal waiting.
+  with correlation enabled. The rule is still live, with no unban or withdrawal
+  waiting.
+- Resolving the event that last extended the rule would still end it. That event
+  must be from the same source and have the rule's vector (`udp_flood` and
+  `udp_amplification` count as one) or `unknown`, and its unban must not have
+  arrived yet. Otherwise no alert owns the rule.
 - With only `pps` and `bps` lowered, to the floors of the playbook that created
   the rule or to 0 where it has none, the current playbooks still select that
   playbook first and produce exactly that rule. Other ports, a changed rate or a
