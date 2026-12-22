@@ -4847,7 +4847,8 @@ read failure during the check (missing, unreadable, not a regular file, or
 larger than 4 MiB) is `500 internal_error` with a fixed message and writes
 nothing; it is never treated as "unchanged". A missing source file returns a
 message telling the operator to restore the file or reload the configuration.
-FIFOs and devices are opened nonblocking and refused as not regular files.
+Saves, reload, startup and `--check` refuse a FIFO or device as not a regular
+file instead of waiting on it. Reload and startup set no size limit.
 
 Just before it writes or publishes, each `PUT` and reload checks again that
 this controller still holds the [controller fence](../how-to/upgrading.md#controller-fence-and-rolling-deploys)

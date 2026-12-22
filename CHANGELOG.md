@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alerting reports `restart_required` and alerting saves return `409
   restart_required` instead of `500`. Alerting `***` secrets merge after the
   revision check and before validation. Serialized saves over 4 MiB are `400
-  validation_failed`; disk checks refuse FIFOs and devices without blocking.
+  validation_failed`. Saves, reload, startup and `prefixd --check` refuse a
+  FIFO or device in place of a configuration file instead of waiting on it.
   Saves write a `0600` temporary file, preserve an existing file's mode, keep
   new files `0600`, replace `.yaml.bak` copies through a private temporary
   file without a wider mode, and remove temporary files on failure; a save

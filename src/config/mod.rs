@@ -29,9 +29,11 @@ pub(crate) fn read_required(path: &Path) -> std::io::Result<String> {
     read_optional(path)?.ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
-/// Read once, following configured symlinks. An inaccessible target is not absent.
+/// Read once, following configured symlinks. An inaccessible target is not absent,
+/// and a FIFO or device is refused rather than waited on: reload reads under the
+/// lifecycle lock.
 pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    match open_config_file(path).and_then(std::io::read_to_string) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A dangling symlink still selects this file, not the inline settings.

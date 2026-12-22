@@ -27,7 +27,7 @@ const CORRELATION: &str = "/v1/config/correlation";
 const SEEDED_SECRET: &str = "seed-alerting-secret-9d4a6f2c";
 
 struct Fixture {
-    _state: Arc<AppState>,
+    state: Arc<AppState>,
     repo: Arc<MockRepository>,
     app: Router,
 }
@@ -58,11 +58,7 @@ fn fixture_at(_mode: AuthMode, config_dir: &Path, settings: Settings) -> Fixture
     .expect("create config revision fixture state");
     let app =
         prefixd::api::create_test_router_with_session_store(state.clone(), MemoryStore::default());
-    Fixture {
-        _state: state,
-        repo,
-        app,
-    }
+    Fixture { state, repo, app }
 }
 
 fn fixture(mode: AuthMode) -> (tempfile::TempDir, Fixture) {
@@ -1147,18 +1143,23 @@ async fn revisions_change_across_a_source_switch_and_inline_sections_are_distinc
     assert_ne!(correlation["config"]["window_seconds"], 123, "{text}");
 }
 
-/// Sends the write from its own thread and runtime, so a blocking open there
+/// Sends the request from its own thread and runtime, so a blocking open there
 /// cannot stop the deadline here. A timer in the same runtime never fires.
-fn put_within_deadline(app: Router, path: &'static str, body: Value) -> StatusCode {
+fn send_within_deadline(
+    app: Router,
+    method: &'static str,
+    path: &'static str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (status, ..) = runtime.block_on(send(&app, "PUT", path, &[], Some(body)));
-        let _ = sender.send(status);
+        let (status, _, text, _) = runtime.block_on(send(&app, method, path, &[], body));
+        let _ = sender.send((status, text));
     });
     receiver
         .recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| panic!("a FIFO blocked the {path} revision check"))
+        .unwrap_or_else(|_| panic!("a FIFO blocked {method} {path}"))
 }
 
 fn make_fifo(path: &Path) {
@@ -1184,7 +1185,7 @@ async fn fifo_source_and_target_do_not_block_revision_checks() {
         serde_json::to_value(common::test_playbooks()).unwrap(),
         &current,
     );
-    let status = put_within_deadline(fixture.app.clone(), PLAYBOOKS, body);
+    let (status, _) = send_within_deadline(fixture.app.clone(), "PUT", PLAYBOOKS, Some(body));
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
     let dir = tempfile::tempdir().unwrap();
@@ -1203,6 +1204,51 @@ async fn fifo_source_and_target_do_not_block_revision_checks() {
         json!({"destinations": [], "events": []}),
         &current,
     );
-    let status = put_within_deadline(fixture.app.clone(), ALERTING, body);
+    let (status, _) = send_within_deadline(fixture.app.clone(), "PUT", ALERTING, Some(body));
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// Reload reads most of its files while it holds the lifecycle lock.
+#[tokio::test]
+async fn a_fifo_in_place_of_any_file_fails_the_reload_and_frees_mitigations() {
+    for name in [
+        "prefixd.yaml",
+        "inventory.yaml",
+        "playbooks.yaml",
+        "alerting.yaml",
+        "correlation.yaml",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(AuthMode::None);
+        common::reload::complete(dir.path(), &settings);
+        let fixture = fixture_at(AuthMode::None, dir.path(), settings);
+        reload_ok(&fixture.app).await;
+        let mut before = Vec::new();
+        for path in [PLAYBOOKS, ALERTING, CORRELATION] {
+            before.push(get(&fixture.app, path, &[]).await.1);
+        }
+
+        // Every other file changes, so a partial publication would show.
+        let playbooks = std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap();
+        let playbooks = format!("{playbooks}\n# edited\n");
+        for (file, content) in [
+            ("inventory.yaml", "customers: []\n"),
+            ("playbooks.yaml", playbooks.as_str()),
+            ("alerting.yaml", "events:\n  - mitigation.created\n"),
+            ("correlation.yaml", "window_seconds: 123\n"),
+        ] {
+            std::fs::write(dir.path().join(file), content).unwrap();
+        }
+        std::fs::remove_file(dir.path().join(name)).unwrap();
+        make_fifo(&dir.path().join(name));
+
+        let (status, text) =
+            send_within_deadline(fixture.app.clone(), "POST", "/v1/config/reload", None);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {text}");
+        assert!(text.contains(&format!("{name} is invalid")), "{text}");
+        assert!(fixture.state.mitigation_lock.try_lock().is_ok(), "{name}");
+        for (path, before) in [PLAYBOOKS, ALERTING, CORRELATION].iter().zip(&before) {
+            assert_eq!(&get(&fixture.app, path, &[]).await.1, before, "{name}");
+        }
+    }
 }
