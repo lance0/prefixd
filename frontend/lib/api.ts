@@ -45,6 +45,7 @@ interface ParsedApiErrorBody {
   code: string | null
   error: string | null
   detailErrors: string[]
+  conflictReason: string | null
   withdrawal: "not_saved" | "unknown" | "pending" | null
   eventOutcome: JsonValue | null
   retryAfterSeconds: number | null
@@ -75,17 +76,22 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
       code: null,
       error,
       detailErrors: [],
+      conflictReason: null,
       withdrawal: null,
       eventOutcome: null,
       retryAfterSeconds: null,
     }
   }
 
-  const details = (code === "validation_failed" || code === "config_invalid") && isRecord(value.details) ? value.details : null
+  const details = isRecord(value.details) ? value.details : null
 
-  const detailErrors = details && Array.isArray(details.errors)
+  const detailErrors = (code === "validation_failed" || code === "config_invalid") && details && Array.isArray(details.errors)
     ? details.errors.filter((entry): entry is string => isText(entry))
     : []
+
+  const conflictReason = code === "conflict_config_revision" && details && isText(details.reason)
+    ? details.reason
+    : null
 
   // A documented API error is not necessarily a pre-save refusal.
   let withdrawal: ParsedApiErrorBody["withdrawal"] = null
@@ -102,6 +108,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
     code,
     error,
     detailErrors,
+    conflictReason,
     withdrawal,
     eventOutcome,
     retryAfterSeconds,
@@ -121,6 +128,8 @@ export class ApiError extends Error {
   readonly error: string | null
   /** Validation messages from `details.errors`. */
   readonly detailErrors: readonly string[]
+  /** The controller's `details.reason` for a configuration revision conflict, when sent. */
+  readonly conflictReason: string | null
   readonly withdrawal: "not_saved" | "unknown" | "pending" | null
   readonly eventOutcome: JsonValue | null
   readonly retry_after_seconds: number | null
@@ -133,6 +142,7 @@ export class ApiError extends Error {
     this.code = body?.code ?? null
     this.error = body?.error ?? null
     this.detailErrors = body?.detailErrors ?? []
+    this.conflictReason = body?.conflictReason ?? null
     this.withdrawal = body?.withdrawal ?? null
     this.eventOutcome = body?.eventOutcome ?? null
     this.retry_after_seconds = body?.retryAfterSeconds ?? null
@@ -2434,7 +2444,11 @@ export interface ConfigPlaybooksResponse {
   playbooks: ConfigPlaybook[]
   total_playbooks: number
   loaded_at: string
+  revision: string
 }
+
+// Editors save against these answers, so a read must not join one that started before a save.
+const UNSHARED: RequestInit = { cache: "no-store" }
 
 export async function getConfigSettings(): Promise<ConfigSettingsResponse> {
   return fetchApi<ConfigSettingsResponse>("/v1/config/settings")
@@ -2445,13 +2459,13 @@ export async function getConfigInventory(): Promise<ConfigInventoryResponse> {
 }
 
 export async function getConfigPlaybooks(): Promise<ConfigPlaybooksResponse> {
-  return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks")
+  return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks", UNSHARED)
 }
 
-export async function updatePlaybooks(playbooks: ConfigPlaybook[]): Promise<ConfigPlaybooksResponse> {
+export async function updatePlaybooks(playbooks: ConfigPlaybook[], revision: string): Promise<ConfigPlaybooksResponse> {
   return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks", {
     method: "PUT",
-    body: JSON.stringify({ playbooks }),
+    body: JSON.stringify({ playbooks, revision }),
   })
 }
 
@@ -2529,6 +2543,7 @@ export interface AlertingDestination {
 export interface AlertingConfigResponse {
   destinations: AlertingDestination[]
   events: string[]
+  revision: string
 }
 
 export interface AlertingTestResult {
@@ -2544,7 +2559,7 @@ export interface AlertingTestResponse {
 }
 
 export async function getAlertingConfig(): Promise<AlertingConfigResponse> {
-  return fetchApi<AlertingConfigResponse>("/v1/config/alerting")
+  return fetchApi<AlertingConfigResponse>("/v1/config/alerting", UNSHARED)
 }
 
 export async function testAlerting(): Promise<AlertingTestResponse> {
@@ -2557,6 +2572,7 @@ export async function testAlerting(): Promise<AlertingTestResponse> {
 export interface UpdateAlertingRequest {
   destinations: AlertingDestination[]
   events: string[]
+  revision: string
 }
 
 export async function updateAlertingConfig(config: UpdateAlertingRequest): Promise<AlertingConfigResponse> {
@@ -2716,7 +2732,7 @@ export interface WebhookFieldMap {
 }
 
 export type WebhookAuth =
-  | { type: "hmac"; secret_env: string; header: string; algorithm: string }
+  | { type: "hmac"; /** Left out when it is not a PREFIXD_WEBHOOK_ name. */ secret_env?: string; header: string; algorithm: string }
   | { type: "bearer" }
   | { type: "none" }
 
@@ -2747,21 +2763,24 @@ export interface CorrelationConfig {
 export interface CorrelationConfigResponse {
   config: CorrelationConfig
   loaded_at: string
+  revision: string
+}
+
+export async function getCorrelationConfigResponse(): Promise<CorrelationConfigResponse> {
+  return fetchApi<CorrelationConfigResponse>("/v1/config/correlation", UNSHARED)
 }
 
 export async function getCorrelationConfig(): Promise<CorrelationConfig> {
-  const resp = await fetchApi<CorrelationConfigResponse>("/v1/config/correlation")
+  const resp = await getCorrelationConfigResponse()
 
   return resp.config
 }
 
-export async function updateCorrelationConfig(config: CorrelationConfig): Promise<CorrelationConfig> {
-  const resp = await fetchApi<CorrelationConfigResponse>("/v1/config/correlation", {
+export async function updateCorrelationConfig(config: CorrelationConfig, revision: string): Promise<CorrelationConfigResponse> {
+  return fetchApi<CorrelationConfigResponse>("/v1/config/correlation", {
     method: "PUT",
-    body: JSON.stringify(config),
+    body: JSON.stringify({ config, revision }),
   })
-
-  return resp.config
 }
 
 // Signal Sources (derived from correlation config + recent events)

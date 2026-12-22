@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Load config
-    let config = AppConfig::load(&cli.config)?;
+    let mut config = AppConfig::load(&cli.config)?;
 
     // Init logging
     init_tracing(
@@ -298,8 +298,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Build app state
-    let state = AppState::with_pool(
+    // Build app state from the exact bytes startup loaded; the constructor
+    // drops those bytes once their revisions are made.
+    let startup_config_sources = config.take_startup_sources();
+    let state = AppState::with_loaded_config(
         config.settings.clone(),
         config.inventory,
         config.playbooks,
@@ -307,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         announcer.clone(),
         cli.config.clone(),
         Some(pool.clone()),
+        startup_config_sources,
     )?
     .with_speaker_binding(binding)?
     .with_fence(controller_fence)?;

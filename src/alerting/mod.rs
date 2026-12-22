@@ -12,7 +12,6 @@ use futures_util::future::join_all;
 use prometheus::CounterVec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1044,39 +1043,19 @@ impl AlertingConfig {
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let path = path.as_ref();
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid alerting config path"))?;
-        let tmp_path = parent.join(format!(
-            ".{}.tmp-{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("alerting.yaml"),
-            uuid::Uuid::new_v4()
-        ));
+        self.save_with_bytes(path)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    }
 
-        crate::config::backup_config(path)?;
-
-        let yaml = serde_saphyr::to_string(self)?;
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-
-        tmp_file.write_all(yaml.as_bytes())?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-
-        std::fs::rename(&tmp_path, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-        })?;
-
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-
-        Ok(())
+    /// Save and return the exact bytes written, for the config revision.
+    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
+        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
+        crate::config::write_config_file(path.as_ref(), &yaml)?;
+        Ok(yaml.into_bytes())
     }
 
     pub fn validate(&self) -> Vec<String> {

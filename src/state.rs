@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use std::path::PathBuf;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -7,7 +8,10 @@ use tokio::sync::{RwLock, broadcast};
 
 use crate::alerting::AlertingService;
 use crate::bgp::FlowSpecAnnouncer;
-use crate::config::{Inventory, Playbooks, Settings};
+use crate::config::{
+    ConfigReadFailure, ConfigRevisionKey, ConfigSourceKind, Inventory, Playbooks, Settings,
+    StartupConfigSource, StartupConfigSources, read_config_bytes, read_optional_config_bytes,
+};
 use crate::correlation::CorrelationConfig;
 use crate::db::RepositoryTrait;
 use crate::domain::{SpeakerTarget, VerifiedSpeakerBinding, binding_mismatch};
@@ -15,11 +19,85 @@ use crate::error::{PrefixdError, Result};
 use crate::ws::WsMessage;
 use sqlx::PgPool;
 
+/// A running config value with the opaque revision produced from its source
+/// bytes. The revision and source are published under the same lock as the
+/// value, so a reader cannot see one without the other.
+pub struct ConfigVersion<T> {
+    pub value: T,
+    pub(crate) revision: String,
+    pub(crate) source: Option<PathBuf>,
+    /// Inline alerting differs from the running copy; restart or add
+    /// `alerting.yaml` before a save can succeed.
+    pub(crate) restart_required: bool,
+}
+
+impl<T> Deref for ConfigVersion<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for ConfigVersion<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> ConfigVersion<T> {
+    pub(crate) fn new(value: T, revision: String, source: Option<PathBuf>) -> Self {
+        Self {
+            value,
+            revision,
+            source,
+            restart_required: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigConflictReason {
+    VersionChanged,
+    FileChanged,
+    RestartRequired,
+}
+
+impl ConfigConflictReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::VersionChanged => "version_changed",
+            Self::FileChanged => "file_changed",
+            Self::RestartRequired => "restart_required",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::VersionChanged => {
+                "the running configuration is newer; fetch it and review your changes"
+            }
+            Self::FileChanged => {
+                "the configuration file on disk changed; reload the configuration, then fetch it"
+            }
+            Self::RestartRequired => {
+                "the alerting configuration in prefixd.yaml differs from the running copy; restart the controller, or put the alerting you want in alerting.yaml and reload"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigRevisionError {
+    Conflict(ConfigConflictReason),
+    Storage(ConfigReadFailure),
+}
+
 /// Shared application state
 pub struct AppState {
     pub settings: Settings,
     pub inventory: RwLock<Inventory>,
-    pub playbooks: RwLock<Playbooks>,
+    pub playbooks: RwLock<ConfigVersion<Playbooks>>,
     pub repo: Arc<dyn RepositoryTrait>,
     pub announcer: Arc<dyn FlowSpecAnnouncer>,
     pub shutdown_tx: broadcast::Sender<()>,
@@ -33,13 +111,14 @@ pub struct AppState {
     /// Timestamp when playbooks were last loaded/reloaded
     pub playbooks_loaded_at: RwLock<DateTime<Utc>>,
     /// Alerting service for webhook notifications (RwLock for hot-swap on config update)
-    pub alerting: Arc<RwLock<Arc<AlertingService>>>,
+    pub alerting: Arc<RwLock<ConfigVersion<Arc<AlertingService>>>>,
     /// Timestamp when alerting config was last loaded
     pub alerting_loaded_at: RwLock<DateTime<Utc>>,
     /// Correlation engine configuration (RwLock for hot-reload)
-    pub correlation_config: RwLock<CorrelationConfig>,
+    pub correlation_config: RwLock<ConfigVersion<CorrelationConfig>>,
     /// Timestamp when correlation config was last loaded
     pub correlation_loaded_at: RwLock<DateTime<Utc>>,
+    config_revision_key: ConfigRevisionKey,
     /// PostgreSQL pool for metrics (None in tests with MockRepository)
     pub db_pool: Option<PgPool>,
     /// Serializes lifecycle reads, speaker RPCs and commits within one controller.
@@ -76,7 +155,57 @@ pub struct AppState {
     pub safelist_delete_acquired: tokio::sync::Notify,
 }
 
+fn initial_config_version<T>(
+    key: &ConfigRevisionKey,
+    value: T,
+    config_dir: &Path,
+    standalone: &str,
+    inline_fallback: bool,
+    section: &str,
+) -> ConfigVersion<T> {
+    let standalone_path = config_dir.join(standalone);
+    let (bytes, source, kind) = match read_optional_config_bytes(&standalone_path) {
+        Ok(Some(bytes)) => (
+            Some(bytes),
+            Some(standalone_path.clone()),
+            ConfigSourceKind::Standalone,
+        ),
+        Ok(None) if inline_fallback => {
+            let inline_path = config_dir.join("prefixd.yaml");
+            match read_optional_config_bytes(&inline_path) {
+                Ok(Some(bytes)) => (Some(bytes), Some(inline_path), ConfigSourceKind::Inline),
+                Ok(None) => (None, None, ConfigSourceKind::None),
+                Err(_) => (None, Some(inline_path), ConfigSourceKind::None),
+            }
+        }
+        Ok(None) => (None, None, ConfigSourceKind::None),
+        Err(_) => (None, Some(standalone_path), ConfigSourceKind::None),
+    };
+    let revision = match bytes {
+        Some(bytes) => key.revision(section, kind, &bytes),
+        None => key.revision(section, kind, &[]),
+    };
+    ConfigVersion::new(value, revision, source)
+}
+
+fn version_from_source<T>(
+    key: &ConfigRevisionKey,
+    section: &str,
+    value: T,
+    config_dir: &Path,
+    source: StartupConfigSource,
+) -> ConfigVersion<T> {
+    let kind = source.kind();
+    let revision = key.revision(section, kind, &source.bytes);
+    let path = config_dir.join(source.file);
+    ConfigVersion::new(value, revision, Some(path))
+}
+
 impl AppState {
+    /// Test fixture constructor: reads the current files from disk. Production
+    /// uses [`AppState::with_loaded_config`] and supplies the exact startup
+    /// bytes so values and revisions cannot pair with a later file.
+    #[doc(hidden)]
     pub fn new(
         settings: Settings,
         inventory: Inventory,
@@ -90,6 +219,10 @@ impl AppState {
         )
     }
 
+    /// Test fixture constructor: reads the current files from disk. Production
+    /// uses [`AppState::with_loaded_config`] and supplies the exact startup
+    /// bytes so values and revisions cannot pair with a later file.
+    #[doc(hidden)]
     pub fn with_pool(
         settings: Settings,
         inventory: Inventory,
@@ -99,12 +232,123 @@ impl AppState {
         config_dir: PathBuf,
         db_pool: Option<PgPool>,
     ) -> Result<Arc<Self>> {
+        let config_revision_key = ConfigRevisionKey::random()
+            .map_err(|error| PrefixdError::Internal(error.to_string()))?;
+        let alerting = AlertingService::new(settings.alerting.clone());
+        let correlation_config = settings.correlation.clone();
+        let playbooks = initial_config_version(
+            &config_revision_key,
+            playbooks,
+            &config_dir,
+            "playbooks.yaml",
+            false,
+            "playbooks",
+        );
+        let alerting = initial_config_version(
+            &config_revision_key,
+            alerting,
+            &config_dir,
+            "alerting.yaml",
+            true,
+            "alerting",
+        );
+        let correlation_config = initial_config_version(
+            &config_revision_key,
+            correlation_config,
+            &config_dir,
+            "correlation.yaml",
+            true,
+            "correlation",
+        );
+        Self::from_versions(
+            settings,
+            inventory,
+            playbooks,
+            alerting,
+            correlation_config,
+            repo,
+            announcer,
+            config_dir,
+            db_pool,
+            config_revision_key,
+        )
+    }
+
+    /// Build state from the exact bytes startup loaded, without rereading the
+    /// files. The startup byte buffers are dropped here once their revisions
+    /// are made.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the existing constructor and takes startup sources once"
+    )]
+    pub fn with_loaded_config(
+        settings: Settings,
+        inventory: Inventory,
+        playbooks: Playbooks,
+        repo: Arc<dyn RepositoryTrait>,
+        announcer: Arc<dyn FlowSpecAnnouncer>,
+        config_dir: PathBuf,
+        db_pool: Option<PgPool>,
+        sources: StartupConfigSources,
+    ) -> Result<Arc<Self>> {
+        let config_revision_key = ConfigRevisionKey::random()
+            .map_err(|error| PrefixdError::Internal(error.to_string()))?;
+        let alerting = AlertingService::new(settings.alerting.clone());
+        let correlation_config = settings.correlation.clone();
+        let playbooks = version_from_source(
+            &config_revision_key,
+            "playbooks",
+            playbooks,
+            &config_dir,
+            sources.playbooks,
+        );
+        let alerting = version_from_source(
+            &config_revision_key,
+            "alerting",
+            alerting,
+            &config_dir,
+            sources.alerting,
+        );
+        let correlation_config = version_from_source(
+            &config_revision_key,
+            "correlation",
+            correlation_config,
+            &config_dir,
+            sources.correlation,
+        );
+        Self::from_versions(
+            settings,
+            inventory,
+            playbooks,
+            alerting,
+            correlation_config,
+            repo,
+            announcer,
+            config_dir,
+            db_pool,
+            config_revision_key,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "assembles the same fields as the public constructors"
+    )]
+    fn from_versions(
+        settings: Settings,
+        inventory: Inventory,
+        playbooks: ConfigVersion<Playbooks>,
+        alerting: ConfigVersion<Arc<AlertingService>>,
+        correlation_config: ConfigVersion<CorrelationConfig>,
+        repo: Arc<dyn RepositoryTrait>,
+        announcer: Arc<dyn FlowSpecAnnouncer>,
+        config_dir: PathBuf,
+        db_pool: Option<PgPool>,
+        config_revision_key: ConfigRevisionKey,
+    ) -> Result<Arc<Self>> {
         settings.http.validate_auth_transport()?;
         let (shutdown_tx, _) = broadcast::channel(1);
         let ws_broadcast = crate::ws::create_broadcast();
-        let alerting = AlertingService::new(settings.alerting.clone());
-
-        let correlation_config = settings.correlation.clone();
         let scrubber = crate::scrubber::ScrubberController::new(&settings)?;
         let issuer = settings
             .http
@@ -126,6 +370,7 @@ impl AppState {
             alerting_loaded_at: RwLock::new(Utc::now()),
             correlation_config: RwLock::new(correlation_config),
             correlation_loaded_at: RwLock::new(Utc::now()),
+            config_revision_key,
             start_time: Instant::now(),
             inventory_loaded_at: RwLock::new(Utc::now()),
             playbooks_loaded_at: RwLock::new(Utc::now()),
@@ -179,6 +424,81 @@ impl AppState {
         })?;
         state.clock = clock;
         Ok(self)
+    }
+
+    fn source_kind(&self, source: &Path) -> ConfigSourceKind {
+        if source == self.config_dir.join("prefixd.yaml") {
+            ConfigSourceKind::Inline
+        } else {
+            ConfigSourceKind::Standalone
+        }
+    }
+
+    /// Check a write's revision against the running copy and the current
+    /// source bytes on disk. Any disk read failure is an error, never
+    /// "unchanged". The caller holds the section's write guard.
+    pub(crate) fn check_config_revision<T>(
+        &self,
+        section: &'static str,
+        expected: &str,
+        running: &ConfigVersion<T>,
+        target: &Path,
+    ) -> std::result::Result<(), ConfigRevisionError> {
+        if running.restart_required {
+            return Err(ConfigRevisionError::Conflict(
+                ConfigConflictReason::RestartRequired,
+            ));
+        }
+        if running.revision != expected {
+            return Err(ConfigRevisionError::Conflict(
+                ConfigConflictReason::VersionChanged,
+            ));
+        }
+        match &running.source {
+            Some(source) => {
+                let kind = self.source_kind(source);
+                let bytes = read_config_bytes(source).map_err(ConfigRevisionError::Storage)?;
+                if self.config_revision_key.revision(section, kind, &bytes) != expected {
+                    return Err(ConfigRevisionError::Conflict(
+                        ConfigConflictReason::FileChanged,
+                    ));
+                }
+                if source != target
+                    && read_optional_config_bytes(target)
+                        .map_err(ConfigRevisionError::Storage)?
+                        .is_some()
+                {
+                    return Err(ConfigRevisionError::Conflict(
+                        ConfigConflictReason::FileChanged,
+                    ));
+                }
+            }
+            None => {
+                if read_optional_config_bytes(target)
+                    .map_err(ConfigRevisionError::Storage)?
+                    .is_some()
+                {
+                    return Err(ConfigRevisionError::Conflict(
+                        ConfigConflictReason::FileChanged,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_config_write<T>(
+        &self,
+        section: &'static str,
+        version: &mut ConfigVersion<T>,
+        bytes: &[u8],
+        path: &Path,
+    ) {
+        version.revision =
+            self.config_revision_key
+                .revision(section, self.source_kind(path), bytes);
+        version.source = Some(path.to_path_buf());
+        version.restart_required = false;
     }
 
     /// Install the process fence before sharing state; the announcer must be fenced by it too.
@@ -267,6 +587,16 @@ impl AppState {
     /// the lifecycle lock is taken first, then the editors' write guards, the
     /// same order the handlers use. Inventory has no editor, so it is parsed before the locks are taken.
     pub async fn reload_config(&self) -> std::result::Result<ReloadReport, ReloadError> {
+        let turn = self.fence.begin_turn()?;
+        self.reload_config_in(&turn).await
+    }
+
+    /// [`Self::reload_config`] for a request that began in `turn`. It publishes
+    /// nothing if that turn ended while it waited for the locks.
+    pub(crate) async fn reload_config_in(
+        &self,
+        turn: &crate::fence::Turn,
+    ) -> std::result::Result<ReloadReport, ReloadError> {
         let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
         let required = |name: &'static str| {
             crate::config::read_required(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
@@ -282,8 +612,14 @@ impl AppState {
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
 
-        let playbooks = Playbooks::from_yaml(&required(playbooks_file)?)
-            .map_err(|e| invalid(playbooks_file, e))?;
+        let playbooks_content = required(playbooks_file)?;
+        let playbooks_revision = self.config_revision_key.revision(
+            "playbooks",
+            ConfigSourceKind::Standalone,
+            playbooks_content.as_bytes(),
+        );
+        let playbooks =
+            Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
         let errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
         if !errors.is_empty() {
             return Err(invalid(playbooks_file, errors.join("; ")));
@@ -296,8 +632,9 @@ impl AppState {
         };
         let alerting_file = optional("alerting.yaml")?;
         let correlation_file = optional("correlation.yaml")?;
+        let main_content = required(main_file)?;
         let (settings, keys) =
-            Settings::from_yaml(&required(main_file)?).map_err(|e| invalid(main_file, e))?;
+            Settings::from_yaml(&main_content).map_err(|e| invalid(main_file, e))?;
         let errors =
             settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
         if !errors.is_empty() {
@@ -306,14 +643,24 @@ impl AppState {
         warn_unknown(main_file, keys);
         let correlation_file = correlation_file
             .map(|content| {
+                let revision = self.config_revision_key.revision(
+                    "correlation",
+                    ConfigSourceKind::Standalone,
+                    content.as_bytes(),
+                );
                 let (correlation, keys) = CorrelationConfig::from_yaml(&content)
                     .map_err(|e| invalid("correlation.yaml", e))?;
                 warn_unknown("correlation.yaml", keys);
-                Ok::<_, ReloadError>(correlation)
+                Ok::<_, ReloadError>((correlation, revision, self.correlation_path()))
             })
             .transpose()?;
         let alerting = alerting_file
             .map(|content| {
+                let revision = self.config_revision_key.revision(
+                    "alerting",
+                    ConfigSourceKind::Standalone,
+                    content.as_bytes(),
+                );
                 let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(&content)
                     .map_err(|e| invalid("alerting.yaml", e))?;
                 let errors = alerting.load_errors();
@@ -323,7 +670,7 @@ impl AppState {
                 warn_unknown("alerting.yaml", keys);
                 let errors = alerting.validate();
                 if errors.is_empty() {
-                    Ok(alerting)
+                    Ok((alerting, revision, self.alerting_path()))
                 } else {
                     Err(invalid("alerting.yaml", errors.join("; ")))
                 }
@@ -344,13 +691,21 @@ impl AppState {
             &settings,
             alerting.is_none().then(|| alerting_guard.config()),
         )?;
+        let inline_alerting_differs = if alerting.is_none() {
+            self.alerting_configuration_differs(alerting_guard.config(), &settings.alerting)?
+        } else {
+            false
+        };
         // Validate against both the running authorization and the next startup.
         let file = if correlation_file.is_some() {
             "correlation.yaml"
         } else {
             main_file
         };
-        let candidate = correlation_file.as_ref().unwrap_or(&settings.correlation);
+        let candidate = correlation_file
+            .as_ref()
+            .map(|(correlation, _, _)| correlation)
+            .unwrap_or(&settings.correlation);
         let mut errors = candidate.validate(&self.settings.ingest_authorization());
         for error in candidate.ingest_errors(&settings.ingest_authorization()) {
             if !errors.contains(&error) {
@@ -363,7 +718,18 @@ impl AppState {
                 format!("invalid correlation config: {}", errors.join("; ")),
             ));
         }
-        let correlation = correlation_file.unwrap_or(settings.correlation);
+        let (correlation, correlation_revision, correlation_source) = match correlation_file {
+            Some((correlation, revision, source)) => (correlation, revision, source),
+            None => (
+                settings.correlation.clone(),
+                self.config_revision_key.revision(
+                    "correlation",
+                    ConfigSourceKind::Inline,
+                    main_content.as_bytes(),
+                ),
+                self.config_dir.join(main_file),
+            ),
+        };
 
         // Everything validated. Take the remaining guards, then publish with no
         // further await, so a canceled reload cannot publish only some sections.
@@ -372,23 +738,45 @@ impl AppState {
         let mut playbooks_loaded_at = self.playbooks_loaded_at.write().await;
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
         let mut alerting_loaded_at = self.alerting_loaded_at.write().await;
+        turn.ensure_request()?;
         let now = Utc::now();
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
-        *playbooks_guard = playbooks;
+        *playbooks_guard =
+            ConfigVersion::new(playbooks, playbooks_revision, Some(self.playbooks_path()));
         *playbooks_loaded_at = now;
-        *correlation_guard = correlation;
+        *correlation_guard =
+            ConfigVersion::new(correlation, correlation_revision, Some(correlation_source));
         *correlation_loaded_at = now;
         let mut reloaded = vec![
             "inventory".to_string(),
             "playbooks".to_string(),
             "correlation".to_string(),
         ];
-        if let Some(alerting) = alerting {
-            *alerting_guard = alerting_guard.reconfigured(alerting);
+        if let Some((alerting, revision, source)) = alerting {
+            alerting_guard.value = alerting_guard.value.reconfigured(alerting);
+            alerting_guard.revision = revision;
+            alerting_guard.source = Some(source);
+            alerting_guard.restart_required = false;
             *alerting_loaded_at = now;
             reloaded.push("alerting".to_string());
+        } else if inline_alerting_differs {
+            // The file's inline alerting differs from the running copy. Keep
+            // the running service and make every save answer restart_required
+            // without reading a file that may no longer exist.
+            alerting_guard.restart_required = true;
+            alerting_guard.source = Some(self.config_dir.join(main_file));
+        } else {
+            // No alerting.yaml and inline alerting matches the running copy:
+            // adopt the prefixd.yaml revision and source so saves keep working.
+            alerting_guard.revision = self.config_revision_key.revision(
+                "alerting",
+                ConfigSourceKind::Inline,
+                main_content.as_bytes(),
+            );
+            alerting_guard.source = Some(self.config_dir.join(main_file));
+            alerting_guard.restart_required = false;
         }
         tracing::info!(reloaded = ?reloaded, "reloaded configuration");
         if !restart_required.is_empty() {
@@ -399,6 +787,22 @@ impl AppState {
             reloaded,
             restart_required,
         })
+    }
+
+    /// Compare file alerting with the running copy using the same serialized
+    /// shape and `diff_keys` walk as `restart_required`.
+    fn alerting_configuration_differs(
+        &self,
+        running: &crate::alerting::AlertingConfig,
+        file: &crate::alerting::AlertingConfig,
+    ) -> Result<bool> {
+        let to_value = |alerting: &crate::alerting::AlertingConfig| {
+            serde_json::to_value(alerting)
+                .map_err(|e| PrefixdError::Internal(format!("alerting: {e}")))
+        };
+        let mut keys = Vec::new();
+        diff_keys("", &to_value(running)?, &to_value(file)?, &mut keys);
+        Ok(!keys.is_empty())
     }
 
     /// `prefixd.yaml` keys whose file value differs from the running settings.
@@ -572,6 +976,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_running_revision_is_refused_even_when_the_file_matches() {
+        let (_dir, state) = reload_state();
+        let path = state.alerting_path();
+        let mut guard = state.alerting.write().await;
+        let expected = guard.revision.clone();
+        assert_eq!(guard.source.as_deref(), Some(path.as_path()));
+        guard.revision = "stale-running-revision".into();
+        let result = state.check_config_revision("alerting", &expected, &guard, &path);
+        assert_eq!(
+            result,
+            Err(super::ConfigRevisionError::Conflict(
+                super::ConfigConflictReason::VersionChanged
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn alerting_put_keeps_alerting_order_map() {
         use crate::api::error::Json;
         use axum::extract::State;
@@ -589,13 +1010,18 @@ mod tests {
             },
             Credential::Token,
         )));
-        let update = serde_json::from_value(json!({
-            "destinations": [{ "type": "pagerduty", "routing_key": "ordering-key" }]
-        }))
-        .unwrap();
+        let revision = state.alerting.read().await.revision.clone();
+        let update = crate::api::handlers::AlertingUpdate::Valid(
+            serde_json::from_value(json!({
+                "revision": revision,
+                "destinations": [{ "type": "pagerduty", "routing_key": "ordering-key" }]
+            }))
+            .unwrap(),
+        );
         let response = axum::response::IntoResponse::into_response(
             crate::api::handlers::update_alerting_config(
                 State(Arc::clone(&state)),
+                axum::Extension(state.fence.begin_turn().unwrap()),
                 admin,
                 Ok(Json(update)),
             )

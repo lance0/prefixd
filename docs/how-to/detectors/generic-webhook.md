@@ -115,21 +115,41 @@ webhook_adapters:
 
 In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; editing `configs/correlation.yaml` in the checkout has
-no effect. Apply the change with **Config → Correlation** in the dashboard, or
-send the complete configuration as JSON:
+no effect. Add the adapter under **Correlation → Configuration** in the
+dashboard, or through the API, which takes JSON. The API needs an admin API
+token in `PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line.
+Fetch the running configuration with its `revision`:
 
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
-curl -K - -X PUT http://prefixd.example.com/v1/config/correlation \
-  -H 'Content-Type: application/json' \
-  --data-binary @correlation.json
+file=prefixd-correlation.json
+if [ -e "$file" ]; then
+  echo "$file is left from an earlier edit; send it or delete it first." >&2
+else
+  curl -fsS http://prefixd.example.com/v1/config/correlation -o "$file" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN")
+fi
 ```
 
-The route needs an Admin session or an admin API token in `PREFIXD_TOKEN`.
+Edit `config` in that file and leave `revision` alone, then send the file back:
 
-No restart is required, and the request replaces the whole file rather than
-merging with it. If you edit the file in the volume directly,
-`POST /v1/config/reload` re-reads it.
+```bash
+curl -sS --fail-with-body -X PUT http://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+  -H 'Content-Type: application/json' \
+  --data-binary @prefixd-correlation.json && rm prefixd-correlation.json
+```
+
+The `PUT` replaces the whole file, without the comments of a hand-written one,
+and takes effect at once. A refusal changes nothing and keeps your edited file.
+On `409 conflict_config_revision`, rename that file, follow `details.reason`,
+fetch again and repeat your change:
+
+- `version_changed`: someone saved a newer configuration.
+- `file_changed`: the file on disk was edited. Run `POST /v1/config/reload`
+  before you fetch.
+
+If you edit the file in the volume directly, `POST /v1/config/reload` re-reads
+it.
 
 ### 3. Configure Radware to POST
 

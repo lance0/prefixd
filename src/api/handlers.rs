@@ -27,8 +27,9 @@ pub use configuration::{
     __path_get_alerting_config, __path_get_config_inventory, __path_get_config_playbooks,
     __path_get_config_settings, __path_get_correlation_config, __path_reload_config,
     __path_test_alerting, __path_update_alerting_config, __path_update_correlation_config,
-    __path_update_playbooks, ConfigInventoryResponse, ConfigPlaybooksResponse,
-    ConfigSettingsResponse, ReloadResponse, UpdatePlaybooksRequest, get_alerting_config,
+    __path_update_playbooks, AlertingUpdate, ConfigAlertingResponse, ConfigCorrelationResponse,
+    ConfigInventoryResponse, ConfigPlaybooksResponse, ConfigSettingsResponse, ReloadResponse,
+    UpdateAlertingRequest, UpdateCorrelationRequest, UpdatePlaybooksRequest, get_alerting_config,
     get_config_inventory, get_config_playbooks, get_config_settings, get_correlation_config,
     reload_config, test_alerting, update_alerting_config, update_correlation_config,
     update_playbooks,
@@ -4999,14 +5000,19 @@ pub async fn ingest_events_batch(
 }
 
 /// A standby controller (ADR 027) refuses every state-changing API request with
-/// `503`; reads stay available. `api_routes` applies this to its routes.
+/// `503`; reads stay available. `api_routes` applies this to its routes. The
+/// configuration writes check the inserted [`crate::fence::Turn`] again after
+/// they have waited for their locks.
 pub async fn require_active_controller(
     State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if !request.method().is_safe() && !state.fence.is_active() {
-        return AppError(PrefixdError::Standby).into_response();
+    if !request.method().is_safe() {
+        match state.fence.begin_turn() {
+            Ok(turn) => request.extensions_mut().insert(turn),
+            Err(error) => return AppError(error).into_response(),
+        };
     }
     next.run(request).await
 }
@@ -7128,7 +7134,7 @@ mod tests {
                 .settings
                 .blackhole
                 .detector_sources = vec!["fastnetmon".into()];
-            *state.playbooks.write().await = blackhole_playbooks(600);
+            state.playbooks.write().await.value = blackhole_playbooks(600);
             // Isolate blackhole admission and lifecycle behavior from correlation.
             state.correlation_config.write().await.enabled = false;
             state
@@ -7578,7 +7584,7 @@ mod tests {
             assert!(speaker.routes().await.is_empty());
 
             // A step beyond the cap (written past the gate) still extends only to now + max_ttl.
-            *state.playbooks.write().await = blackhole_playbooks(86_400);
+            state.playbooks.write().await.value = blackhole_playbooks(86_400);
             let (status, body) = send(
                 &app,
                 "/v1/events",
@@ -7638,7 +7644,7 @@ mod tests {
             assert_eq!(withdrawn["action_type"], "blackhole");
 
             // An event unban with the ban's event ID withdraws the blackhole too.
-            *state.playbooks.write().await = blackhole_playbooks(600);
+            state.playbooks.write().await.value = blackhole_playbooks(600);
             let ban = fastnetmon_ban("fastnetmon", "203.0.113.11");
             let (status, body) = send(&app, "/v1/events", None, ban.clone()).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -7749,7 +7755,7 @@ mod tests {
                     leased_flowspec: true,
                     ..Default::default()
                 });
-            *state.playbooks.write().await = crate::config::parse_yaml(
+            state.playbooks.write().await.value = crate::config::parse_yaml(
                 "playbooks:\n  - name: drop\n    match: {vector: udp_flood}\n    steps:\n      - {action: discard, ttl_seconds: 600}\n",
             )
             .unwrap();
@@ -7805,7 +7811,8 @@ mod tests {
                     leased_flowspec: leased.is_some(),
                     ..Default::default()
                 });
-            *state.playbooks.write().await = crate::config::parse_yaml(DISCARD_PLAYBOOK).unwrap();
+            state.playbooks.write().await.value =
+                crate::config::parse_yaml(DISCARD_PLAYBOOK).unwrap();
             match leased {
                 Some(lease) => state.with_lease(lease).unwrap(),
                 None => state,
@@ -8044,7 +8051,8 @@ mod tests {
                 let mut state = state(mode, repo.clone(), speaker.clone(), AuthMode::None);
                 Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
                 let app = crate::api::create_test_router(state.clone());
-                let body = serde_json::to_value(blackhole_playbooks(600)).unwrap();
+                let mut body = serde_json::to_value(blackhole_playbooks(600)).unwrap();
+                body["revision"] = serde_json::json!(state.playbooks.read().await.revision);
                 let request = Request::put("/v1/config/playbooks")
                     .header("content-type", "application/json")
                     .body(Body::from(body.to_string()))
@@ -9804,7 +9812,7 @@ playbooks:
                 Playbooks::from_yaml(&SIZED.replace("LARGE", "1").replace("SMALL", "1")).unwrap();
         });
         let banned = ban(&f, sized_event("u1", "a", Some(5000))).await.unwrap();
-        *f.state.playbooks.write().await = Playbooks::from_yaml(
+        f.state.playbooks.write().await.value = Playbooks::from_yaml(
             "playbooks:\n  - name: elsewhere\n    match: {vector: udp_flood, source: other, min_bps: 9}\n    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 60}]\n",
         )
         .unwrap();

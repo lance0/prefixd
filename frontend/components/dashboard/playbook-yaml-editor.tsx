@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { StatusPill } from "@/components/dashboard/status-pill"
 import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
+import { toYaml } from "@/lib/config-revision"
 import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
 
 /**
@@ -45,11 +46,7 @@ function isMapping(value: JsonValue | undefined): value is YamlMapping {
 // Every field the API sent is written out, including `rules` steps and keys this editor
 // does not know, so applying an untouched or edited document never drops one. Null
 // fields, which the API sends for unset options, are left out.
-function playbooksToYaml(playbooks: ConfigPlaybook[]): string {
-  const document = JSON.parse(JSON.stringify({ playbooks }, (_key, value) => value ?? undefined))
-
-  return yaml.dump(document, { lineWidth: 120, noRefs: true })
-}
+const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks })
 
 interface ParsedPlaybooks {
   playbooks?: ConfigPlaybook[]
@@ -162,7 +159,7 @@ function fitsForm(entry: JsonValue) {
   })
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving }: EditorProps) {
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
@@ -174,6 +171,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   const transferable = compatible && !allErrors.length && parsed ? parsed : null
 
   useLayoutEffect(() => onDraft?.(transferable), [onDraft, transferable])
+  useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const handleDiscard = useCallback(() => {
     setText(initialYaml)
@@ -200,12 +198,14 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
         {hasChanges && (
           <StatusPill tone="warning">Unsaved changes</StatusPill>
         )}
-        <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving}>
+        <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving || discardBlocked}>
           <Undo2 className="h-3.5 w-3.5 mr-1.5" />
           Discard
         </Button>
-        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0} onSave={handleSave} />
+        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} />
       </div>
+
+      {alerts?.(() => text)}
 
       <SaveErrors errors={saveErrors} />
 

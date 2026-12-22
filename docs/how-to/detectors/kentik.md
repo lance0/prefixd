@@ -112,7 +112,8 @@ Merge `sources.kentik` and `webhook_adapters` into the live `correlation.yaml`; 
 is a complete minimal file for a lab. Do not wrap it in `correlation:` or overwrite other
 sources and adapters. In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; apply changes through Config → Correlation,
-`PUT /v1/config/correlation` with the complete JSON configuration, or `POST
+`PUT /v1/config/correlation` with the complete JSON configuration and the `revision` from a
+fresh `GET`, or `POST
 /v1/config/reload` after editing the volume. See [generic webhook configuration](../../reference/configuration.md#generic-webhook-adapters).
 
 <!-- kentik-adapter-config -->

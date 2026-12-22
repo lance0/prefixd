@@ -41,23 +41,38 @@ sources:
       - customer_id    # Or any group for this customer
 ```
 
-Apply the change through the dashboard's **Config → Correlation** editor, or
-send the complete configuration as JSON (the API does not accept YAML). The
-route needs an Admin session or an admin API token; the header is read from a
-file descriptor (`-H @<(...)`, bash), so the token stays off the command line:
+Apply the change under **Correlation → Configuration** in the dashboard, or
+through the API, which takes JSON. The API needs an admin API token in
+`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Fetch the
+running configuration with its `revision`:
 
 ```bash
-python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-  < configs/correlation.yaml \
-| curl -X PUT https://prefixd.example.com/v1/config/correlation \
-    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-    -H 'Content-Type: application/json' \
-    --data-binary @-
+file=prefixd-correlation.json
+if [ -e "$file" ]; then
+  echo "$file is left from an earlier edit; send it or delete it first." >&2
+else
+  curl -fsS https://prefixd.example.com/v1/config/correlation -o "$file" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN")
+fi
 ```
 
-The PUT replaces the entire file, so start from the live configuration
-(`GET /v1/config/correlation`) rather than a checkout copy. In Compose that
-copy is not the live `/etc/prefixd/correlation.yaml` in `prefixd-config`.
+Edit `config` in that file and leave `revision` alone, then send the file back:
+
+```bash
+curl -sS --fail-with-body -X PUT https://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+  -H 'Content-Type: application/json' \
+  --data-binary @prefixd-correlation.json && rm prefixd-correlation.json
+```
+
+The `PUT` replaces the whole file, without the comments of a hand-written one,
+and takes effect at once. A refusal changes nothing and keeps your edited file.
+On `409 conflict_config_revision`, rename that file, follow `details.reason`,
+fetch again and repeat your change:
+
+- `version_changed`: someone saved a newer configuration.
+- `file_changed`: the file on disk was edited. Run `POST /v1/config/reload`
+  before you fetch.
 
 The validator rejects:
 

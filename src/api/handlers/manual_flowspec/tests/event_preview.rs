@@ -20,11 +20,13 @@ fn request(body: impl Into<Body>) -> Request<Body> {
 
 async fn configuration(f: &Fixture) -> Value {
     let s = &f.state;
+    let books = s.playbooks.read().await;
+    let correlation = s.correlation_config.read().await;
     json!({
         "settings":s.settings,
-        "playbooks":&*s.playbooks.read().await,
+        "playbooks":&books.value,
         "inventory":&*s.inventory.read().await,
-        "correlation":&*s.correlation_config.read().await,
+        "correlation":&correlation.value,
         "alerting":s.alerting.read().await.config(),
         "inventory_loaded_at":*s.inventory_loaded_at.read().await,
         "playbooks_loaded_at":*s.playbooks_loaded_at.read().await,
@@ -43,7 +45,7 @@ struct Watch {
 impl Watch {
     async fn new() -> Self {
         let f = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
-        *f.state.playbooks.write().await = serde_json::from_value(json!({"playbooks":[{
+        f.state.playbooks.write().await.value = serde_json::from_value(json!({"playbooks":[{
             "name":"udp", "match":{"vector":"udp_flood"},
             "steps":[{"action":"police","rate_bps":5000000,"ttl_seconds":120}]
         }]}))

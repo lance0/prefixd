@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useState, useId } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState, useId, type ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -13,6 +13,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
+import { toYaml } from "@/lib/config-revision"
 import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
 
 const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
@@ -22,7 +23,13 @@ export interface EditorProps {
   seed?: ConfigPlaybook[]
   onDraft?: (current: ConfigPlaybook[] | null) => void
   playbooks: ConfigPlaybook[]
-  onSave: (playbooks: ConfigPlaybook[]) => Promise<void>
+  onDirtyChange?: (dirty: boolean) => void
+  /** Resolves to false when a conflict refused the save, which `alerts` explains. */
+  onSave: (playbooks: ConfigPlaybook[]) => Promise<boolean | void>
+  saveBlocked?: boolean
+  discardBlocked?: boolean
+  /** Conflict notices for the draft, given as YAML. */
+  alerts?: (draft: () => string) => ReactNode
   saving: boolean
 }
 
@@ -414,7 +421,7 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving, customers, inventoryLoading, sources = [] }: EditorProps & {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, customers, inventoryLoading, sources = [] }: EditorProps & {
   customers?: ConfigCustomer[]
   inventoryLoading?: boolean
   sources?: string[]
@@ -433,6 +440,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
 
   useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
+  useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
     if (!saving) setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
@@ -468,8 +476,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
     setRefusal(undefined)
 
     try {
-      await onSave(apiDraft)
-      setEditingIndex(null)
+      if ((await onSave(apiDraft)) !== false) setEditingIndex(null)
     } catch (e) {
       setRefusal({ draft, errors: e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"] })
     }
@@ -486,13 +493,15 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
           <span className={`min-w-32 ${hasChanges ? "" : "invisible"}`} aria-live="polite">
             <StatusPill tone="warning">{hasChanges ? "Unsaved changes" : "No changes"}</StatusPill>
           </span>
-          <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving}>
+          <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving || discardBlocked}>
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
-          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0} onSave={handleSave} />
+          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0 || saveBlocked} onSave={handleSave} />
         </div>
       </div>
+
+      {alerts?.(() => toYaml({ playbooks: apiDraft }))}
 
       <SaveErrors errors={saveErrors.filter((error) => coverageIndex(error) >= draft.length)} />
 

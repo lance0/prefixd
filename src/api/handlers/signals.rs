@@ -1306,7 +1306,7 @@ async fn ingest_webhook_inner(
             }
             let Ok(secret) = std::env::var(secret_env) else {
                 return Err(AppError(PrefixdError::Internal(format!(
-                    "adapter '{name}' HMAC secret env var '{secret_env}' not set"
+                    "adapter '{name}' HMAC secret variable is not set"
                 ))));
             };
             let signature = headers.get(header.as_str()).and_then(|v| v.to_str().ok());

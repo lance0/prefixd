@@ -1,8 +1,7 @@
 "use client"
 
-import { useCallback, useState } from "react"
+import { useState } from "react"
 import { useSWRConfig } from "swr"
-import { toast } from "sonner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -11,7 +10,8 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
-import { apiErrorMessage, reloadConfig, reloadStatus, reloadStatusClass, serverErrors, updatePlaybooks, type ConfigPlaybook, type ReloadStatus } from "@/lib/api"
+import { reloadConfiguration } from "@/hooks/use-config-draft"
+import { apiErrorMessage, reloadStatus, reloadStatusClass, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useTabParam } from "@/hooks/use-tab-param"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -26,21 +26,23 @@ export default function ConfigPage() {
   const { formatTime } = useTimeFormat()
   const [activeTab, setActiveTab] = useTabParam(TABS)
   const { data: settingsData, error: settingsError, mutate: mutateSettings } = useConfigSettings()
-  const { data: playbooksData, error: playbooksError, mutate: mutatePlaybooks } = useConfigPlaybooks()
+  const playbooksResponse = useConfigPlaybooks()
+  const { data: playbooksData, error: playbooksError, mutate: mutatePlaybooks } = playbooksResponse
   const { mutate } = useSWRConfig()
   const { canReloadConfig, canEditPlaybooks } = usePermissions()
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
-  const [saving, setSaving] = useState(false)
   const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
+  // A tab with unsaved changes stays mounted while another one is open.
+  const [playbooksDirty, setPlaybooksDirty] = useState(false)
+  const [alertingDirty, setAlertingDirty] = useState(false)
 
   const handleReload = async () => {
     setReloading(true)
     setReloadResult(null)
 
     try {
-      const result = reloadStatus(await reloadConfig())
-      await Promise.all([mutate("config-settings"), mutate("config-playbooks"), mutate("config-inventory")])
+      const result = reloadStatus(await reloadConfiguration(mutate))
       setReloadResult(result)
 
       // Keys waiting on a restart stay visible until the next reload.
@@ -51,21 +53,6 @@ export default function ConfigPage() {
       setReloading(false)
     }
   }
-
-  const handleSavePlaybooks = useCallback(async (playbooks: ConfigPlaybook[]) => {
-    setSaving(true)
-
-    try {
-      await updatePlaybooks(playbooks)
-      await mutatePlaybooks()
-      toast.success("Playbooks saved and reloaded")
-    } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to save playbooks")
-      throw e
-    } finally {
-      setSaving(false)
-    }
-  }, [mutatePlaybooks])
 
   return (
     <div className="space-y-6">
@@ -140,8 +127,8 @@ export default function ConfigPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="playbooks" className="mt-4 space-y-3">
-          {playbooksError ? (
+        <TabsContent value="playbooks" forceMount={playbooksDirty || undefined} hidden={activeTab !== "playbooks"} className="mt-4 space-y-3">
+          {!playbooksData && playbooksError ? (
             <div className="rounded-md border bg-card">
               <ErrorState
                 title="Unable to load playbooks"
@@ -153,13 +140,11 @@ export default function ConfigPage() {
             <div className="rounded-md border bg-card"><LoadingRows label="Loading playbooks" /></div>
           ) : canEditPlaybooks ? (
             <PlaybookWorkspace
-              version={playbooksData.loaded_at}
+              data={playbooksData}
+              response={playbooksResponse}
               view={playbookView}
               onViewChange={setPlaybookView}
-              loaded={formatTime(playbooksData.loaded_at)}
-              playbooks={playbooksData.playbooks}
-              onSave={handleSavePlaybooks}
-              saving={saving}
+              onDirtyChange={setPlaybooksDirty}
             />
           ) : (
             playbooksData.playbooks.length === 0 ? (
@@ -177,8 +162,8 @@ export default function ConfigPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="alerting" className="mt-4">
-          <AlertingConfigPanel />
+        <TabsContent value="alerting" forceMount={alertingDirty || undefined} hidden={activeTab !== "alerting"} className="mt-4">
+          <AlertingConfigPanel onDirtyChange={setAlertingDirty} />
         </TabsContent>
       </Tabs>
     </div>

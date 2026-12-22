@@ -562,11 +562,11 @@ function yamlText(): string {
   return textbox.value
 }
 
-const savePlaybooks = async (playbooks: ConfigPlaybook[]) => { await updatePlaybooks(playbooks) }
+const savePlaybooks = async (playbooks: ConfigPlaybook[]) => { await updatePlaybooks(playbooks, "amp-revision") }
 
 describe("playbook editors with rules and blackhole steps", () => {
   beforeEach(() => {
-    controller.route("PUT", "/v1/config/playbooks", (request) => json({ ...JSON.parse(request.body ?? ""), total_playbooks: 2, loaded_at: createdAt }))
+    controller.route("PUT", "/v1/config/playbooks", (request) => json({ ...JSON.parse(request.body ?? ""), total_playbooks: 2, loaded_at: createdAt, revision: "amp-revision-2" }))
   })
 
   it("form: loads, edits the step TTL, and sends every rule field and unknown key", async () => {

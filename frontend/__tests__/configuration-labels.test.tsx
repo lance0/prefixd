@@ -21,7 +21,7 @@ const correlation: CorrelationConfig = {
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-  controller.route("GET", "/v1/config/correlation", () => json({ config: correlation, loaded_at: "2026-10-24T00:00:00Z" }))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: correlation, loaded_at: "2026-10-24T00:00:00Z", revision: "correlation-rev-1" }))
 
   for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
 })
@@ -99,7 +99,7 @@ describe("operator configuration accessible names", () => {
   ]
 
   it.each(destinations)("associates every conditional $label destination field without exposing masked values", async ({ destination, label, fields }) => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations: [destination], events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: [destination], events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
     fireEvent.click(screen.getByRole("button", { name: `Edit ${label} destination 1` }))
@@ -116,12 +116,12 @@ describe("operator configuration accessible names", () => {
 
   it("distinguishes two same-type destinations and preserves each label target through edits and save", async () => {
     const destinations: AlertingDestination[] = [
-      { type: "pagerduty", routing_key: "***", events_url: "https://example.net/first" },
-      { type: "pagerduty", routing_key: "***", events_url: "https://example.net/second" },
+      { type: "pagerduty", routing_key: "routing-key-first", events_url: "https://example.net/first" },
+      { type: "pagerduty", routing_key: "routing-key-second", events_url: "https://example.net/second" },
     ]
 
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
-    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
     fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
@@ -140,7 +140,7 @@ describe("operator configuration accessible names", () => {
     expectUniqueIds()
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [] })
+    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
   })
 
   it("keeps user and self-password controls associated with their visible labels", async () => {
@@ -176,8 +176,8 @@ describe("operator configuration accessible names", () => {
 
     controller.route("GET", "/v1/config/inventory", () => json({ customers }))
     const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood", customer_id: "east", service_id: "dns" }, steps: [{ action: "discard", ttl_seconds: 300 }] }]
-    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z" }))
-    controller.route("PUT", "/v1/config/playbooks", () => json({ playbooks }))
+    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z", revision: "playbooks-rev-1" }))
+    controller.route("PUT", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z", revision: "playbooks-rev-2" }))
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
     fireEvent.click(await screen.findByRole("button", { name: "Edit playbook udp" }))
     await waitFor(() => expect(screen.queryAllByText(/Loading inventory/)).toHaveLength(0))
@@ -221,7 +221,7 @@ describe("operator configuration accessible names", () => {
   })
 
   it("names checkbox and toggle groups and keeps the global-events hint at full muted contrast", async () => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations: [{ type: "discord", webhook_url: "***" }], events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: [{ type: "discord", webhook_url: "***" }], events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
     fireEvent.click(screen.getByRole("button", { name: "Edit Discord destination 1" }))
