@@ -25,8 +25,8 @@ playbook then counts as removed. The coverage check that refuses unreachable
 playbooks ignores observing ones, so a tuned copy can sit above its original.
 
 **Evaluation is separate.** One function tries each observing playbook alone, as
-if only that one were switched to enforce. The preview and recording both use it, so they
-cannot disagree.
+if only that one were switched to enforce. The preview and recording both use
+it, so they cannot disagree.
 
 **A switch to observe names what may take over.** Removing a small police rule
 from real selection can hand its reports to a catch-all discard below. The
@@ -67,33 +67,69 @@ observing playbook and rule. A row is never a mitigation: one marked as observed
 would take a rule's place in ownership, quotas and startup checks. Only
 `unbanned_at` changes later.
 
-**Recording comes after the real answer.** One read of the configuration gives
-the ban its enforced playbooks and the record its observing ones. The ban is
-decided, answered and out of the lifecycle lock before the record begins.
-Recording has one second for its reads, checks and write. After a failure or a
-slow record it pauses for 10 seconds, because the events of a batch run one after
-another. A crash in between loses that record. Writing it with the event would
-let a fault in observing refuse a real ban.
+**A queue and one worker record.** A ban or unban whose local decision is final
+adds a job to a queue in memory, without waiting, while it still holds the
+lifecycle lock. So the queue has the order of the decisions, also when the clock
+steps back. The queue holds 256 jobs; a full one drops the job and counts it.
+Nothing else about recording runs in the path of a real decision. An earlier
+draft recorded inside the ban: one slow table then held up the later events of
+a batch, and an unban could overtake the ban before it.
+
+One read of the configuration gives the ban its enforced playbooks and the job
+its observing ones. The job also carries what the ban read for its own decision:
+the inventory entry, the raw scores of its signal group with the instant of the
+gate, and the times of the live rules before it extended them.
+
+**The live state is a later estimate.** The worker reads live rules, quotas and
+the safelist in one snapshot, and stores its time as `checked_at`. It takes out
+what this ban itself created or extended, because that would not have happened.
+A job that waited more than 10 seconds is stored as `not_evaluated`.
+
+**A row shows what would really have been installed.** A rule that matches a live
+one extends it and keeps its action and rate, in observe as in enforce. The
+`effective` fields hold that result next to what the playbook asks for.
 
 **A record shows both sides.** It has the code that enforce mode would give, and
 the event's real outcome with the rules it created or kept. An event refused
 before storage is recorded too: a working police playbook beside a refused
-discard is a main reason to observe.
+discard is a main reason to observe. The row records the local decision. A
+controller that loses its fence just after it can still answer `503`.
 
-**An unban marks the rules it would have reached.** The mark is one update after
-the unban commits, and never changes its answer. It carries the unban's own
-time, even when the clock stepped back past the ban.
+**An unban marks the rules it would have reached.** The task that commits the
+unban queues the mark, so a client that disconnects cannot lose it. A replay
+marks nothing. When the reply to the commit is lost, prefixd does not know the
+result, and no mark is made.
+
+**Identity is one decision.** The worker judges a job once and keeps the row IDs
+for its three retries, so a lost `COMMIT` reply adds nothing twice. Each write
+holds a PostgreSQL advisory lock for the POP through its commit, so a mark never
+overtakes an insert that is still committing. The event ID is not unique: a
+refused event sent again, and a stored one that failed without a rule, are new
+decisions with their own rows. Every write checks the fence turn of the
+original decision.
+
+**Observation work has its own two connections.** The worker, the list and
+removal share them, so a stuck table never takes one from a real ban. Only the
+queries on observations are apart: a list request still checks its token on the
+main pool, like every request.
+
+**The table is bounded.** Each POP keeps at most 200,000 rows and 30 days. An
+insert first removes the oldest rows it needs the room of.
 
 ## Not built yet
 
 Nothing adds up the records into totals per playbook, such as how many rules
-there would have been and for how long. Nothing deletes old records.
+there would have been and for how long. The queue is lost when the process ends.
 
 ## Alternatives
 
 - **Stop at an observing match.** Rejected: adding an observing playbook above a
   working one would silently remove protection.
 - **Store observations as dry-run mitigations.** Rejected for the reason above.
+- **Record inside the ban, with a time limit.** Rejected: it can delay the next
+  real decision, and it cannot order a ban and an unban.
+- **Write the record with the event.** Rejected: a fault in observing could then
+  refuse a real ban.
 - **Match renamed playbooks by their policy.** Rejected: a rename with any other
   edit escapes it.
 - **Warn about a takeover without confirmation.** Rejected for saves: the

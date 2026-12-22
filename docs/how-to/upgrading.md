@@ -617,9 +617,13 @@ indexes. It changes and locks no existing table. The migration is one-way:
 older binaries refuse schema 33. To downgrade, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
 
-The table stays empty until a playbook observes. Then it
-[grows with every ban](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
-that such a playbook matches, and prefixd deletes nothing from it.
+The table stays empty until a playbook observes. Then prefixd
+[keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
+for each POP, which takes up to about 400 MB.
+
+Each controller can now open **two more PostgreSQL connections** than
+`storage.max_connections` plus its fence connection. They are named
+`prefixd-observe`. Check the limit of the server or pooler before the upgrade.
 
 ### Playbooks that only observe
 

@@ -1297,8 +1297,8 @@ Authorization: Bearer <token>
 ```
 
 What [observing playbooks](configuration.md#observe-a-playbook-before-enforcing-it)
-would have done with the bans at this controller's POP, newest first. **None of
-these rules exists.** Access is the same as for [events](#list-events). For one
+would have done with the bans at this controller's POP, last decided first.
+**None of these rules exists.** Access is the same as for [events](#list-events). For one
 event, pass its `event_id`.
 
 | Param | Type | Description |
@@ -1306,7 +1306,7 @@ event, pass its `event_id`.
 | `event_id` | UUID | Exact event |
 | `playbook` | string | Exact name when it was observed, at most 128 bytes without NUL |
 | `result` | string | `would_apply`, `refused`, `awaiting_corroboration` or `not_evaluated` |
-| `limit` | integer | Max results (default 100, max 1000) |
+| `limit` | integer | Max results (default 100, max 1000); `0` is refused |
 | `cursor` | string | Opaque `o1` continuation from the previous `next_cursor` |
 | `start` | string | RFC3339 start (inclusive) |
 | `end` | string | RFC3339 end (exclusive) |
@@ -1315,6 +1315,7 @@ event, pass its `event_id`.
 {
   "observations": [
     {
+      "sequence": 4211,
       "observation_id": "7d5c0a0e-61d8-4b8e-9a53-0f6f0c1f7a11",
       "pop": "iad1",
       "event_id": "550e8400-e29b-41d4-a716-446655440000",
@@ -1323,6 +1324,7 @@ event, pass its `event_id`.
       "victim_ip": "203.0.113.10",
       "vector": "udp_flood",
       "observed_at": "2026-12-22T14:05:00.123456Z",
+      "checked_at": "2026-12-22T14:05:00.131870Z",
       "playbook": "udp_flood_tuned",
       "playbook_hash": "b1cbcb0e65698fc263766c2692792f42c2b58bd26d029e9ef62db9e7e723e81c",
       "selection": {
@@ -1336,42 +1338,85 @@ event, pass its `event_id`.
       },
       "scope_hash": "5794a93022069fb6af42740510f6532d",
       "match_criteria": { "dst_prefix": "203.0.113.10/32", "protocol": 17, "dst_ports": [53] },
-      "action_type": "police",
-      "rate_bps": 2000000,
+      "action_type": "discard",
+      "rate_bps": null,
       "ttl_seconds": 120,
       "unban_hold_seconds": 0,
       "result": "would_apply",
+      "refusal_scope": null,
       "code": null,
       "reason": null,
-      "live_mitigation_id": null,
-      "event_outcome": "mitigated",
+      "effect": "extend",
+      "live_mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10",
+      "effective_action_type": "police",
+      "effective_rate_bps": 5000000,
+      "effective_expires_at": "2026-12-22T14:07:00.123456Z",
+      "effective_unban_hold_until": null,
+      "event_outcome": "extended",
       "event_mitigation_ids": ["3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"],
       "unbanned_at": null
     }
   ],
   "count": 1,
   "has_more": false,
+  "oldest_kept": "2026-12-20T09:41:12.004511Z",
   "not_checked": ["blackhole_quotas", "quotas_across_observed_events", "scrubber_diversions",
     "group_corroboration_already_met", "group_evidence_of_refused_events",
-    "unbans_across_sources", "speaker", "router"]
+    "signal_groups_over_1000_signals", "unbans_across_sources", "speaker", "router"]
 }
 ```
 
-- `result` is the observing playbook's. `refused` and `not_evaluated` carry the
-  `code` and `reason` that enforce mode would give for this event. A prefix event
-  is refused as a whole.
-- `event_outcome` and `event_mitigation_ids` say what really happened:
+- `result` is the observing playbook's. `refused` has the `code` and `reason` that
+  enforce mode would give for this event. Its `refusal_scope` is `event` when the
+  whole event would be refused, and `rule` when other rules of it could still
+  apply. `not_evaluated` is not a refusal: the rule could not be judged.
+- `observed_at` is the time of the real decision. `checked_at` is when live
+  rules, quotas and the safelist were read for the comparison, usually
+  milliseconds later. When a record waited more than 10 seconds, nothing is
+  compared: the result is `not_evaluated` and `checked_at` is null.
+- `effect` says what enforce mode would have done with a rule that `would_apply`:
+  `create` one, or `extend` the live rule in `live_mitigation_id`. An extended
+  rule keeps its own action and rate. `effective_action_type`,
+  `effective_rate_bps`, `effective_expires_at` and `effective_unban_hold_until`
+  show the rule that would then have been live. `action_type`, `rate_bps`,
+  `ttl_seconds` and `unban_hold_seconds` are what the playbook asks for.
+- `event_outcome` and `event_mitigation_ids` say what prefixd really decided:
   the event's [outcome](#event-outcomes) and the real rules it created, extended
   or [kept after a refusal](#rule-renewed-after-a-refusal). An event refused
-  before storage is listed too, but `GET /v1/events` does not have it.
-- `live_mitigation_id` is a real rule that already had the same match, or that
-  this event created with it.
+  before storage is listed too, but `GET /v1/events` does not have it. A
+  controller that lost its fence just after the decision can still have answered
+  `503`.
+- An `event_id` can have more than one set of rows. A stored event that failed
+  without a rule keeps its ID when it is tried again, and each attempt is a new
+  decision. A refused event that is sent again gets a new ID.
 - `selection`, `match_criteria` and `action_type` are null, and `scope_hash` is
   empty, when policy refused before it made a rule.
 - `playbook_hash` changes when the playbook is edited, not when it is renamed or
   switched.
 - `unbanned_at` is when the detector's unban would have reached the rule. With
   a hold, the rule would have stayed until the hold ended.
+- `sequence` is the order of the decisions, also when the clock stepped back. It
+  has gaps. Pages follow it.
+- `oldest_kept` is the `observed_at` of the oldest row that is still stored for
+  this POP, whatever the filters. [Older rows were
+  removed](configuration.md#observe-a-playbook-before-enforcing-it).
+
+Not checked, in any row:
+
+| `not_checked` | Meaning |
+|---------------|---------|
+| `blackhole_quotas` | A blackhole that `would_apply` may still exceed its quotas |
+| `quotas_across_observed_events` | Observed rules use no quota, so many events together may exceed one |
+| `scrubber_diversions` | Whether a diversion of the victim is active |
+| `group_corroboration_already_met` | An earlier event of the group may have met the thresholds |
+| `group_evidence_of_refused_events` | A ban refused before its group was read is judged alone |
+| `signal_groups_over_1000_signals` | The rows are `not_evaluated` |
+| `unbans_across_sources` | An unban by one source of a rule that another source extended |
+| `speaker`, `router` | Whether the rule would be accepted, installed or effective |
+
+Two lists can run at a time, each for at most 3 seconds. Another one, and one that
+takes longer, gets `503 storage_unavailable`; try again. `400` names an invalid
+filter, `limit` or cursor.
 
 ## Mitigations
 
@@ -5945,8 +5990,10 @@ peers are not displayed from historical samples.
 [observe](configuration.md#observe-a-playbook-before-enforcing-it). Playbook
 names are in the health detail, not in labels.
 `prefixd_observed_rules_total{result}` counts the rules recorded for them; none
-was installed. `prefixd_observation_failures_total` counts the bans and unbans
-that were not recorded. Real rules are unaffected.
+was installed. `prefixd_observations_dropped_total{reason}` counts the bans and
+unbans that were not recorded: `queue_full`, `failed` after four attempts, or
+`stale_turn` when the controller fence was lost. Real rules are unaffected.
+`prefixd_observation_queue_length` is the number that wait.
 
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's
 fence and `0` in standby. Alert when no controller for a fence domain reports

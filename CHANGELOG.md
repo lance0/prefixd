@@ -290,18 +290,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preview shows what an observing playbook would send.
 - **See what an observing playbook would have done with real attacks.**
   [`GET /v1/playbooks/observations/rules`](docs/reference/api.md#list-observed-rules)
-  lists each rule it would have sent or why it would have been refused, next to
-  what prefixd really did. The answer to a ban has the same list in `observed`.
-  Recording cannot change or refuse a real rule. It can delay the answer, and
-  the later events of a batch, by up to a second. The records are kept until you
-  delete them: plan for up to 190 MB per day for each ban per second and
-  observing playbook. New metrics: `prefixd_observed_rules_total` and
-  `prefixd_observation_failures_total`.
+  lists each rule it would have created or extended, or why it would have been
+  refused, next to what prefixd really did. A background worker records this, so
+  it cannot delay, change or refuse a real rule. prefixd keeps up to 200,000 rows
+  and 30 days for each POP, up to about 400 MB. Each controller opens up to two
+  more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
+  `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
-  counts observing playbooks and notes that live reports are not recorded yet.
+  counts observing playbooks and notes that their records are only in the API.
   The YAML editor requires an explicit mode on every edited entry and warns
   when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
   skips observing playbooks and says when only an observer matches, clears

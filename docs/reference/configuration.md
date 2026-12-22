@@ -1833,30 +1833,36 @@ checked:
   thresholds on its own, so repeats can look more refused than they would be;
 - for a ban refused before its signal group was read, the other events of that
   group. The event is judged alone;
+- a signal group with more than 1,000 signals;
 - an unban by one source of a rule that another source extended.
 
-Recording never changes a real rule or the status the detector gets. It starts
-after the ban is decided and its rules are sent, and takes one second at most.
-The answer waits for it, and so do the later events of a batch. After a failure,
-or a record that took longer than 250 ms, prefixd skips observations for
-10 seconds, so a slow table delays a batch once and not once per event. Each skipped or
-failed one adds to `prefixd_observation_failures_total`. Then the record has a
-gap, and a skipped unban leaves a rule looking longer than it would have been.
+Recording never changes, delays or refuses a real rule. A ban or unban only adds
+a job to a queue in memory. One worker handles the queue on two PostgreSQL
+connections of its own, which `storage.max_connections` does not include. It
+compares each playbook with the live rules, quotas and safelist of that moment,
+which `checked_at` names, not with those of the decision.
+
+Records can be missing. `prefixd_observations_dropped_total` counts the bans and
+unbans lost to a full queue, a failed write or a lost controller fence. A restart
+loses what is still queued, usually nothing, and is not counted. An unban whose
+commit reply was lost is not marked. A missing unban leaves a rule looking longer
+than it would have been.
 
 prefixd records nothing for a paused ban, a victim outside the inventory, a
 prefix event that [`guardrails`](#guardrails) refuses before any playbook is tried,
-or a `5xx` answer, which the detector sends again. Repeating an event ID adds
-nothing. Observed rules raise no alert.
+or an error it already knows as `5xx`, which the detector sends again. A resend of
+a stored event adds nothing. An event that was refused is not stored, so each
+resend is a new attempt with its own rows, as is the retry of a stored event that
+failed without a rule. Observed rules raise no alert.
 
-Records are kept until you delete them. A row takes about 1.4 kB with its
-indexes, up to 2.2 kB after an unban marked it. There is one row for each rule,
-so a detector that sends one ban per second to one observing playbook with one
-rule adds 86,400 rows, or 120 to 190 MB, per day. More playbooks and rules
-multiply that. Nothing else reads the table, so old rows can go at any time:
-
-```sql
-DELETE FROM observed_rules WHERE observed_at < now() - interval '30 days';
-```
+prefixd keeps at most 200,000 rows for each POP, and none older than 30 days. The
+oldest go first, and `oldest_kept` in the list says how far back it reaches. A row
+takes about 1.1 kB with its indexes, up to 1.9 kB after an unban marked it, so
+the table stays below about 400 MB for each POP. There is one row for each rule: a
+detector that sends one ban per second to one observing playbook with one rule
+adds 86,400 rows, or 95 to 165 MB, per day, and fills the table in a little over
+two days. More playbooks and rules multiply that. Nothing else reads the table,
+so you can also delete rows yourself at any time.
 
 Before you switch an enforced playbook to observe, check what may answer its
 events instead. A playbook below it may discard traffic that this one only
@@ -1881,8 +1887,8 @@ each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
 and an existing one keeps its mode. Every save sends `mode` for every playbook.
 Admins see the choice; Operators and Viewers see the mode and the **Observe**
 badge but cannot change it. The page counts the playbooks that observe only
-and says that prefixd does not yet record what an observing playbook would have
-done with live reports. The Administration **Status** tab lists observing
+and says that prefixd records what an observing playbook would have done with
+live reports, for now only in the API. The Administration **Status** tab lists observing
 playbooks from health detail. The page and **Mitigate now** say that the first
 enforced match wins.
 

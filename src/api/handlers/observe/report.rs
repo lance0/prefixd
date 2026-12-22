@@ -14,6 +14,7 @@ const NOT_CHECKED: &[&str] = &[
     "scrubber_diversions",
     "group_corroboration_already_met",
     "group_evidence_of_refused_events",
+    "signal_groups_over_1000_signals",
     "unbans_across_sources",
     "speaker",
     "router",

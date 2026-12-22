@@ -62,5 +62,7 @@ pub fn observation_pool(connection_string: &str) -> Result<PgPool> {
     Ok(PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(std::time::Duration::from_secs(5))
-        .connect_lazy_with(PgConnectOptions::from_str(connection_string)?))
+        .connect_lazy_with(
+            PgConnectOptions::from_str(connection_string)?.application_name("prefixd-observe"),
+        ))
 }
