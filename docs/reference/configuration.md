@@ -875,6 +875,19 @@ unreadable file or invalid configuration stops loading.
 The authenticated correlation editor saves to this standalone file, so saved
 changes also survive a daemon restart.
 
+The dashboard's playbook, alerting and correlation editors save against the
+version they opened. If a newer version arrives while you have unsaved changes,
+or the controller refuses the save with a conflict, saving stays off. **Review
+the newer version** shows it beside your draft, with the changed lines marked,
+and lets you copy the draft; typed secrets are left out and listed so you can
+type them again. **Load the newer version** then replaces the draft, and you
+make the change again. Correlation settings, sources and webhook adapters share
+one file, so sources and adapters are locked while the settings have unsaved
+changes. The dashboard asks before you leave a page with unsaved changes through
+its own links, shortcuts or sign-out, or close the tab. It cannot ask when you
+use the browser's Back button, and it drops drafts when the session ends or a
+different person or role signs in.
+
 The multi-signal correlation engine groups related attack events from multiple detection sources and uses corroboration to make high-confidence mitigation decisions.
 
 When `enabled` is false (the default), the correlation engine is bypassed and events follow the direct path to policy evaluation — identical to pre-correlation behavior.
@@ -1127,7 +1140,7 @@ For `confidence`, the order of operations is: JSONPath extract → transform →
 
 | `auth.type` | Meaning |
 |-------------|---------|
-| `hmac` | HMAC-SHA256 over the raw body. `auth.header` is the request header (default `X-Signature-SHA256`). `auth.secret_env` names the env var holding the secret: it must start with `PREFIXD_WEBHOOK_` and hold at least 32 bytes. Comparison is constant-time. Hex digest may be prefixed with `sha256=`. The verified signature grants the adapter's name as source; `Authorization` is ignored. |
+| `hmac` | HMAC-SHA256 over the raw body. `auth.header` is the request header (default `X-Signature-SHA256`). `auth.secret_env` names the env var holding the secret: it must be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`, and hold at least 32 bytes. Comparison is constant-time. Hex digest may be prefixed with `sha256=`. The verified signature grants the adapter's name as source; `Authorization` is ignored. |
 | `bearer` | An ingest token bound to the adapter's name in `Authorization: Bearer`, or an Admin. |
 | `none` | No credential of its own; refused unless `http.auth.mode` is `none`. |
 
@@ -1139,8 +1152,10 @@ auth mode and both allowlists from `prefixd.yaml`: `auth.type: none` outside
 carries no nonce and the event ID is what makes a replayed signed ban a
 duplicate; an HMAC adapter that maps `fields.action` without
 `fields.source_id`, since the event ID is what makes a replayed signed unban
-reuse its original targets; and a `secret_env` outside the namespace, unset or
-shorter than 32 bytes. The error names the variable, never its value.
+reuse its original targets; and a `secret_env` that is unset or shorter than 32
+bytes. The error names the variable, never its value. A `secret_env` that is not
+a valid `PREFIXD_WEBHOOK_` name is refused even on a disabled adapter, and the
+error never repeats it.
 
 **JSONPath quick reference** (RFC 9535 via `serde_json_path`):
 
@@ -1792,6 +1807,50 @@ up: the large event creates the blackhole next to the police rule. Use a floor
 to choose between `police` and `discard`, or between two rates, only when the
 first event already reports the size that should decide.
 
+#### Test playbooks before you save them
+
+`prefixdctl events preview` runs one sample ban through a playbook list that you
+haven't saved. It shows which playbook wins, why the others didn't match, and
+the rules, rates and TTLs that would follow. It needs the Operator role. Nothing
+is saved, and nothing is sent to the speaker or a router.
+
+Put the sample and the complete list in one file, `request.json`. The playbooks
+are JSON, in the shape `GET /v1/config/playbooks` returns:
+
+```json
+{
+  "event": {
+    "source": "fastnetmon",
+    "victim_ip": "203.0.113.10",
+    "vector": "udp_flood",
+    "bps": 5000000000,
+    "top_dst_ports": [53]
+  },
+  "policy": {
+    "kind": "draft",
+    "playbooks": [
+      {
+        "name": "large_udp_flood",
+        "match": {"vector": "udp_flood", "min_bps": 1000000000},
+        "steps": [{"action": "police", "rate_bps": 5000000, "ttl_seconds": 300}]
+      }
+    ]
+  }
+}
+```
+
+```bash
+prefixdctl events preview --file request.json
+```
+
+Try a sample just below each floor as well, and one for every playbook you moved.
+To test the playbooks the controller is running, use `"policy": {"kind": "loaded"}`.
+The draft gets the same checks as a save, so a draft that a save would refuse is
+refused here with the same errors. **Policy and current checks only. Ingest
+checks again:** quotas, the safelist, existing rules, correlation and the router
+aren't checked. See the [CLI](cli.md#preview-an-event) and
+[API](api.md#preview-an-attack-event) references.
+
 #### Playbooks that can never be selected
 
 A playbook is refused when an earlier one matches every event it would match:
@@ -2261,17 +2320,24 @@ and must not contain removed keys or events.
 
 - `inventory.yaml`
 - `playbooks.yaml`, validated against the running settings and speaker
-- correlation, from `correlation.yaml` or, without it, the `correlation`
+- correlation, from `correlation.yaml` or, without it, the inline `correlation`
   section of `prefixd.yaml`
-- alerting, from `alerting.yaml` only
+- alerting, from `alerting.yaml`; without it, reload compares inline `alerting`
+  in `prefixd.yaml` with the running copy
 
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`, just
-like startup. Only `alerting.yaml` and `correlation.yaml` may be absent.
-A missing directory, dangling symlink or unreadable file stops reload.
+like startup. Only `alerting.yaml` and `correlation.yaml` may be absent. A
+missing directory, dangling symlink or unreadable file stops reload.
 The error names the file and every running section stays
 unchanged. When `correlation.yaml` replaces inline correlation, reload checks
-inline fields but does not look up unused adapter secrets. Every other
-`prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is
+inline fields but does not look up unused adapter secrets. Without
+`alerting.yaml`, equal inline alerting adopts the `prefixd.yaml` revision and
+source so saves keep working; different inline alerting keeps the running copy,
+reports the `alerting` keys in `restart_required`, and makes alerting saves
+return `409 conflict_config_revision` with `details.reason: "restart_required"`.
+Adding `alerting.yaml` and reloading, or restarting the controller, recovers.
+Deleting `alerting.yaml` and reloading follows the same rule, so it never
+leaves alerting pointing at a missing file. Every other `prefixd.yaml` key is
 read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
 the next startup would refuse.
@@ -2301,6 +2367,43 @@ prefixdctl reload
 # API
 curl -X POST http://localhost/v1/config/reload
 ```
+
+### Editing through the API
+
+Only `playbooks.yaml`, `alerting.yaml` and `correlation.yaml` have API `PUT`
+routes; inventory is read-only through the API and changes with reload or a
+restart. Each editable section's `GET` returns an opaque `revision`, and its
+`PUT` requires that value in the JSON body (for correlation, beside the
+`config` object). The revision is keyed HMAC-SHA256 over the section name,
+whether the source is inline `prefixd.yaml` or standalone, and the exact source
+bytes that produced the running copy, including alerting's inline secrets. It
+is not a plain file hash; the same bytes in inline and standalone files have
+different revisions. The process-local key is random at startup, so every
+revision changes on restart, while a save that writes identical bytes keeps
+the same revision. Inline correlation also falls back to `prefixd.yaml` when
+`correlation.yaml` is absent.
+
+A missing revision is refused with `400`; a mismatch with the running copy or
+with a hand-edited file that has not been reloaded is refused with `409
+conflict_config_revision` and `details.reason` (`version_changed`,
+`file_changed` or `restart_required`), and nothing is written, published or
+audited. The refusal never returns the current revision or secrets. A disk
+read failure during the check (missing, unreadable, not a regular file or
+larger than 4 MiB) is a `500`, never "unchanged". A serialized save over 4 MiB
+is a `400 validation_failed` before any backup or temporary file is written.
+
+Alerting `***` sentinels are merged after the revision matches and before
+validation, so the new revision describes the merged file. Saves create a
+`0600` temporary file, preserve an existing file's mode before the atomic
+rename, keep a new file at `0600`, replace a `.bak` copy through a private
+temporary file without a wider mode, and remove the temporary file on failure.
+A save makes the controller's user the file owner and its primary group the
+group owner unless the directory is setgid. API writes and reload are
+serialized, but an external editor can still write between the check and the
+atomic rename and be overwritten; use the API or a revision-aware editor when
+concurrent edits matter. See
+[configuration revisions](api.md#configuration-revisions) and
+[keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
 
 ---
 

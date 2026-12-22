@@ -9,10 +9,11 @@ const base = { name: "edge", match: { vector: "udp_flood", scope: "prefix" }, st
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-  let file = { playbooks: [base], loaded_at: "2026-12-21T08:00:00Z" }
+  let file = { playbooks: [base], total_playbooks: 1, loaded_at: "2026-12-21T08:00:00Z", revision: "playbooks-rev-1" }
   controller.route("GET", path, () => json(file))
   controller.route("PUT", path, (request) => {
-    file = { ...JSON.parse(request.body ?? ""), loaded_at: "2026-12-21T09:00:00Z" }
+    const body = JSON.parse(request.body ?? "")
+    file = { playbooks: body.playbooks, total_playbooks: body.playbooks.length, loaded_at: "2026-12-21T09:00:00Z", revision: "playbooks-rev-2" }
 
     return json(file)
   })
@@ -20,7 +21,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/config/correlation", () => json({ config: { webhook_adapters: [
     { name: "hmac-east", enabled: true, auth: { type: "hmac" } },
     { name: "hmac-west", enabled: false, auth: { type: "hmac" } },
-  ] } }))
+  ] }, loaded_at: "2026-12-21T08:00:00Z", revision: "correlation-rev-1" }))
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
 })
 
@@ -71,12 +72,29 @@ it.each([
 
 function holdSave() {
   const pending = deferred<Response>()
-  let file = { playbooks: [base, { ...base, name: "second" }], loaded_at: "2026-12-21T08:00:00Z" }
+
+  let file = {
+    playbooks: [base, { ...base, name: "second" }],
+    total_playbooks: 2,
+    loaded_at: "2026-12-21T08:00:00Z",
+    revision: "playbooks-rev-1",
+  }
+
   controller.route("GET", path, () => json(file))
   controller.route("PUT", path, async (request) => {
     const reply = await pending.promise
 
-    if (reply.ok) file = { ...JSON.parse(request.body ?? ""), loaded_at: "2026-12-21T09:00:00Z" }
+    if (reply.ok) {
+      const body = JSON.parse(request.body ?? "")
+      file = {
+        playbooks: body.playbooks,
+        total_playbooks: body.playbooks.length,
+        loaded_at: "2026-12-21T09:00:00Z",
+        revision: "playbooks-rev-2",
+      }
+
+      return json(file)
+    }
 
     return reply
   })
@@ -109,7 +127,7 @@ it("locks the order and form fields during a pending save", async () => {
   }
 
   fireEvent.click(button("Saving…"))
-  expect(controller.calls("PUT", path)).toHaveLength(1)
+  await waitFor(() => expect(controller.calls("PUT", path)).toHaveLength(1))
   pending.resolve(json({}))
   await waitFor(() => expect(source).not.toBeInTheDocument())
   expect(screen.getByText(/Source: sensor/)).toBeVisible()

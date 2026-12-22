@@ -1,7 +1,8 @@
-//! A single ban against loaded policy. No admission, repository or speaker calls.
+//! A single ban against loaded or draft playbooks. No admission, repository or speaker calls.
+use super::configuration::{check_playbooks, validation_failed};
 use super::*;
 use crate::api::error::decode_unique;
-use crate::config::present;
+use crate::config::{Playbook, Playbooks, present};
 use crate::correlation::PlaybookCorrelationOverride;
 use crate::domain::{AttackVector, OperatorRole};
 use crate::policy::{self, Attempt};
@@ -19,13 +20,50 @@ const NOTICE: &str = "Policy and current checks only. Ingest checks again.";
 #[serde(deny_unknown_fields)]
 struct PreviewRequest {
     event: SampleBan,
-    policy: LoadedPolicy,
+    policy: PreviewPolicy,
 }
 
+/// The playbooks to test: the loaded ones, or a complete replacement in order.
 #[derive(Deserialize, ToSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum LoadedPolicy {
+#[serde(try_from = "PolicyInput", tag = "kind", rename_all = "snake_case")]
+enum PreviewPolicy {
     Loaded {},
+    /// The same shape and checks as `PUT /v1/config/playbooks`.
+    Draft {
+        #[schema(max_items = 256)]
+        playbooks: Vec<Playbook>,
+    },
+}
+
+/// Decoded as a plain struct because a tagged enum loses the path of an error
+/// inside a playbook.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    kind: PolicyKind,
+    #[serde(default, deserialize_with = "present")]
+    playbooks: Option<Vec<Playbook>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PolicyKind {
+    Loaded,
+    Draft,
+}
+
+impl TryFrom<PolicyInput> for PreviewPolicy {
+    type Error = &'static str;
+
+    /// Never falls back: a draft without playbooks is not a request for the loaded ones.
+    fn try_from(input: PolicyInput) -> Result<Self, Self::Error> {
+        match (input.kind, input.playbooks) {
+            (PolicyKind::Loaded, None) => Ok(Self::Loaded {}),
+            (PolicyKind::Loaded, Some(_)) => Err("unknown field `playbooks`"),
+            (PolicyKind::Draft, Some(playbooks)) => Ok(Self::Draft { playbooks }),
+            (PolicyKind::Draft, None) => Err("missing field `playbooks`"),
+        }
+    }
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -98,6 +136,7 @@ struct EventPreview {
     pop: String,
     mode: &'static str,
     read_at: DateTime<Utc>,
+    /// Content hash of the playbooks that were tested.
     playbooks_version: String,
     inventory: InventoryMatch,
     policy: PolicyPreview,
@@ -113,6 +152,8 @@ struct InventoryMatch {
 
 #[derive(Default, Serialize, ToSchema)]
 struct PolicyPreview {
+    /// `loaded` or `draft`: the playbooks that were tested.
+    kind: &'static str,
     status: &'static str,
     attempts: Vec<Attempt>,
     rules: Vec<PreviewRule>,
@@ -169,11 +210,11 @@ pub(crate) async fn deadline(
     response
 }
 
-/// Explain one sample ban against loaded playbooks. Policy and current checks only. Ingest checks again.
+/// Explain one sample ban against the loaded playbooks or a draft. Nothing is saved. Policy and current checks only. Ingest checks again.
 #[utoipa::path(post, path = "/v1/events/preview", tag = "events", request_body = PreviewRequest,
     responses(
         (status = 200, description = "Policy and current checks only. Ingest checks again.", body = EventPreview),
-        (status = 400, description = "Invalid sample, unsupported policy or preview limit exceeded"),
+        (status = 400, description = "Invalid sample, a draft that a playbook save would refuse, or preview limit exceeded"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Operator access to this POP required"),
         (status = 413, description = "Body too large"),
@@ -191,51 +232,90 @@ pub(crate) async fn preview_event(
     let Ok(_permit) = state.event_preview_slots.try_acquire() else {
         return Ok(crate::api::ratelimit::rate_limited(1, true));
     };
-    let invalid = |message: &str| {
-        Ok(super::configuration::validation_failed(vec![
-            message.into(),
-        ]))
-    };
     let raw = match Json::<Box<serde_json::value::RawValue>>::from_request(request, &state).await {
         Ok(Json(raw)) => raw,
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    let sample = match decode_unique(raw.get()) {
-        Ok(PreviewRequest {
-            event,
-            policy: LoadedPolicy::Loaded {},
-        }) => event,
-        Err(reason) => return invalid(&reason),
-    };
-    let event = match sample.normalize() {
-        Ok(event) => event,
-        Err(PrefixdError::InvalidRequest(message)) => return invalid(&message),
-        Err(_) => return invalid("invalid sample ban"),
-    };
-    let response = match explain(&state, event).await {
+    let response = match report(&state, raw.get()).await {
         Ok(report) => Json(report).into_response(),
-        Err(PrefixdError::InvalidRequest(message)) => return invalid(&message),
-        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(Failure::Invalid(errors)) => validation_failed(errors),
+        Err(Failure::Unavailable) => return Err(StatusCode::SERVICE_UNAVAILABLE),
     };
     use axum::body::HttpBody;
     if response.body().size_hint().lower() > 1024 * 1024 {
-        return invalid("preview exceeds 1 MiB");
+        return Ok(validation_failed(vec!["preview exceeds 1 MiB".into()]));
     }
     Ok(response)
 }
 
-async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<EventPreview> {
+enum Failure {
+    Invalid(Vec<String>),
+    Unavailable,
+}
+
+impl From<PrefixdError> for Failure {
+    fn from(error: PrefixdError) -> Self {
+        match error {
+            PrefixdError::InvalidRequest(message) => Self::Invalid(vec![message]),
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+async fn report(state: &AppState, body: &str) -> Result<EventPreview, Failure> {
+    let request: PreviewRequest = decode_unique(body).map_err(|reason| {
+        // A playbook save has no `policy` wrapper; name the same field it would.
+        let reason = match reason.strip_prefix("policy.") {
+            Some(path) if path.starts_with("playbooks") => path.to_owned(),
+            _ => reason,
+        };
+        Failure::Invalid(vec![reason])
+    })?;
+    let event = request.event.normalize()?;
+    let draft = match request.policy {
+        PreviewPolicy::Loaded {} => None,
+        PreviewPolicy::Draft { playbooks } => {
+            let draft = Playbooks { playbooks };
+            check_count(&draft)?;
+            let errors = check_playbooks(state, &draft);
+            if !errors.is_empty() {
+                return Err(Failure::Invalid(errors));
+            }
+            Some(draft)
+        }
+    };
+    Ok(explain(state, event, draft).await?)
+}
+
+fn check_count(books: &Playbooks) -> crate::error::Result<()> {
+    if books.playbooks.len() > 256 {
+        return Err(PrefixdError::InvalidRequest(
+            "preview exceeds 256 playbooks".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn explain(
+    state: &AppState,
+    event: AttackEvent,
+    draft: Option<Playbooks>,
+) -> crate::error::Result<EventPreview> {
+    let kind = if draft.is_some() { "draft" } else { "loaded" };
     let settings = &state.settings;
     let destination = validate_event_destination(&event.victim_ip)?;
     let prefix = EventScope::for_destination(&destination) == EventScope::Prefix;
     let read_at = Utc::now();
     let (books, correlation, corroborating_only, context, owned) = {
-        let books = state.playbooks.read().await;
-        if books.playbooks.len() > 256 {
-            return Err(PrefixdError::InvalidRequest(
-                "preview exceeds 256 playbooks".into(),
-            ));
-        }
+        // Hold the loaded list's guard until correlation and inventory are read too.
+        let (books, _loaded) = match draft {
+            Some(draft) => (draft, None),
+            None => {
+                let loaded = state.playbooks.read().await;
+                check_count(&loaded)?;
+                (loaded.value.clone(), Some(loaded))
+            }
+        };
         let correlation = state.correlation_config.read().await;
         let inventory = state.inventory.read().await;
         let (context, owned) =
@@ -250,7 +330,7 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
             confidence_decay_half_life_seconds: correlation.confidence_decay_half_life_seconds,
             ..Default::default()
         };
-        (books.clone(), defaults, corroborating_only, context, owned)
+        (books, defaults, corroborating_only, context, owned)
     };
     let inventory = InventoryMatch {
         status: if owned {
@@ -271,6 +351,7 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
         playbooks_version: version(&books)?,
         inventory,
         policy: PolicyPreview {
+            kind,
             status: "not_reached",
             correlation_enabled: correlation.enabled,
             corroborating_only,

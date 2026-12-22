@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState, useId, useRef, useEffect } from "react"
+import { useCallback, useMemo, useState, useId, useRef, useEffect, useLayoutEffect } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { StatusPill } from "@/components/dashboard/status-pill"
@@ -11,8 +11,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
+import { useConfigDraft } from "@/hooks/use-config-draft"
+import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
-import { apiErrorMessage, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
+import { toYaml } from "@/lib/config-revision"
+import { ConfigAlerts, HIDDEN_SECRET, type DraftText } from "@/components/dashboard/config-alerts"
+import { apiErrorMessage, getAlertingConfig, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -95,6 +99,45 @@ function canonicalDestinations(destinations: AlertingDestination[]): string {
   return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(dest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
 }
 
+const SECRET_FIELDS = [
+  ["webhook_url", "webhook URL"],
+  ["bot_token", "bot token"],
+  ["routing_key", "routing key"],
+  ["api_key", "API key"],
+  ["url", "URL"],
+  ["secret", "signing secret"],
+] as const
+
+/** The configuration as text, without the secrets typed into it. The controller masks saved ones. */
+function alertingText({ destinations, events }: { destinations: AlertingDestination[]; events: string[] }): DraftText {
+  const retype: string[] = []
+
+  const shown = destinations.map((dest, index) => {
+    const hide = (value: string, field: string) => {
+      if (value === "" || value === "***") return value
+      retype.push(`${DEST_LABELS[dest.type] ?? dest.type} ${index + 1} ${field}`)
+
+      return HIDDEN_SECRET
+    }
+
+    const copy = { ...dest }
+
+    for (const [field, label] of SECRET_FIELDS) {
+      const value = dest[field]
+
+      if (value) copy[field] = hide(value, label)
+    }
+
+    if (dest.headers) {
+      copy.headers = Object.fromEntries(Object.entries(dest.headers).map(([name, value]) => [name, hide(value, `${name} header`)]))
+    }
+
+    return copy
+  })
+
+  return { text: toYaml({ destinations: shown, events }), retype }
+}
+
 function destSummary(d: AlertingDestination): string {
   if (d.type === "slack" && d.channel) return d.channel
 
@@ -122,7 +165,7 @@ function DestinationEventsFilter({ dest, onChange }: { dest: DraftDestination; o
     <div role="group" aria-labelledby={labelId} className="mt-3 pt-3 border-t border-border/50">
       <Label id={labelId} className="text-muted-foreground">Per-Destination Events</Label>
       <p className="text-xs text-muted-foreground mb-1.5">Override global filters for this destination. Empty = uses global.</p>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
         {EVENT_TYPES.map((event) => (
           <div key={event} className="flex items-center gap-1.5">
             <Checkbox
@@ -324,7 +367,7 @@ function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; tes
         <span aria-hidden="true" className={cn("size-2.5 shrink-0 rounded-sm", DEST_COLORS[dest.type] || DEST_COLORS.generic)} />
         <div className="flex-1 min-w-0">
           <span className="text-xs font-medium">{DEST_LABELS[dest.type] ?? dest.type}</span>
-          {summary ? <span className="text-xs font-mono text-muted-foreground ml-2">{summary}</span> : null}
+          {summary ? <span className="break-all text-xs font-mono text-muted-foreground ml-2">{summary}</span> : null}
         </div>
         {testResult && (
           testResult.status === "ok" ? (
@@ -349,13 +392,15 @@ function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; tes
   )
 }
 
-export function AlertingConfigPanel() {
-  const { data, error, isLoading, mutate: mutateAlerting } = useAlertingConfig()
+export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) {
+  const response = useAlertingConfig()
+  const { data, error, isLoading, mutate: mutateAlerting } = response
+  const doc = useConfigDraft("alerting", response, getAlertingConfig)
+  const { base, start, end, busy } = doc
   const { canEditAlerting, canReloadConfig } = usePermissions()
   const [testing, setTesting] = useState(false)
   const [testResults, setTestResults] = useState<AlertingTestResult[] | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
   const testGeneration = useRef(0)
 
   // Draft state for editing
@@ -381,36 +426,49 @@ export function AlertingConfigPanel() {
     if (!data) return
     setDraft(data.destinations.map(toDraft))
     setDraftEvents([...data.events])
-  }, [data])
+    setEditingIndex(null)
+    start()
+  }, [data, start])
 
   const discardDraft = useCallback(() => {
     setDraft(null)
     setDraftEvents(null)
     setEditingIndex(null)
     setAddingType(null)
-  }, [])
+    end()
+  }, [end])
 
   const hasChanges = useMemo(() => {
-    if (!draft || !draftEvents || !data) return false
+    if (!draft || !draftEvents || !base) return false
     const strippedDraft = draft.map(stripDraftId)
 
-    return canonicalDestinations(strippedDraft) !== canonicalDestinations(data.destinations) ||
-      JSON.stringify(draftEvents) !== JSON.stringify(data.events)
-  }, [draft, draftEvents, data])
+    return canonicalDestinations(strippedDraft) !== canonicalDestinations(base.destinations) ||
+      JSON.stringify(draftEvents) !== JSON.stringify(base.events)
+  }, [draft, draftEvents, base])
 
-  const handleSave = useCallback(async () => {
+  useUnsavedChanges(hasChanges)
+  useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
+
+  // An editor without changes follows the controller.
+  const follow = doc.newer !== null && !hasChanges
+  useEffect(() => {
+    if (follow) initDraft()
+  }, [follow, initDraft])
+
+  const handleSave = async () => {
     if (!draft || !draftEvents) return
-    setSaving(true)
     testGeneration.current += 1
     setTestResults(null)
     setTestError(null)
 
     try {
-      await updateAlertingConfig({
+      const saved = await doc.save((revision) => updateAlertingConfig({
         destinations: draft.map(stripDraftId),
         events: draftEvents,
-      })
-      await mutateAlerting()
+        revision,
+      }))
+
+      if (!saved) return
       // Results name positions in the configuration that was just replaced.
       setTestResults(null)
       discardDraft()
@@ -419,10 +477,8 @@ export function AlertingConfigPanel() {
       const error = e instanceof Error ? e : new Error("Failed to save alerting config")
 
       toast.error(serverErrors(error).join("; "))
-    } finally {
-      setSaving(false)
     }
-  }, [draft, draftEvents, mutateAlerting, discardDraft])
+  }
 
   const handleTest = async () => {
     const generation = ++testGeneration.current
@@ -492,7 +548,7 @@ export function AlertingConfigPanel() {
     )
   }
 
-  if (error) {
+  if (error && !data) {
     return (
       <Card>
         <CardHeader>
@@ -518,7 +574,7 @@ export function AlertingConfigPanel() {
             <div className="flex items-center justify-between">
               <CardTitle>Alert destinations</CardTitle>
               {canReloadConfig ? (
-                <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || saving}>
+                <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || busy}>
                   {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}
                   Send test alert
                 </Button>
@@ -568,10 +624,10 @@ export function AlertingConfigPanel() {
   const events = isEditing ? draftEvents! : data.events
 
   return (
-    <div className="space-y-3">
+    <fieldset disabled={busy} className="min-w-0 space-y-3 disabled:pointer-events-none">
       {/* Action bar */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {!isEditing ? (
             <Button variant="outline" size="sm" onClick={initDraft}>
               <Pencil className="h-3.5 w-3.5 mr-1.5" />
@@ -600,27 +656,35 @@ export function AlertingConfigPanel() {
               ) : null}
             </>
           )}
-          <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || saving}>
+          <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || busy}>
             {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}
             Test
           </Button>
         </div>
         {isEditing && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {hasChanges && (
               <StatusPill tone="warning">Unsaved changes</StatusPill>
             )}
-            <Button variant="ghost" size="sm" onClick={discardDraft} disabled={saving}>
+            <Button variant="ghost" size="sm" onClick={discardDraft} disabled={doc.conflict === "version_changed"}>
               <Undo2 className="h-3.5 w-3.5 mr-1.5" />
               Discard
             </Button>
-            <Button size="sm" onClick={handleSave} disabled={!hasChanges || saving}>
+            <Button size="sm" onClick={handleSave} disabled={!hasChanges || doc.saveBlocked}>
               <Save className="h-3.5 w-3.5 mr-1.5" />
-              {saving ? "Saving…" : "Save"}
+              {busy ? "Saving…" : "Save"}
             </Button>
           </div>
         )}
       </div>
+
+      <ConfigAlerts
+        draft={doc}
+        toText={(saved) => alertingText(saved).text}
+        mine={() => alertingText({ destinations: destinations.map(stripDraftId), events })}
+        note="Use the copy of your draft as a reference while you make the change again."
+        onLoad={initDraft}
+      />
 
       {/* Destinations */}
       <Card>
@@ -673,7 +737,7 @@ export function AlertingConfigPanel() {
                   <span aria-hidden="true" className={cn("size-2.5 shrink-0 rounded-sm", DEST_COLORS[dest.type] || DEST_COLORS.generic)} />
                   <div className="flex-1 min-w-0">
                     <span className="text-xs font-medium">{DEST_LABELS[dest.type] ?? dest.type}</span>
-                    {destSummary(dest) ? <span className="text-xs font-mono text-muted-foreground ml-2">{destSummary(dest)}</span> : null}
+                    {destSummary(dest) ? <span className="break-all text-xs font-mono text-muted-foreground ml-2">{destSummary(dest)}</span> : null}
                   </div>
                   {result && (
                     result.status === "ok" ? (
@@ -716,7 +780,7 @@ export function AlertingConfigPanel() {
         </CardHeader>
         <CardContent>
           {isEditing ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {EVENT_TYPES.map((event) => (
                 <div key={event} className="flex items-center gap-2">
                   <Checkbox
@@ -746,6 +810,6 @@ export function AlertingConfigPanel() {
           <span className="text-destructive text-xs">{testError}</span>
         </div>
       )}
-    </div>
+    </fieldset>
   )
 }

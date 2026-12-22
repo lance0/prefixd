@@ -601,7 +601,7 @@ Real-time visibility into mitigation state:
 - **Scrubbers** - Profile readiness and arm state, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
 - **Audit Log** - Recorded operation history with actor attribution, CSV export
 - **Incident Reports** - Generate markdown reports from mitigation detail or IP history pages (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md
-- **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged
+- **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged. A save is refused if someone else changed the configuration since you opened it; the newer version is shown beside your draft, which you can copy before loading it
 - **Inventory** - Searchable customer/service/IP browser
 - **Admin** - User management, safelist CRUD, system health (tabbed layout)
 - **Embedded Charts** - 24h area chart on overview (PostgreSQL-backed timeseries with gap-filling)
@@ -634,7 +634,8 @@ Real-time visibility into mitigation state:
 The CLI reads status, peers, the speaker's local FlowSpec routes and a read-only
 FlowSpec bring-up report (`prefixdctl doctor`); previews, creates, lists,
 inspects, extends and withdraws mitigations, including manual VPN rules; lists
-events, the audit log and signal groups, one page at a time or in full; manages
+events, the audit log and signal groups, one page at a time or in full; tests a
+sample ban against the loaded playbooks or a draft; manages
 the safelist; inspects and re-arms scrubber profiles and manages
 manual diversions; reloads configuration; lists applied migrations; and sends
 corroborating signals. JSON and table output are available. The operator and

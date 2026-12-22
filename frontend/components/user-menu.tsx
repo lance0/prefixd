@@ -23,6 +23,7 @@ import {
   DialogDescription,
 } from "@/components/ui/dialog"
 import { User, LogOut, Shield, Loader2, Settings } from "lucide-react"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { DisplayPreferencesPanel } from "@/components/dashboard/display-preferences"
 
@@ -50,7 +51,7 @@ export function UserMenu() {
   const namedOperator = !authLoading && !healthLoading && health && health.auth_mode !== "none" ? operator : null
 
   const handleLogout = async () => {
-    if (loggingOut.current) return
+    if (loggingOut.current || !confirmLeave()) return
     const attempt = generation.current
     loggingOut.current = true
     setIsLoggingOut(true)

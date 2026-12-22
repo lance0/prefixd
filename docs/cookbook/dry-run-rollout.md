@@ -5,7 +5,9 @@ would have done, then switch to enforcement without replaying the rehearsal.
 
 **When this is you:** you're connecting a detector or changing playbooks and
 want to see which mitigations prefixd would create before any rule reaches the
-speaker. Dry-run is global: it applies to every source and playbook.
+speaker. Dry-run is global: it applies to every source and playbook. To try one
+sample against a playbook change without saving it, use
+[`prefixdctl events preview`](../reference/configuration.md#test-playbooks-before-you-save-them).
 
 **Proven by:** the controller integration suite runs in dry-run by default, and
 a reconciliation unit test checks that dry-run sends no speaker call.

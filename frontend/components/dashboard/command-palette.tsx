@@ -19,6 +19,7 @@ import {
 import { LayoutDashboard, Shield, ShieldAlert, Activity, FileText, Zap, Database, FileCode, History, Waypoints } from "lucide-react"
 import { useMitigations, useEvents } from "@/hooks/use-api"
 import { requestMitigateNow } from "@/lib/mitigate-now"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 
 interface CommandPaletteProps {
   open: boolean
@@ -37,12 +38,13 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
   const mitigations = mitigationsResp?.mitigations
   const events = eventsResp?.events
 
-  const runCommand = useCallback(
-    (command: () => void) => {
+  const goTo = useCallback(
+    (href: string, navigate = () => router.push(href)) => {
       onOpenChange(false)
-      command()
+
+      if (confirmLeave(href)) navigate()
     },
-    [onOpenChange],
+    [onOpenChange, router],
   )
 
   const filteredMitigations = (mitigations || [])
@@ -79,42 +81,42 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
           </CommandEmpty>
 
           <CommandGroup heading="Pages">
-            <CommandItem onSelect={() => runCommand(() => router.push("/"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/")} className="text-sm">
               <LayoutDashboard className="mr-2 h-3 w-3 opacity-60" />
               <span>Overview</span>
               <CommandShortcut className="font-mono">g o</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/mitigations"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/mitigations")} className="text-sm">
               <Shield className="mr-2 h-3 w-3 opacity-60" />
               <span>Mitigations</span>
               <CommandShortcut className="font-mono">g m</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/events"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/events")} className="text-sm">
               <Activity className="mr-2 h-3 w-3 opacity-60" />
               <span>Events</span>
               <CommandShortcut className="font-mono">g e</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/correlation"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/correlation")} className="text-sm">
               <Waypoints className="mr-2 h-3 w-3 opacity-60" />
               <span>Correlation</span>
               <CommandShortcut className="font-mono">g r</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/inventory"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/inventory")} className="text-sm">
               <Database className="mr-2 h-3 w-3 opacity-60" />
               <span>Inventory</span>
               <CommandShortcut className="font-mono">g i</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/ip-history"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/ip-history")} className="text-sm">
               <History className="mr-2 h-3 w-3 opacity-60" />
               <span>IP History</span>
               <CommandShortcut className="font-mono">g h</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/audit-log"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/audit-log")} className="text-sm">
               <FileText className="mr-2 h-3 w-3 opacity-60" />
               <span>Audit log</span>
               <CommandShortcut className="font-mono">g a</CommandShortcut>
             </CommandItem>
-            <CommandItem onSelect={() => runCommand(() => router.push("/config"))} className="text-sm">
+            <CommandItem onSelect={() => goTo("/config")} className="text-sm">
               <FileCode className="mr-2 h-3 w-3 opacity-60" />
               <span>Config</span>
               <CommandShortcut className="font-mono">g c</CommandShortcut>
@@ -132,7 +134,7 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
                     key={m.mitigation_id}
                     value={m.mitigation_id}
                     keywords={[m.victim_ip, m.vector, m.customer_id ?? ""]}
-                    onSelect={() => runCommand(() => router.push(`/mitigations/${m.mitigation_id}`))}
+                    onSelect={() => goTo(`/mitigations/${m.mitigation_id}`)}
                     className="flex items-center gap-3 text-sm"
                   >
                     <StatusPill tone={mitigationTone(m.status)}>{m.status}</StatusPill>
@@ -155,7 +157,7 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
                     value={e.event_id}
                     keywords={[e.victim_ip, e.vector]}
                     onSelect={() =>
-                      runCommand(() => router.push(`/events?id=${encodeURIComponent(e.event_id)}`))
+                      goTo(`/events?id=${encodeURIComponent(e.event_id)}`)
                     }
                     className="flex items-center gap-3 text-sm"
                   >
@@ -174,14 +176,14 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
           <CommandSeparator />
           <CommandGroup heading="Quick actions">
             {canMitigate && <CommandItem
-              onSelect={() => runCommand(() => requestMitigateNow(pathname, router))}
+              onSelect={() => goTo("/mitigations", () => requestMitigateNow(pathname, router))}
               className="text-sm"
             >
               <ShieldAlert className="mr-2 h-3 w-3 text-muted-foreground" />
               <span>Mitigate now</span>
             </CommandItem>}
             <CommandItem
-              onSelect={() => runCommand(() => router.push("/mitigations?status=active"))}
+              onSelect={() => goTo("/mitigations?status=active")}
               className="text-sm"
             >
               <Zap className="mr-2 h-3 w-3 text-muted-foreground" />

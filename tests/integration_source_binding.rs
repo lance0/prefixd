@@ -1197,7 +1197,7 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
     let mut playbooks = common::test_playbooks();
     playbooks.playbooks[0].steps[0].action = Some(prefixd::config::PlaybookAction::Blackhole);
     playbooks.playbooks[0].steps[0].rate_bps = None;
-    *f.state.playbooks.write().await = playbooks;
+    f.state.playbooks.write().await.value = playbooks;
     let operator = login(&f.app, &f.repo, "ops", OperatorRole::Operator).await;
     let operator_token = f
         .repo
@@ -1254,6 +1254,62 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
         let stored = f.repo.get_mitigation(id).await.unwrap().unwrap();
         assert_eq!(stored.action_type, prefixd::domain::ActionType::Blackhole);
     }
+}
+
+/// The dashboard edits what `GET` returns and sends it all back. That works
+/// with an enabled HMAC adapter, and no reply holds the secret's value.
+#[tokio::test]
+async fn a_correlation_get_can_be_edited_and_put_back_with_an_hmac_adapter() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef-round-trip";
+    if !rerun_with(
+        "a_correlation_get_can_be_edited_and_put_back_with_an_hmac_adapter",
+        &[("PREFIXD_WEBHOOK_TEST_ROUND_TRIP", SECRET)],
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = fixture(AuthMode::None).await.state;
+    Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+    state.correlation_config.write().await.webhook_adapters = vec![webhook_adapter(
+        "signed",
+        WebhookAuth::Hmac {
+            secret_env: "PREFIXD_WEBHOOK_TEST_ROUND_TRIP".into(),
+            header: "X-Signature-SHA256".into(),
+            algorithm: "sha256".into(),
+        },
+    )];
+    let app = prefixd::api::create_test_router_with_session_store(
+        state.clone(),
+        tower_sessions::MemoryStore::default(),
+    );
+    let call = |method: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/config/correlation")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let (_, mut current) = call("GET", String::new()).await;
+    current["config"]["window_seconds"] = 901.into();
+    let (status, saved) = call("PUT", current.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["config"], current["config"]);
+    let file = std::fs::read_to_string(dir.path().join("correlation.yaml")).unwrap();
+    assert!(file.contains("PREFIXD_WEBHOOK_TEST_ROUND_TRIP") && !file.contains(SECRET));
 }
 
 /// An HMAC adapter's verified signature is its own credential, bound to the
@@ -1358,6 +1414,7 @@ fn adapter_yaml(adapter: &str) -> String {
 }
 
 const LONG_SECRET: &str = "0123456789abcdef0123456789abcdef";
+const PASTED: &str = "PREFIXD_WEBHOOK_GOOD=pasted-secret";
 
 /// Each refused shape, its prefixd.yaml inputs and the text its error carries.
 fn refused_shapes() -> Vec<(&'static str, String, AuthMode, Vec<String>, &'static str)> {
@@ -1394,6 +1451,20 @@ fn refused_shapes() -> Vec<(&'static str, String, AuthMode, Vec<String>, &'stati
             AuthMode::Credentials,
             vec![],
             "PREFIXD_WEBHOOK_",
+        ),
+        (
+            "secret pasted after the variable name",
+            adapter_yaml(&hmac(PASTED)),
+            AuthMode::Credentials,
+            vec![],
+            "'radware': auth.secret_env must be PREFIXD_WEBHOOK_",
+        ),
+        (
+            "secret pasted into a disabled adapter",
+            adapter_yaml(&hmac(PASTED)).replace("    enabled: true", "    enabled: false"),
+            AuthMode::Credentials,
+            vec![],
+            "'radware': auth.secret_env must be PREFIXD_WEBHOOK_",
         ),
         (
             "short secret",
@@ -1468,6 +1539,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         );
         for text in [startup.as_str(), &check.errors.join("\n")] {
             assert!(!text.contains(LONG_SECRET) && !text.contains("short-secret-value"));
+            assert!(!text.contains("pasted-secret"), "{label}: {text}");
         }
 
         // Reload against the same settings and standalone correlation.
@@ -1477,6 +1549,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         let reload = state.reload_config().await.unwrap_err().to_string();
         assert!(reload.contains(wanted), "{label} reload: {reload}");
+        assert!(!reload.contains("pasted-secret"), "{label}: {reload}");
         assert!(
             state.correlation_config.read().await.webhook_adapters.len() == 1,
             "{label}: a refused reload published nothing"
@@ -1495,10 +1568,29 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
             .app
             .clone()
             .oneshot(
+                Request::get("/v1/config/correlation")
+                    .header("cookie", admin.clone().unwrap_or_default())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let request_body = serde_json::json!({
+            "config": config,
+            "revision": current["revision"],
+        });
+        let response = f
+            .app
+            .clone()
+            .oneshot(
                 Request::put("/v1/config/correlation")
                     .header("content-type", "application/json")
                     .header("cookie", admin.clone().unwrap_or_default())
-                    .body(Body::from(serde_json::to_string(&config).unwrap()))
+                    .body(Body::from(serde_json::to_string(&request_body).unwrap()))
                     .unwrap(),
             )
             .await
@@ -1511,6 +1603,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label} PUT: {body}");
         assert!(body.contains(wanted), "{label} PUT: {body}");
         assert!(!body.contains(LONG_SECRET) && !body.contains("short-secret-value"));
+        assert!(!body.contains("pasted-secret"), "{label}: {body}");
     }
 
     // Control: the accepted shapes pass the same validation.
@@ -2101,7 +2194,7 @@ async fn an_extending_source_cannot_unban_the_creators_mitigation() {
 /// ingest refusals skip it; enabled, the same adapter is refused.
 #[test]
 fn disabled_adapters_skip_the_ingest_refusals_until_enabled() {
-    let document = "enabled: true\nwebhook_adapters:\n  - name: radware\n    enabled: false\n    auth:\n      type: hmac\n      secret_env: PATH\n      header: X-Signature-SHA256\n    fields:\n      victim_ip: \"$.ip\"\n  - name: lab\n    enabled: false\n    auth:\n      type: none\n    fields:\n      victim_ip: \"$.ip\"\n";
+    let document = "enabled: true\nwebhook_adapters:\n  - name: radware\n    enabled: false\n    auth:\n      type: hmac\n      secret_env: PREFIXD_WEBHOOK_TEST_UNSET\n      header: X-Signature-SHA256\n    fields:\n      victim_ip: \"$.ip\"\n  - name: lab\n    enabled: false\n    auth:\n      type: none\n    fields:\n      victim_ip: \"$.ip\"\n";
     let (mut config, _) = CorrelationConfig::from_yaml(document).unwrap();
     let ingest = prefixd::correlation::IngestAuthorization {
         auth_mode: AuthMode::Credentials,
@@ -2117,7 +2210,11 @@ fn disabled_adapters_skip_the_ingest_refusals_until_enabled() {
         adapter.enabled = true;
     }
     let errors = config.validate(&ingest);
-    for wanted in ["PREFIXD_WEBHOOK_", "fields.source_id", "auth.type none"] {
+    for wanted in [
+        "PREFIXD_WEBHOOK_TEST_UNSET is not set",
+        "fields.source_id",
+        "auth.type none",
+    ] {
         assert!(
             errors.iter().any(|error| error.contains(wanted)),
             "{wanted}: {errors:?}"
@@ -2357,7 +2454,7 @@ async fn live_for(repo: &MockRepository, victim: &str) -> Vec<prefixd::domain::M
 #[tokio::test]
 async fn native_fastnetmon_unbans_withdraw_what_the_ban_created() {
     let f = fixture(AuthMode::Credentials).await;
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let fnm = bearer(
         &f.repo
@@ -2701,7 +2798,7 @@ async fn an_ambiguous_delete_stops_the_unban_and_a_resend_finishes_it() {
     assert_eq!(pending, wanted, "both intents are recorded");
 
     // A ban after the 503, of another rule, is not one of the unban's targets.
-    *state.playbooks.write().await =
+    state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let (_, later) = send(
         &app,
@@ -2908,7 +3005,7 @@ async fn a_resend_after_a_failed_outcome_write_withdraws_the_original_targets() 
     let (status, body) = send(&f.app, "/v1/events", auth, &unban).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let later = ban_vectors(&f, auth, victim, &[("i1", "icmp_flood")]).await[0];
 
@@ -2997,7 +3094,7 @@ async fn a_resend_after_a_dropped_unban_withdraws_the_original_targets() {
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
 
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let later = ban_vectors(&f, auth, victim, &[("i1", "icmp_flood")]).await[0];
 
@@ -3587,7 +3684,7 @@ async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
                     fields.pps = Some("$.pps".into());
                     fields.bps = Some("$.bps".into());
                 }
-                *f.state.playbooks.write().await =
+                f.state.playbooks.write().await.value =
                     Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted_source)).unwrap();
                 // The labels in the bodies still say "bound".
                 *f.state.inventory.write().await = Inventory::new(vec![Customer {
@@ -3646,7 +3743,7 @@ async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
 #[tokio::test]
 async fn a_sender_cannot_claim_the_source_a_playbook_matches() {
     let f = fixture(AuthMode::Credentials).await;
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         Playbooks::from_yaml(&MATCHERS.replace("SOURCE", "fastnetmon")).unwrap();
     let token = bearer(
         &f.repo
@@ -3680,7 +3777,7 @@ async fn prefix_events_use_the_matchers_and_manual_mitigations_do_not() {
         settings.guardrails.detector_prefix_sources = vec!["fastnetmon".into()];
         settings.guardrails.dst_prefix_minlen = 24;
         let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
-        *f.state.playbooks.write().await =
+        f.state.playbooks.write().await.value =
             Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted)).unwrap();
         let token = bearer(&f.repo.mint_token_for_test(
             "t",

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect } from "react"
+import { Fragment, useEffect } from "react"
 import { useRouter } from "next/navigation"
 import { useAuth } from "@/hooks/use-auth"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -12,7 +12,7 @@ interface RequireAuthProps {
 }
 
 export function RequireAuth({ children }: RequireAuthProps) {
-  const { isAuthenticated, isLoading, isRetrying, retryNow } = useAuth()
+  const { operator, isAuthenticated, isLoading, isRetrying, retryNow } = useAuth()
   const { settled, authDisabled, apiOnly } = usePermissions()
   const canEnter = authDisabled || (isAuthenticated && !apiOnly)
   const router = useRouter()
@@ -42,5 +42,6 @@ export function RequireAuth({ children }: RequireAuthProps) {
     )
   }
 
-  return canEnter ? <>{children}</> : null
+  // A different person or role starts from a clean page, so nobody saves someone else's draft.
+  return canEnter ? <Fragment key={`${operator?.id}:${operator?.role}`}>{children}</Fragment> : null
 }

@@ -388,7 +388,7 @@ describe("auth check retry behavior", () => {
 
       const late = deferred<Response>()
       controller.route("GET", "/v1/auth/me", () => late.promise)
-      let pending!: Promise<void>
+      let pending!: Promise<unknown>
       act(() => { pending = probe.auth!.refresh() })
       await flush()
       await act(async () => { await probe.auth!.logout() })

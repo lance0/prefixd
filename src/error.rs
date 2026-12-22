@@ -112,6 +112,7 @@ pub enum ApiErrorCode {
     ConflictPairOverlap,
     ConflictScrubberState,
     ConflictResourceExists,
+    ConflictConfigRevision,
     ConflictLastAdmin,
     AcknowledgmentRejected,
     ConfigInvalid,
@@ -226,6 +227,7 @@ impl ApiErrorCode {
         Self::ConflictPairOverlap,
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
+        Self::ConflictConfigRevision,
         Self::ConflictLastAdmin,
         Self::AcknowledgmentRejected,
         Self::ConfigInvalid,
@@ -430,6 +432,7 @@ impl ApiErrorCode {
             | Self::ConflictPairOverlap
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
+            | Self::ConflictConfigRevision
             | Self::ConflictLastAdmin
             | Self::AcknowledgmentRejected => StatusCode::CONFLICT,
         }
@@ -1242,6 +1245,9 @@ mod tests {
                 }
                 ApiErrorCode::ConflictResourceExists => {
                     ("conflict_resource_exists", StatusCode::CONFLICT)
+                }
+                ApiErrorCode::ConflictConfigRevision => {
+                    ("conflict_config_revision", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
                 ApiErrorCode::AcknowledgmentRejected => {
