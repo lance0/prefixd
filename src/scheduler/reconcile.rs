@@ -10418,6 +10418,102 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn fence_flap_during_slow_inventory_after_gate_never_deletes_under_new_turn() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let live = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
+        let due = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(5));
+        for rule in [&live, &due] {
+            repo.insert_mitigation(rule).await.unwrap();
+        }
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let reconciler =
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence.clone())
+                .with_app_state(state);
+        speaker.block_flowspec_read.store(true, SeqCst);
+        let task = tokio::spawn(async move { reconciler.reconcile().await });
+        speaker.flowspec_read_entered.notified().await;
+        fence.set(false);
+        fence.set(true);
+        clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        speaker.release_flowspec_read.notify_one();
+        assert!(task.await.unwrap().is_err());
+        assert!(
+            speaker.flowspec_delete_prefixes.lock().unwrap().is_empty(),
+            "the new turn must not delete after the fence flap"
+        );
+        assert_eq!(
+            repo.expiry_reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the due check must not run under a new turn"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_flap_during_empty_due_read_stops_before_the_next_candidate() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let slow = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
+        let checked = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        let later = expiry_rule("192.0.2.3", start + chrono::Duration::seconds(300));
+        // Active inventory is newest-first, so insert the last candidate first.
+        for rule in [&later, &checked, &slow] {
+            repo.insert_mitigation(rule).await.unwrap();
+        }
+        for rule in [&checked, &later] {
+            speaker
+                .inner
+                .announce(
+                    &crate::domain::mitigation_rule(rule).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
+                .await
+                .unwrap();
+        }
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let reconciler =
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence.clone())
+                .with_app_state(state);
+        let task = tokio::spawn(async move { reconciler.reconcile().await });
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 1,
+            "first slow FlowSpec add",
+        )
+        .await;
+        clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let flap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fence = fence.clone();
+        let hook_flap = flap.clone();
+        *repo.on_expiry_read.lock().unwrap() = Some(Box::new(move || {
+            hook_fence.set(false);
+            hook_fence.set(true);
+            hook_flap.store(true, SeqCst);
+        }));
+        speaker.release_flowspec_add.notify_one();
+        assert!(task.await.unwrap().is_err());
+        assert!(flap.load(SeqCst), "the empty due read ran the check");
+        assert_eq!(speaker.flowspec_adds.load(SeqCst), 1);
+        let matches = speaker.matches_nlri_prefixes.lock().unwrap().clone();
+        assert!(
+            !matches.iter().any(|prefix| prefix == "192.0.2.3/32"),
+            "the candidate after the empty due read must not be inspected: {matches:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn backward_clock_step_does_not_stop_the_between_repair_check() {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());

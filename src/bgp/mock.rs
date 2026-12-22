@@ -674,6 +674,12 @@ pub struct FaultyBlackholes {
     pub block_flowspec_adds: std::sync::atomic::AtomicBool,
     pub flowspec_add_entered: tokio::sync::Notify,
     pub release_flowspec_add: tokio::sync::Notify,
+    /// The next FlowSpec inventory read waits for `release_flowspec_read`.
+    pub block_flowspec_read: std::sync::atomic::AtomicBool,
+    pub flowspec_read_entered: tokio::sync::Notify,
+    pub release_flowspec_read: tokio::sync::Notify,
+    /// Destination prefix passed to each `matches_nlri`, in order.
+    pub matches_nlri_prefixes: std::sync::Mutex<Vec<String>>,
     /// Hold a leased add reply after the speaker applied the operation.
     pub delay_lease_reply: std::sync::atomic::AtomicBool,
     pub lease_applied: tokio::sync::Notify,
@@ -832,6 +838,17 @@ impl FlowSpecWriter for FaultyBlackholes {
     fn register_scope(&self, scope: Option<&crate::domain::VpnFlowSpecIdentity>) -> Result<()> {
         self.inner.register_scope(scope)
     }
+    fn matches_nlri(
+        &self,
+        left: &crate::domain::FlowSpecNlri,
+        right: &crate::domain::FlowSpecNlri,
+    ) -> Result<bool> {
+        self.matches_nlri_prefixes
+            .lock()
+            .unwrap()
+            .push(left.dst_prefix.clone());
+        self.inner.matches_nlri(left, right)
+    }
 
     async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
         auth.ensure()?;
@@ -907,6 +924,13 @@ impl FlowSpecReader for FaultyBlackholes {
             ));
         }
         self.before_flowspec_read.run();
+        if self
+            .block_flowspec_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.flowspec_read_entered.notify_one();
+            self.release_flowspec_read.notified().await;
+        }
         self.inner.list_active().await
     }
 }
