@@ -69,7 +69,7 @@ export function IncidentReportDialog({
         {loading ? (
           <p role="status" className="py-12 text-center text-muted-foreground">Writing the report…</p>
         ) : markdown ? (
-          <pre tabIndex={0} aria-label="Incident report" className="max-h-[50dvh] overflow-auto rounded-md bg-raised p-4 font-mono text-sm wrap-anywhere whitespace-pre-wrap dark:bg-page">
+          <pre tabIndex={0} aria-label="Incident report" className="max-h-[50dvh] overflow-auto rounded-md bg-muted p-4 font-mono text-sm wrap-anywhere whitespace-pre-wrap dark:bg-background">
             {markdown}
           </pre>
         ) : (

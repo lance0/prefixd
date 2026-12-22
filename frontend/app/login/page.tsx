@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { AlertCircle, Loader2 } from "lucide-react"
+import { AlertCircle, Loader2, Shield } from "lucide-react"
 
 /** The controller's fixed SSO error codes. The query value only selects one of these and is never shown. */
 const SSO_ERRORS = new Map([
@@ -70,11 +70,11 @@ function LoginForm() {
   }
 
   return (
-    <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+    <main className="min-h-dvh flex items-center justify-center bg-background p-4">
       <Card className="w-full max-w-sm">
         <CardHeader>
           <div className="mb-2 flex items-center gap-2.5">
-            <span className="flex size-7 items-center justify-center rounded-md bg-primary font-mono text-xs font-semibold text-primary-foreground" aria-hidden="true">P</span>
+            <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Shield className="size-4" aria-hidden="true" /></span>
             <span className="font-semibold">prefixd</span>
           </div>
           <CardTitle>
@@ -168,7 +168,7 @@ function LoginForm() {
           )}
         </CardContent>
       </Card>
-    </div>
+    </main>
   )
 }
 

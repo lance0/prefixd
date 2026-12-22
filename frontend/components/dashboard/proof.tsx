@@ -102,13 +102,13 @@ export function Proof({ mitigation, context, peerName = (address) => address }: 
   const { formatMoment, formatTime } = useTimeFormat()
 
   return (
-    <table aria-label="What is proven" className="w-full border-collapse text-left [&_:is(th,td)]:pb-2 [&_:is(th,td)]:align-top [&_:is(th,td)]:font-normal [&_:is(th,td):not(:last-child)]:pr-4">
+    <table aria-label="What is proven" className="w-full border-collapse text-left [&_:is(th,td)]:py-1 [&_:is(th,td)]:align-top [&_:is(th,td)]:font-normal [&_:is(th,td):not(:last-child)]:pr-4">
       <tbody>
         {proofLines(mitigation, context, peerName).map(({ label, value, tone, at }) => (
           <tr key={label}>
-            <th scope="row" className="whitespace-nowrap text-muted-foreground phone:whitespace-normal">{label}</th>
+            <th scope="row" className="whitespace-nowrap text-muted-foreground max-md:whitespace-normal">{label}</th>
             <td className={cn("wrap-anywhere", tone === "unknown" && "text-muted-foreground")}>
-              {tone === "bad" ? <strong className="font-semibold text-act">{value}</strong> : value}
+              {tone === "bad" ? <strong className="font-medium text-destructive">{value}</strong> : value}
             </td>
             <td className="whitespace-nowrap text-right text-muted-foreground">
               {at ? <time dateTime={at} title={formatTime(at, context.now)}>{formatMoment(at, context.now)}</time> : null}

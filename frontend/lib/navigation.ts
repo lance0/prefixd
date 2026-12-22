@@ -16,69 +16,61 @@ export interface Section {
   pages: Page[]
 }
 
-export const NOW: Page = { href: "/", label: "Now", key: "o", also: "overview dashboard live" }
+export const OVERVIEW: Page = { href: "/", label: "Overview", key: "o", also: "now dashboard start" }
 
-/** Reached from a rule, Search and its shortcut, not from the menu. */
-export const ONE_ADDRESS: Page = { href: "/ip-history", label: "One address", key: "h", also: "ip history look up" }
+export const LIVE: Page = { href: "/?view=live", label: "Live", also: "wall screen overview" }
 
-export const HISTORY: Section = {
-  label: "History",
-  pages: [
-    { href: "/mitigations", label: "Rules", key: "m", also: "mitigations" },
-    { href: "/events", label: "Reports", key: "e", also: "events" },
-    { href: "/correlation/groups", label: "Groups", also: "signal groups correlation" },
-    { href: "/audit-log", label: "Changes", key: "a", requires: "isOperator", also: "audit log" },
-  ],
-}
+/** The menu, in its order. A section with one page has no menu of its own. */
+export const SECTIONS: Section[] = [
+  { label: "Overview", pages: [OVERVIEW] },
+  { label: "Rules", pages: [{ href: "/mitigations", label: "Rules", key: "m", also: "mitigations" }] },
+  { label: "Attacks", pages: [{ href: "/correlation/groups", label: "Attacks", also: "signal groups correlation" }] },
+  {
+    label: "History",
+    pages: [
+      { href: "/events", label: "Reports", key: "e", also: "events" },
+      { href: "/audit-log", label: "Changes", key: "a", requires: "isOperator", also: "audit log" },
+      { href: "/ip-history", label: "One address", key: "h", also: "ip history look up" },
+    ],
+  },
+  { label: "Playbooks", pages: [{ href: "/config", label: "Playbooks", key: "c", also: "configuration config" }] },
+  {
+    label: "Settings",
+    pages: [
+      { href: "/correlation", label: "Detectors", key: "r", also: "correlation signals sources webhook" },
+      { href: "/inventory", label: "Customers", key: "i", also: "inventory speaker rules" },
+      { href: "/admin?tab=safelist", label: "Protected addresses", also: "safelist administration" },
+      { href: "/scrubbers", label: "Scrubbers", key: "s", also: "diversions" },
+      { href: "/config?tab=alerting", label: "Alerts", also: "alerting notifications configuration" },
+      { href: "/admin?tab=users", label: "Access", requires: "isAdmin", also: "users operators api tokens administration" },
+      { href: "/admin", label: "System", key: "y", also: "administration status running settings reload update" },
+    ],
+  },
+]
 
-export const SETTINGS: Section = {
-  label: "Settings",
-  pages: [
-    { href: "/config", label: "Playbooks", key: "c", also: "configuration config" },
-    { href: "/correlation", label: "Detectors", key: "r", also: "correlation signals sources webhook" },
-    { href: "/inventory", label: "Customers", key: "i", also: "inventory speaker rules" },
-    { href: "/admin?tab=safelist", label: "Protected addresses", also: "safelist administration" },
-    { href: "/scrubbers", label: "Scrubbers", key: "s", also: "diversions" },
-    { href: "/config?tab=alerting", label: "Alerts", also: "alerting notifications configuration" },
-    { href: "/admin?tab=users", label: "Access", requires: "isAdmin", also: "users operators api tokens administration" },
-    { href: "/admin", label: "System", key: "y", also: "administration status running settings reload update" },
-  ],
-}
-
-export const ALL_PAGES: Page[] = [NOW, ...HISTORY.pages, ONE_ADDRESS, ...SETTINGS.pages]
+export const ALL_PAGES: Page[] = SECTIONS.flatMap(({ pages }) => pages)
 
 export function pagesFor(pages: Page[], permissions: Record<Requirement, boolean>): Page[] {
   return pages.filter((page) => !page.requires || permissions[page.requires])
 }
 
 interface Place {
-  /** Null for Now. */
-  section: Section | null
-  /** Its page in that section, if it has one. */
-  href: string | null
+  section: Section
+  /** The page of that section that is open. */
+  href: string
 }
 
 /** The menu entry of an address. */
 export function placeOf(pathname: string, tab: string | null): Place {
-  switch (pathname) {
-    case "/ip-history":
-      return { section: HISTORY, href: null }
-    case "/config":
-      return { section: SETTINGS, href: tab === "alerting" ? "/config?tab=alerting" : "/config" }
-    case "/admin":
-      if (tab === "safelist") return { section: SETTINGS, href: "/admin?tab=safelist" }
+  const href = pathname === "/config" && tab === "alerting" ? "/config?tab=alerting"
+    : pathname === "/admin" && tab === "safelist" ? "/admin?tab=safelist"
+      : pathname === "/admin" && (tab === "users" || tab === "tokens") ? "/admin?tab=users"
+        // One rule and one attack belong to their lists.
+        : pathname.startsWith("/mitigations/") ? "/mitigations"
+          : pathname.startsWith("/correlation/groups/") ? "/correlation/groups"
+            : pathname
 
-      return { section: SETTINGS, href: tab === "users" || tab === "tokens" ? "/admin?tab=users" : "/admin" }
-  }
+  const section = SECTIONS.find(({ pages }) => pages.some((page) => page.href === href))
 
-  // One rule belongs to Now, where most people open it. A group belongs to its list.
-  if (pathname.startsWith("/mitigations/")) return { section: null, href: null }
-
-  if (pathname.startsWith("/correlation/groups/")) return { section: HISTORY, href: "/correlation/groups" }
-
-  for (const section of [HISTORY, SETTINGS]) {
-    if (section.pages.some(({ href }) => href === pathname)) return { section, href: pathname }
-  }
-
-  return { section: null, href: null }
+  return section ? { section, href } : { section: SECTIONS[0], href: OVERVIEW.href }
 }

@@ -61,7 +61,7 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
     <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) onCancel() }}>
       <DialogContent
         showCloseButton={false}
-        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden p-0 phone:p-0"
+        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden p-0 max-md:p-0"
         finalFocus={() => [returnFocus?.current, fallbackFocus?.current, opener].find(usableFocus) ?? null}
       >
         <DialogHeader className="shrink-0 space-y-1 border-b p-4 text-left">
@@ -83,7 +83,7 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
             <SwitchConfirmationSection reports={switchReports} notice={switchNotice} onConfirmationsChange={setConfirmations} />
           ) : null}
         </div>
-        <DialogFooter className="static m-0 shrink-0 p-4 phone:m-0">
+        <DialogFooter className="static m-0 shrink-0 p-4 max-md:m-0">
           <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={busy}>Cancel</Button>
           <Button type="button" size="sm" disabled={busy || (hasSwitch && confirmations === null)} onClick={() => { onConfirm(hasSwitch ? confirmations ?? [] : []) }}>
             {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}

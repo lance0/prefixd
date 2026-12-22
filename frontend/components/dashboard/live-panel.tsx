@@ -1,8 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useState } from "react"
-import { Fact, Facts } from "@/components/dashboard/facts"
+import { useState, type ReactNode } from "react"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useHealthDetail } from "@/hooks/use-api"
@@ -104,6 +103,10 @@ function incidentText({ operations }: HealthResponse): string {
   }
 }
 
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return <><dt className="text-muted-foreground">{label}</dt><dd className="min-w-0 wrap-break-word">{children}</dd></>
+}
+
 /** The word at the top of every page that says how current it is, and what is behind it. */
 export function LivePanel() {
   const [open, setOpen] = useState(false)
@@ -119,12 +122,12 @@ export function LivePanel() {
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger className={cn("min-h-10 rounded-sm text-muted-foreground hover:text-ink phone:min-h-11", old && "font-semibold text-act hover:text-act")}>
-        {word}
+      <PopoverTrigger className={cn("flex h-9 items-center gap-2 rounded-lg px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground max-md:h-10", old && "font-medium text-destructive hover:text-destructive")}>
+        <span aria-hidden="true" className={cn("size-2 rounded-full", old ? "bg-destructive" : freshness.state === "live" ? "bg-success" : "border-[1.5px] border-current")} />{word}
       </PopoverTrigger>
       <span role="status" className="sr-only">{old || freshness.state === "polling" ? `${word}. ${feedText(connectionState)}` : word}</span>
       <PopoverContent aria-label="Connection to the controller">
-        <Facts>
+        <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-6 gap-y-1.5">
           <Fact label="Updated">
             {freshness.ageMs === null ? "Never" : `${ago(freshness.ageMs)}, ${formatClock(controllerNow() - freshness.ageMs)}`}
           </Fact>
@@ -133,10 +136,10 @@ export function LivePanel() {
           <Fact label="Database">{know(databaseText)}</Fact>
           <Fact label="Automation">{know(automationText)}</Fact>
           <Fact label="Incident check">{know(incidentText)}</Fact>
-        </Facts>
-        <p className="mt-3 text-sm text-muted-foreground">{dataText(freshness)} {feedText(connectionState)}</p>
-        <p className="mt-3 text-sm text-muted-foreground">A connected router is not proof that it applies a rule.</p>
-        <Link href="/admin" onClick={() => setOpen(false)} className="mt-2 flex min-h-10 items-center hover:underline phone:min-h-11">System details</Link>
+        </dl>
+        <p className="mt-3 text-pretty text-xs text-muted-foreground">{dataText(freshness)} {feedText(connectionState)}</p>
+        <p className="mt-3 text-pretty text-xs text-muted-foreground">A connected router is not proof that it applies a rule.</p>
+        <Link href="/admin" onClick={() => setOpen(false)} className="mt-3 inline-block rounded-sm font-medium underline-offset-4 hover:underline">System details</Link>
       </PopoverContent>
     </Popover>
   )

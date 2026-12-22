@@ -1,22 +1,24 @@
 "use client"
 
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import Link from "next/link"
 import { usePathname, useSearchParams } from "next/navigation"
+import { Plus, Search as SearchIcon } from "lucide-react"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { ControllerStrip } from "@/components/dashboard/controller-strip"
 import { LivePanel } from "@/components/dashboard/live-panel"
+import { NowProvider, useNowView } from "@/components/dashboard/now-provider"
 import { Search } from "@/components/dashboard/search"
 import { SectionNav } from "@/components/dashboard/section-nav"
 import { ShortcutsDialog } from "@/components/dashboard/shortcuts-dialog"
+import { MenuButtons, Sidebar, useCollapsed } from "@/components/dashboard/sidebar"
+import { ViewSwitch } from "@/components/dashboard/view-switch"
 import { Button } from "@/components/ui/button"
-import { UserMenu } from "@/components/user-menu"
-import { useHealthDetail } from "@/hooks/use-api"
+import { Kbd } from "@/components/ui/kbd"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
-import { addressesInNeed, useNow } from "@/hooks/use-now"
+import { addressesInNeed } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
-import { HISTORY, NOW, placeOf, SETTINGS } from "@/lib/navigation"
+import { OVERVIEW, placeOf } from "@/lib/navigation"
 
 /** A new item is announced at most this often. */
 const ANNOUNCE_EVERY_MS = 10_000
@@ -64,35 +66,29 @@ function useNews(addresses: string[] | null | undefined, checked: boolean): stri
   return news
 }
 
-const menuLink = "flex min-h-10 items-center rounded-sm text-muted-foreground hover:text-ink aria-[current]:font-semibold aria-[current]:text-ink phone:h-14 phone:flex-1 phone:justify-center"
+/** Says what is new to a screen reader. */
+function News() {
+  const view = useNowView()
+  const news = useNews(addressesInNeed(view), view.rules.every(({ state }) => state.id !== "checking"))
 
-/** The menu entry Now, with how many addresses need a person while another page is open. */
-function NowLink({ current }: { current: "page" | "true" | undefined }) {
-  const view = useNow()
-  const addresses = addressesInNeed(view)
-  const news = useNews(addresses, view.rules.every(({ state }) => state.id !== "checking"))
-  const count = addresses?.length ?? 0
-
-  return (
-    <>
-      <Link href={NOW.href} aria-current={current} className={menuLink}>
-        {NOW.label}
-        {!current && addresses === null ? (
-          <span className="ml-1.5 font-semibold text-act" title="Count unknown"><span aria-hidden="true">?</span><span className="sr-only">, count unknown</span></span>
-        ) : null}
-        {!current && count > 0 ? (
-          <span className="ml-1.5 font-semibold text-act"><span aria-hidden="true">{count}</span><span className="sr-only">, {count} need{count === 1 ? "s" : ""} you</span></span>
-        ) : null}
-      </Link>
-      <span role="status" aria-label="News" className="sr-only">{news}</span>
-    </>
-  )
+  return <span role="status" aria-label="News" className="sr-only">{news}</span>
 }
 
-function Location() {
-  const { data: health, error } = useHealthDetail()
+/** Tells the page how much of the window the bar and its warnings take, for what sticks below them. */
+function useBarHeight() {
+  const bar = useRef<HTMLElement>(null)
 
-  return <span className="ml-2 min-w-0 truncate text-muted-foreground">{(!error && health?.pop) || "Location unknown"}</span>
+  useEffect(() => {
+    const element = bar.current
+
+    if (!element || !("ResizeObserver" in window)) return
+    const observer = new ResizeObserver(() => document.documentElement.style.setProperty("--bar", `${element.offsetHeight}px`))
+    observer.observe(element)
+
+    return () => observer.disconnect()
+  }, [])
+
+  return bar
 }
 
 /** Everything around a page: menu, warnings, search, shortcuts and the Add rule forms. */
@@ -102,41 +98,45 @@ export function Shell({ children }: { children: ReactNode }) {
   const [searchOpen, setSearchOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const { canWithdraw } = usePermissions()
-  const onNow = pathname === NOW.href
+  const [collapsed, toggle] = useCollapsed()
+  const bar = useBarHeight()
+  const showShortcuts = () => setShortcutsOpen(true)
 
   useKeyboardShortcuts({
     canAddRule: canWithdraw,
     onSearch: () => setSearchOpen(true),
-    onToggleHelp: () => setShortcutsOpen(true),
+    onToggleHelp: showShortcuts,
   })
 
   return (
-    <div className="min-h-dvh">
-      <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-md focus:border focus:bg-popover focus:p-3">Skip to content</a>
-      <header>
-        <div className="page-width flex h-16 items-center phone:h-13">
-          <Link href={NOW.href} className="rounded-sm text-[19px] font-bold text-held">prefixd</Link>
-          <Location />
-          <nav aria-label="Main" className="ml-12 flex gap-6 phone:fixed phone:inset-x-0 phone:bottom-0 phone:z-40 phone:ml-0 phone:items-center phone:gap-0 phone:border-t phone:bg-background phone:pb-[env(safe-area-inset-bottom)]">
-            <NowLink current={onNow ? "page" : section === null ? "true" : undefined} />
-            {[HISTORY, SETTINGS].map((entry) => (
-              <Link key={entry.label} href={entry.pages[0].href} aria-current={entry === section ? "true" : undefined} className={menuLink}>{entry.label}</Link>
-            ))}
-            {onNow && canWithdraw ? <Button variant="outline" className="mr-4 hidden phone:inline-flex" onClick={() => openAddRule()}>Add rule</Button> : null}
-          </nav>
-          <div className="ml-auto flex shrink-0 items-center gap-6 pl-2 phone:gap-5 max-[360px]:gap-3">
-            <button type="button" onClick={() => setSearchOpen(true)} aria-keyshortcuts="/ Meta+K Control+K" className="min-h-10 rounded-sm text-muted-foreground hover:text-ink phone:min-h-11">Search</button>
-            <LivePanel />
-            <UserMenu onShortcuts={() => setShortcutsOpen(true)} />
-          </div>
+    <NowProvider>
+      <div className="flex min-h-dvh">
+        <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-popover focus:p-3 focus:shadow-lg">Skip to content</a>
+        <Sidebar collapsed={collapsed} onShortcuts={showShortcuts} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <header ref={bar} className="sticky top-0 z-20 border-b bg-background">
+            <div className="flex h-14 items-center gap-2 px-4 lg:px-6">
+              <MenuButtons collapsed={collapsed} onToggle={toggle} onShortcuts={showShortcuts} />
+              {pathname === OVERVIEW.href ? <ViewSwitch /> : <span className="truncate font-medium">{section.label}</span>}
+              <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
+                <LivePanel />
+                <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts="/ Meta+K Control+K" className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
+                  <SearchIcon />Search<Kbd aria-hidden="true" className="ml-auto">/</Kbd>
+                </Button>
+                <Button variant="ghost" size="icon" aria-label="Search" onClick={() => setSearchOpen(true)} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
+                {canWithdraw ? <Button data-add-rule onClick={() => openAddRule()} className="max-sm:size-10 max-sm:p-0"><Plus /><span className="max-sm:sr-only">Add rule</span></Button> : null}
+              </div>
+            </div>
+            <ControllerStrip />
+          </header>
+          <SectionNav />
+          <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-7xl min-w-0 flex-1 px-4 pb-16 outline-hidden lg:px-6">{children}</main>
         </div>
-        <ControllerStrip />
-      </header>
-      <SectionNav />
-      <main id="main-content" tabIndex={-1} data-section={section ? "" : undefined} className="page-width min-w-0 pb-24 outline-hidden">{children}</main>
+      </div>
+      <News />
       <Search open={searchOpen} onOpenChange={setSearchOpen} />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <AddRuleForms />
-    </div>
+    </NowProvider>
   )
 }

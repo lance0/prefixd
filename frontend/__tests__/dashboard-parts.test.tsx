@@ -1,13 +1,10 @@
 import { act, render, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { Group } from "@/components/dashboard/group"
-import { LifeAxis, LifeLine, TimeLeft } from "@/components/dashboard/life-line"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Proof } from "@/components/dashboard/proof"
-import { AddressCell, Cell, ReportCell, Row, RowTable, RuleWhyCell, type Column } from "@/components/dashboard/row"
 import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
+import { TimeLeft } from "@/components/dashboard/time-left"
 import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation } from "@/lib/api"
-import { SCALES } from "@/lib/rule-scale"
 import type { RuleState, RuleStateContext } from "@/lib/rule-state"
 
 const NOW = Date.parse("2026-12-22T17:00:00Z")
@@ -69,69 +66,6 @@ function stopClock() {
   beforeEach(() => vi.useFakeTimers({ now: NOW }))
   afterEach(() => vi.useRealTimers())
 }
-
-const columns: Column[] = [{ label: "Address", span: 2 }, { label: "Rule", span: 3 }]
-
-describe("row", () => {
-  it("is a table with one link per rule, and keeps hidden headers for screen readers", () => {
-    render(
-      <RowTable label="Needs you" columns={columns} hideHeader>
-        <Row kind="live">
-          <AddressCell address="203.0.113.10" href="/mitigations/rule-1" />
-          <Cell span={3} slot="rule">Drop UDP port 53</Cell>
-          <ReportCell size="Size not loaded" />
-        </Row>
-      </RowTable>,
-    )
-    const table = screen.getByRole("table", { name: "Needs you" })
-    expect(within(table).getAllByRole("columnheader")).toHaveLength(2)
-    expect(within(table).getAllByRole("link")).toHaveLength(1)
-    expect(screen.getByRole("link", { name: "203.0.113.10" })).toHaveAttribute("href", "/mitigations/rule-1")
-    expect(screen.getByRole("cell", { name: "Size not loaded" })).toBeInTheDocument()
-  })
-
-  it("replaces the link with a named checkbox while selecting", () => {
-    const onChange = vi.fn()
-    render(<AddressCell address="203.0.113.10" href="/x" selection={{ checked: false, label: "Select 203.0.113.10, Drop UDP port 53", onChange }} />)
-    expect(screen.queryByRole("link")).not.toBeInTheDocument()
-    screen.getByRole("checkbox", { name: "Select 203.0.113.10, Drop UDP port 53" }).click()
-    expect(onChange).toHaveBeenCalledExactlyOnceWith(true)
-  })
-
-  it("says nothing more about a rule without a problem or detail", () => {
-    const { container, rerender } = render(<RuleWhyCell state={state("held", "held", "held")} />)
-    expect(container).toBeEmptyDOMElement()
-    rerender(<RuleWhyCell state={{ ...state("missing", "broken", "needs_you"), problem: "Missing from the speaker.", detail: "Assume the traffic still arrives." }} />)
-    expect(screen.getByText("Missing from the speaker.")).toHaveClass("text-act")
-    expect(container).toHaveTextContent("Missing from the speaker. Assume the traffic still arrives.")
-  })
-})
-
-describe("life line", () => {
-  stopClock()
-
-  const line = (expiresAt: string, given: RuleState) =>
-    render(<LifeLine state={given} expiresAt={expiresAt} scale={SCALES[0]} />).container.querySelector("[data-slot=life-line]")
-
-  it("is as long as the time left on the scale, in the kind of the state", () => {
-    const held = line(at(900), state("held", "held", "held"))
-    expect(held).toHaveStyle({ "--left": "50%" })
-    expect(held).toHaveAttribute("data-line", "held")
-    expect(held).toHaveAttribute("aria-hidden", "true")
-  })
-
-  it("is absent without a usable end, or when the state has no line", () => {
-    expect(line("", state("held", "held", "held"))).toBeNull()
-    expect(line(at(-1), state("held", "held", "held"))).toBeNull()
-    expect(line(at(900), state("withdrawing"))).toBeNull()
-  })
-
-  it("keeps the axis out of the accessibility tree, since every row says its time", () => {
-    const { container } = render(<LifeAxis scale={SCALES[0]} />)
-    expect(container.firstElementChild).toHaveAttribute("aria-hidden", "true")
-    expect(container).toHaveTextContent("now10 min20 min30 min")
-  })
-})
 
 describe("time left", () => {
   stopClock()
@@ -249,11 +183,9 @@ describe("proof", () => {
 })
 
 describe("headings and states", () => {
-  it("has one page title and a heading per group", () => {
-    render(<><PageHeader title="1 address needs you" note="2 rules active." /><Group title="Needs you" note="Could not be read." noteTone="wait">rows</Group></>)
+  it("has one page title", () => {
+    render(<PageHeader title="1 address needs you" note="2 rules active." />)
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 address needs you")
-    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(/^Needs you$/)
-    expect(screen.getByText("Could not be read.")).toHaveClass("text-wait")
   })
 
   it("keeps failed, stale and loading apart", () => {

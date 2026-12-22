@@ -25,11 +25,32 @@ function resolve(theme: Theme, value: string): Rgb {
   const reference = value.match(/^var\(--([\w-]+)\)$/)
 
   if (reference) return token(theme, reference[1])
-  const mix = value.match(/^color-mix\(in srgb, (var\([^)]+\)) (\d+)%, (var\([^)]+\))\)$/)
+  const oklch = value.match(/^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/)
 
-  if (mix) return blend(resolve(theme, mix[1]), resolve(theme, mix[3]), Number(mix[2]) / 100)
+  if (oklch) return fromOklch(Number(oklch[1]), Number(oklch[2]), Number(oklch[3]))
 
   throw new Error(`cannot read the color ${value}`)
+}
+
+/** Through OKLab and linear sRGB, as a browser paints it. */
+function fromOklch(lightness: number, chroma: number, hue: number): Rgb {
+  const a = chroma * Math.cos((hue * Math.PI) / 180)
+  const b = chroma * Math.sin((hue * Math.PI) / 180)
+  const long = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3
+  const medium = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3
+  const short = (lightness - 0.0894841775 * a - 1.291485548 * b) ** 3
+
+  const channel = (linear: number) => {
+    const value = Math.min(1, Math.max(0, linear))
+
+    return 255 * (value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055)
+  }
+
+  return [
+    channel(4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short),
+    channel(-1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short),
+    channel(-0.0041960863 * long - 0.7034186147 * medium + 1.707614701 * short),
+  ]
 }
 
 export function blend(over: Rgb, under: Rgb, share: number): Rgb {
@@ -38,7 +59,7 @@ export function blend(over: Rgb, under: Rgb, share: number): Rgb {
   return [channel(0), channel(1), channel(2)]
 }
 
-/** The color a token has in a theme, following var() and color-mix(). An unknown token throws. */
+/** The color a token has in a theme, following var(). An unknown token throws. */
 export function token(theme: Theme, name: string): Rgb {
   const value = themes[theme].get(name)
 

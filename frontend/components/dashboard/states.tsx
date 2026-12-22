@@ -6,8 +6,8 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 // Shared list states. A failed read must never look like an empty list, so
 // "no data", "could not load" and "loaded earlier" are separate components.
 
-/** On the page edge; pages that have not moved yet still put these inside a box with a border. */
-const BLOCK = "py-6 in-[.border]:px-6"
+/** Inside a card or a box with a border there is room at the sides too. */
+const BLOCK = "py-6 in-[.border]:px-4 in-data-[slot=card]:px-4"
 
 interface EmptyStateProps {
   title: string
@@ -20,8 +20,8 @@ interface EmptyStateProps {
 export function EmptyState({ title, description, action }: EmptyStateProps) {
   return (
     <div className={BLOCK}>
-      <p className="font-semibold">{title}</p>
-      {description ? <p className="max-w-[68ch] text-pretty text-muted-foreground">{description}</p> : null}
+      <p className="font-medium">{title}</p>
+      {description ? <p className="max-w-[68ch] mt-0.5 text-pretty text-muted-foreground">{description}</p> : null}
       {action ? <div className="pt-4">{action}</div> : null}
     </div>
   )
@@ -40,11 +40,11 @@ interface ErrorStateProps {
 export function ErrorState({ title, detail, onRetry, retryLabel = "Retry" }: ErrorStateProps) {
   return (
     <div role="alert" className={BLOCK}>
-      <p className="font-semibold text-act">{title}</p>
-      {detail ? <p className="max-w-[68ch] text-pretty text-muted-foreground">{detail}</p> : null}
+      <p className="font-medium text-destructive">{title}</p>
+      {detail ? <p className="max-w-[68ch] mt-0.5 text-pretty text-muted-foreground">{detail}</p> : null}
       {onRetry ? (
         <div className="pt-4">
-          <Button variant="outline" size="lg" onClick={onRetry}>{retryLabel}</Button>
+          <Button variant="outline" size="sm" onClick={onRetry}>{retryLabel}</Button>
         </div>
       ) : null}
     </div>
@@ -66,10 +66,10 @@ export function StaleState({ title, readAt, onRetry }: StaleStateProps) {
   return (
     <div role="status" className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3">
       <p className="text-pretty">
-        <strong className="font-semibold text-wait">{title}</strong>{" "}
+        <strong className="font-medium text-warning">{title}</strong>{" "}
         {readAt === null ? "What you see is from an earlier read." : <>What you see was read at <time dateTime={readAt}>{formatMoment(readAt)}</time>.</>}
       </p>
-      <Button variant="outline" size="lg" onClick={onRetry}>Retry</Button>
+      <Button variant="outline" size="sm" onClick={onRetry}>Retry</Button>
     </div>
   )
 }
@@ -77,9 +77,9 @@ export function StaleState({ title, readAt, onRetry }: StaleStateProps) {
 /** Rows as high as the ones they stand for. They appear after 300 ms, so a quick answer does not flash. */
 export function LoadingRows({ label, rows = 3 }: { label: string; rows?: number }) {
   return (
-    <div role="status" aria-label={label} className="[animation:appear_0s_300ms_both] [[data-slot=card]_&]:px-6">
+    <div role="status" aria-label={label} className="[animation:appear_0s_300ms_both] in-data-[slot=card]:px-4">
       {Array.from({ length: rows }, (_, row) => (
-        <div key={row} className="flex h-13 items-center gap-6 border-b">
+        <div key={row} className="flex h-12 items-center gap-6 border-b last:border-0">
           <Skeleton className="h-5 w-1/6" />
           <Skeleton className="h-5 flex-1" />
           <Skeleton className="h-5 w-16" />

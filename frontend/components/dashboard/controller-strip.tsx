@@ -1,6 +1,7 @@
 "use client"
 
 import type { ReactNode } from "react"
+import { CircleAlert, TriangleAlert } from "lucide-react"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 import { heldPeerAdminState } from "@/components/dashboard/peer-admin-state"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -260,7 +261,7 @@ function useWarnings(): Warning[] {
 }
 
 function WarningText({ serious, lead, rest }: Warning) {
-  return <><strong className={cn("font-semibold", serious ? "text-act" : "text-wait")}>{lead}</strong>{rest ? <> {rest}</> : null}</>
+  return <><strong className={cn("font-medium", serious ? "text-destructive" : "text-warning")}>{lead}</strong>{rest ? <> {rest}</> : null}</>
 }
 
 /** One line under the top bar on every page: the most serious warning, and how many more there are. */
@@ -269,25 +270,26 @@ export function ControllerStrip() {
 
   if (!first) return null
 
+  const Icon = first.serious ? TriangleAlert : CircleAlert
+
   return (
-    <div className="bg-raised">
-      <div className="page-width flex justify-between gap-4 py-3 phone:flex-wrap phone:gap-y-0">
-        <p role="status" aria-label="Controller warning" className="min-w-0 text-pretty wrap-anywhere">
-          <WarningText key={first.id} {...first} />
-        </p>
-        {others.length > 0 ? (
-          <Popover>
-            <PopoverTrigger className="shrink-0 self-start rounded-sm underline decoration-edge underline-offset-4 hover:decoration-ink phone:min-h-11">
-              {others.length} more {others.length === 1 ? "warning" : "warnings"}
-            </PopoverTrigger>
-            <PopoverContent aria-label="More warnings">
-              <ul className="grid gap-4">
-                {others.map((warning) => <li key={warning.id} className="wrap-anywhere"><WarningText {...warning} /></li>)}
-              </ul>
-            </PopoverContent>
-          </Popover>
-        ) : null}
-      </div>
+    <div className={cn("flex items-start justify-between gap-x-4 border-t px-4 py-2 max-md:flex-wrap lg:px-6", first.serious ? "bg-destructive/10" : "bg-warning/10")}>
+      <p role="status" aria-label="Controller warning" className="flex min-w-0 gap-2.5 text-pretty wrap-anywhere">
+        <Icon aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0", first.serious ? "text-destructive" : "text-warning")} />
+        <span><WarningText key={first.id} {...first} /></span>
+      </p>
+      {others.length > 0 ? (
+        <Popover>
+          <PopoverTrigger className="shrink-0 rounded-sm underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground max-md:min-h-9 max-md:pl-6.5">
+            {others.length} more {others.length === 1 ? "warning" : "warnings"}
+          </PopoverTrigger>
+          <PopoverContent aria-label="More warnings">
+            <ul className="grid gap-3">
+              {others.map((warning) => <li key={warning.id} className="wrap-anywhere"><WarningText {...warning} /></li>)}
+            </ul>
+          </PopoverContent>
+        </Popover>
+      ) : null}
     </div>
   )
 }

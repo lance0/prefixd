@@ -126,11 +126,11 @@ export function WithdrawConfirmDialog({
             readOnly={reasonReadOnly}
             onChange={reasonReadOnly ? undefined : (event) => setReason(event.target.value)}
           />
-          <p id={`${reasonId}-count`} className={overLimit ? "mt-1 text-sm text-act" : "mt-1 text-sm text-muted-foreground"}>
+          <p id={`${reasonId}-count`} className={overLimit ? "mt-1 text-sm text-destructive" : "mt-1 text-sm text-muted-foreground"}>
             Saved with your name. <span>{reasonBytes} / {MAX_REASON_BYTES} bytes{overLimit ? " (over limit)" : ""}</span>
           </p>
           {error && (
-            <div role="alert" className="mt-2 text-act">
+            <div role="alert" className="mt-2 text-destructive">
               <p>{error}</p>
               {errorDetail && <p>{errorDetail}</p>}
             </div>
@@ -166,7 +166,7 @@ export function WithdrawnRule({ rule }: { rule: Mitigation }) {
 
   return (
     <>
-      <p className="text-ink">
+      <p className="text-foreground">
         prefixd stops asking routers to do this: {ruleWords(rule)}.{" "}
         {report
           ? `The attack was last reported ${durationWords(now - Date.parse(report.ingested_at))} ago${size ? ` at ${size}` : ""}, so expect that traffic again.`

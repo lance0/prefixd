@@ -26,6 +26,7 @@ let mitigations: Mitigation[]
 
 beforeEach(() => {
   mitigations = []
+  window.localStorage.clear()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
   Element.prototype.scrollIntoView ??= vi.fn()
@@ -44,6 +45,7 @@ beforeEach(() => {
 })
 
 async function open(url: string, role: OperatorRole = "admin", page = <h1 tabIndex={-1}>Page</h1>) {
+  controller.requests.length = 0
   signIn(controller, "credentials", operatorResponse(role))
   const app = renderApp(<TimeZoneProvider><WebSocketProvider><Shell>{page}</Shell></WebSocketProvider></TimeZoneProvider>, { url })
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1))
@@ -62,7 +64,7 @@ describe("menu", () => {
     expect(screen.getByRole("main")).toHaveAttribute("id", "main-content")
     expect(within(screen.getByRole("main")).getByRole("heading", { level: 1 })).toHaveTextContent("Page")
     expect(await screen.findByText("iad1")).toBeInTheDocument()
-    expect(menu().getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["/", "/mitigations", "/config"])
+    expect(menu().getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(["/", "/mitigations", "/correlation/groups", "/events", "/config", "/correlation"])
     expect(menu().getByRole("link", { name: "History" })).toHaveAttribute("aria-current")
     expect(menu().getByRole("link", { name: "Settings" })).not.toHaveAttribute("aria-current")
     expect(within(screen.getByRole("navigation", { name: "History" })).getByRole("link", { name: "Reports" })).toHaveAttribute("aria-current", "page")
@@ -76,14 +78,13 @@ describe("menu", () => {
 
   // Defense in depth: the controller enforces each role.
   it.each([
-    ["viewer", ["Rules", "Reports", "Groups"], ["Playbooks", "Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
-    ["operator", ["Rules", "Reports", "Groups", "Changes"], ["Playbooks", "Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
-    ["admin", ["Rules", "Reports", "Groups", "Changes"], ["Playbooks", "Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "Access", "System"]],
+    ["viewer", ["Reports", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
+    ["operator", ["Reports", "Changes", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
+    ["admin", ["Reports", "Changes", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "Access", "System"]],
   ] as const)("shows a %s the expected pages", async (role, history, settings) => {
     const first = await open("/events", role)
     expect(names("History")).toEqual(history)
     first.unmount()
-    controller.requests.length = 0
     await open("/scrubbers", role)
     expect(names("Settings")).toEqual(settings)
   })
@@ -91,7 +92,7 @@ describe("menu", () => {
   it("hides Access until the session settles", async () => {
     controller.route("GET", "/v1/health", () => deferred<Response>().promise)
     controller.route("GET", "/v1/auth/me", () => deferred<Response>().promise)
-    renderApp(<TimeZoneProvider><WebSocketProvider><Shell>Page</Shell></WebSocketProvider></TimeZoneProvider>, { url: "/config" })
+    renderApp(<TimeZoneProvider><WebSocketProvider><Shell>Page</Shell></WebSocketProvider></TimeZoneProvider>, { url: "/admin" })
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1))
     expect(screen.getByRole("link", { name: "System" })).toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "Access" })).not.toBeInTheDocument()
@@ -106,9 +107,9 @@ describe("menu", () => {
       return <h1>Draft</h1>
     }
 
-    const { router } = await open("/config", "admin", <Draft />)
+    const { router } = await open("/correlation", "admin", <Draft />)
     const select = screen.getByRole("combobox", { name: "Settings" })
-    expect(select).toHaveDisplayValue("Playbooks")
+    expect(select).toHaveDisplayValue("Detectors")
     await choose(select, "Scrubbers")
     expect(confirm).toHaveBeenCalledOnce()
     expect(router.push).not.toHaveBeenCalled()
@@ -120,27 +121,27 @@ describe("menu", () => {
 
 describe("what needs a person", () => {
   it.each([
-    [["203.0.113.1"], "Now, 1 needs you", "Now1"],
-    [["203.0.113.1", "203.0.113.2"], "Now, 2 need you", "Now2"],
-    [[], "Now", "Now"],
+    [["203.0.113.1"], "Overview, 1 needs you", "Overview1"],
+    [["203.0.113.1", "203.0.113.2"], "Overview, 2 need you", "Overview2"],
+    [[], "Overview", "Overview"],
   ])("counts %j on another page", async (addresses, name, shown) => {
     mitigations = addresses.map(missing)
     await open("/events")
     const link = await menu().findByRole("link", { name })
-    const visible = Array.from(link.childNodes, (node) => (node instanceof Element ? node.querySelector("[aria-hidden]")?.textContent : node.textContent)).join("")
+    const visible = Array.from(link.querySelectorAll("span:not(:has(*)):not(.sr-only)"), (node) => node.textContent).join("")
     expect(visible).toBe(shown)
   })
 
-  it("does not count on Now itself, where the page says it", async () => {
+  it("does not count on Overview itself, where the page says it", async () => {
     mitigations = [missing("203.0.113.1")]
     await open("/")
-    expect(menu().getByRole("link", { name: "Now" })).toHaveAttribute("aria-current", "page")
+    expect(menu().getByRole("link", { name: "Overview" })).toHaveAttribute("aria-current", "page")
   })
 
   it("shows that a failed count is unknown, never nothing", async () => {
     controller.route("GET", "/v1/mitigations", () => failure(503))
     await open("/events")
-    const link = await menu().findByRole("link", { name: "Now, count unknown" })
+    const link = await menu().findByRole("link", { name: "Overview, count unknown" })
     expect(within(link).getByText("?")).toBeVisible()
   })
 
@@ -184,10 +185,10 @@ describe("what needs a person", () => {
   })
 })
 
-describe("Add rule on the phone's bar", () => {
-  it.each([["/", "operator", true], ["/", "viewer", false], ["/events", "admin", false]] as const)("on %s for a %s: %s", async (url, role, shown) => {
+describe("Add rule in the bar", () => {
+  it.each([["/", "operator", true], ["/", "viewer", false], ["/events", "admin", true], ["/admin", "viewer", false]] as const)("on %s for a %s: %s", async (url, role, shown) => {
     await open(url, role)
-    const button = menu().queryByRole("button", { name: "Add rule", hidden: true })
+    const button = screen.queryByRole("button", { name: "Add rule" })
 
     if (!shown) {
       expect(button).not.toBeInTheDocument()
@@ -197,6 +198,55 @@ describe("Add rule on the phone's bar", () => {
 
     fireEvent.click(button!)
     expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+  })
+})
+
+describe("the size of the menu", () => {
+  it("keeps every name for a screen reader when only icons are left, and remembers it", async () => {
+    const first = await open("/events")
+    const labels = names("Main")
+    const toggle = screen.getByRole("button", { name: "Menu labels" })
+    // Without a choice a window of this width, 1024, shows them.
+    expect(toggle).toHaveAttribute("aria-pressed", "true")
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute("aria-pressed", "false")
+    expect(names("Main")).toEqual(labels)
+    first.unmount()
+    await open("/events")
+    expect(screen.getByRole("button", { name: "Menu labels" })).toHaveAttribute("aria-pressed", "false")
+  })
+
+  it("opens as a drawer on a phone, and closes when a page is chosen", async () => {
+    await open("/events")
+    fireEvent.click(screen.getByRole("button", { name: "Open the menu" }))
+    const drawer = await screen.findByRole("dialog", { name: "Menu" })
+    fireEvent.click(within(drawer).getByRole("link", { name: "Playbooks" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  })
+})
+
+describe("Overview or Live", () => {
+  const current = () => within(screen.getByRole("navigation", { name: "View" })).getByRole("link", { current: "page" })
+
+  it("opens what the address names, and remembers it for an address that names nothing", async () => {
+    const plain = await open("/")
+    expect(current()).toHaveTextContent("Overview")
+    expect(screen.getByRole("link", { name: "Live" })).toHaveAttribute("href", "/?view=live")
+    plain.unmount()
+    const live = await open("/?view=live")
+    expect(current()).toHaveTextContent("Live")
+    live.unmount()
+    const again = await open("/")
+    expect(current()).toHaveTextContent("Live")
+    again.unmount()
+    // The address wins over what was remembered.
+    await open("/?view=overview")
+    expect(current()).toHaveTextContent("Overview")
+  })
+
+  it("is only on that page", async () => {
+    await open("/events")
+    expect(screen.queryByRole("navigation", { name: "View" })).not.toBeInTheDocument()
   })
 })
 

@@ -1,18 +1,13 @@
 import type React from "react"
 import type { Metadata, Viewport } from "next"
-import { Atkinson_Hyperlegible_Next } from "next/font/google"
+import { GeistMono } from "geist/font/mono"
+import { GeistSans } from "geist/font/sans"
 import "./globals.css"
 import { SWRProvider } from "@/components/swr-provider"
 import { AuthProvider } from "@/hooks/use-auth"
 import { ThemeProvider } from "@/components/theme-provider"
 import { Toaster } from "@/components/ui/toast"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
-
-// Downloaded at build time and served by us. It keeps 0 and O, and 1 and l, apart in addresses.
-const atkinson = Atkinson_Hyperlegible_Next({
-  subsets: ["latin"],
-  variable: "--font-atkinson",
-})
 
 export const metadata: Metadata = {
   title: "prefixd Dashboard",
@@ -39,10 +34,10 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  // Match the page background in each theme (globals.css --page).
+  // Match the page background in each theme (globals.css --background).
   themeColor: [
     { media: "(prefers-color-scheme: light)", color: "#ffffff" },
-    { media: "(prefers-color-scheme: dark)", color: "#18211d" },
+    { media: "(prefers-color-scheme: dark)", color: "#0a0a0a" },
   ],
 }
 
@@ -52,7 +47,7 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className={`bg-background ${atkinson.variable}`} suppressHydrationWarning>
+    <html lang="en" className={`bg-background ${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
       <body className="font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="dark" enableSystem disableTransitionOnChange>
           <AuthProvider>

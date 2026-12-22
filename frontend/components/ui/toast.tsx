@@ -64,13 +64,13 @@ function ToastList() {
       aria-hidden={false}
       aria-live={item.priority === "high" ? "off" : undefined}
       data-slot="toast"
-      className="rounded-md border bg-popover p-4 text-popover-foreground shadow-[0_8px_24px_#0b120e1f] data-ending-style:opacity-0 data-limited:hidden motion-safe:transition-opacity"
+      className="rounded-lg bg-popover p-4 text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/10 data-ending-style:opacity-0 data-limited:hidden motion-safe:transition-opacity"
     >
       <ToastPrimitive.Content className="flex items-start gap-4">
         <div className="min-w-0 flex-1 wrap-anywhere">
           <ToastPrimitive.Title
             render={<p />}
-            className={cn("font-semibold", item.type === "error" && "text-act", item.type === "warning" && "text-wait")}
+            className={cn("font-semibold", item.type === "error" && "text-destructive", item.type === "warning" && "text-warning")}
           />
           <ToastPrimitive.Description className="text-sm text-muted-foreground" />
         </div>
@@ -83,12 +83,12 @@ function ToastList() {
   ))
 }
 
-/** Where messages appear: at the bottom right, and on a phone above the menu bar. */
+/** Where messages appear: at the bottom right, and on a phone in the same place. */
 export function Toaster() {
   return (
     <ToastPrimitive.Provider toastManager={manager}>
       <ToastPrimitive.Portal>
-        <ToastPrimitive.Viewport className="fixed right-6 bottom-6 z-60 flex w-[min(392px,100%-32px)] flex-col gap-2 phone:right-4 phone:bottom-[calc(57px+env(safe-area-inset-bottom)+16px)]">
+        <ToastPrimitive.Viewport className="fixed right-6 bottom-6 z-60 flex w-[min(392px,100%-32px)] flex-col gap-2 max-md:right-4 max-md:bottom-[calc(env(safe-area-inset-bottom)+16px)]">
           <ToastList />
         </ToastPrimitive.Viewport>
       </ToastPrimitive.Portal>

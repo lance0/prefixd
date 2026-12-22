@@ -167,20 +167,20 @@ function SearchBody({ close }: { close: () => void }) {
         aria-label="Search"
         placeholder="Address, rule, report or page"
         maxLength={MAX_BYTES}
-        className="h-14 w-full shrink-0 border-b bg-transparent pr-14 pl-6 outline-hidden placeholder:text-muted-foreground phone:pl-4"
+        className="h-14 w-full shrink-0 border-b bg-transparent pr-14 pl-6 outline-hidden placeholder:text-muted-foreground max-md:pl-4"
       />
-      <Autocomplete.Status className="px-6 text-sm text-muted-foreground not-empty:pt-4 phone:px-4">{status}</Autocomplete.Status>
+      <Autocomplete.Status className="px-6 text-sm text-muted-foreground not-empty:pt-4 max-md:px-4">{status}</Autocomplete.Status>
       <Autocomplete.List className="min-h-0 flex-1 overflow-y-auto pb-2">
         {(group: ResultGroup) => (
           <Autocomplete.Group key={group.value} items={group.items}>
-            <Autocomplete.GroupLabel className="px-6 pt-4 pb-1 text-sm text-muted-foreground phone:px-4">{group.value}</Autocomplete.GroupLabel>
+            <Autocomplete.GroupLabel className="px-6 pt-4 pb-1 text-sm text-muted-foreground max-md:px-4">{group.value}</Autocomplete.GroupLabel>
             <Autocomplete.Collection>
               {(item: Result) => (
                 <Autocomplete.Item
                   key={item.id}
                   value={item}
                   onClick={item.open}
-                  className="flex min-h-10 cursor-pointer scroll-my-2 items-center justify-between gap-4 px-6 py-2 data-highlighted:bg-raised dark:data-highlighted:bg-track phone:min-h-11 phone:px-4"
+                  className="flex min-h-10 cursor-pointer scroll-my-2 items-center justify-between gap-4 px-6 py-2 data-highlighted:bg-muted dark:data-highlighted:bg-border max-md:min-h-11 max-md:px-4"
                 >
                   {item.content}
                 </Autocomplete.Item>
@@ -208,7 +208,7 @@ export function Search({ open, onOpenChange }: SearchProps) {
         ref={popup}
         aria-describedby={undefined}
         initialFocus={() => popup.current?.querySelector("input") ?? true}
-        className="top-[10dvh] flex max-h-[80dvh] translate-y-0 flex-col gap-0 overflow-hidden p-0 phone:p-0"
+        className="top-[10dvh] flex max-h-[80dvh] translate-y-0 flex-col gap-0 overflow-hidden p-0 max-md:p-0"
       >
         <DialogTitle className="sr-only">Search</DialogTitle>
         <SearchBody close={() => onOpenChange(false)} />
