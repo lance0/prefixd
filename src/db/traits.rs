@@ -377,6 +377,9 @@ pub trait RepositoryTrait: Send + Sync {
         event: &AttackEvent,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
+    /// Whether the newest ban permits an outgoing release. Never infer
+    /// direction from the unban's traffic measurements.
+    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool>;
     /// Find the most recent ban event by external_event_id.
     /// Used for duplicate detection (ban) and correlation (unban).
     /// external_event_id should be unique per ban occurrence. This method returns

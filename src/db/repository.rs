@@ -960,8 +960,9 @@ impl Repository {
             INSERT INTO events (
                 event_id, external_event_id, source, event_timestamp, ingested_at,
                 victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop,
+                schema_version, outcome, outcome_reason
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21)
             "#,
         )
         .bind(event.event_id)
@@ -983,6 +984,8 @@ impl Repository {
         .bind(unban.map(|(_, targets, _)| targets))
         .bind(unban.map(|(_, _, deferred)| deferred))
         .bind(&event.ban_admission_pop)
+        .bind((event.outcome.outcome != crate::domain::EventOutcome::NotRecorded).then(|| event.outcome.outcome.as_str()))
+        .bind(&event.outcome.outcome_reason)
         .execute(connection)
         .await?;
         Ok(())
@@ -2365,6 +2368,27 @@ impl RepositoryTrait for Repository {
         let replay = Self::unban_replay_on(&mut tx, pop, source, external_id).await?;
         tx.commit().await?;
         Ok(replay)
+    }
+
+    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool> {
+        let mut connection = self.bounded_read_connection().await?;
+        // Older rows could contain arbitrary data under _prefixd.
+        Ok(sqlx::query_scalar(
+            "SELECT CASE
+                WHEN schema_version < 2 THEN true
+                WHEN outcome = 'outgoing_only' THEN false
+                WHEN raw_details #>> '{_prefixd,direction}' IS NULL THEN true
+                ELSE raw_details #>> '{_prefixd,direction}' = 'outgoing'
+                     AND cardinality(outcome_mitigation_ids) > 0 END
+             FROM events WHERE source = $1 AND action = 'ban'
+               AND prefixd_victim_inet(victim_ip) = $2::inet
+             ORDER BY ingested_at DESC, event_id DESC LIMIT 1",
+        )
+        .bind(source)
+        .bind(victim)
+        .fetch_optional(&mut *connection)
+        .await?
+        .unwrap_or(false))
     }
 
     async fn find_ban_event_by_external_id(
@@ -6663,6 +6687,9 @@ mod unban_plan_under_lock {
     fn unban(source: &str, victim: &str) -> AttackEvent {
         AttackEvent::from_input(AttackEventInput {
             event_id: Some(format!("unban-{}", Uuid::new_v4())),
+            direction: None,
+            outgoing_pps: None,
+            outgoing_bps: None,
             timestamp: micros(Utc::now()),
             source: source.into(),
             victim_ip: victim.into(),

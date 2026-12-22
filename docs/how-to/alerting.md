@@ -290,7 +290,9 @@ destinations:
 `mitigation.created` triggers an incident whose deduplication key is the
 mitigation ID. `mitigation.withdrawn` and `mitigation.expired` resolve it with
 the same key, so include all three events or incidents stay open.
-`events_url` defaults to `https://events.pagerduty.com/v2/enqueue`. An account
+`event.outgoing_only` triggers an incident whose deduplication key is the
+stored event ID and has no resolve; close it by hand. `events_url` defaults to
+`https://events.pagerduty.com/v2/enqueue`. An account
 in PagerDuty's EU service region sets
 `events_url: "https://events.eu.pagerduty.com/v2/enqueue"`.
 
@@ -319,6 +321,9 @@ creates an alert whose alias is the mitigation ID. A later
 Opsgenie's close API, using the same alias. It never creates an alert, so a
 destination whose filter lists only withdrawal or expiry opens no alerts at
 all. To alert only on new mitigations, send only `mitigation.created` there.
+
+`event.outgoing_only` creates an alert whose alias is the stored event ID and
+is never closed by prefixd; close it by hand.
 
 Opsgenie accepts create and close requests with HTTP 202 and processes them
 later. For withdrawal, expiry and creation, prefixd treats the 202 as delivery
@@ -419,6 +424,7 @@ prefixd sends these events:
 | `mitigation.created` | A new mitigation is admitted, from a detector or by hand. Also sent in dry-run. Not sent when an event extends an existing mitigation. |
 | `mitigation.withdrawn` | An operator withdraws a mitigation, a detector sends an unban, a safelist addition withdraws one, or the controller completes a pending withdrawal. |
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
+| `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent once per stored report; a duplicate sends nothing. |
 
 Filters still accept `config.reloaded` and `guardrail.rejected` so
 configuration files written by older releases keep loading, but prefixd sends
@@ -431,6 +437,11 @@ lists `test` is refused. `operations.degraded` and `operations.recovered` are
 not filter values either; a file or editor save that lists them is refused
 with guidance to set [`operations: true`](#send-operational-incidents)
 instead.
+
+A destination with an explicit `events` list receives no `event.outgoing_only`
+alert until that list includes it. A destination without an explicit list
+follows the top-level `events` list, so an explicit top-level list also needs
+it; an empty or absent list matches it.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the
@@ -529,6 +540,8 @@ arrives. If `operations.recovered` is lost, close the PagerDuty incident or
 Opsgenie alert by hand. A row closed by hand with the
 [upgrade guide's SQL](upgrading.md#operations-incidents-and-migration-031)
 sends no `operations.recovered`, so close the provider incident too.
+PagerDuty and Opsgenie also leave every `event.outgoing_only` incident open for
+a person to close; prefixd sends no resolve for it.
 
 Dashboard notification mutes and quiet hours for `operations.degraded` and
 `operations.recovered` apply to dashboard toasts only; they don't change what
@@ -591,6 +604,7 @@ details.
 | `mitigation.created` | Mitigation Created | warning | `discard mitigation for 203.0.113.10 (udp_flood) in iad1` |
 | `mitigation.withdrawn` | Mitigation Withdrawn | info | `Withdrawn discard for 203.0.113.10` |
 | `mitigation.expired` | Mitigation Expired | info | `TTL expired for 203.0.113.10 (udp_flood)` |
+| `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. FastNetMon Community reports this host once and stays silent until its ban ends, so a later incoming attack may go unreported.` |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 
@@ -607,9 +621,13 @@ details.
 Operational alerts carry the POP and incident ID instead of mitigation
 details; Slack, Discord, Teams and Telegram show the incident ID, and PagerDuty
 and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
-details. Customer and POP appear only when the mitigation has them. A dry-run
-mitigation's alerts say so: the title starts with `Dry Run: `, the message ends
-with `— dry run, not announced`, and the generic webhook JSON adds
+details. Customer and POP appear only when the mitigation has them.
+Outgoing-only alerts name the source, the address and both rate pairs from the
+stored reason in the message and carry the address as `victim_ip`; they have no
+mitigation ID and key PagerDuty and Opsgenie by the event ID.
+
+A dry-run mitigation's alerts say so: the title starts with `Dry Run: `, the
+message ends with `— dry run, not announced`, and the generic webhook JSON adds
 `"dry_run": true`. Chat, incident and webhook payloads carry the same marker in
 their details, and Opsgenie adds a `dry-run` tag, so an operator cannot mistake
 a simulation for an announced rule. Alerts do not prove router enforcement.

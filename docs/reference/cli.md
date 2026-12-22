@@ -898,6 +898,7 @@ event ID.
 ### Preview an Event
 
 `events preview` tests one sample ban against the loaded playbooks or a draft.
+An `outgoing_only` sample prints `outgoing only: no destination rule` and exits 1.
 It needs the Operator role or above. `--file` takes the JSON body of
 [`POST /v1/events/preview`](api.md#preview-an-attack-event), or `-` for standard
 input:

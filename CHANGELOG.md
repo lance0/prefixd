@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
+  Add `event.outgoing_only` to explicit alert filters.
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
   Older controllers ignore new filters.
   Allow two extra PostgreSQL connections per controller for searches.
@@ -813,6 +815,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
+  the sender** when incoming traffic is below a tenth of outgoing traffic in
+  both packets and bits. Check the warning: FastNetMon Community may not
+  report another attack on the host until its ban ends.
 - **Two rules that match the same traffic no longer make a ban partially
   fail.** When an amplification step had equal matches, a healthy database
   still answered `202` with a partial-admission warning and rejected one rule

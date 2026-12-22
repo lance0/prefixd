@@ -20,8 +20,8 @@ use crate::api::auth::{
 use crate::auth::AuthSession;
 use crate::db::ListParams;
 use crate::domain::{
-    AttackEventInput, AttackVector, refuse_nul, validate_confidence, validate_raw_details,
-    validate_source,
+    AttackEventInput, AttackVector, Direction, refuse_nul, validate_confidence,
+    validate_raw_details, validate_source,
 };
 use crate::error::{ApiErrorCode, PrefixdError};
 
@@ -596,6 +596,9 @@ async fn process_alertmanager_alert(
         vector,
         bps,
         pps,
+        direction: None,
+        outgoing_bps: None,
+        outgoing_pps: None,
         top_dst_ports: None,
         top_src_ports,
         confidence: Some(confidence),
@@ -873,6 +876,16 @@ fn classify_fastnetmon(
     )
 }
 
+/// Direction of a FastNetMon trigger. Missing or unrecognized values stay
+/// undirected, which ingestion treats as incoming.
+fn fastnetmon_direction(details: Option<&FastNetMonAttackDetails>) -> Option<Direction> {
+    match details?.attack_detection_threshold_direction.as_deref() {
+        Some(value) if value.eq_ignore_ascii_case("incoming") => Some(Direction::Incoming),
+        Some(value) if value.eq_ignore_ascii_case("outgoing") => Some(Direction::Outgoing),
+        _ => None,
+    }
+}
+
 /// Ingest a signal from FastNetMon
 #[utoipa::path(
     post,
@@ -971,12 +984,20 @@ async fn ingest_fastnetmon_inner(
     let confidence = correlation_config.source_action_confidence(grant.source(), &payload.action);
     drop(correlation_config);
 
-    // Extract traffic metrics from attack details
-    let (bps, pps) = payload
-        .attack_details
-        .as_ref()
-        .map(|d| (d.total_incoming_traffic_bits, d.total_incoming_pps))
-        .unwrap_or((None, None));
+    // Extract traffic metrics from attack details. `pps` and `bps` stay the
+    // incoming rates; the outgoing pair and trigger direction travel separately.
+    let details = payload.attack_details.as_ref();
+    let direction = fastnetmon_direction(details);
+    let (bps, pps, outgoing_bps, outgoing_pps) = details
+        .map(|d| {
+            (
+                d.total_incoming_traffic_bits,
+                d.total_incoming_pps,
+                d.total_outgoing_traffic_bits,
+                d.total_outgoing_pps,
+            )
+        })
+        .unwrap_or((None, None, None, None));
 
     // Use attack_uuid as external_event_id for dedup
     let external_event_id = payload
@@ -1006,6 +1027,9 @@ async fn ingest_fastnetmon_inner(
         vector,
         bps,
         pps,
+        direction,
+        outgoing_bps,
+        outgoing_pps,
         top_dst_ports: None,
         top_src_ports,
         confidence: Some(confidence),
@@ -1116,9 +1140,17 @@ async fn ingest_fastnetmon_hostgroup(
         .read()
         .await
         .source_action_confidence(grant.source(), &payload.action);
-    let (bps, pps) = details
-        .map(|d| (d.total_incoming_traffic_bits, d.total_incoming_pps))
-        .unwrap_or((None, None));
+    let direction = fastnetmon_direction(details);
+    let (bps, pps, outgoing_bps, outgoing_pps) = details
+        .map(|d| {
+            (
+                d.total_incoming_traffic_bits,
+                d.total_incoming_pps,
+                d.total_outgoing_traffic_bits,
+                d.total_outgoing_pps,
+            )
+        })
+        .unwrap_or((None, None, None, None));
     let mut input = AttackEventInput {
         event_id: Some(attack_uuid),
         timestamp: Utc::now(),
@@ -1127,6 +1159,9 @@ async fn ingest_fastnetmon_hostgroup(
         vector: AttackVector::Unknown,
         bps,
         pps,
+        direction,
+        outgoing_bps,
+        outgoing_pps,
         top_dst_ports: None,
         top_src_ports: None,
         confidence: Some(confidence),

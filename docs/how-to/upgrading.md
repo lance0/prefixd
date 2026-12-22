@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## FastNetMon outgoing reports
+
+Upgrade every controller before replacing `scripts/prefixd-fastnetmon.sh`.
+An older controller ignores the new direction and outgoing measurements
+and can limit the sender. An old script still gets the old behavior from a
+new controller. Keep outgoing detection off until both are updated.
+
+Add `event.outgoing_only` to explicit destination `events` lists or the
+global list they inherit. With neither filter, delivery includes the new
+warning automatically. Remove this event from filters before downgrading.
+[Check the host when a warning arrives](detectors/fastnetmon.md#outgoing-reports);
+PagerDuty and Opsgenie incidents need manual closure.
+
 ## Docker Compose Upgrade
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain

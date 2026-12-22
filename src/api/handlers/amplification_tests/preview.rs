@@ -82,6 +82,37 @@ fn sample() -> Value {
 }
 
 #[tokio::test]
+async fn outgoing_only_preview_and_resend() {
+    let _guard = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(|_, _| {});
+    let mut e = json!({"source":"sample","victim_ip":VICTIM,"vector":"udp_flood",
+        "direction":"outgoing","pps":300,"bps":240000,"outgoing_pps":200000,"outgoing_bps":160000000});
+    let draft = json!({"kind":"draft","playbooks":[{"name":"test","match":{"vector":"udp_flood"},
+        "steps":[{"action":"police","rate_bps":5000000,"ttl_seconds":120}]}]});
+    for policy in [json!({"kind":"loaded"}), draft] {
+        let mut body = json!({"event":e,"policy":policy});
+        let report = post(&f, "/v1/events/preview", body.clone(), StatusCode::OK).await;
+        assert_eq!(report["policy"]["status"], "outgoing_only");
+        assert_eq!(report["policy"]["rules"], json!([]));
+        body["event"]["raw_details"] = json!({"_prefixd":{"direction":"incoming"}});
+        post(&f, "/v1/events/preview", body, StatusCode::BAD_REQUEST).await;
+    }
+    assert_eq!(f.repo.write_attempts(), 0);
+    e["timestamp"] = json!(chrono::Utc::now());
+    e["event_id"] = json!("outgoing-one");
+    let first = post(&f, "/v1/events", e.clone(), StatusCode::ACCEPTED).await;
+    assert_eq!(first["status"], "outgoing_only");
+    e["direction"] = json!("incoming");
+    assert_eq!(post(&f, "/v1/events", e, StatusCode::ACCEPTED).await, first);
+    assert!(rows(&f).await.is_empty());
+    assert_eq!(f.speaker.announced_count().await, 0);
+    let alerts = f.state.alerting.read().await;
+    let sent = alerts.lock_notified();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].incident_id.as_deref(), first["event_id"].as_str());
+}
+
+#[tokio::test]
 async fn address_families_prefix_ownership_and_vpn() {
     let _guard = METRICS_TEST_LOCK.lock().await;
     for (victim, prefix) in [

@@ -1633,6 +1633,25 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool> {
+        let events = self.events.lock().unwrap();
+        let latest = events
+            .iter()
+            .filter(|e| e.source == source && e.victim_ip == victim && e.action == "ban")
+            .max_by_key(|e| (e.ingested_at, e.event_id));
+        Ok(latest.is_some_and(|e| {
+            e.outcome.outcome != crate::domain::EventOutcome::OutgoingOnly
+                && match e
+                    .raw_details
+                    .as_ref()
+                    .and_then(|v| v.pointer("/_prefixd/direction"))
+                {
+                    None => true,
+                    Some(d) => d == "outgoing" && !e.outcome.outcome_mitigation_ids.is_empty(),
+                }
+        }))
+    }
+
     async fn find_ban_event_by_external_id(
         &self,
         source: &str,
@@ -4575,6 +4594,9 @@ mod unban_plan_tests {
     fn unban() -> AttackEvent {
         AttackEvent::from_input(AttackEventInput {
             event_id: Some("unban-1".into()),
+            direction: None,
+            outgoing_pps: None,
+            outgoing_bps: None,
             timestamp: chrono::Utc::now(),
             source: "detector".into(),
             victim_ip: VICTIM.into(),

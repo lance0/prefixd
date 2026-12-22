@@ -98,6 +98,9 @@ fn sample_mitigation(
 fn ban_event(source: &str, victim: &str) -> AttackEvent {
     AttackEvent::from_input(AttackEventInput {
         event_id: Some(format!("policy-decision-{}", Uuid::new_v4())),
+        direction: None,
+        outgoing_pps: None,
+        outgoing_bps: None,
         timestamp: Utc::now(),
         source: source.into(),
         victim_ip: victim.into(),

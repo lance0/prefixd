@@ -99,6 +99,18 @@ fn run_script(
     outcomes: &[&str],
     envs: &[(&str, &str)],
 ) -> Run {
+    run_script_args(action, ip, "incoming", "250000", input, outcomes, envs)
+}
+
+fn run_script_args(
+    action: &str,
+    ip: &str,
+    direction: &str,
+    pps: &str,
+    input: &str,
+    outcomes: &[&str],
+    envs: &[(&str, &str)],
+) -> Run {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin_dir = dir.path().join("bin");
     fs::create_dir(&bin_dir).expect("mkdir bin");
@@ -158,7 +170,7 @@ exit "$curl_status"
     let log_path = dir.path().join("script.log");
     let mut child = Command::new("bash")
         .arg(SCRIPT)
-        .args([ip, "incoming", "250000", action])
+        .args([ip, direction, pps, action])
         .env_clear()
         .env("PATH", &bin_dir)
         .env("PREFIXD_API", "http://127.0.0.1:1")
@@ -1506,6 +1518,274 @@ fn missing_jq_refuses_before_spending_the_detector_call() {
     assert!(!run.ok);
     assert!(run.calls.is_empty());
     assert!(run.log.contains("ERROR: jq is required"), "{}", run.log);
+}
+
+#[test]
+fn outgoing_ban_maps_direction_and_both_rate_pairs() {
+    let details = community_fixture("community-outgoing.txt");
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["direction"], "outgoing");
+    assert_eq!(payload["pps"], 300, "{payload}");
+    assert_eq!(payload["bps"], 999_999, "{payload}");
+    assert_eq!(payload["outgoing_pps"], 200_000, "{payload}");
+    assert_eq!(payload["outgoing_bps"], 100_000_000, "{payload}");
+    assert_eq!(payload["vector"], "udp_flood");
+}
+
+#[test]
+fn outgoing_ban_never_uses_dollar3_as_incoming_pps() {
+    let details = "Attack protocol: udp\n\
+                   Total outgoing traffic: 100 mbps\n\
+                   Total outgoing pps: 200000 packets per second\n";
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert!(payload.get("pps").is_none(), "{payload}");
+    assert!(payload.get("bps").is_none(), "{payload}");
+    assert_eq!(payload["outgoing_pps"], 200_000, "{payload}");
+    assert_eq!(payload["outgoing_bps"], 100_000_000, "{payload}");
+}
+
+#[test]
+fn incoming_ban_prefers_total_rates_and_falls_back_to_dollar3() {
+    let details = community_fixture("community-syn-flood.txt");
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "incoming",
+        "250000",
+        &details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["direction"], "incoming");
+    assert_eq!(payload["pps"], 900_000, "{payload}");
+    assert_eq!(payload["bps"], 460_999_999, "{payload}");
+    assert_eq!(payload["outgoing_pps"], 0, "{payload}");
+    assert_eq!(payload["outgoing_bps"], 0, "{payload}");
+
+    let minimal = "Attack protocol: udp\nTotal incoming traffic: 2 mbps\n";
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "incoming",
+        "250000",
+        minimal,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["pps"], 250_000, "{payload}");
+    assert_eq!(payload["bps"], 2_999_999, "{payload}");
+    assert!(payload.get("outgoing_pps").is_none(), "{payload}");
+    assert!(payload.get("outgoing_bps").is_none(), "{payload}");
+}
+
+#[test]
+fn outgoing_reply_flood_keeps_both_rates_high() {
+    let details = community_fixture("community-outgoing-mixed.txt");
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["direction"], "outgoing");
+    assert_eq!(payload["vector"], "syn_flood");
+    assert_eq!(payload["pps"], 200_000, "{payload}");
+    assert_eq!(payload["outgoing_pps"], 200_000, "{payload}");
+    assert_eq!(payload["bps"], 460_999_999, "{payload}");
+    assert_eq!(payload["outgoing_bps"], 461_000_000, "{payload}");
+}
+
+#[test]
+fn unban_sends_direction_and_outgoing_never_sends_dollar3_as_pps() {
+    let run = run_script_args(
+        "unban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        "",
+        &[&created("withdrawn")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["direction"], "outgoing");
+    assert!(payload.get("pps").is_none(), "{payload}");
+
+    let run = run_script_args(
+        "unban",
+        "203.0.113.10",
+        "incoming",
+        "250000",
+        "",
+        &[&created("withdrawn")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["direction"], "incoming");
+    assert_eq!(payload["pps"], 250_000, "{payload}");
+}
+
+#[test]
+fn outgoing_only_202_is_recorded_without_retry() {
+    let details = community_fixture("community-outgoing.txt");
+    let body = r#"{"status":"outgoing_only","mitigation_id":null,"mitigation_ids":[],"reason":"incoming 300 pps, 999999 bps; outgoing 200000 pps, 100000000 bps"}"#;
+    let outcome = format!("202|{body}");
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &details,
+        &[&outcome],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.calls.len(), 1, "{}", run.log);
+    assert!(
+        run.log
+            .contains("NO_MITIGATION (202, status=outgoing_only)"),
+        "{}",
+        run.log
+    );
+    assert!(!run.log.contains("SUCCESS"), "{}", run.log);
+}
+
+/// The script's outgoing report is stored as outgoing_only on the controller
+/// with no rule, including a resend, while a separate outgoing report whose
+/// incoming pps answers the outgoing flood still creates a mitigation.
+#[tokio::test]
+async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use prefixd::AppState;
+    use prefixd::bgp::MockAnnouncer;
+    use prefixd::config::{Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+    let mut settings = Settings::load(configs.join("prefixd.yaml")).unwrap();
+    settings.mode = OperationMode::DryRun;
+    settings.bgp.mode = prefixd::config::BgpMode::Mock;
+    settings.http.auth.mode = prefixd::config::AuthMode::Credentials;
+    let repo = Arc::new(MockRepository::new());
+    let token = repo.mint_token_for_test(
+        "fnm",
+        prefixd::domain::TokenScope::Ingest,
+        Some("fastnetmon"),
+    );
+    let state = AppState::new(
+        settings,
+        Inventory::new(vec![Customer {
+            customer_id: "test".into(),
+            name: "Test customer".into(),
+            prefixes: vec!["203.0.113.0/24".into()],
+            policy_profile: PolicyProfile::Normal,
+            services: vec![],
+        }]),
+        Playbooks::load(configs.join("playbooks.yaml")).unwrap(),
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = prefixd::api::create_test_router(state);
+    let post = |payload: serde_json::Value| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::post("/v1/events")
+                        .header("content-type", "application/json")
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let outgoing = community_fixture("community-outgoing.txt");
+    let report = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &outgoing,
+        &["202"],
+        &[],
+    );
+    let payload = report.calls[0].payload();
+    let counter = &prefixd::observability::metrics::OUTGOING_ONLY;
+    let before = counter.get();
+    for attempt in ["first", "resend"] {
+        let (status, body) = post(payload.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{attempt}: {body}");
+        assert_eq!(body["status"], "outgoing_only", "{attempt}: {body}");
+        assert!(body["mitigation_id"].is_null(), "{attempt}: {body}");
+        assert_eq!(
+            body["mitigation_ids"],
+            serde_json::json!([]),
+            "{attempt}: {body}"
+        );
+    }
+    assert_eq!(repo.count_active_global().await.unwrap(), 0);
+
+    assert_eq!(counter.get(), before + 1.0);
+    let mixed = community_fixture("community-outgoing-mixed.txt");
+    let reply = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &mixed,
+        &["202"],
+        &[],
+    );
+    let (status, body) = post(reply.calls[0].payload()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["mitigation_id"].is_string(), "{body}");
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
 }
 
 /// The script's ban and unban payloads pair on a controller: the unban, sent

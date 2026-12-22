@@ -418,11 +418,19 @@ sudo systemctl restart fastnetmon
 ### Ban Flow
 
 1. FastNetMon detects attack on victim IP
-2. Calls script with args: `$1=IP $2=direction $3=pps $4=ban` and writes the attack details to its stdin
+2. Calls script with args: `$1=IP $2=direction $3=chosen-side pps $4=ban` and writes the attack details to its stdin
 3. Script generates a unique UUID `event_id` for each ban occurrence. The
    victim always comes from `$1`: a manual IPv6 ban's stdin says
-   `IP: 0.0.0.0`.
-4. Sends `POST /v1/events` with `action: "ban"` and numeric `confidence: 0.9`, retrying a connection
+   `IP: 0.0.0.0`. It sends `direction` from `$2` and maps the anchored
+   `Total incoming/outgoing pps` and `Total incoming/outgoing traffic` lines
+   to `pps`/`bps` and `outgoing_pps`/`outgoing_bps`; `$3` is the chosen
+   side's pps and is never sent as incoming `pps` on an outgoing ban.
+   FastNetMon truncates Mbit/s, so incoming bits use the upper bound
+   (`N * 1000000 + 999999`) and outgoing bits the lower bound
+   (`N * 1000000`).
+4. Sends `POST /v1/events` with `action: "ban"`, `pps` and `bps` as the
+   incoming pair, `outgoing_pps` and `outgoing_bps` as the outgoing pair, and
+   numeric `confidence: 0.9`, retrying a connection
    error or a retryable error code (`request_body_timeout`, `rate_limited` or the retryable `503`
    codes) up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
 5. prefixd stores the event, applies ownership, correlation and playbook gates,
@@ -454,6 +462,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `warning` and `mitigation_id` | Some rules were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | The script logs `SUCCESS` and does not retry; check active rules before creating missing ones by hand or sending a new event ID |
 | 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
+| 202 | `outgoing_only` without `mitigation_id` | Explicit outgoing report with incoming below one tenth of outgoing in both packets and bits. The event is stored with both rate pairs and `reason`; no rule, group or speaker call was made, and an `event.outgoing_only` alert is sent | [outgoing reports](#outgoing-reports); check the host and its egress. A resend returns `202` and sends no second alert |
 | 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `validation_failed`, `malformed_json` | invalid event | error text; final |
@@ -471,9 +480,11 @@ installed it. Check `announcement_outcome` and the speaker export state.
 `NO_MITIGATION` is a warning: the script exits 0. Do not retry
 `awaiting_corroboration`. Read `reason`; older scripts that omit confidence
 produce `confidence not sent, counts as 0.0;`. A repeat with the same source
-and event ID gets `409` if prefixd saved the outcome. If the outcome write
-failed, the ban can be evaluated again. Down peers do not prevent prefixd
-from recording intent; check the announcement and export separately.
+and event ID gets `409` if prefixd saved the outcome, except a stored
+`outgoing_only` report, which answers `202` again with the same status and
+sends no second alert. If the outcome write failed, the ban can be evaluated
+again. Down peers do not prevent prefixd from recording intent; check the
+announcement and export separately.
 
 The shipped safelist covers `10.0.0.0/8` and `192.168.0.0/16`; an owned victim
 inside either range is refused with 422. Use a real owned prefix for lab tests;
@@ -485,19 +496,81 @@ does not change the running controller; read `/etc/prefixd/` inside the
 controller (or use the dashboard editors). See the
 [quickstart configuration notes](../../tutorials/quickstart.md#configuration-and-persistence).
 
+### Outgoing reports
+
+FastNetMon Community detects either direction when
+`process_outgoing_traffic = on`, which the shipped v1.2.9 sample config sets.
+It picks the reported direction from the larger total pps, or when the two
+pps values differ by less than 1000, from the larger bytes per second; a tie
+is outgoing. `$2` is that direction and `$3` is the chosen side's pps, so on an
+outgoing ban `$3` is outbound and is never sent as incoming `pps`.
+
+An explicit outgoing ban creates no rule only when both:
+`incoming_pps < outgoing_pps / 10` and `incoming_bps < outgoing_bps / 10`.
+Prefixd protects as today when either incoming rate is at or above one
+tenth of its outgoing counterpart, when any of the four rates is missing,
+when one incoming rate is zero and the other is not, or when `$2` is
+incoming or absent. A victim that answers a SYN flood one for one keeps its
+rule, and a blackhole playbook follows the same decision. The script sends
+the anchored `Total` lines from the header before the packet dump; missing
+lines are omitted, which protects. Incoming Mbit/s uses its upper bound and
+outgoing Mbit/s its lower bound because FastNetMon truncates the value.
+
+A skipped report is stored with outcome `outgoing_only` and a `reason` naming
+both rate pairs, and answers `202` with no `mitigation_id`. No mitigation,
+group, speaker call or incoming corroboration occurs. A resend returns the
+same `202`, creates nothing and sends no second alert. Preview, dry-run and
+observe mode make the same decision.
+
+Each new skipped report sends one `event.outgoing_only` alert naming the
+source, address and both rate pairs. The alert text states why it matters:
+FastNetMon Community v1.2.9 calls the notify script once per ban and once per
+unban, and suppresses another ban while the host stays in its ban list or
+packet bucket. With the upstream sample's `ban_time = 1900` (about 32 minutes) and
+`unban_only_if_attack_finished = on`, IPv4 unbans wait further while the
+attack continues. IPv6 unbans ignore `unban_only_if_attack_finished` and
+unban after `ban_time`. An `outgoing_only` skip leaves the host on
+FastNetMon's ban list, so prefixd may hear nothing about that host for the
+whole window; an incoming attack during it is not reported.
+
+When the alert arrives, check the host's outbound traffic and the sender
+path: it may be spoofing a source, running a reflection service, or sending
+an attack from a compromised host. Confirm whether the host is also
+receiving an incoming attack before using an operator mitigation or manual
+rule; do not resend the report as incoming merely to force a rule. PagerDuty
+and Opsgenie key the incident by the event ID and leave it open for a person
+to close; a destination with an explicit `events` list receives this alert
+only after `event.outgoing_only` is added to its list. See
+[alerting](../alerting.md).
+
+**Upgrade order.** Upgrade the controllers before the notify script and
+before enabling `process_outgoing_traffic`. An old script against a new
+controller sends no typed `direction`, so it behaves as before and protects
+every ban. A new script against an old controller sends `direction` and the
+outgoing rates, which the old controller ignores; it would treat an outgoing
+report as an incoming ban and may install a rule for a host that is only
+sending. Keep `process_outgoing_traffic = off` until every controller that
+can receive the script's events is upgraded.
+
 ### Unban Flow
 
 1. FastNetMon attack subsides
-2. Calls script with args: `$1=IP $2=direction $3=pps $4=unban`; no attack details are sent
-3. Script sends `POST /v1/events` with `action: "unban"`, `source: "fastnetmon"`
-   and the victim from `$1`, retrying a connection error or a retryable error code like a ban
+2. Calls script with args: `$1=IP $2=direction $3=chosen-side pps $4=unban`; no attack details are sent
+3. Script sends `POST /v1/events` with `action: "unban"`, `direction` from
+   `$2`, `source: "fastnetmon"` and the victim from `$1`, retrying a
+   connection error or a retryable error code like a ban. An outgoing unban
+   omits `$3` from incoming `pps`.
 4. prefixd withdraws every live mitigation for that victim on its POP that
    `fastnetmon` created, comparing the address in canonical form, and answers
    `withdrawn` with their IDs. With none left it answers
    `no_active_mitigation`, which the script logs as `NO_MITIGATION` and treats
    as done. If a delete fails or its outcome is unknown, prefixd answers
    `503` with the withdrawal intent recorded; the script resends the same
-   event, and prefixd reuses the pending intent.
+   event, and prefixd reuses the pending intent. An outgoing unban checks
+   this source's newest stored ban for the address: after an
+   `outgoing_only` skip or an incoming ban it touches no rule; after an
+   outgoing ban that made a rule it withdraws as usual. An incoming or absent
+   unban direction withdraws as before.
 
 Other sources' mitigations for the same victim and manual mitigations are
 never touched. The script keeps no state: a re-ban that extended a mitigation,

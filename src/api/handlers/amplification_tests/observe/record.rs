@@ -80,6 +80,24 @@ async fn real_result(f: &Fixture, answer: &EventResponse) -> Value {
         "used": f.repo.count_active_flowspec_by_pop(pop).await.unwrap()})
 }
 
+#[tokio::test]
+async fn outgoing_only_records_no_trial_rule() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE, REAL]));
+    let mut e = sized_event("out", "a", Some(300000));
+    e.direction = Some(crate::domain::Direction::Outgoing);
+    e.pps = Some(300);
+    e.outgoing_pps = Some(200000);
+    e.outgoing_bps = Some(200000000);
+    assert_eq!(ban(&f, e).await.unwrap().status, "outgoing_only");
+    let trials = seen(&f).await;
+    assert_eq!(trials.len(), 1);
+    assert_eq!(trials[0].event_outcome, EventOutcome::OutgoingOnly);
+    assert_eq!(trials[0].result, ObservedResult::NotEvaluated);
+    assert!(trials[0].action_type.is_none());
+    assert!(rows(&f).await.is_empty());
+}
+
 /// Two observing playbooks above the enforced one: both appear, and the real
 /// rule, answer, speaker calls and quota equal a run without them.
 #[tokio::test]

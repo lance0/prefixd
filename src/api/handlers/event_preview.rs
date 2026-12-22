@@ -79,6 +79,12 @@ struct SampleBan {
     #[serde(default, deserialize_with = "present")]
     bps: Option<i64>,
     #[serde(default, deserialize_with = "present")]
+    direction: Option<crate::domain::Direction>,
+    #[serde(default, deserialize_with = "present")]
+    outgoing_pps: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    outgoing_bps: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
     #[schema(max_items = 256)]
     top_dst_ports: Option<Vec<u16>>,
     #[serde(default, deserialize_with = "present")]
@@ -120,6 +126,9 @@ impl SampleBan {
             vector: self.vector,
             bps: self.bps,
             pps: self.pps,
+            direction: self.direction,
+            outgoing_pps: self.outgoing_pps,
+            outgoing_bps: self.outgoing_bps,
             confidence: self.confidence,
             top_src_ports: self.top_src_ports,
             top_dst_ports: self.top_dst_ports,
@@ -451,6 +460,10 @@ async fn explain(
             crate::guardrails::check_detector_prefix(&settings.guardrails, &event.source)
     {
         policy.code = Some(error.code());
+        return Ok(report);
+    }
+    if (!prefix || owned) && event.outgoing_only().is_some() {
+        policy.status = "outgoing_only";
         return Ok(report);
     }
     if !owned {
