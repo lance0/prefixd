@@ -44,6 +44,7 @@ integration coverage. These checks do not establish router forwarding enforcemen
 prefixd can post each new, withdrawn or expired mitigation to Slack, Discord,
 Teams, Telegram, PagerDuty, Opsgenie or a webhook.
 
+[FastNetMon starter kit](docs/tutorials/fastnetmon-starter.md) ·
 [FastNetMon](docs/how-to/detectors/fastnetmon.md) · [Generic webhook](docs/how-to/detectors/generic-webhook.md) ·
 [Corroborating signals](docs/how-to/detectors/corroborating-signals.md) · [Alerting](docs/how-to/alerting.md)
 
@@ -243,6 +244,7 @@ Start with the [documentation index](docs/README.md), or go to your task:
 | Task | Guide |
 |------|-------|
 | Run it for the first time | [Quickstart](docs/tutorials/quickstart.md) · [Cookbook](docs/cookbook/README.md) |
+| Try it with FastNetMon Community, no router | [FastNetMon starter kit](docs/tutorials/fastnetmon-starter.md) |
 | Set up a Juniper router | [Juniper guide](docs/how-to/juniper.md) |
 | Connect a detector | [FastNetMon](docs/how-to/detectors/fastnetmon.md) · [Generic webhook](docs/how-to/detectors/generic-webhook.md) · [Correlation](docs/reference/configuration.md#correlation) |
 | Send alerts to chat or paging | [Alerting](docs/how-to/alerting.md) |
