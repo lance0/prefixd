@@ -17,6 +17,8 @@ use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
+mod common;
+
 #[path = "rollback/access.rs"]
 mod access;
 #[path = "rollback/apply.rs"]
@@ -85,7 +87,7 @@ async fn start_server() -> Server {
     let container = tokio::time::timeout(
         Duration::from_secs(120),
         Postgres::default()
-            .with_tag("16-alpine")
+            .with_tag(common::postgres_tag())
             .with_host_config_modifier(|config| {
                 config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
             })

@@ -63,8 +63,8 @@ jobs:
       matrix:
         arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
-          - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp }
-          - { name: all features, step: Test all backend features, recipe: test-all }
+          - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp, postgres: 16 }
+          - { name: all features, step: Test all backend features, recipe: test-all, postgres: 18 }
         exclude:
           - arch: arm64
             suite: { recipe: test-gobgp }
@@ -90,7 +90,9 @@ jobs:
           key: ${{ matrix.suite.recipe }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: ${{ matrix.suite.step }}
+      - name: ${{ matrix.suite.step }} (PostgreSQL ${{ matrix.suite.postgres }})
+        env:
+          PREFIXD_TEST_POSTGRES_TAG: ${{ matrix.suite.postgres }}-alpine
         run: just ${{ matrix.suite.recipe }}
 
       - name: Install cosign for recorded release checks
