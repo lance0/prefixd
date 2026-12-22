@@ -9613,6 +9613,21 @@ async fn reload_refuses_removed_escalated_event_in_alerting_and_inline_settings(
     assert_eq!(current, before, "refused inline reload changed alerting");
 }
 
+fn reload_warnings(capture: &log_capture::CapturedLogs) -> Vec<(String, String)> {
+    capture
+        .text()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["fields"]["message"] == "unknown configuration key ignored")
+        .map(|event| {
+            (
+                event["fields"]["file"].as_str().unwrap().to_string(),
+                event["fields"]["key"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
 /// Reload ignores unknown keys as startup does and warns about each with
 /// structured file and key fields, never the value beside it.
 #[tokio::test]
@@ -9629,37 +9644,35 @@ async fn reload_warns_about_unknown_keys() {
     let directory = tempfile::tempdir().unwrap();
     reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
-    let warnings = |capture: &log_capture::CapturedLogs| -> Vec<(String, String)> {
-        capture
-            .text()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| event["fields"]["message"] == "unknown configuration key ignored")
-            .map(|event| {
-                (
-                    event["fields"]["file"].as_str().unwrap().to_string(),
-                    event["fields"]["key"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect()
-    };
     let alerting = directory.path().join("alerting.yaml");
     let correlation = directory.path().join("correlation.yaml");
+    let inventory = directory.path().join("inventory.yaml");
     std::fs::write(
         &alerting,
         format!("destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    chanel: {CANARY}\n"),
     )
     .unwrap();
     std::fs::write(&correlation, format!("close_after: {CANARY}\n")).unwrap();
+    std::fs::write(
+        &inventory,
+        format!(
+            "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+        ),
+    )
+    .unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        warnings(&capture),
+        reload_warnings(&capture),
         vec![
             (correlation.display().to_string(), "close_after".to_string()),
             (
                 alerting.display().to_string(),
                 "destinations[0].chanel".to_string()
+            ),
+            (
+                inventory.display().to_string(),
+                "customers[0].services[0].allowed_port".to_string()
             ),
         ]
     );
@@ -9674,6 +9687,7 @@ async fn reload_warns_about_unknown_keys() {
     )
     .unwrap();
     std::fs::write(&correlation, "enabled: true\n").unwrap();
+    std::fs::write(&inventory, "customers: []\n").unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     tracing::warn!(target: "prefixd::test_support", "capture probe");
@@ -9682,7 +9696,7 @@ async fn reload_warns_about_unknown_keys() {
         "{}",
         capture.text()
     );
-    assert!(warnings(&capture).is_empty());
+    assert!(reload_warnings(&capture).is_empty());
 }
 
 /// Reload checks playbook customers against the inventory it is loading, and
@@ -20458,7 +20472,8 @@ mod manual_destination_cidr {
     #[tokio::test]
     async fn failed_playbook_reload_keeps_previous_inventory() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
+        let inventory = dir.path().join("inventory.yaml");
+        std::fs::write(&inventory, "customers: []\ncustomerz: []\n").unwrap();
         std::fs::write(
             dir.path().join("playbooks.yaml"),
             r#"{"playbooks":[{"name":"broken"}]}"#,
@@ -20467,8 +20482,17 @@ mod manual_destination_cidr {
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         reload::complete(dir.path(), &state.settings);
+        let capture = log_capture::CapturedLogs::default();
+        let _subscriber = log_capture::capture(
+            tracing_subscriber::fmt()
+                .json()
+                .without_time()
+                .with_writer(capture.clone())
+                .finish(),
+        );
         let error = state.reload_config().await.unwrap_err();
         assert!(error.to_string().contains("playbooks"), "{error}");
+        assert!(reload_warnings(&capture).is_empty(), "{}", capture.text());
         assert!(
             state
                 .inventory
@@ -20485,6 +20509,10 @@ mod manual_destination_cidr {
         )
         .unwrap();
         state.reload_config().await.unwrap();
+        assert_eq!(
+            reload_warnings(&capture),
+            [(inventory.display().to_string(), "customerz".to_string())]
+        );
         assert!(
             state
                 .inventory
