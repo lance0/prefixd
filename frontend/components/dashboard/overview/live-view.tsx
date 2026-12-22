@@ -4,15 +4,16 @@ import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigRate, canDraw, endedNote, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, highestWords, NothingDrawn, openWords, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
+import { useTick } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
 import { attackKey, MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { formatBps } from "@/lib/format"
 import { clockTicks, seriesOf } from "@/lib/rates-chart"
-import { actionWords, matchWords, noRuleWords, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
+import { actionWords, matchWords, noRuleWords, RULE_UNKNOWN, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
 function Figure({ label, children, aside }: { label: string; children: ReactNode; aside?: ReactNode }) {
@@ -25,7 +26,7 @@ function Figure({ label, children, aside }: { label: string; children: ReactNode
 }
 
 function Hero({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { attacks, rates, rules, ended, slotOf, status, total, highest } = data
+  const { attacks, rates, rules, ended, slotOf, status, total } = data
   const both = useMemo(() => [...rules, ...ended], [rules, ended])
   const series = seriesOf(attacks, slotOf)
   const coverage = useCoverage(rates)
@@ -37,14 +38,14 @@ function Hero({ data, selection }: { data: OverviewData; selection: Selection })
     <section aria-label="Reported traffic">
       <dl className="flex flex-wrap items-end gap-x-8 gap-y-4 md:gap-x-10">
         <div className="mr-auto max-sm:basis-full">
-          <dt className="text-muted-foreground">Reported traffic</dt>
+          <dt className="text-muted-foreground">Reported traffic{rates.status === "stale" ? <span className="text-warning">, out of date</span> : null}</dt>
           <dd className="mt-1 h-12 text-5xl leading-12 font-semibold tracking-[-0.03em]">
             {hasReports && total !== null ? <BigRate bps={total} unitClassName="text-2xl tracking-tight" /> : rates.status === "loading" ? <Skeleton className="h-12 w-52" /> : <span className="text-3xl tracking-tight text-muted-foreground">Unknown</span>}
           </dd>
         </div>
-        <Figure label="Attacks">{hasReports ? attacks.filter((attack) => attack.open).length : unknown(rates.status === "loading")}</Figure>
+        <Figure label="Attacks">{hasReports ? openWords(rates) : unknown(rates.status === "loading")}</Figure>
         <Figure label="Active rules" aside={<RouterNote />}>{hasRules ? rules.length : unknown(status === "loading")}</Figure>
-        <Figure label="Highest this hour">{hasReports ? (highest > 0 ? formatBps(highest) : "None") : unknown(rates.status === "loading")}</Figure>
+        <Figure label="Highest this hour">{hasReports ? highestWords(data) ?? (attacks.length > 0 ? "Unknown" : "None") : unknown(rates.status === "loading")}</Figure>
       </dl>
       <div className={cn("mt-3 h-52", (canDraw(rates) || rates.status === "loading") && "-mx-4 lg:-mx-6")}>
         {canDraw(rates) ? <RatesChart kind="wall" rates={rates} slotOf={slotOf} rules={both} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
@@ -60,7 +61,7 @@ const MOST_CARDS = 8
 /** So that the cards fill their rows. */
 const COLUMNS = ["", "", "@xl:grid-cols-2", "@xl:grid-cols-3", "@xl:grid-cols-2 @4xl:grid-cols-4", "@xl:grid-cols-3 @5xl:grid-cols-5", "@xl:grid-cols-3", "@xl:grid-cols-3 @4xl:grid-cols-4", "@xl:grid-cols-2 @4xl:grid-cols-4"]
 
-const AttackCard = memo(function AttackCard({ attack, rule, place, color, isSelected, onSelect }: { attack: Attack; rule: RuleRow | null; place: string | null; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
+const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, place, color, isSelected, onSelect }: { attack: Attack; rule: RuleRow | null; rulesAreKnown: boolean; place: string | null; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
   const bps = rateNow(attack)
   const id = rule?.id ?? attack.key
 
@@ -87,14 +88,14 @@ const AttackCard = memo(function AttackCard({ attack, rule, place, color, isSele
             <span className="truncate">{rule.tone === "ok" ? actionWords(rule.mitigation) : <StatusWord row={rule} />}</span>
             <span className="ml-auto text-muted-foreground"><RuleEnd row={rule} /></span>
           </>
-        ) : <><ShieldOff aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate text-muted-foreground"><span className="sr-only">No rule. </span>{noRuleWords(attack)}</span></>}
+        ) : !rulesAreKnown ? <><StatusIcon tone="warn" className="size-3.5" /><span className="truncate text-muted-foreground">{RULE_UNKNOWN}</span></> : <><ShieldOff aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate text-muted-foreground"><span className="sr-only">No rule. </span>{noRuleWords(attack)}</span></>}
       </div>
     </li>
   )
 })
 
 function Attacks({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { attacks, ruleOf, slotOf, namesOf } = data
+  const { attacks, ruleOf, slotOf, namesOf, status } = data
   const open = attacks.filter((attack) => attack.open)
   const shown = open.slice(0, MOST_CARDS)
 
@@ -108,7 +109,7 @@ function Attacks({ data, selection }: { data: OverviewData; selection: Selection
         {shown.map((attack) => {
           const rule = ruleOf(attack)
 
-          return <AttackCard key={attack.key} attack={attack} rule={rule} place={namesOf(attack.address)?.service ?? null} color={slotColor(slotOf(attack))} isSelected={selection.id === (rule?.id ?? attack.key)} onSelect={selection.select} />
+          return <AttackCard key={attack.key} attack={attack} rule={rule} rulesAreKnown={status === "current"} place={namesOf(attack.address)?.service ?? null} color={slotColor(slotOf(attack))} isSelected={selection.id === (rule?.id ?? attack.key)} onSelect={selection.select} />
         })}
       </ul>
       {open.length > shown.length ? <p className="mt-3 text-muted-foreground">And {open.length - shown.length} smaller or later. <Link href="/correlation/groups" className="text-foreground underline underline-offset-4">See all attacks</Link></p> : null}
@@ -187,8 +188,10 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
 })
 
 /** Every rule of the hour as a bar, from when it was added to when it ends. */
-function Timeline({ data: { rules, ended, endedIs, rates: { span: [, end] }, status }, selection }: { data: OverviewData; selection: Selection }) {
+function Timeline({ data: { rules, ended, endedIs, status }, selection }: { data: OverviewData; selection: Selection }) {
   const { formatTick } = useTimeFormat()
+  // The chart stops when no reports arrive, but the rules go on.
+  const end = useTick()
   const start = end - 60 * MINUTE
   const at = (t: number) => `${((t - start) / (end + AHEAD - start)) * 100}%`
   const lanes = lanesOf(rules, ended)

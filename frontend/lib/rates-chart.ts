@@ -5,8 +5,8 @@ import { vectorName, type RuleRow } from "./rule-row"
 
 type SeriesKey = "s0" | "s1" | "s2" | "s3" | "other"
 
-/** `unrated`: something was reported, but nothing with a rate. */
-export type Point = { t: number; total: number; unrated: boolean } & Record<SeriesKey, number>
+/** `reported`: there is a report. `unrated`: at least one attack was reported, but not with a rate. */
+export type Point = { t: number; total: number; reported: boolean; unrated: boolean } & Record<SeriesKey, number>
 
 export interface Series {
   key: SeriesKey
@@ -38,7 +38,7 @@ export function seriesOf(attacks: Attack[], slotOf: SlotOf): Series[] {
 
 /** The rates of all attacks at each time, those without a color added together. */
 export function stack(attacks: Attack[], slotOf: SlotOf): Point[] {
-  const rows = (attacks[0]?.times ?? []).map((t): Point => ({ t, total: 0, unrated: false, s0: 0, s1: 0, s2: 0, s3: 0, other: 0 }))
+  const rows = (attacks[0]?.times ?? []).map((t): Point => ({ t, total: 0, reported: false, unrated: false, s0: 0, s1: 0, s2: 0, s3: 0, other: 0 }))
 
   for (const attack of attacks) {
     const key = keyOf(slotOf(attack))
@@ -47,6 +47,7 @@ export function stack(attacks: Attack[], slotOf: SlotOf): Point[] {
       rows[index][key] += bps
       rows[index].total += bps
     })
+    attack.reported.forEach((is, index) => { rows[index].reported ||= is })
     attack.unrated.forEach((is, index) => { rows[index].unrated ||= is })
   }
 

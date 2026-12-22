@@ -13,6 +13,8 @@ import type { AttackRatesView } from "@/hooks/use-attack-rates"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
 import type { HealthResponse } from "@/lib/api"
+import { RECENT_REPORT_MS, reportsCover } from "@/lib/attacks"
+import { formatBps } from "@/lib/format"
 import type { Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
@@ -20,6 +22,18 @@ import { cn } from "@/lib/utils"
 
 /** Whether there is a time to draw, and a rate in it. */
 export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
+
+/** How many attacks are open. "3+" when the loaded reports do not reach back over the time in which an attack counts as open. */
+export function openWords({ page, span, attacks }: AttackRatesView): string {
+  const count = attacks.filter((attack) => attack.open).length
+
+  return page && reportsCover(page, span[1] - RECENT_REPORT_MS) ? String(count) : `${count}+`
+}
+
+/** The highest sum of the hour. A rate of 0 was reported; no rate at all is not known to be 0. */
+export function highestWords({ attacks, highest }: Pick<OverviewData, "attacks" | "highest">): string | null {
+  return attacks.some(({ peak }) => peak !== null) ? formatBps(highest) : null
+}
 
 /** What the ended rules leave out, or null when nothing is missing. */
 export function endedNote(endedIs: OverviewData["endedIs"]): string | null {

@@ -78,13 +78,13 @@ export function Ago({ at }: { at: string | number }) {
 }
 
 /** What the detectors say about the attack behind a rule now. For an ended rule: how long it lasted. */
-export function RuleRate({ row, attack }: { row: RuleRow; attack: Attack | null }) {
+export function RuleRate({ row, attack, reportsAreKnown }: { row: RuleRow; attack: Attack | null; reportsAreKnown: boolean }) {
   if (row.state.group === "ended") return <span className="tabular-nums">{durationWords(row.end - row.start)}</span>
   const bps = rateNow(attack)
 
   if (bps > 0) return <span className="tabular-nums">{formatBps(bps)}</span>
 
-  return <span className="text-muted-foreground">{attack ? <Ago at={attack.last.ingested_at} /> : "No reports"}</span>
+  return <span className="text-muted-foreground">{attack ? <Ago at={attack.last.ingested_at} /> : reportsAreKnown ? "No reports" : "Unknown"}</span>
 }
 
 /** A line without axes, with a gap where no rate is known; the number beside it says what it is. Plain SVG, since there can be many. */

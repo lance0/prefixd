@@ -254,6 +254,14 @@ describe("blackhole creation", () => {
     }
   })
 
+  it("asks for the address again after Cancel", () => {
+    const { rerender } = renderApp(<BlackholeDialog open onOpenChange={() => {}} />, { withoutAuth: true })
+    fireEvent.change(screen.getByLabelText(/to confirm/), { target: { value: "203.0.113.10/32" } })
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    rerender(<BlackholeDialog open onOpenChange={() => {}} />)
+    expect(screen.getByLabelText(/to confirm/)).toHaveValue("")
+  })
+
   it("closes on Escape without sending", async () => {
     const close = vi.fn()
     renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })

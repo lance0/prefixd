@@ -7,7 +7,7 @@ import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroupsPaginated, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
-import type { NotificationPreferences } from "@/lib/api"
+import { getMitigations, type NotificationPreferences } from "@/lib/api"
 import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -417,6 +417,17 @@ describe("WebSocketProvider server frames", () => {
     expect(invalidatedKeys(preferenceReads)).toEqual([cacheKeys[0], cacheKeys[1], "stats", "live-rules"])
     const toast = await screen.findByText(title)
     expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", toastKind)
+  })
+
+  it("does not take an answer from before a change for the news of it", async () => {
+    const { socket } = await mountProvider()
+    const slow = deferred<Response>()
+    controller.route("GET", "/v1/mitigations", () => (controller.calls("GET", "/v1/mitigations").length > 1 ? json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }) : slow.promise))
+    const before = getMitigations()
+    act(() => socket.receive({ type: "mitigation_created", mitigation }))
+    await expect(getMitigations()).resolves.toMatchObject({ count: 1 })
+    slow.resolve(json({ mitigations: [], count: 0, next_cursor: null, has_more: false }))
+    await expect(before).resolves.toMatchObject({ count: 0 })
   })
 
   it("shows no toast for a rule while the page itself shows the rules", async () => {

@@ -4,7 +4,7 @@ import { useDeferredValue, useEffect, useMemo, useState } from "react"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useMitigations } from "@/hooks/use-api"
-import { HOUR, useAttackRates, type AttackRatesView } from "@/hooks/use-attack-rates"
+import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use-attack-rates"
 import type { NowView } from "@/hooks/use-now"
 import type { HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
@@ -34,7 +34,7 @@ export interface OverviewData {
   /** One sentence about now. It never says more than is known. */
   title: string
   needs: Need[]
-  /** An attack without a rule can be missing in `needs`, because the groups could not be read. */
+  /** An attack without a rule can be missing in `needs`, because the groups, the reports or the rules could not be read. */
   needsUnknown: boolean
   rules: RuleRow[]
   /** The rules that ended in the last hour, the latest first. */
@@ -145,6 +145,8 @@ export function useOverview(): OverviewData {
   const { formatClock } = useTimeFormat()
   const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker }, health: detail } } = view
   const { attacks: found, page, span: [, end] } = rates
+  // Not `end`, which stands still when no reports arrive.
+  const tick = useTick()
 
   const rows = useSteady(view.rules.map(({ mitigation, state }) => ruleRow(mitigation, state, names)))
 
@@ -158,9 +160,9 @@ export function useOverview(): OverviewData {
 
   const ended = useMemo(() => past
     .map((mitigation) => ruleRow(mitigation, ENDED, names))
-    // `end` moves every 10 seconds, so a rule can have ended just after it.
-    .filter((row) => row.end > end - HOUR)
-    .toSorted((a, b) => b.end - a.end), [past, names, end])
+    // The tick is every 10 seconds, so a rule can have ended just after it.
+    .filter((row) => row.end > tick - HOUR)
+    .toSorted((a, b) => b.end - a.end), [past, names, tick])
 
   const { attacks, attackOf, slotOf, total, highest } = useMemo(() => {
     slots = assignSlots(slots, found.filter(({ peak }) => peak !== null))
@@ -208,7 +210,7 @@ export function useOverview(): OverviewData {
         }
       : { state: status })
 
-  const needsUnknown = view.attacks === "unknown" && status === "current"
+  const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
   const health = status === "current" && healthIsCurrent ? detail : undefined
   const namesOf = useMemo(() => (address: string) => names.byAddress.get(address) ?? null, [names])
 

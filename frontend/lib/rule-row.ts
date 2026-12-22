@@ -134,4 +134,7 @@ const NO_RULE = new Map<string, string>([
   ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
 ])
 
+/** For an attack that is in no list of rules while that list is old or missing. */
+export const RULE_UNKNOWN = "Whether it has a rule is not known"
+
 export const noRuleWords = ({ last }: Pick<Attack, "last">) => NO_RULE.get(last.outcome ?? "") ?? "The reason is not known"

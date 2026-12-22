@@ -4,7 +4,7 @@ import { useSyncExternalStore } from "react"
 
 const listeners = new Set<() => void>()
 
-/** Holds a choice for this visit when the browser refuses to store it. */
+/** A choice that the browser refused to store. It holds for this visit, also over an older one that is stored. */
 const kept = new Map<string, string>()
 
 function subscribe(listener: () => void) {
@@ -18,10 +18,14 @@ function subscribe(listener: () => void) {
 }
 
 function read(key: string): string | null {
+  const choice = kept.get(key)
+
+  if (choice !== undefined) return choice
+
   try {
-    return window.localStorage.getItem(key) ?? kept.get(key) ?? null
+    return window.localStorage.getItem(key)
   } catch {
-    return kept.get(key) ?? null
+    return null
   }
 }
 
@@ -30,12 +34,12 @@ export function useStored(key: string): [string | null, (value: string) => void]
   const value = useSyncExternalStore(subscribe, () => read(key), () => null)
 
   const store = (next: string) => {
-    kept.set(key, next)
-
     try {
       window.localStorage.setItem(key, next)
+      // Stored, so that a change in another tab counts again.
+      kept.delete(key)
     } catch {
-      // A private window can refuse; the choice then lasts as long as the page.
+      kept.set(key, next)
     }
 
     listeners.forEach((listener) => listener())

@@ -426,8 +426,17 @@ describe("controller strip", () => {
     fireEvent.click(screen.getByRole("button", { name: "3 more warnings" }))
     const items = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem")
     expect(items.map((item) => item.querySelector("strong")?.textContent?.replace(/ since.*/, ""))).toEqual([
-      "Router edge2 is not connected.", "Automation is paused.", "Operations incident open",
+      "Router edge2 is not connected.", "Operations incident open", "Automation is paused.",
     ])
+  })
+
+  it("does not hide a database failure behind paused automation", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "database_unavailable", message: "" }]
+    served!.automation = { state: "paused" }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read.")
+    expect(screen.getByRole("button", { name: "1 more warning" })).toBeInTheDocument()
   })
 
   it("orders every kind of warning by how serious it is", async () => {
@@ -445,8 +454,8 @@ describe("controller strip", () => {
     expect(texts).toEqual([
       "Controller operation mode is unknown. Refresh health before acting.",
       "Injection lease expired. Leased mitigations may no longer be active.",
-      "Whether automation is paused is unknown. Detectors may be adding nothing.",
       "Operations incident state is unavailable.",
+      "Whether automation is paused is unknown. Detectors may be adding nothing.",
       "Authentication disabled. Anyone who can reach this page has full access.",
     ])
   })
