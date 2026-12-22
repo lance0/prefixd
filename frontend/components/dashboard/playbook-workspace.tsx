@@ -7,7 +7,7 @@ import { detectorSources } from "@/lib/detector-sources"
 import { useConfigDraft } from "@/hooks/use-config-draft"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { ApiError, getConfigPlaybooks, serverErrors, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type ObserveSwitchReport } from "@/lib/api"
-import { conflictReasonOf, toYaml } from "@/lib/config-revision"
+import { toYaml } from "@/lib/config-revision"
 import { playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
 import { ConfigAlerts } from "./config-alerts"
 import { ObservingPlaybooksSummary } from "./playbook-observe-summary"
@@ -21,8 +21,6 @@ type View = "form" | "yaml"
 interface SwitchState {
   reports: ObserveSwitchReport[]
   draft: ConfigPlaybook[]
-  baseRevision: string
-  loadedRevision: string
   attempt: number
   notice?: string
   error?: string[]
@@ -65,6 +63,10 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   const switchOpen = useRef(false)
   const selected = useRef<HTMLButtonElement>(null)
   const saveButton = useRef<HTMLButtonElement>(null)
+  const checkGeneration = useRef(0)
+  const loadedVersion = `${data.revision}\u0000${data.loaded_at}`
+  const loadedVersionRef = useRef(loadedVersion)
+  loadedVersionRef.current = loadedVersion
   const { data: inventory, isLoading } = useConfigInventory()
   const { data: correlation } = useCorrelationConfig()
 
@@ -84,15 +86,17 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   }, [closeSwitch])
 
   useEffect(() => {
-    if (!switchDialog) return
+    // A reload or another writer supersedes a running check and its confirmation.
+    checkGeneration.current += 1
+    setChecking(false)
 
-    if (data.revision !== switchDialog.loadedRevision || (doc.base?.revision ?? "") !== switchDialog.baseRevision) closeSwitch()
-  }, [data.revision, doc.base?.revision, switchDialog, closeSwitch])
+    if (switchOpen.current) closeSwitch()
+  }, [data.loaded_at, data.revision, doc.base?.revision, closeSwitch])
 
   function switchView(target: View) {
     const seed = current.current?.transfer
 
-    if (!seed || target === view || doc.busy) return
+    if (!seed || target === view || doc.busy || checking || switchBusy) return
     setHandoff({ version, seed })
     onViewChange(target)
   }
@@ -122,28 +126,28 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
         // A second switch or another playbook change is the controller's 400
         // refusal; let that message reach the editor as sent.
         const revision = doc.base?.revision ?? data.revision
+        const token = ++checkGeneration.current
+        const startedVersion = loadedVersionRef.current
         setChecking(true)
         let checked: ConfigPlaybooksResponse
 
         try {
           checked = await updatePlaybooks(playbooks, revision, { checkOnly: true })
         } catch (cause) {
-          if (cause instanceof Error && conflictReasonOf(cause)) {
-            await doc.retry()
-
-            return false
-          }
+          if (await doc.refuse(cause)) return false
 
           throw cause
         } finally {
-          setChecking(false)
+          if (token === checkGeneration.current) setChecking(false)
         }
+
+        if (token !== checkGeneration.current || loadedVersionRef.current !== startedVersion || (doc.base?.revision ?? "") !== revision) return false
 
         const reports = checked.observe_switches ?? []
 
         if (reports.length === 0) throw new Error("The controller did not report which playbooks may take over; nothing was saved.")
         switchOpen.current = true
-        setSwitchDialog({ reports, draft: playbooks, baseRevision: revision, loadedRevision: data.revision, attempt: 1 })
+        setSwitchDialog({ reports, draft: playbooks, attempt: 1 })
 
         return false
       }
@@ -209,7 +213,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">
-          <p>First match wins. Put specific playbooks first.</p>
+          <p>First enforced match wins. Put specific playbooks first.</p>
           <span className="tabular-nums">Loaded {formatTime(shown.loaded_at)}</span>
           <ObservingPlaybooksSummary playbooks={shown.playbooks} />
         </div>
@@ -220,7 +224,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
               ref={view === target ? selected : undefined}
               type="button"
               aria-pressed={view === target}
-              disabled={target !== view && (doc.busy || blocked)}
+              disabled={target !== view && (doc.busy || blocked || checking || switchBusy)}
               onClick={() => switchView(target)}
               className="min-h-8 rounded-sm px-2.5 text-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 aria-pressed:bg-secondary aria-pressed:font-medium aria-pressed:text-foreground"
             >
@@ -245,6 +249,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           onCancel={closeSwitch}
           onConfirm={(confirmations) => { void confirmSwitch(confirmations) }}
           returnFocus={saveButton}
+          fallbackFocus={selected}
         />
       ) : null}
     </div>

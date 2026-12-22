@@ -613,6 +613,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
                     {PLAYBOOK_MODES.map((option) => {
                       const modeId = `${id}-${playbook._id}-mode-${option}`
                       const sentenceId = `${modeId}-sentence`
+                      const nameId = `${modeId}-name`
 
                       return (
                         <label key={option} htmlFor={modeId} className="flex cursor-pointer items-start gap-2 rounded-sm p-1 text-xs hover:bg-muted/40">
@@ -622,12 +623,13 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
                             name={`${id}-${playbook._id}-mode`}
                             checked={playbookMode(playbook) === option}
                             disabled={saving}
+                            aria-labelledby={nameId}
                             aria-describedby={sentenceId}
                             onChange={() => updatePlaybook(index, { ...playbook, mode: option })}
                             className="mt-0.5 size-4 accent-primary"
                           />
                           <span className="min-w-0 space-y-0.5">
-                            <span className="block font-medium">{option === "observe" ? "Observe" : "Enforce"}</span>
+                            <span id={nameId} className="block font-medium">{option === "observe" ? "Observe" : "Enforce"}</span>
                             <span id={sentenceId} className="block text-muted-foreground">{MODE_SENTENCES[option]}</span>
                           </span>
                         </label>

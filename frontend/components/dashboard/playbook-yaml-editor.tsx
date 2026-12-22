@@ -8,8 +8,8 @@ import { StatusPill } from "@/components/dashboard/status-pill"
 import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
-import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
-import { withExplicitMode, withExplicitModes } from "@/lib/playbook-mode"
+import { MODE_SENTENCES, PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { playbookMode, withExplicitModes } from "@/lib/playbook-mode"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -86,6 +86,10 @@ function parseYaml(text: string): ParsedPlaybooks {
 
     if (!isMapping(entry)) return { error: `${ctx} must be a mapping` }
 
+    if (entry.mode === undefined || entry.mode === null) {
+      return { error: `${ctx}: Say mode: enforce or mode: observe.` }
+    }
+
     if (!isMapping(entry.match)) return { error: `${ctx}: match must be a mapping` }
 
     if (!Array.isArray(entry.steps) || !entry.steps.every((step) => isMapping(step))) {
@@ -96,8 +100,7 @@ function parseYaml(text: string): ParsedPlaybooks {
   // Each entry was checked above for the fields the form validation reads. A JSON copy
   // passes the rest through unchanged (CORE_SCHEMA values are all JSON values), and the
   // controller validates it on save.
-  const parsed: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
-  const playbooks = parsed.map(withExplicitMode)
+  const playbooks: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
 
   return { playbooks, fitsForm: entries.every(fitsForm) }
 }
@@ -162,6 +165,21 @@ function fitsForm(entry: JsonValue) {
   })
 }
 
+/** Enforced playbooks that were observing before or are new in a YAML draft. */
+function enforcedPromotions(loaded: ConfigPlaybook[], draft: ConfigPlaybook[]): string[] {
+  const before = new Map(loaded.map((playbook) => [playbook.name, playbook]))
+  const promoted: string[] = []
+
+  for (const playbook of draft) {
+    if (playbookMode(playbook) !== "enforce") continue
+    const previous = before.get(playbook.name)
+
+    if (!previous || playbookMode(previous) === "observe") promoted.push(playbook.name || "unnamed")
+  }
+
+  return promoted
+}
+
 export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
@@ -172,6 +190,11 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   const { playbooks: parsed, error, fitsForm: compatible } = useMemo(() => parseYaml(text), [text])
   const allErrors = useMemo(() => error ? [error] : parsed ? validatePlaybooks(parsed) : [], [error, parsed])
   const transferable = compatible && !allErrors.length && parsed ? parsed : null
+
+  const enforceNotice = useMemo(
+    () => parsed ? enforcedPromotions(withExplicitModes(initialPlaybooks), parsed).length > 0 : false,
+    [initialPlaybooks, parsed],
+  )
 
   useLayoutEffect(() => {
     onDraft?.({ save: !allErrors.length && parsed ? parsed : null, errors: allErrors, transfer: transferable })
@@ -211,9 +234,11 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
         <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} buttonRef={saveButtonRef} />
       </div>
 
-      {alerts?.(() => text)}
+       {alerts?.(() => text)}
 
-      <SaveErrors errors={saveErrors} />
+       {enforceNotice && <p role="status" className="text-xs text-warning">{MODE_SENTENCES.enforce}</p>}
+
+       <SaveErrors errors={saveErrors} />
 
       {/* Errors */}
       {allErrors.length > 0 && hasChanges && (

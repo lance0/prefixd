@@ -13,9 +13,8 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Label } from "@/components/ui/label"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import type { ConfirmedTakeover, ObserveSwitchReport } from "@/lib/api"
+import { takeoverConsequence, type ConfirmedTakeover, type ObserveSwitchReport } from "@/lib/api"
 import { ActionBadge } from "./action-badge"
 
 function requiredPairs(reports: ObserveSwitchReport[]): ConfirmedTakeover[] {
@@ -44,6 +43,7 @@ export function PlaybookSwitchDialog({
   onCancel,
   onConfirm,
   returnFocus,
+  fallbackFocus,
 }: {
   reports: ObserveSwitchReport[]
   busy: boolean
@@ -52,6 +52,7 @@ export function PlaybookSwitchDialog({
   onCancel: () => void
   onConfirm: (confirmations: ConfirmedTakeover[]) => void | Promise<void>
   returnFocus?: RefObject<HTMLElement | null>
+  fallbackFocus?: RefObject<HTMLElement | null>
 }) {
   const id = useId()
   const { formatTime } = useTimeFormat()
@@ -75,22 +76,25 @@ export function PlaybookSwitchDialog({
       <AlertDialogContent
         className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
         onCloseAutoFocus={(event: Event) => {
-          const target = returnFocus?.current
+          const usable = (element: HTMLElement | null | undefined) =>
+            element?.isConnected && !(element instanceof HTMLButtonElement && element.disabled) && !element.matches(":disabled")
 
-          if (target?.isConnected && !(target instanceof HTMLButtonElement && target.disabled)) {
+          const target = usable(returnFocus?.current) ? returnFocus?.current : usable(fallbackFocus?.current) ? fallbackFocus?.current : null
+
+          if (target) {
             event.preventDefault()
             target.focus()
           }
         }}
       >
         <AlertDialogHeader className="shrink-0">
-          <AlertDialogTitle>{title}</AlertDialogTitle>
+          <AlertDialogTitle className="[overflow-wrap:anywhere] text-balance">{title}</AlertDialogTitle>
           <AlertDialogDescription>
             This turns off enforcement for {reports.length === 1 ? "this playbook" : "these playbooks"}.
-            Live rules stay up until they expire or are withdrawn.
+            Active rules recorded under {reports.length === 1 ? "this name" : "these names"} are left to expire or be withdrawn.
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto py-4">
+        <div role="region" aria-label="Switch details" tabIndex={0} className="min-h-0 flex-1 space-y-4 overflow-y-auto py-4 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {notice ? <p role="status" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-foreground">{notice}</p> : null}
           {error && error.length > 0 ? (
             <div role="alert" className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
@@ -102,6 +106,13 @@ export function PlaybookSwitchDialog({
             const takeovers = report.may_take_over
             const liveRules = report.live_rules ?? []
             const confirmations = takeovers.filter((takeover) => takeover.action !== "police")
+            const unattributed = report.unattributed_rule_count
+
+            const unattributedNotice = unattributed !== null && unattributed > 0
+              ? `${unattributed} active ${unattributed === 1 ? "rule" : "rules"} can't be matched to a playbook.`
+              : null
+
+            const noMatchedRules = !rulesUnknown && report.live_rule_count === 0
 
             return (
               <section key={report.playbook} aria-label={`Switch ${report.playbook} to observe`} className="space-y-1.5 text-sm">
@@ -127,16 +138,17 @@ export function PlaybookSwitchDialog({
                   </p>
                 </div>
                 <div className="space-y-1 text-xs">
-                  <p className="font-medium">Rules that stay up</p>
+                  <p className="font-medium">Active rules recorded under this name</p>
                   {rulesUnknown ? (
-                    <p className="text-warning">Could not check the active rules that stay up.</p>
-                  ) : report.live_rule_count === 0 ? (
-                    <p className="text-muted-foreground">No active rules created under this name stay up.</p>
+                    <p className="text-warning">Could not check the active rules recorded under this name.</p>
+                  ) : noMatchedRules ? (
+                    <p className={unattributedNotice ? "text-warning" : "text-muted-foreground"}>
+                      {unattributedNotice ? `None identified. ${unattributedNotice}` : "No active rules recorded under this name."}
+                    </p>
                   ) : (
                     <>
                       <p className="text-muted-foreground">
-                        {report.live_rule_count} active {report.live_rule_count === 1 ? "rule" : "rules"} created under this name
-                        {report.live_rule_count === 1 ? " stays" : " stay"} up until expiry or withdrawal.
+                        {report.live_rule_count} active {report.live_rule_count === 1 ? "rule" : "rules"} recorded under this name.
                       </p>
                       {liveRules.length > 0 ? (
                         <ul className="space-y-1">
@@ -158,12 +170,7 @@ export function PlaybookSwitchDialog({
                       ) : null}
                     </>
                   )}
-                  {report.unattributed_rule_count !== null && report.unattributed_rule_count > 0 ? (
-                    <p className="text-warning">
-                      {report.unattributed_rule_count} active {report.unattributed_rule_count === 1 ? "rule" : "rules"} could not be
-                      attributed to a playbook and may stay up too.
-                    </p>
-                  ) : null}
+                  {!noMatchedRules && unattributedNotice ? <p className="text-warning">{unattributedNotice}</p> : null}
                 </div>
                 {confirmations.length > 0 ? (
                   <div className="space-y-1 rounded-md border border-warning/40 bg-warning/10 p-2">
@@ -189,10 +196,11 @@ export function PlaybookSwitchDialog({
                               })
                             }}
                           />
-                          <Label htmlFor={checkboxId} className="cursor-pointer text-xs font-normal leading-snug">
-                            Confirm that <span className="font-mono">{takeover.playbook}</span> may {takeover.action} reports from{" "}
-                            <span className="font-mono">{report.playbook}</span>
-                          </Label>
+                          <label htmlFor={checkboxId} className="min-w-0 cursor-pointer text-xs font-normal leading-snug [overflow-wrap:anywhere]">
+                            Confirm that <span className="font-mono [overflow-wrap:anywhere]">{takeover.playbook}</span> may{" "}
+                            {takeoverConsequence(takeover.action)} for reports previously handled by{" "}
+                            <span className="font-mono [overflow-wrap:anywhere]">{report.playbook}</span>
+                          </label>
                         </div>
                       )
                     })}

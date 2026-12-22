@@ -2258,7 +2258,20 @@ export interface ReloadResponse {
   reloaded: string[]
   /** Changed `prefixd.yaml` keys that apply only after a restart. */
   restart_required: string[]
+  /** Playbooks the reloaded file moved from enforce to observe. */
+  observe_switches?: ObserveSwitchReport[]
+  /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
+  observe_switches_incomplete?: boolean
   timestamp: string
+}
+
+/** What a playbook taking over a report does to traffic. */
+export function takeoverConsequence(action: string): string {
+  if (action === "blackhole") return "drop all traffic to the target"
+
+  if (action === "discard") return "drop the matching traffic"
+
+  return "police the matching traffic"
 }
 
 export async function reloadConfig(): Promise<ReloadResponse> {
@@ -2278,9 +2291,39 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
     return { tone: "error", text: `Reload failed: ${reason}` }
   }
 
-  if (outcome.restart_required.length > 0) {
-    return { tone: "warning", text: `Reloaded; restart required for ${outcome.restart_required.join(", ")}` }
+  const notes: string[] = []
+
+  if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  const switches = outcome.observe_switches ?? []
+
+  if (switches.length > 0) {
+    const described = switches.map((report) => {
+      const consequences: string[] = []
+
+      for (const takeover of report.may_take_over) {
+        consequences.push(`${takeover.playbook} may ${takeoverConsequence(takeover.action)}`)
+      }
+
+      if (report.may_match_nothing) consequences.push("some or all of these reports may match no enforced playbook")
+
+      if (report.live_rule_count !== null && report.live_rule_count > 0) {
+        consequences.push(`${report.live_rule_count} active ${report.live_rule_count === 1 ? "rule" : "rules"} recorded under this name`)
+      }
+
+      return consequences.length > 0
+        ? `${report.playbook} now observes (${consequences.join("; ")})`
+        : `${report.playbook} now observes`
+    })
+
+    notes.push(`moved to observe: ${described.join("; ")}`)
   }
+
+  if (outcome.observe_switches_incomplete) {
+    notes.push("more than one playbook moved to observe or other playbooks changed, so the switch list may be incomplete")
+  }
+
+  if (notes.length > 0) return { tone: "warning", text: `Reloaded; ${notes.join(". ")}` }
 
   return { tone: "ok", text: "Configuration reloaded" }
 }

@@ -158,7 +158,7 @@ export default function ConfigPage() {
                 </div>
               ) : (
                 <>
-                  <p className="text-xs text-muted-foreground">First match wins. All specified fields must match.</p>
+                  <p className="text-xs text-muted-foreground">First enforced match wins. All specified fields must match.</p>
                   {playbooksData.playbooks.map((playbook) => (
                     <ReadOnlyPlaybookCard key={playbook.name} playbook={playbook} />
                   ))}

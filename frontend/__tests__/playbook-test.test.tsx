@@ -252,7 +252,7 @@ describe("which playbooks were tested", () => {
   it("sends YAML the form cannot hold exactly as Apply does", async () => {
     await open()
     fireEvent.click(button("YAML"))
-    type("Playbooks YAML", "playbooks:\n  - name: mine\n    future: null\n    match: {vector: udp_flood}\n    steps: [{action: discard, ttl_seconds: 60}]\n")
+    type("Playbooks YAML", "playbooks:\n  - name: mine\n    mode: enforce\n    future: null\n    match: {vector: udp_flood}\n    steps: [{action: discard, ttl_seconds: 60}]\n")
     press()
     await screen.findByText("Tested your draft")
     fireEvent.click(button(/Apply/))
@@ -434,7 +434,7 @@ describe("who can test", () => {
   it("does not offer the test to viewers", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     renderApp(<RequireAuth><ConfigPage /></RequireAuth>, { url: "/config?tab=playbooks" })
-    expect(await screen.findByText("First match wins. All specified fields must match.")).toBeVisible()
+    expect(await screen.findByText("First enforced match wins. All specified fields must match.")).toBeVisible()
     await settle()
     expect(screen.queryByText("Test a sample attack")).toBeNull()
   })

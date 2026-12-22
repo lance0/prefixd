@@ -627,7 +627,7 @@ describe("playbook editors with rules and blackhole steps", () => {
 
   it("flags a blackhole step in an amplification playbook before saving", () => {
     renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    const draft = "playbooks:\n  - name: amp\n    match:\n      vector: udp_amplification\n    steps:\n      - action: blackhole\n        ttl_seconds: 600\n"
+    const draft = "playbooks:\n  - name: amp\n    mode: enforce\n    match:\n      vector: udp_amplification\n    steps:\n      - action: blackhole\n        ttl_seconds: 600\n"
     fireEvent.change(screen.getByRole("textbox", { name: "Playbooks YAML" }), { target: { value: draft } })
     expect(screen.getByText(/a blackhole step is not valid in udp_amplification playbooks/)).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()

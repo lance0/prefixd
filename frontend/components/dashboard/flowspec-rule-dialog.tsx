@@ -21,6 +21,7 @@ import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
+import { playbookMode } from "@/lib/playbook-mode"
 import { formatFlowSpecRule } from "./flowspec-preview"
 import { StatusPill } from "./status-pill"
 
@@ -322,11 +323,23 @@ export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], for
   const protocol = entry?.protocol === "icmp" && ipv6 ? "icmpv6" : entry?.protocol ?? "any"
   const hasPorts = (parsePorts(form.dstPorts) ?? []).length > 0
 
-  const playbook = playbooks.find((candidate) => candidate.match.vector === vector &&
+  const general = playbooks.filter((candidate) => candidate.match.vector === vector &&
     (candidate.match.scope ?? "host") === "host" && (!candidate.match.require_top_ports || hasPorts) &&
     [candidate.match.source, candidate.match.customer_id, candidate.match.service_id, candidate.match.min_pps, candidate.match.min_bps].every((matcher) => matcher === undefined))
 
-  if (!playbook) return { playbook: null, fields: { protocol }, note: "No general playbook matches this vector. Choose the action." }
+  const observing = general.find((candidate) => playbookMode(candidate) === "observe")
+  const playbook = general.find((candidate) => playbookMode(candidate) === "enforce")
+
+  if (!playbook) {
+    return {
+      playbook: null,
+      fields: { protocol },
+      note: observing
+        ? "Only observing playbooks match this vector; they install no rules. Choose the action."
+        : "No general playbook matches this vector. Choose the action.",
+    }
+  }
+
   const step = playbook.steps[0]
   const fields: Partial<RuleForm> = { protocol }
 
@@ -343,6 +356,10 @@ export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], for
   }
 
   return { playbook: playbook.name, fields }
+}
+
+function prefillKey(prefill: PlaybookPrefill): string {
+  return JSON.stringify([prefill.playbook, prefill.fields])
 }
 
 const REASON_PREFIX = "Mitigate now: "
@@ -406,6 +423,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const { data: playbooks, error: playbooksError } = useConfigPlaybooks(fromPlaybook && open)
   const [form, setForm] = useState<RuleForm>(EMPTY_FORM)
   const [vector, setVector] = useState("")
+  const [appliedPrefill, setAppliedPrefill] = useState<{ playbook: string | null; key: string } | null>(null)
   // Fields the operator changed after choosing a vector; a later prefill leaves them alone.
   const ownEdits = useRef(new Set<keyof RuleForm>())
   const [touched, setTouched] = useState<Set<keyof RuleForm>>(new Set())
@@ -481,11 +499,17 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
 
     // A typed reason stays the operator's even before a vector is chosen.
     if ((vector || field === "reason") && !matchInput) ownEdits.current.add(field)
-    setForm((prev) => {
-      const next = { ...prev, [field]: value }
+    const next = { ...form, [field]: value }
 
-      return vector && matchInput ? applyPrefill(next, vector, playbooks?.playbooks ?? [], ownEdits.current) : next
-    })
+    if (vector && matchInput) {
+      const nextPrefill = playbookPrefill(vector, playbooks?.playbooks ?? [], next)
+
+      setAppliedPrefill({ playbook: nextPrefill.playbook, key: prefillKey(nextPrefill) })
+      setForm(applyPrefill(next, vector, playbooks?.playbooks ?? [], ownEdits.current))
+    } else {
+      setForm(next)
+    }
+
     setTouched((prev) => new Set(prev).add(field))
   }
 
@@ -493,6 +517,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     invalidateAdmission()
     setForm(EMPTY_FORM)
     setVector("")
+    setAppliedPrefill(null)
     ownEdits.current = new Set()
     setTouched(new Set())
     setSubmitted(false)
@@ -505,10 +530,14 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     invalidateAdmission()
     setVector(value)
     ownEdits.current = new Set(ownEdits.current.has("reason") ? ["reason"] : [])
-    setForm((prev) => applyPrefill(prev, value, playbooks?.playbooks ?? [], ownEdits.current))
+    const nextPrefill = playbookPrefill(value, playbooks?.playbooks ?? [], form)
+
+    setAppliedPrefill({ playbook: nextPrefill.playbook, key: prefillKey(nextPrefill) })
+    setForm(applyPrefill(form, value, playbooks?.playbooks ?? [], ownEdits.current))
   }
 
   const prefill = fromPlaybook && vector ? playbookPrefill(vector, playbooks?.playbooks ?? [], form) : null
+  const appliedCurrent = prefill !== null && appliedPrefill?.key === prefillKey(prefill)
 
   const handleCheckAdmission = async () => {
     setSubmitted(true)
@@ -744,7 +773,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
               {fromPlaybook ? "Mitigate now" : "Create FlowSpec rule"}
             </DialogTitle>
             <DialogDescription className="text-pretty text-xs">
-              {fromPlaybook ? "Start from the first general playbook for the attack vector, then adjust the rule. It is created as a manual mitigation, audited under your account. " : ""}
+              {fromPlaybook ? "Start from the first general enforced playbook for the attack vector, then adjust the rule. It is created as a manual mitigation, audited under your account. " : ""}
               Define the traffic match and action. The controller checks ownership, safelists
               and deployment guardrails before saving intent.
             </DialogDescription>
@@ -762,8 +791,10 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
             </Select>
             <p id="fs-vector-help" className="text-xs text-muted-foreground" aria-live="polite">
               {playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
-                : prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
-                  : "Sets protocol, action, rate and TTL from the first general playbook for this vector. Playbooks limited to a source, customer, service or attack size are skipped."}
+                : appliedPrefill && !appliedCurrent
+                  ? "The playbook match changed after fields were filled; those fields were not updated. Choose the vector again to update them."
+                  : appliedCurrent && prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
+                    : "Sets protocol, action, rate and TTL from the first general enforced playbook for this vector. Observing playbooks and those limited to a source, customer, service or attack size are skipped."}
             </p>
             {prefill?.note ? <p className="text-xs text-warning">{prefill.note}</p> : null}
           </div> : null}
