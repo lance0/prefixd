@@ -185,7 +185,7 @@ impl ReconciliationLoop {
         fence: Arc<crate::fence::ControllerFence>,
     ) -> Self {
         Self {
-            late_adds: tokio::sync::Mutex::new(late_add::History::new(repo.flowspec_changes())),
+            late_adds: Default::default(),
             repo,
             announcer,
             interval: Duration::from_secs(interval_seconds as u64),
@@ -1091,7 +1091,7 @@ impl ReconciliationLoop {
         let binding = self.verified_speaker_binding()?;
         let mut snapshot = binding
             .filter(|_| !self.dry_run && matches!(self.announcer.backend(), "rustbgpd" | "mock"))
-            .map(|b| late_add::Snapshot::new(b, self.repo.flowspec_changes()));
+            .map(late_add::Snapshot::new);
         // An unreadable withdrawal ledger cannot safely authorize a repair.
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
@@ -1607,15 +1607,6 @@ impl ReconciliationLoop {
             if !desired_hashes.contains(&identity) {
                 let hash = identity.0;
                 unknown += 1.0;
-                if let Some(batch) = &mut snapshot
-                    && rule.owner == batch.owner
-                {
-                    let key = ownership_key(&rule);
-                    if !owner_counts.contains_key(&key) && !pending_keys.contains(&key) {
-                        batch.rules.insert(hash, rule);
-                        continue;
-                    }
-                }
                 tracing::warn!(
                     nlri_hash = %hash,
                     dst_prefix = %rule.nlri.dst_prefix,
@@ -1623,6 +1614,14 @@ impl ReconciliationLoop {
                     route_targets = ?rule.route_targets,
                     "unknown route in BGP RIB"
                 );
+                if let Some(batch) = &mut snapshot
+                    && rule.owner == batch.owner
+                {
+                    let key = ownership_key(&rule);
+                    if !owner_counts.contains_key(&key) && !pending_keys.contains(&key) {
+                        batch.rules.insert(hash, rule);
+                    }
+                }
             }
         }
         *unknowns = snapshot;

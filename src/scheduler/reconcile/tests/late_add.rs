@@ -193,14 +193,25 @@ async fn late_add_after_missing_delete_is_reported_once_without_mutation() {
         );
         repo.fail_history.store(true, SeqCst);
         scheduler.reconcile().await.unwrap();
-        assert!(!logs.text().contains("possible late add"));
+        let failed = logs.text();
+        assert!(!failed.contains("possible late add"));
+        let unknown = failed
+            .lines()
+            .find(|line| line.contains("unknown route in BGP RIB"))
+            .unwrap();
+        assert!(unknown.contains("dst_prefix=192.0.2.5/32"));
+        assert!(unknown.contains("routing_scope=None"));
+        assert!(unknown.contains("route_targets=[]"));
+        assert!(unknown.contains(&request.nlri_hash));
         repo.fail_history.store(false, SeqCst);
         scheduler.reconcile().await.unwrap();
         speaker.fail_flowspec_reads.store(true, SeqCst);
         assert!(scheduler.reconcile().await.is_err());
         speaker.fail_flowspec_reads.store(false, SeqCst);
+        tokio::time::advance(Duration::from_secs(600)).await;
         scheduler.reconcile().await.unwrap();
         let text = logs.text();
+        assert_eq!(text.matches("unknown route in BGP RIB").count(), 3);
         assert_eq!(text.matches("possible late add").count(), 1, "{text}");
         let warning = text
             .lines()
@@ -342,7 +353,7 @@ async fn late_add_rejects_insufficient_proof() {
 }
 
 #[tokio::test]
-async fn late_add_caps_rotate_and_completion_rechecks_only_its_hash() {
+async fn late_add_cap_defers_history_but_not_unknown_warnings() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let repo = Arc::new(MockRepository::new());
     let speaker = Arc::new(FaultyBlackholes::default());
@@ -359,13 +370,38 @@ async fn late_add_caps_rotate_and_completion_rechecks_only_its_hash() {
         let rule = mitigation_rule(&row(&binding, &format!("192.0.2.{i}/32"))).unwrap();
         speaker.announce_leased(&rule, 60, auth()).await.unwrap();
     }
-    for _ in 0..3 {
+    for pass in 1..=3 {
         scheduler.reconcile().await.unwrap();
+        assert_eq!(
+            logs.text().matches("unknown route in BGP RIB").count(),
+            pass * 101
+        );
     }
-    assert_eq!(logs.text().matches("unknown route in BGP RIB").count(), 101);
     assert!(logs.text().contains("hash limit"));
     assert_eq!(repo.history_reads.load(SeqCst), 2);
+    assert!(speaker.flowspec_delete_owners.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_add_rechecks_a_miss_after_ten_minutes() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let binding = binding(&repo).await;
+    let scheduler = controller(repo.clone(), speaker.clone(), binding.clone());
+    let logs = CapturedLogs::default();
+    let _capture = capture(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
     let m = row(&binding, "192.0.2.1/32");
+    speaker
+        .announce_leased(&mitigation_rule(&m).unwrap(), 60, auth())
+        .await
+        .unwrap();
+    scheduler.reconcile().await.unwrap();
     repo.insert_mitigation(&m).await.unwrap();
     let request = request_withdrawal(
         repo.as_ref(),
@@ -383,8 +419,13 @@ async fn late_add_caps_rotate_and_completion_rechecks_only_its_hash() {
         .await
         .unwrap()
         .unwrap();
+    tokio::time::advance(Duration::from_secs(599)).await;
     scheduler.reconcile().await.unwrap();
-    assert_eq!(repo.history_reads.load(SeqCst), 3);
+    assert_eq!(repo.history_reads.load(SeqCst), 1);
+    assert!(!logs.text().contains("possible late add"));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    scheduler.reconcile().await.unwrap();
+    assert_eq!(repo.history_reads.load(SeqCst), 2);
     assert_eq!(logs.text().matches("possible late add").count(), 1);
     assert!(speaker.flowspec_delete_owners.lock().unwrap().is_empty());
 }

@@ -2,72 +2,40 @@
 use super::*;
 use crate::domain::VerifiedSpeakerBinding;
 use std::collections::{BTreeMap, HashMap};
-use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 use tokio::time::Instant;
-use uuid::Uuid;
 
 const HASH_LIMIT: usize = 100;
+const RECHECK_MISS: Duration = Duration::from_secs(10 * 60);
 // The bounded connection reserves 500 ms for release, leaving at most 300 ms for SQL.
 const READ_BUDGET: Duration = Duration::from_millis(800);
 
 pub(super) struct Snapshot {
     pub owner: String,
     pub rules: BTreeMap<String, FlowSpecRule>,
-    changes: Receiver<String>,
 }
 
 impl Snapshot {
-    pub fn new(binding: &VerifiedSpeakerBinding, changes: Receiver<String>) -> Self {
+    pub fn new(binding: &VerifiedSpeakerBinding) -> Self {
         Self {
             owner: binding.owner(),
             rules: BTreeMap::new(),
-            changes,
         }
     }
 }
 
 struct Seen {
     rule: FlowSpecRule,
-    checked: bool,
-    warned: Option<Uuid>,
+    // An admission and withdrawal can both finish between inventories.
+    // Retry misses only; a match stays quiet for this continuous observation.
+    retry_at: Option<Instant>,
 }
 
-// At most one entry per eligible unknown in the last complete inventory. Forget
-// absences, not failures. A fresh controller epoch cannot rely on local notices.
+// At most one entry per eligible unknown in the last complete inventory.
+#[derive(Default)]
 pub(super) struct History {
     epoch: Option<u64>,
     seen: HashMap<String, Seen>,
-    changes: Receiver<String>,
     cursor: String,
-}
-
-impl History {
-    pub fn new(changes: Receiver<String>) -> Self {
-        Self {
-            epoch: None,
-            seen: HashMap::new(),
-            changes,
-            cursor: String::new(),
-        }
-    }
-
-    fn invalidate(&mut self) {
-        loop {
-            match self.changes.try_recv() {
-                Ok(hash) => {
-                    if let Some(entry) = self.seen.get_mut(&hash) {
-                        entry.checked = false;
-                    }
-                }
-                Err(TryRecvError::Lagged(_)) => {
-                    for entry in self.seen.values_mut() {
-                        entry.checked = false;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    }
 }
 
 fn same_rule(a: &FlowSpecRule, b: &FlowSpecRule) -> bool {
@@ -90,15 +58,14 @@ impl ReconciliationLoop {
             history.seen.clear();
             history.epoch = Some(turn.epoch());
         }
-        history.invalidate();
+        let now = Instant::now();
         history.seen.retain(|hash, entry| {
-            snapshot
-                .rules
-                .get(hash)
-                .is_some_and(|rule| same_rule(&entry.rule, rule))
+            entry.retry_at.is_none_or(|retry| now < retry)
+                && snapshot
+                    .rules
+                    .get(hash)
+                    .is_some_and(|rule| same_rule(&entry.rule, rule))
         });
-        let unchecked =
-            |hash: &&String| !history.seen.get(*hash).is_some_and(|entry| entry.checked);
         use std::ops::Bound::{Excluded, Unbounded};
         let after = (Excluded(&history.cursor), Unbounded);
         let mut requested = snapshot
@@ -106,7 +73,7 @@ impl ReconciliationLoop {
             .range::<String, _>(after)
             .chain(snapshot.rules.range::<String, _>(..=&history.cursor))
             .map(|(hash, _)| hash)
-            .filter(unchecked);
+            .filter(|hash| !history.seen.contains_key(*hash));
         let hashes: Vec<_> = requested.by_ref().take(HASH_LIMIT).cloned().collect();
         let Some(last) = hashes.last() else { return };
         if requested.next().is_some() {
@@ -128,17 +95,6 @@ impl ReconciliationLoop {
             tracing::warn!("FlowSpec withdrawal history unavailable or timed out; no attribution");
             return;
         };
-        // Never hold the lifecycle mutex over a diagnostic query. Ignore keys
-        // changed between the ledger snapshot and the end of the lookup.
-        loop {
-            match snapshot.changes.try_recv() {
-                Ok(hash) => {
-                    snapshot.rules.remove(&hash);
-                }
-                Err(TryRecvError::Lagged(_)) => return,
-                Err(_) => break,
-            }
-        }
         if turn.ensure().is_err() {
             return;
         }
@@ -176,24 +132,19 @@ impl ReconciliationLoop {
                 "FlowSpec withdrawal history incomplete; newest eight per hash checked"
             );
         }
+        let retry = Instant::now() + RECHECK_MISS;
         for hash in hashes {
-            let Some(rule) = snapshot.rules.remove(&hash) else {
-                continue;
+            let rule = snapshot
+                .rules
+                .remove(&hash)
+                .expect("requested snapshot key");
+            let retry_at = if let Some(&(mitigation_id, operation_id)) = matches.get(&hash) {
+                tracing::warn!(%mitigation_id, %operation_id, nlri_hash = %hash, "unknown FlowSpec rule: possible late add");
+                None
+            } else {
+                Some(retry)
             };
-            let entry = history.seen.entry(hash.clone()).or_insert(Seen {
-                rule,
-                checked: false,
-                warned: None,
-            });
-            if let Some(&(mitigation_id, operation_id)) = matches.get(&hash) {
-                if entry.warned != Some(operation_id) {
-                    tracing::warn!(%mitigation_id, %operation_id, nlri_hash = %hash, "unknown FlowSpec rule: possible late add");
-                    entry.warned = Some(operation_id);
-                }
-            } else if !entry.checked && entry.warned.is_none() {
-                tracing::warn!(nlri_hash = %hash, "unknown route in BGP RIB");
-            }
-            entry.checked = true;
+            history.seen.insert(hash, Seen { rule, retry_at });
         }
     }
 }

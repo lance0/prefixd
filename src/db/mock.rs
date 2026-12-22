@@ -234,7 +234,6 @@ pub struct MockRepository {
     diversions: Mutex<Vec<crate::scrubber::Diversion>>,
     diversion_revision: std::sync::atomic::AtomicU64,
     withdrawals: Mutex<Vec<WithdrawalRequest>>,
-    flowspec_changes: tokio::sync::broadcast::Sender<String>,
     #[cfg(test)]
     pub history_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -625,7 +624,6 @@ impl MockRepository {
             diversions: Mutex::new(Vec::new()),
             diversion_revision: std::sync::atomic::AtomicU64::new(1),
             withdrawals: Mutex::new(Vec::new()),
-            flowspec_changes: tokio::sync::broadcast::Sender::new(1024),
             #[cfg(test)]
             history_reads: Default::default(),
             #[cfg(test)]
@@ -1959,10 +1957,6 @@ impl RepositoryTrait for MockRepository {
         Ok(WithdrawalBatchOutcome { stored, conflicts })
     }
 
-    fn flowspec_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
-        self.flowspec_changes.subscribe()
-    }
-
     async fn completed_flowspec(
         &self,
         target: Uuid,
@@ -2309,9 +2303,6 @@ impl RepositoryTrait for MockRepository {
         }
         audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Utc::now());
-        if request.rule_kind == "flowspec" && !mitigation.action_params.injection_owner.is_empty() {
-            let _ = self.flowspec_changes.send(request.nlri_hash.clone());
-        }
         #[cfg(test)]
         run_once(&self.after_withdrawal_finish);
         Ok(Some(mitigation.clone()))
@@ -2588,9 +2579,6 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         mitigations.push(m.clone());
-        if !m.action_params.injection_owner.is_empty() {
-            let _ = self.flowspec_changes.send(m.scope_hash.clone());
-        }
         record_ban_mitigation(&mut events, m);
         audit.push(AuditEntry::mitigation_created(m, actor));
         #[cfg(test)]

@@ -210,9 +210,6 @@ pub struct CompletedFlowSpec {
 
 #[async_trait]
 pub trait RepositoryTrait: Send + Sync {
-    /// Local invalidations only. A new fence epoch also requires a fresh read.
-    fn flowspec_changes(&self) -> tokio::sync::broadcast::Receiver<String>;
-
     /// Newest eight per hash plus a ninth to signal incomplete history.
     async fn completed_flowspec(
         &self,
