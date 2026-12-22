@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use roxmltree::Node;
 
@@ -83,6 +83,7 @@ pub(super) fn version(info: &Reply) -> Check<()> {
 pub(super) struct Epoch {
     boot: [u64; 3],
     endpoints: [String; 2],
+    peer_id: Ipv4Addr,
     flaps: usize,
     counts: [[usize; 2]; 2],
 }
@@ -139,6 +140,7 @@ pub(super) fn epoch(clock: &Reply, bgp: &Reply, cfg: &Config) -> Check<Epoch> {
                 text(p, "peer-address")?.into(),
                 text(p, "local-address")?.into(),
             ],
+            peer_id: text(p, "peer-id")?.parse().map_err(|_| BAD)?,
             flaps: number(p, "flap-count")?,
             counts,
         })
@@ -171,10 +173,12 @@ fn selector(s: &str, family: usize) -> Check<String> {
     Ok(s.to_owned())
 }
 
-fn route(rt: Tag<'_>, peer: &str) -> Check<Route> {
+fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
     let path = child(rt, "rt-entry")?;
     require(number(rt, "rt-entry-count")? == 1 && text(path, "protocol-name")? == "BGP")?;
-    if text(path, "gateway")? != peer || text(path, "peer-id")? != peer {
+    // The gateway identifies the transport peer. Its BGP identifier can
+    // be a different address, including on an IPv6 FlowSpec path.
+    if text(path, "gateway")?.parse() != Ok(peer) || text(path, "peer-id")?.parse() != Ok(peer_id) {
         return Err("ambiguous_origin");
     }
     let communities = child(path, "communities")?;
@@ -235,7 +239,8 @@ fn routes(
     family: usize,
     [total, active]: [usize; 2],
     hidden: bool,
-    peer: &str,
+    peer: IpAddr,
+    peer_id: Ipv4Addr,
 ) -> Check<Routes> {
     reply(wire, ROUTING, "route-information", |n| {
         let mut result = Routes::new();
@@ -258,7 +263,7 @@ fn routes(
         )?;
         for rt in t.children().filter(|c| c.has_tag_name("rt")) {
             let key = selector(text(rt, "rt-destination")?, family)?;
-            require(result.insert(key, route(rt, peer)?).is_none())?;
+            require(result.insert(key, route(rt, peer, peer_id)?).is_none())?;
         }
         require(result.len() == if hidden { total - active } else { total })?;
         Ok(result)
@@ -317,9 +322,8 @@ pub(super) fn sample(data: &[Reply], guard: &Epoch, cfg: &Config) -> Snapshot {
             )
         })?;
         let start = 2 + 3 * i;
-        let peer = cfg.peer.to_string();
-        let paths = routes(&data[start], i, counts, false, &peer)?;
-        let hidden = routes(&data[start + 1], i, counts, true, &peer)?;
+        let paths = routes(&data[start], i, counts, false, cfg.peer, guard.peer_id)?;
+        let hidden = routes(&data[start + 1], i, counts, true, cfg.peer, guard.peer_id)?;
         require(
             paths
                 .iter()

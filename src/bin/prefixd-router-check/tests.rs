@@ -28,6 +28,51 @@ fn get(peer: &str, data: &[Reply]) -> observation::Snapshot {
 
 const KEY: &str = "203.0.113.31,*,proto=17,dstport=9001";
 
+fn change_id(reply: &mut Reply) {
+    reply.bytes = reply.bytes.replace(
+        "<peer-id>198.51.100.10</peer-id>",
+        "<peer-id>192.0.2.42</peer-id>",
+    );
+}
+
+#[test]
+fn distinct_router_id_identifies_active_and_hidden_paths() {
+    let mut peer = fixture("peer");
+    let mut data = pair();
+    change_id(&mut peer);
+    for index in [2, 3, 5, 6] {
+        change_id(&mut data[index]);
+    }
+    let guard = epoch(&fixture("uptime"), &peer, &config()).unwrap();
+    let s = sample(&data, &guard, &config());
+    assert_eq!(s.lookup(0, KEY).0, State::Installed);
+    assert_eq!(
+        s.lookup(1, "2001:db8:bad::77/128,*,proto=17,dstport=9001")
+            .0,
+        State::Refused
+    );
+    assert_ne!(
+        guard,
+        epoch(&fixture("uptime"), &fixture("peer"), &config()).unwrap()
+    );
+}
+
+#[test]
+fn matching_router_id_does_not_excuse_another_gateway() {
+    let mut data = pair();
+    data[2].bytes = data[2]
+        .bytes
+        .replace("<gateway>198.51.100.10", "<gateway>198.51.100.11");
+    assert_eq!(get("peer", &data).lookup(0, KEY).0, State::Unknown);
+}
+
+#[test]
+fn matching_gateway_does_not_excuse_another_router_id() {
+    let mut data = pair();
+    change_id(&mut data[2]);
+    assert_eq!(get("peer", &data).lookup(0, KEY).0, State::Unknown);
+}
+
 #[test]
 fn both_families_distinguish_install_from_import_refusal() {
     let s = get("peer", &pair());
