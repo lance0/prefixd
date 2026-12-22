@@ -681,13 +681,23 @@ async fn a_lost_renewal_commit_is_unconfirmed() {
 }
 
 /// `small` needs three sources. Another source's group and a cached signal give
-/// the other two only while both are still valid once everything was read.
+/// the other two only while both are still valid once everything was read. A
+/// member that joins during the reads counts, but not in a resolved group.
 #[tokio::test]
 async fn evidence_that_ends_during_the_reads_renews_nothing() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_container, pool) = postgres().await;
     let books = refused::discard_books();
-    for case in ["control", "group ends", "signal ends", "later signal"] {
+    for case in [
+        "control",
+        "member joins",
+        "resolved, then member joins",
+        "group ends",
+        "signal ends",
+        "later signal",
+    ] {
+        let joins = case.ends_with("member joins");
+        let expires = case.contains("ends") || case == "later signal";
         reset(&pool).await;
         let state = controller(&pool, None, &books);
         send(&state, "s1", 5, "ban").await.unwrap();
@@ -708,7 +718,7 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
         if case == "signal ends" {
             signal.expires_at = ends;
         }
-        if case != "later signal" {
+        if case != "later signal" && !joins {
             state
                 .repo
                 .insert_corroborating_signal(&signal)
@@ -722,15 +732,37 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
                 .await
                 .unwrap();
         }
-        // Hold the last read until the evidence has ended.
+        let group = state.repo.find_open_group(VICTIM, "udp_flood").await;
+        let group = group.unwrap().unwrap().group_id;
+        // Hold the read of the members, after the group was found.
         let mut barrier = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE signal_group_events IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *barrier)
             .await
             .unwrap();
         let meanwhile = async {
-            while case != "control" && Utc::now() <= ends {
+            while expires && Utc::now() <= ends {
                 tokio::task::yield_now().await;
+            }
+            if case.starts_with("resolved") {
+                sqlx::query("UPDATE signal_groups SET status = 'resolved' WHERE status = 'open'")
+                    .execute(&mut *barrier)
+                    .await
+                    .unwrap();
+            }
+            if joins {
+                // A writer that chose the group while it was open.
+                sqlx::query(
+                    "INSERT INTO signal_group_events (group_id, event_id, source_weight,
+                         is_corroborating, corroborator_signal_id, corroborator_source,
+                         corroborator_confidence, corroborator_ingested_at)
+                     VALUES ($1, $2, 1.0, true, $2, 'router', 0.9, now())",
+                )
+                .bind(group)
+                .bind(signal.signal_id)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
             }
             if case == "later signal" {
                 state
@@ -745,7 +777,8 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
         let answer = while_waiting(&pool, "%FROM signal_group_events%", ban, meanwhile).await;
         let (error, renewed) = refused::split(answer.unwrap_err());
         assert_eq!(error.code(), ApiErrorCode::DestinationPortsRequired);
-        assert_eq!(renewed.is_some(), case == "control", "{case}");
+        let renews = ["control", "member joins"].contains(&case);
+        assert_eq!(renewed.is_some(), renews, "{case}");
     }
 }
 

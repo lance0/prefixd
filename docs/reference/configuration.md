@@ -1836,8 +1836,8 @@ differences:
   error renew nothing. In an event with several rules, every refusal must
   qualify.
 - With correlation on, the smaller playbook's gate counts the open signal group,
-  the cached corroborating signals and this event, each once. If the group's
-  window or a cached signal ends while prefixd reads them, nothing is renewed.
+  the cached corroborating signals and this event, each once. If the group
+  or a cached signal ends while prefixd reads them, nothing is renewed.
   An event refused before correlation isn't stored and joins no group.
 - With correlation off there is no gate, and the rule may have been created
   without one. The other conditions hold. The rule's last event must still be

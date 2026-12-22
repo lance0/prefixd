@@ -3720,14 +3720,20 @@ async fn renew_after_refusal(
                 sources.extend(found.source);
                 scores.push((found.confidence, found.source_weight, found.ingested_at));
             }
+            // Once it was resolved or its window ended, a late member can still
+            // join it, so the group has to be open after its members were read.
+            let open = repo
+                .find_open_group(&event.victim_ip, &event.vector)
+                .await?;
+            if open.is_none_or(|open| open.group_id != group.group_id) {
+                return Ok(None);
+            }
         }
         // By ID: a signal can lack the note that names its group, and a refusal
         // after correlation finds its event in the group already.
         cached.retain(|signal| !counted.contains(&signal.signal_id));
         cutoff = Utc::now();
-        if group.is_some_and(|group| group.window_expires_at <= cutoff)
-            || cached.iter().any(|signal| signal.expires_at <= cutoff)
-        {
+        if cached.iter().any(|signal| signal.expires_at <= cutoff) {
             return Ok(None);
         }
         if !counted.contains(&event.event_id) {
