@@ -904,6 +904,23 @@ pub struct BlackholeInventory {
     pub expired: Vec<BlackholeRoute>,
 }
 
+/// Result of one exact-prefix local route read used before orphan cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlackholeRouteRead {
+    /// No local route exists at the exact prefix.
+    Absent,
+    /// Exactly one live local route is identical to the candidate.
+    Same,
+    /// A live local route exists with different path attributes or shape.
+    Changed,
+    /// A live local route exists under another injection owner.
+    Foreign,
+    /// The leased route has expired with withdrawal pending.
+    Expired,
+    /// More than one local route matched the exact prefix.
+    Ambiguous,
+}
+
 /// An owner's live lease generation (rustbgpd ADR-0141 §2). Held in memory only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
 pub struct LeaseGeneration {
@@ -1028,6 +1045,18 @@ pub trait BlackholeSpeaker: Send + Sync {
     /// Complete retained local intent for both families. A failed, partial or
     /// malformed read is an error, never an empty or truncated inventory.
     async fn list_blackholes(&self) -> Result<BlackholeInventory>;
+    /// Exact-prefix local route read for one blackhole key. A failed, partial
+    /// or malformed read is an error, never absence.
+    async fn read_blackhole(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead>;
+    /// One exact-prefix read bounded as a whole, including all pages.
+    async fn read_blackhole_bounded(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.read_blackhole(route)).await {
+            Ok(result) => result,
+            Err(_) => Err(crate::error::PrefixdError::BgpReadTimeout(
+                "ListReceivedRoutes",
+            )),
+        }
+    }
 }
 
 /// Selected speaker: writing is required, observation is explicitly optional.
