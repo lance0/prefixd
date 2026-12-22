@@ -42,13 +42,31 @@ function asError<E>(cause: E): Error {
 /** Brings each mounted draft up to date after a reload. */
 const drafts = new Set<(outcome: ReloadResponse) => Promise<void>>()
 
+const reloadListeners = new Set<() => void>()
+
+/** Runs when a reload starts and again when it ends, even if it fails. */
+export function useReloadBoundary(run: () => void) {
+  useEffect(() => {
+    reloadListeners.add(run)
+
+    return () => { reloadListeners.delete(run) }
+  })
+}
+
 /** Reloads the files on the controller, then rereads every section and settles the open drafts. */
 export async function reloadConfiguration(mutate: ScopedMutator): Promise<ReloadResponse> {
-  const outcome = await reloadConfig()
-  await refreshConfiguration(mutate)
-  await Promise.all([...drafts].map((settle) => settle(outcome)))
+  const announce = () => reloadListeners.forEach((run) => run())
+  announce()
 
-  return outcome
+  try {
+    const outcome = await reloadConfig()
+    await refreshConfiguration(mutate)
+    await Promise.all([...drafts].map((settle) => settle(outcome)))
+
+    return outcome
+  } finally {
+    announce()
+  }
 }
 
 /**
