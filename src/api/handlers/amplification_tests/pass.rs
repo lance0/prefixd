@@ -89,6 +89,39 @@ async fn decay_keeps_the_pass_after_equivalent_save_restart_and_mode_round_trip(
 }
 
 #[tokio::test]
+async fn equivalent_save_keeps_the_pass_for_reordered_static_ports() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = fixture(OperationMode::Enforced, |settings, books| {
+        correlated(1)(settings, books);
+        settings.correlation.confidence_decay_half_life_seconds = 10;
+        *books = Playbooks::from_yaml(&PLAYBOOKS.replace("from_event", "[53, 123]")).unwrap();
+    });
+    let prefix = format!("{VICTIM}/32");
+    f.repo.insert_safelist(&prefix, "test", None).await.unwrap();
+    ban(&f, event("first", "udp_amplification", None))
+        .await
+        .unwrap_err();
+    f.repo.remove_safelist(&prefix).await.unwrap();
+    let group = open_group(&f, "udp_amplification").await;
+    assert!(group.corroboration_met);
+    f.repo.age_events(60);
+
+    let mut next = event("changed", "udp_amplification", None);
+    next.confidence = Some(0.3);
+    f.state.playbooks.write().await.value =
+        Playbooks::from_yaml(&PLAYBOOKS.replace("from_event", "[123, 54]")).unwrap();
+    assert_eq!(
+        ban(&f, next.clone()).await.unwrap().status,
+        "awaiting_corroboration"
+    );
+
+    f.state.playbooks.write().await.value =
+        Playbooks::from_yaml(&PLAYBOOKS.replace("from_event", "[123, 53, 53]")).unwrap();
+    next.event_id = Some("equivalent".into());
+    assert_eq!(ban(&f, next).await.unwrap().status, "accepted");
+}
+
+#[tokio::test]
 async fn changed_settings_recheck_an_earned_pass() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     for change in [

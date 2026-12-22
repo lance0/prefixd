@@ -8,6 +8,27 @@ use super::config::{CorrelationConfig, MatchDimension, PlaybookCorrelationOverri
 /// (confidence, source_weight, ingested_at)
 pub type ConfidenceTriple = (Option<f32>, f32, Option<DateTime<Utc>>);
 
+/// Step and rule order matter, but policy treats static source ports as a set.
+fn canonical_steps(
+    steps: &[crate::config::PlaybookStep],
+) -> std::borrow::Cow<'_, [crate::config::PlaybookStep]> {
+    use crate::config::SrcPortsSpec::Static;
+    use std::borrow::Cow;
+
+    let mut result = Cow::Borrowed(steps);
+    for (i, step) in steps.iter().enumerate() {
+        for (j, rule) in step.rules.iter().enumerate() {
+            if let Some(Static(ports)) = &rule.match_criteria.src_ports
+                && !ports.is_sorted_by(|a, b| a < b)
+            {
+                result.to_mut()[i].rules[j].match_criteria.src_ports =
+                    Some(Static(crate::domain::canonical_ports(ports)));
+            }
+        }
+    }
+    result
+}
+
 /// ADR 022: compare the resolved settings, not the spelling of overrides or
 /// a process-local file revision. Sort nested source and confidence maps too.
 pub(crate) fn pass_fingerprint(
@@ -16,7 +37,14 @@ pub(crate) fn pass_fingerprint(
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let gate = book.and_then(|b| b.correlation.as_ref());
-    let policy = book.map(|b| (&b.name, &b.match_criteria, &b.steps, b.unban_hold_seconds));
+    let policy = book.map(|b| {
+        (
+            &b.name,
+            &b.match_criteria,
+            canonical_steps(&b.steps),
+            b.unban_hold_seconds,
+        )
+    });
     let mut sources: Vec<_> = config
         .sources
         .iter()
