@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { StatusPill } from "@/components/dashboard/status-pill"
 import { EmptyState } from "@/components/dashboard/states"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
@@ -314,24 +314,26 @@ function StepEditor({
       ) : (
         <div className="space-y-1">
           <Label htmlFor={`${id}-action`} className="text-muted-foreground">Action</Label>
-          <Select
+          <NativeSelect
+            id={`${id}-action`}
+            size="sm"
+            className="w-28"
             disabled={saving}
-            value={step.action ?? undefined}
-            onValueChange={(v) => {
+            aria-label={`Step ${index + 1} action`}
+            value={step.action ?? ""}
+            onChange={(event) => {
+              const v = event.target.value
+
               if (v === "police") onChange({ ...step, action: v, rate_bps: step.rate_bps ?? 5_000_000 })
 
               if (v === "discard" || v === "blackhole") onChange({ ...step, action: v, rate_bps: undefined })
             }}
           >
-            <SelectTrigger id={`${id}-action`} className="w-28 h-8" aria-label={`Step ${index + 1} action`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {ACTIONS.map((a) => (
-                <SelectItem key={a} value={a}>{a}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            <NativeSelectOption value="" disabled />
+            {ACTIONS.map((a) => (
+              <NativeSelectOption key={a} value={a}>{a}</NativeSelectOption>
+            ))}
+          </NativeSelect>
         </div>
       )}
 
@@ -651,16 +653,17 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-vector`} className="text-muted-foreground">Vector</Label>
-                    <Select disabled={saving} value={playbook.match.vector} onValueChange={(v) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: v } })}>
-                      <SelectTrigger id={`${id}-${playbook._id}-vector`} className="h-8">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {VECTORS.map((v) => (
-                          <SelectItem key={v} value={v}>{v}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <NativeSelect
+                      id={`${id}-${playbook._id}-vector`}
+                      size="sm"
+                      disabled={saving}
+                      value={playbook.match.vector}
+                      onChange={(event) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: event.target.value } })}
+                    >
+                      {VECTORS.map((v) => (
+                        <NativeSelectOption key={v} value={v}>{v}</NativeSelectOption>
+                      ))}
+                    </NativeSelect>
                   </div>
                   <div className="flex items-end gap-2 pb-0.5">
                     <Checkbox

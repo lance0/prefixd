@@ -84,7 +84,7 @@ describe("local operator creators", () => {
     expect(button).toHaveFocus()
     fireEvent.click(button)
     const dialog = await screen.findByRole("alertdialog", { name: "Delete operator?" })
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus()
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus())
     fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(button).toHaveFocus())
     expect(controller.calls("DELETE", "/v1/operators/ops-id")).toHaveLength(0)
@@ -134,7 +134,7 @@ describe("directory accounts", () => {
     expect(dialog).toHaveTextContent(/not a ban/)
     expect(dialog).toHaveTextContent(/Remove their access at the identity provider first/)
     expect(dialog).toHaveTextContent(/event feed that is already open stays open/)
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus()
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus())
     fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     expect(controller.calls("DELETE", `${ACCOUNTS}/${ANN}`)).toHaveLength(0)
@@ -144,6 +144,7 @@ describe("directory accounts", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }))
     await waitFor(() => expect(controller.calls("DELETE", `${ACCOUNTS}/${ANN}`)).toHaveLength(1))
     expect(await (await row(`oidc:${ANN}`)).findByText("Deleted")).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Administration" })).toHaveFocus())
   })
 
   it("reports a failed delete and never offers to delete your own account", async () => {
@@ -283,7 +284,10 @@ it("shows users their own name with the audit ID in the account menu", async () 
   signIn(controller, "credentials", me)
   controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
   renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
-  fireEvent.keyDown(await screen.findByRole("button", { name: "Operator menu for ann" }), { key: "Enter" })
+  const trigger = await screen.findByRole("button", { name: "Operator menu for ann" })
+
+  // jsdom does not synthesize a native button click from Enter.
+  if (fireEvent.keyDown(trigger, { key: "Enter" })) fireEvent.click(trigger)
   const menu = await screen.findByRole("menu")
   expect(within(menu).getByText("ann")).toBeInTheDocument()
   expect(within(menu).getByText(`oidc:${ANN}`)).toBeInTheDocument()

@@ -1,3 +1,4 @@
+import { choose } from "./support/native-select"
 import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
@@ -28,12 +29,11 @@ const created: Mitigation = {
   acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
 }
 
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
+const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView")
 
 beforeEach(() => {
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
+  // cmdk scrolls the highlighted command into view.
+  Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() })
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: now }))
@@ -45,11 +45,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
-
+  if (scrollIntoView) Object.defineProperty(Element.prototype, "scrollIntoView", scrollIntoView)
+  else Reflect.deleteProperty(Element.prototype, "scrollIntoView")
   vi.unstubAllGlobals()
 })
 
@@ -76,13 +73,12 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
 
     // With no ports entered, the first host playbook without require_top_ports applies.
     expect(dialog.getByText(/from playbook udp_flood_police_first/)).toBeInTheDocument()
-    expect(dialog.getByRole("combobox", { name: "Protocol" })).toHaveTextContent("udp")
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("police")
+    expect(within(dialog.getByRole("combobox", { name: "Protocol" })).getByRole("option", { selected: true })).toHaveTextContent("udp")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("police")
     expect(dialog.getByLabelText(/^Rate/)).toHaveValue("5000000")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("120")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
@@ -119,8 +115,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
     expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
@@ -137,30 +132,29 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     await waitFor(() => expect(vector).toBeEnabled())
 
     const pick = async (name: string) => {
-      fireEvent.keyDown(vector, { key: "Enter" })
-      fireEvent.click(await screen.findByRole("option", { name }))
+      await choose(vector, name)
     }
 
     const fill = (label: RegExp, value: string) => fireEvent.change(dialog.getByLabelText(label), { target: { value } })
 
     // Top down: the vector first, then an IPv6 destination moves ICMP to ICMPv6.
     await pick("ICMP flood")
-    expect(dialog.getByRole("combobox", { name: "Protocol" })).toHaveTextContent("icmp")
+    expect(within(dialog.getByRole("combobox", { name: "Protocol" })).getByRole("option", { selected: true })).toHaveTextContent("icmp")
     fill(/^Destination IP or CIDR/, "2001:db8::10")
-    expect(dialog.getByRole("combobox", { name: "Protocol" })).toHaveTextContent("icmpv6")
+    expect(within(dialog.getByRole("combobox", { name: "Protocol" })).getByRole("option", { selected: true })).toHaveTextContent("icmpv6")
 
     // Ports entered after the vector select the playbook that requires them.
     await pick("UDP flood")
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("police")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("police")
     fill(/^Destination ports/, "53")
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("discard")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("45")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_ported)")
 
     // The operator's TTL survives a later recompute; the fields the picker wrote follow it.
     fill(/^TTL/, "90")
     fill(/^Destination ports/, "")
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("police")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("police")
     expect(dialog.getByLabelText(/^Rate/)).toHaveValue("5000000")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("90")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_flood_police_first)")
@@ -177,8 +171,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "NOC ticket 4411" } })
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "ICMP flood" }))
+    await choose(vector, "ICMP flood")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("NOC ticket 4411")
   })
 
@@ -187,14 +180,12 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
     const reason = "Mitigate now: udp_flood (playbook udp_flood_police_first) INC-4411"
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: reason } })
 
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "ICMP flood" }))
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    await choose(vector, "ICMP flood")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("discard")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue(reason)
   })
 
@@ -226,10 +217,9 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
 
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("police")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("police")
     expect(dialog.getByLabelText(/^Rate/)).toHaveValue("5000000")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("120")
     expect(dialog.getByText(/from playbook udp_flood_police_first/)).toBeInTheDocument()
@@ -248,12 +238,11 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
 
     expect(dialog.getByText("Only observing playbooks match this vector; they install no rules. Choose the action.")).toBeVisible()
     expect(dialog.queryByText(/from playbook/)).not.toBeInTheDocument()
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("Choose action…")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("300")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood")
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
@@ -274,9 +263,8 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    await choose(vector, "UDP flood")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("discard")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("600")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_discard)")
 
@@ -287,14 +275,14 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     })
     await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
     expect(await dialog.findByText(/The playbook match changed after fields were filled/)).toBeVisible()
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("discard")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("600")
     expect(dialog.getByRole("button", { name: "Check admission" })).toBeDisabled()
     expect(dialog.getByRole("button", { name: "Create rule" })).toBeDisabled()
 
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
-    expect(dialog.getByRole("combobox", { name: "Action" })).not.toHaveTextContent("discard")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("Choose action…")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).not.toHaveTextContent("discard")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("300")
     expect(dialog.getByLabelText(/^TTL/)).not.toHaveValue("600")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood")
@@ -319,8 +307,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
     fireEvent.change(dialog.getByLabelText(/^TTL/), { target: { value: "650" } })
 
     const reads = controller.calls("GET", "/v1/config/playbooks").length
@@ -330,7 +317,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     })
     await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("Choose action…")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("650")
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
     expect(await dialog.findByText("Choose an action.")).toBeVisible()
@@ -344,8 +331,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
     const vector = dialog.getByRole("combobox", { name: "Attack vector" })
     await waitFor(() => expect(vector).toBeEnabled())
-    fireEvent.keyDown(vector, { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    await choose(vector, "UDP flood")
     expect(dialog.getByText(/from playbook udp_flood_police_first/)).toBeInTheDocument()
     const reads = controller.calls("GET", "/v1/config/playbooks").length
 
@@ -362,7 +348,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
     expect(await dialog.findByText(/The playbook match changed after fields were filled/)).toBeVisible()
     expect(dialog.queryByText(/from playbook new_discard/)).not.toBeInTheDocument()
-    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("police")
+    expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("police")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("120")
   })
 })

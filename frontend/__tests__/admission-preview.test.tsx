@@ -1,14 +1,11 @@
+import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
 import { FENCE_LOST_MESSAGE, parseFlowSpecAdmissionPreview, previewFlowSpecAdmission, STANDBY_MESSAGE } from "@/lib/api"
 import { json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
-
-// Radix Select uses these browser APIs when selecting a police action in jsdom.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
 
 const request = { victim_ip: "203.0.112.0/22", protocol: "udp", dst_ports: [443], action: "discard" as const, ttl_seconds: 300, reason: "attack across allocation" }
 
@@ -22,16 +19,8 @@ const result = {
 }
 
 beforeEach(() => {
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
-})
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
 })
 
 function fill(label: RegExp, value: string) {
@@ -164,8 +153,7 @@ describe("optional controller admission check", () => {
   it("shows the exact server police rate alongside its readable shorthand", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, candidate: { ...result.candidate, action: { action_type: "police", rate_bps: 1048576 } } }))
     await openForm()
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Action" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "police" }))
+    await choose(screen.getByRole("combobox", { name: "Action" }), "police")
     fill(/^Rate/, "1048576")
     fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
     const region = screen.getByRole("region", { name: "Controller admission" })

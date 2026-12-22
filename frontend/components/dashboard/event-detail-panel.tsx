@@ -76,18 +76,21 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
       <DialogContent
         aria-describedby={undefined}
         showCloseButton={false}
-        onOpenAutoFocus={(e) => {
-          e.preventDefault()
+        initialFocus={() => {
           openerRef.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
-          closeRef.current?.focus()
+
+          return closeRef.current
         }}
-        onCloseAutoFocus={(e) => {
-          // No DialogTrigger here, so Radix has no trigger to restore; return to the opener or the list.
-          e.preventDefault()
-          const opener = openerRef.current?.isConnected ? openerRef.current : fallbackFocusRef?.current
-          opener?.focus()
+        finalFocus={() => {
+          // Base UI otherwise descends into the region and focuses its search field.
+          queueMicrotask(() => {
+            const target = openerRef.current?.isConnected ? openerRef.current : fallbackFocusRef?.current
+            target?.focus()
+          })
+
+          return false
         }}
-        className="inset-y-0 right-0 left-auto block w-full max-w-lg translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none data-[state=open]:animate-none data-[state=closed]:animate-none sm:max-w-lg"
+        className="inset-y-0 right-0 left-auto block w-full max-w-lg translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none data-open:animate-none data-closed:animate-none sm:max-w-lg"
       >
         <motion.div
           initial={reducedMotion ? false : { x: "100%", opacity: 0.5 }}
@@ -108,11 +111,11 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
               <Tag>{event.vector.replace(/_/g, " ")}</Tag>
               <Tag>{event.source}</Tag>
             </div>
-            <DialogClose asChild>
+            <DialogClose render={
               <Button ref={closeRef} variant="ghost" size="icon" aria-label="Close panel">
                 <X className="size-4" aria-hidden="true" />
               </Button>
-            </DialogClose>
+            } />
           </div>
 
           <div className="space-y-4 p-4">
@@ -220,11 +223,9 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
               </CardContent>
             </Card>
 
-            <Button variant="outline" className="w-full" asChild>
-              <Link href={`/mitigations?ip=${encodeURIComponent(event.victim_ip)}`}>
+            <Button variant="outline" className="w-full" nativeButton={false} role="link" render={<Link href={`/mitigations?ip=${encodeURIComponent(event.victim_ip)}`} />}>
                 <ExternalLink className="size-4" aria-hidden="true" />
                 View mitigations for {event.victim_ip}
-              </Link>
             </Button>
           </div>
         </motion.div>

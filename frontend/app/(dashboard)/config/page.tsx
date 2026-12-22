@@ -71,15 +71,15 @@ export default function ConfigPage() {
             {canReloadConfig && (
               <TooltipProvider>
                 <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="outline" size="sm" onClick={handleReload} disabled={reloading}>
-                      {reloading ? (
-                        <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <RefreshCw className="size-4" aria-hidden="true" />
-                      )}
-                      Reload
-                    </Button>
+                  <TooltipTrigger
+                    render={<Button variant="outline" size="sm" onClick={handleReload} disabled={reloading} />}
+                  >
+                    {reloading ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="size-4" aria-hidden="true" />
+                    )}
+                    Reload
                   </TooltipTrigger>
                   <TooltipContent>Hot-reload inventory, playbooks, correlation and alerting from disk</TooltipContent>
                 </Tooltip>
@@ -129,7 +129,7 @@ export default function ConfigPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="playbooks" forceMount={playbooksDirty || undefined} hidden={activeTab !== "playbooks"} className="mt-4 space-y-3">
+        <TabsContent value="playbooks" keepMounted={playbooksDirty || undefined} hidden={activeTab !== "playbooks"} className="mt-4 space-y-3">
           {!playbooksData && playbooksError ? (
             <div className="rounded-md border bg-card">
               <ErrorState
@@ -168,7 +168,7 @@ export default function ConfigPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="alerting" forceMount={alertingDirty || undefined} hidden={activeTab !== "alerting"} className="mt-4">
+        <TabsContent value="alerting" keepMounted={alertingDirty || undefined} hidden={activeTab !== "alerting"} className="mt-4">
           <AlertingConfigPanel onDirtyChange={setAlertingDirty} />
         </TabsContent>
       </Tabs>

@@ -54,7 +54,7 @@ export function Sidebar({ onClose, isCollapsed = false, onToggleCollapse }: Side
           </Link>
         )
 
-        return collapsed ? <Tooltip key={item.href}><TooltipTrigger asChild>{link}</TooltipTrigger><TooltipContent side="right">{accessibleLabel}</TooltipContent></Tooltip> : <div key={item.href}>{link}</div>
+        return collapsed ? <Tooltip key={item.href}><TooltipTrigger render={link} /><TooltipContent side="right">{accessibleLabel}</TooltipContent></Tooltip> : <div key={item.href}>{link}</div>
       })}
     </nav>
   )
@@ -67,7 +67,7 @@ export function Sidebar({ onClose, isCollapsed = false, onToggleCollapse }: Side
   )
 
   return (
-    <TooltipProvider delayDuration={150}>
+    <TooltipProvider delay={150}>
       <aside aria-label="Workspace" className={cn("fixed inset-y-0 left-0 z-40 hidden flex-col border-r bg-sidebar lg:flex", isCollapsed ? "w-16" : "w-56")}>
         <div className={cn("flex h-14 shrink-0 items-center border-b px-6", isCollapsed && "justify-center px-0")}>
           {isCollapsed ? <Link href="/" aria-label="prefixd overview" className="flex size-8 items-center justify-center rounded-md bg-primary font-mono font-semibold text-primary-foreground">P</Link> : brand}
@@ -80,11 +80,11 @@ export function Sidebar({ onClose, isCollapsed = false, onToggleCollapse }: Side
           </Button>
         </div>
       </aside>
-      <DialogContent aria-describedby={undefined} showCloseButton={false} className="left-0 top-0 flex h-dvh w-72 max-w-[calc(100%-3rem)] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-y-0 border-l-0 bg-sidebar p-0 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] data-[state=open]:animate-none data-[state=closed]:animate-none sm:max-w-72">
+      <DialogContent aria-describedby={undefined} showCloseButton={false} className="left-0 top-0 flex h-dvh w-72 max-w-[calc(100%-3rem)] translate-x-0 translate-y-0 flex-col gap-0 rounded-none border-y-0 border-l-0 bg-sidebar p-0 pb-[env(safe-area-inset-bottom)] pt-[env(safe-area-inset-top)] data-open:animate-none data-closed:animate-none sm:max-w-72">
         <DialogTitle className="sr-only">Navigation</DialogTitle>
         <div className="flex h-14 shrink-0 items-center justify-between border-b px-5">
           {brand}
-          <DialogClose asChild><Button variant="ghost" className="size-11 p-0" aria-label="Close navigation"><X className="size-4" /></Button></DialogClose>
+          <DialogClose render={<Button variant="ghost" className="size-11 p-0" aria-label="Close navigation"><X className="size-4" /></Button>} />
         </div>
         {navigation(false)}
       </DialogContent>

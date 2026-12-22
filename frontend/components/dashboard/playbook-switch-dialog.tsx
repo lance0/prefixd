@@ -140,7 +140,7 @@ export function SwitchConfirmationSection({
                       <Checkbox
                         id={checkboxId}
                         checked={checked.has(key)}
-                        onCheckedChange={(value: boolean | "indeterminate") => {
+                        onCheckedChange={(value: boolean) => {
                           setChecked((previous) => {
                             const next = new Set(previous)
 

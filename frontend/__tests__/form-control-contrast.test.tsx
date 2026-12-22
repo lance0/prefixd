@@ -4,7 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it } from "vitest"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
-import { Select, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 
 // jsdom neither runs Tailwind nor resolves custom properties, so the check reads
@@ -57,9 +57,7 @@ describe("form control boundaries", () => {
         <Input aria-label="input" />
         <Textarea aria-label="textarea" />
         <Checkbox aria-label="checkbox" />
-        <Select>
-          <SelectTrigger aria-label="select"><SelectValue /></SelectTrigger>
-        </Select>
+        <NativeSelect aria-label="select" />
       </>,
     )
 

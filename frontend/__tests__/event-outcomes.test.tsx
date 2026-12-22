@@ -1,6 +1,7 @@
+import { choose } from "./support/native-select"
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { SWRConfig } from "swr"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { EventOutcomePill, eventOutcomeTone } from "@/components/dashboard/status-pill"
 import { EVENT_OUTCOMES, type Event } from "@/lib/api"
@@ -22,21 +23,8 @@ const rows: Event[] = [
   { ...base, event_id: "00000000-0000-0000-0000-000000000001", victim_ip: "203.0.113.12" },
 ]
 
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
-})
-
 beforeEach(() => {
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
-
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
 
   controller.route("GET", "/v1/events", ({ query }) => {
     const outcomes = query.get("outcome")?.split(",")
@@ -115,26 +103,22 @@ describe("event outcomes", () => {
     renderEvents()
     await screen.findByRole("link", { name: "203.0.113.10" })
     expect(screen.getByRole("link", { name: "audit log" })).toHaveAttribute("href", "/audit-log")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "Any refusal or failure" }))
+    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Any refusal or failure")
     await waitFor(() => expect(screen.queryByRole("link", { name: "203.0.113.10" })).not.toBeInTheDocument())
     expect(screen.getByRole("link", { name: "203.0.113.11" })).toBeInTheDocument()
     const query = controller.calls("GET", "/v1/events").at(-1)!.query
     expect(query.get("outcome")).toBe("guardrail_rejected,safelisted,conflict,failed")
     expect(query.has("cursor")).toBe(false)
 
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "Automation paused" }))
+    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Automation paused")
     await screen.findByRole("link", { name: "203.0.113.13" })
     expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("paused")
 
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "Outcome not recorded" }))
+    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Outcome not recorded")
     await screen.findByRole("link", { name: "203.0.113.12" })
     expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("not_recorded")
 
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "All outcomes" }))
+    await choose(screen.getByRole("combobox", { name: "Outcome" }), "All outcomes")
     // The unfiltered page is back; SWR may serve it from cache without a new request.
     await screen.findByRole("link", { name: "203.0.113.10" })
     expect(screen.getByRole("link", { name: "203.0.113.12" })).toBeInTheDocument()

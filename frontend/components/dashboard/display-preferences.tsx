@@ -1,7 +1,7 @@
 "use client"
 
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useTimeZone } from "@/components/time-zone-provider"
 import { DISPLAY_TIME_ZONES } from "@/lib/format"
 
@@ -12,12 +12,14 @@ export function DisplayPreferencesPanel() {
     <section className="space-y-2" aria-labelledby="display-preferences-heading">
       <h2 id="display-preferences-heading" className="text-sm font-medium text-balance">Display</h2>
       <Label htmlFor="display-timezone">Display timezone</Label>
-      <Select value={timeZone} onValueChange={setTimeZone}>
-        <SelectTrigger id="display-timezone" className="w-full"><SelectValue /></SelectTrigger>
-        <SelectContent>
-          {DISPLAY_TIME_ZONES.map(zone => <SelectItem key={zone} value={zone}>{zone}</SelectItem>)}
-        </SelectContent>
-      </Select>
+      <NativeSelect
+        id="display-timezone"
+        className="w-full"
+        value={timeZone}
+        onChange={(event) => setTimeZone(event.target.value)}
+      >
+        {DISPLAY_TIME_ZONES.map(zone => <NativeSelectOption key={zone} value={zone}>{zone}</NativeSelectOption>)}
+      </NativeSelect>
       <p className="text-xs text-muted-foreground text-pretty">
         Saved automatically in this browser, across accounts. Changes timestamps and charts;
         API data, UTC exports, expiry and notification quiet hours are unchanged.

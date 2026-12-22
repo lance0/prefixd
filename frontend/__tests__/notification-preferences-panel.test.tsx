@@ -8,7 +8,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-// Real Radix form interactions on throttled runners; see CONTRIBUTING.md.
+// Real form interactions on throttled runners; see CONTRIBUTING.md.
 describe("notification preferences with a legacy escalated mute", { timeout: 10_000 }, () => {
   it("hides the escalated option, drops the removed mute and preserves other settings", async () => {
     const stored = {

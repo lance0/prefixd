@@ -65,22 +65,24 @@ export function ConnectionStatus({ state, className }: ConnectionStatusProps) {
   return (
     <TooltipProvider>
       <Tooltip>
-        <TooltipTrigger asChild>
-          <div
-            role="status"
-            tabIndex={0}
-            aria-label={`${display.label}. ${description}`}
-            className={cn(
-              "flex items-center gap-1.5 rounded-sm text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
-              display.chip && cn("rounded-md border px-2 py-0.5 font-medium", display.chip),
-              className,
-            )}
-          >
-            <Icon className={cn("size-4", display.tone)} aria-hidden="true" />
-            <span>{display.label}</span>
-            {/* The ticking age stays out of the live region; the accessible name carries it. */}
-            {age ? <span aria-hidden="true" className="tabular-nums">({age})</span> : null}
-          </div>
+        <TooltipTrigger
+          render={
+            <div
+              role="status"
+              tabIndex={0}
+              aria-label={`${display.label}. ${description}`}
+              className={cn(
+                "flex items-center gap-1.5 rounded-sm text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2",
+                display.chip && cn("rounded-md border px-2 py-0.5 font-medium", display.chip),
+                className,
+              )}
+            />
+          }
+        >
+          <Icon className={cn("size-4", display.tone)} aria-hidden="true" />
+          <span>{display.label}</span>
+          {/* The ticking age stays out of the live region; the accessible name carries it. */}
+          {age ? <span aria-hidden="true" className="tabular-nums">({age})</span> : null}
         </TooltipTrigger>
         <TooltipContent className="max-w-sm">
           <p>{description}</p>

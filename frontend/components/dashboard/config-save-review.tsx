@@ -58,18 +58,11 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
   const label = confirmLabel ?? (hasSwitch ? "Save switch to observe" : "Save changes")
 
   return (
-    <Dialog open onOpenChange={(next: boolean) => { if (!next && !busy) onCancel() }}>
+    <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) onCancel() }}>
       <DialogContent
         showCloseButton={false}
         className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden p-0"
-        onCloseAutoFocus={(event: Event) => {
-          const target = [returnFocus?.current, fallbackFocus?.current, opener].find(usableFocus)
-
-          if (target) {
-            event.preventDefault()
-            target.focus()
-          }
-        }}
+        finalFocus={() => [returnFocus?.current, fallbackFocus?.current, opener].find(usableFocus) ?? null}
       >
         <DialogHeader className="shrink-0 space-y-1 border-b p-4 text-left">
           <DialogTitle className="[overflow-wrap:anywhere] text-base sm:text-lg">{title}</DialogTitle>
