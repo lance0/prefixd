@@ -286,6 +286,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beside the draft, which can be copied before the newer version replaces it.
   Editors lock while a save runs, and the dashboard asks before its own links,
   shortcuts or sign-out drop unsaved changes.
+- [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
+  with the standalone `prefixd-router-check` binary. It compares exact UDP
+  host discard rules with read-only route and filter observations on
+  vJunos-router 25.4R1.12.
 - **[Try prefixd with FastNetMon Community on one machine](docs/tutorials/fastnetmon-starter.md).**
   `docker-compose.fastnetmon.yml` adds FastNetMon Community to the local stack
   in dry-run, with no router. `scripts/fastnetmon-demo.sh` sends a synthetic

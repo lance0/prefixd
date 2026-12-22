@@ -11,6 +11,10 @@ attack report ──> prefixd ──> rustbgpd ── BGP ──> your router dr
 
 The rule travels over BGP as **FlowSpec**: a small firewall filter sent as a route.
 
+Already have a dedicated test peer? Use the [Junos test sheet](router-test-junos.md)
+to check UDP discard and refusal at a separate receiver. The [IOS XR](router-test-ios-xr.md)
+and [FRR](router-test-frr.md) sheets use the same [blank result form](router-test.md#blank-result-form).
+
 ## What is proven, and what is not
 
 | Tested | Not tested |
@@ -275,6 +279,86 @@ Name                                    Bytes    Packets
 ```
 
 For IPv6, use `inet6flow.0` and `__flowspec_default_inet6__`.
+
+### Check UDP discard with prefixd-router-check
+
+This optional check is for **vJunos-router 25.4R1.12**, not a physical MX
+or the ping example above. It reads both global FlowSpec families on one
+direct external BGP session over IPv4. It checks whether Junos reports the
+rule in `dfwd` and the dynamic filter, not whether packets reached a receiver.
+It cannot distinguish two installations of the same rule.
+
+Build `cargo build --locked --bin prefixd-router-check` on a machine with
+OpenSSH at `/usr/bin/ssh`. Enable NETCONF over SSH on port 830 and assign
+this class to a dedicated key-only account:
+
+```text
+set system services netconf ssh
+set system login class rp-observe permissions view
+set system login class rp-observe allow-commands "^show firewall$"
+set system login class rp-observe deny-commands "^(request|show configuration|clear|configure|start shell|restart)( .*)?$"
+set system login class rp-observe deny-configuration ".*"
+set system login user observer class rp-observe
+```
+
+**This account can read every firewall filter**, including unrelated ones.
+Skip the check if you cannot grant that access. Verify the effective rights
+before use. The reader checks the reported permissions and command grants.
+It never tries a write. Install the public key on the router and protect
+the dedicated private key so only the reader can open it. Pin the verified
+router host key under `[192.0.2.1]:830` in a dedicated known-hosts file.
+Use absolute paths without spaces or SSH substitutions. No agent or password
+prompt is available.
+
+Save `router.json` with the management address, the speaker (`peer`) and
+the router's BGP address (`local`):
+
+```json
+{
+  "profile": "vjunos-router-25.4R1.12",
+  "router": "192.0.2.1",
+  "user": "observer",
+  "key": "/etc/prefixd/observer",
+  "known_hosts": "/etc/prefixd/router_hosts",
+  "peer": "198.51.100.10",
+  "local": "198.51.100.9"
+}
+```
+
+Save `rules.json` with 1 to 512 rules. Each input file must fit in 1 MiB.
+
+```json
+[
+  {"dst_prefix":"203.0.113.31/32","protocol":17,"dst_ports":[9001],"action_type":"discard"},
+  {"dst_prefix":"2001:db8:113::31/128","protocol":17,"dst_ports":[9001],"action_type":"discard"}
+]
+```
+
+These four fields are the smallest projection of `prefixdctl --format json
+mitigations get <id>` for this profile. Use the host prefix, adding `/32`
+or `/128` to `victim_ip` if `dst_prefix` is absent. First verify that the
+rule is global and has no other predicates or actions. Never strip a source
+match, VPN scope or other restriction to fit the example. Extra fields make
+a rule unsupported.
+
+```sh
+target/debug/prefixd-router-check --config router.json --rules rules.json
+target/debug/prefixd-router-check --config router.json --rules rules.json --json
+```
+
+Rows follow input order, starting at 1. `installed` requires two matching
+observations. `pending` means Junos queued programming. `refused` means
+import policy rejected the path. `missing` means a complete stable read
+lacked the rule. A missing filter alone cannot prove that. `unknown` means
+the reader could not verify coverage, including a down peer, incomplete
+reply, changed session or another build. The reader checks both negotiated
+families and expects only this peer's qualified paths in each checked table.
+It allows 10 seconds to connect and 20 seconds to read, with at most 4 MiB
+and 4,096 inventory rows per reply.
+
+Exit 0 means all installed. Exit 1 means missing or refused. Exit 2 takes
+precedence over 1 for unknown, pending or unsupported. Exit 3 means a usage,
+input or connection error. The check makes no changes to prefixd or the router.
 
 ## 7. Unblock it
 

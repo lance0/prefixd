@@ -77,6 +77,7 @@ hex = "0.4"
 subtle = "2"
 serde_json_path = "0.7"
 regex = "1"
+roxmltree = "0.21.3"
 ipnet = { version = "2", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 async-trait = "0.1"
