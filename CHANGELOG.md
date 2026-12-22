@@ -240,6 +240,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
+  and move playbooks up or down. The first match wins. Switching between the
+  form and YAML keeps unsaved values.
 - **Choose playbooks by detector, customer and attack size.** `match` accepts
   `source`, `customer_id`, `service_id`, `min_pps` and `min_bps`. Every field
   set must match, and the [first match in file order](docs/reference/configuration.md#match-criteria)

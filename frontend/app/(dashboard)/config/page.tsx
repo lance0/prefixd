@@ -17,8 +17,8 @@ import { useTabParam } from "@/hooks/use-tab-param"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { RefreshCw, Loader2 } from "lucide-react"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
-import { PlaybookEditor, ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
-import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
+import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
+import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
 
 const TABS = ["settings", "playbooks", "alerting"] as const
 
@@ -32,7 +32,6 @@ export default function ConfigPage() {
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
   const [saving, setSaving] = useState(false)
-  const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
 
   const handleReload = async () => {
     setReloading(true)
@@ -152,50 +151,25 @@ export default function ConfigPage() {
           ) : !playbooksData ? (
             <div className="rounded-md border bg-card"><LoadingRows label="Loading playbooks" /></div>
           ) : canEditPlaybooks ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-muted-foreground tabular-nums">
-                  Loaded {formatTime(playbooksData.loaded_at)}
-                </span>
-                <div role="group" aria-label="Playbook editor view" className="flex items-center gap-1 rounded-md border p-0.5">
-                  {(["form", "yaml"] as const).map((view) => (
-                    <button
-                      key={view}
-                      type="button"
-                      aria-pressed={playbookView === view}
-                      onClick={() => setPlaybookView(view)}
-                      className={`min-h-8 rounded-sm px-2.5 text-sm ${playbookView === view ? "bg-secondary font-medium text-foreground" : "text-muted-foreground hover:text-foreground"}`}
-                    >
-                      {view === "form" ? "Form" : "YAML"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              {playbookView === "form" ? (
-                <PlaybookEditor
-                  key={playbooksData.loaded_at}
-                  playbooks={playbooksData.playbooks}
-                  onSave={handleSavePlaybooks}
-                  saving={saving}
-                />
-              ) : (
-                <PlaybookYamlEditor
-                  key={playbooksData.loaded_at}
-                  playbooks={playbooksData.playbooks}
-                  onSave={handleSavePlaybooks}
-                  saving={saving}
-                />
-              )}
-            </>
+            <PlaybookWorkspace
+              key={playbooksData.loaded_at}
+              loaded={formatTime(playbooksData.loaded_at)}
+              playbooks={playbooksData.playbooks}
+              onSave={handleSavePlaybooks}
+              saving={saving}
+            />
           ) : (
             playbooksData.playbooks.length === 0 ? (
               <div className="rounded-md border bg-card">
                 <EmptyState title="No playbooks configured" description="Without playbooks, events are recorded but no mitigation is proposed." />
               </div>
             ) : (
-              playbooksData.playbooks.map((playbook) => (
-                <ReadOnlyPlaybookCard key={playbook.name} playbook={playbook} />
-              ))
+              <>
+                <p className="text-xs text-muted-foreground">First match wins. All specified fields must match.</p>
+                {playbooksData.playbooks.map((playbook) => (
+                  <ReadOnlyPlaybookCard key={playbook.name} playbook={playbook} />
+                ))}
+              </>
             )
           )}
         </TabsContent>

@@ -6,8 +6,8 @@ import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { StatusPill } from "@/components/dashboard/status-pill"
 import { AlertCircle, Save, Undo2 } from "lucide-react"
-import { serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
-import { SaveErrors, validatePlaybooks } from "@/components/dashboard/playbook-editor"
+import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
+import { SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -35,12 +35,6 @@ const exactFloatTag = yaml.defineScalarTag<number>(yaml.floatCoreTag.tagName, {
 
 // Preserve merge keys accepted by the editor while keeping YAML 1.2 core types.
 const PLAYBOOK_YAML_SCHEMA = yaml.CORE_SCHEMA.withTags(yaml.mergeTag, exactFloatTag)
-
-interface PlaybookYamlEditorProps {
-  playbooks: ConfigPlaybook[]
-  onSave: (playbooks: ConfigPlaybook[]) => Promise<void>
-  saving: boolean
-}
 
 type YamlMapping = { [key: string]: JsonValue }
 
@@ -108,9 +102,21 @@ function parseYaml(text: string): ParsedPlaybooks {
   return { playbooks }
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, onSave, saving }: PlaybookYamlEditorProps) {
+// YAML can contain arbitrary values. Never render an object as a label or turn a
+// refused null matcher into a missing key by switching views.
+function fitsForm({ name, match, steps }: ConfigPlaybook) {
+  return isText(name) &&
+    [match.source, match.customer_id, match.service_id].every((v) => v === undefined || isText(v) && v.trim() !== "") &&
+    [match.min_pps, match.min_bps].every((v) => v === undefined || Number.isSafeInteger(v) && v >= 0) &&
+    !(match.scope === "prefix" && match.service_id !== undefined) &&
+    steps.every(({ rules }) => rules == null || Array.isArray(rules) && rules.every((rule) =>
+      rule && rule.match instanceof Object && isText(rule.action) &&
+      (!Array.isArray(rule.match.src_ports) || rule.match.src_ports.every(Number.isInteger))))
+}
+
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, header, onSave, saving }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
-  const [text, setText] = useState(initialYaml)
+  const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
 
   const hasChanges = text !== initialYaml
@@ -125,6 +131,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, onSave, saving
   }, [text])
 
   const allErrors = parseError ? [parseError] : validationErrors
+  const canSwitch = parsed && !allErrors.length && parsed.every(fitsForm)
 
   const handleDiscard = useCallback(() => {
     setText(initialYaml)
@@ -144,8 +151,11 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, onSave, saving
 
   return (
     <div className="space-y-3">
-      {/* Action bar */}
-      <div className="flex items-center justify-end gap-2">
+      {header?.(canSwitch ? parsed : null)}
+      {header && !canSwitch && !allErrors.length && (
+        <p className="text-xs text-warning">Check the playbook names, match criteria and rules before switching to the form.</p>
+      )}
+      <div className="flex flex-wrap items-center justify-end gap-2">
         {hasChanges && (
           <StatusPill tone="warning">Unsaved changes</StatusPill>
         )}
