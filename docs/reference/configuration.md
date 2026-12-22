@@ -1009,9 +1009,14 @@ decay, a restart and an equivalent save within the open window. It counts
 only for the same named playbook, policy, effective thresholds, half-life
 and source settings. A fresh pass replaces it, even when another POP earned
 the previous pass. Switching to observe and back can reuse an unchanged
-pass if nothing replaced it. A change to a source's weight or role makes
-prefixd check again, but members already in the group keep their original
-weights and roles until the window ends.
+pass if nothing replaced it.
+
+Any change to `sources`, even for an unrelated detector, makes open groups
+qualify again. Existing members keep their original weights and roles until
+the window ends. Changing a webhook adapter's name, `root_path`,
+`fields.confidence`, `transforms.confidence` or `confidence_scale` also
+requires a fresh check. Changing `window_seconds` alone does not: open
+groups keep their deadlines.
 
 Saving withdraws nothing. The next new report uses the new rules. Loosening
 a gate can let that report through. Tightening it can stop a live rule from

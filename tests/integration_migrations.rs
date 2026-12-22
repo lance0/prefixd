@@ -3,6 +3,8 @@
 
 use std::time::{Duration, Instant};
 
+mod common;
+
 use prefixd::db::migrate::{LATEST_VERSION, MIGRATIONS};
 use prefixd::error::PrefixdError;
 use sqlx::PgPool;
@@ -713,6 +715,56 @@ async fn initialize_at(pool: &PgPool, latest: i32) {
             .execute(pool)
             .await
             .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn migration_033_preserves_history_but_requires_fresh_corroboration() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 32).await;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO signal_groups
+         (group_id, victim_ip, vector, window_expires_at, playbook_name, corroboration_met)
+         VALUES (gen_random_uuid(), '203.0.113.10', 'udp_flood', now() + interval '5 minutes',
+                 'udp_flood', true) RETURNING group_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let ctx = common::TestContext::connect(fixture.url).await;
+    let group = ctx.repo.get_signal_group(id).await.unwrap().unwrap();
+    assert!(group.corroboration_met);
+    assert!(group.pass_stamp.is_none());
+    {
+        let mut config = ctx.state.correlation_config.write().await;
+        config.enabled = true;
+        config.min_sources = 2;
+        config.confidence_threshold = 0.5;
+    }
+    let app = ctx.router().await;
+    for (source, expected) in [("a", "awaiting_corroboration"), ("b", "accepted")] {
+        let event = serde_json::json!({
+            "source": source, "event_id": source, "timestamp": chrono::Utc::now(),
+            "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9,
+            "pps": 50000, "top_dst_ports": [53]
+        });
+        let request = Request::post("/v1/events")
+            .header("content-type", "application/json")
+            .body(Body::from(event.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["status"], expected, "{result}");
+        let stored = ctx.repo.get_signal_group(id).await.unwrap().unwrap();
+        assert_eq!(stored.pass_stamp.is_some(), expected == "accepted");
     }
 }
 

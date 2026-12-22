@@ -473,6 +473,11 @@ pass history, but the next new report must meet the current gate because
 older passes do not identify their policy. An extension can therefore stop
 even if `corroboration_met` is true.
 
+Use the same correlation settings and playbooks on POPs that share a
+database. A group stores one pass. POPs with different policies can
+replace each other's pass. The POP that lost its pass must qualify again.
+If confidence has decayed, its rule may stop getting extensions and expire.
+
 ### Policy decisions and migration 032
 
 Back up PostgreSQL and stop all controllers sharing the database. Upgrade

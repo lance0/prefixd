@@ -6509,6 +6509,7 @@ async fn test_signal_group_detail_with_events() {
 
     // Verify group metadata
     assert_eq!(detail["group_id"], group_id);
+    assert!(detail.get("pass_stamp").is_none());
     assert_eq!(detail["victim_ip"], "203.0.113.10");
     assert_eq!(detail["vector"], "udp_flood");
     assert!(detail["derived_confidence"].is_number());
@@ -6715,6 +6716,9 @@ async fn test_openapi_includes_signal_groups() {
         schemas.contains_key("SignalGroup"),
         "OpenAPI spec should include SignalGroup schema"
     );
+    for name in ["SignalGroup", "SignalGroupDetailResponse"] {
+        assert!(schemas[name]["properties"].get("pass_stamp").is_none());
+    }
     assert!(
         schemas.contains_key("SignalGroupEvent"),
         "OpenAPI spec should include SignalGroupEvent schema"

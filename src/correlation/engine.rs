@@ -27,18 +27,41 @@ pub(crate) fn pass_fingerprint(
             dimensions.dedup();
             let mut mapping: Vec<_> = source.confidence_mapping.iter().collect();
             mapping.sort_unstable_by_key(|(action, _)| *action);
-            (name, source.mode, source.weight, mapping, dimensions)
+            (
+                name,
+                &source.r#type,
+                source.mode,
+                source.weight,
+                mapping,
+                dimensions,
+            )
         })
         .collect();
     sources.sort_unstable_by_key(|(name, ..)| *name);
+    // The root selects the node used by both extraction and computed transforms.
+    // Project only scoring inputs, never the adapter's auth configuration.
+    let mut adapters: Vec<_> = config
+        .webhook_adapters
+        .iter()
+        .map(|a| {
+            (
+                &a.name,
+                &a.root_path,
+                &a.fields.confidence,
+                a.transforms.get("confidence"),
+                a.confidence_scale,
+            )
+        })
+        .collect();
+    adapters.sort_unstable_by_key(|(name, ..)| *name);
     let gate = (
         policy,
         config.effective_min_sources(gate),
         config.effective_confidence_threshold(gate),
         config.effective_decay_half_life(gate),
-        config.window_seconds,
         config.default_weight,
         sources,
+        adapters,
     );
     Sha256::digest(serde_json::to_vec(&gate).expect("serializable gate")).into()
 }
