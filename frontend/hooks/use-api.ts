@@ -4,6 +4,7 @@ import { useEffect, useState } from "react"
 import useSWR, { useSWRConfig, type ScopedMutator } from "swr"
 import useSWRInfinite from "swr/infinite"
 import * as api from "@/lib/api"
+import { recordControllerTime } from "@/lib/controller-clock"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -108,7 +109,10 @@ export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { requestedAt: n
 export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapshot> {
   const requestedAt = performance.now()
 
-  return { ...await api.getSpeakerRoutes(), requestedAt }
+  const routes = await api.getSpeakerRoutes()
+  recordControllerTime(routes.read_at, requestedAt)
+
+  return { ...routes, requestedAt }
 }
 
 /** The evidence ladder passes a slower interval; the inventory view keeps the default. */
@@ -203,10 +207,11 @@ export function usePops() {
   )
 }
 
-export function useEvents(params?: Parameters<typeof api.getEvents>[0]) {
-  const key = params ? ["events", JSON.stringify(params)] : "events"
-  
-  const fetcher = () => api.getEvents(params)
+/** `null` skips the request. */
+export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
+  const key = params === null ? null : params ? ["events", JSON.stringify(params)] : "events"
+
+  const fetcher = () => api.getEvents(params ?? undefined)
 
   return useSWR(key, fetcher, {
     refreshInterval: REFRESH_INTERVAL,

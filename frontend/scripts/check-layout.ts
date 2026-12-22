@@ -1,9 +1,11 @@
 /**
  * Measures the running dashboard in a browser and fails on layout defects.
  *
- *   bun scripts/check-layout.ts [path ...]
+ *   bun scripts/check-layout.ts [path[@rows] ...]
  *
  * Without paths it visits every route in app/, including the sign-in page.
+ * `@rows` is the fewest list rows that the page must show; ROWS has the routes
+ * that always need some, so a list that failed to load cannot pass unmeasured.
  * Required environment: PREFIXD_LAYOUT_URL (literal loopback HTTP origin),
  * PREFIXD_LAYOUT_USERNAME, PREFIXD_LAYOUT_PASSWORD. Uses the installed Chrome.
  * It signs in, reads pages and opens menus and dialogs; it submits nothing.
@@ -11,7 +13,8 @@
  * On every page and width: sideways overflow, the shared left edge, the column
  * grid, text that crosses other text in a row, targets under 24 px, type under
  * 14 px, more than one filled button, and menus and dialogs that do not fit.
- * Each run then shifts one column on purpose and fails if that is not reported.
+ * On every page with rows it then shifts one cell on purpose, and fails if that
+ * cell is not reported.
  */
 import assert from "node:assert/strict"
 import { readdirSync } from "node:fs"
@@ -21,6 +24,9 @@ import type { MitigationsResponse, SignalGroupsResponse } from "../lib/api"
 
 const WIDTHS = [320, 390, 768, 1024, 1180, 1440, 1920]
 const timeout = 15_000
+
+/** Add a route here when its list moves to the shared row. */
+const ROWS: Record<string, number> = {}
 
 function required(name: string): string {
   const value = process.env[`PREFIXD_LAYOUT_${name}`]
@@ -120,8 +126,11 @@ function measure(width: number) {
     })
   }
 
-  for (const target of all("button, summary, nav a, select, input:not([type=radio], [type=checkbox], [type=hidden]), [role=button]")) {
-    const { height } = target.getBoundingClientRect()
+  for (const target of all("button, summary, nav a, [data-slot=row] a, select, input:not([type=hidden]), [role=button]")) {
+    // A label is part of its control, and a stretched ::after covers the positioned parent.
+    const control = target.closest("label") ?? target
+    const stretched = getComputedStyle(control, "::after").position === "absolute" ? control.offsetParent : null
+    const { height } = (stretched ?? control).getBoundingClientRect()
 
     if (shown(target) && height < 24) defects.add(`small target ${name(target)}: ${height.toFixed(0)} px high`)
   }
@@ -181,9 +190,12 @@ async function measurePopups(page: Page): Promise<string[]> {
   return defects
 }
 
-async function open(page: Page, path: string) {
+async function open(page: Page, path: string, rows: number) {
   await page.goto(`${origin}${path}`)
   await page.locator("h1").first().waitFor({ timeout }).catch(() => {})
+  // Too few rows are reported after the measurement.
+
+  if (rows > 0) await page.locator("[data-slot=row]").nth(rows - 1).waitFor({ timeout }).catch(() => {})
   // Live pages poll forever, so there is no idle network to wait for.
   await page.waitForTimeout(1_000)
 }
@@ -191,7 +203,20 @@ async function open(page: Page, path: string) {
 const browser = await chromium.launch({ channel: "chrome", headless: true, timeout })
 let failures = 0
 let popups = 0
-let shiftSeen: boolean | null = null
+let shifted = 0
+
+/** Moves one cell that is on the grid. Returns whether exactly that cell is then reported. */
+async function shiftIsSeen(page: Page, width: number, before: string[]): Promise<boolean> {
+  const cell = page.locator("[data-slot=row]").filter({ visible: true }).first().locator(":scope > [role=cell]").nth(1)
+  await cell.evaluate((element) => {
+    element.textContent = "shifted on purpose"
+    // The reduced-motion rule gives everything a tiny transition; without it the shift is there at once.
+    element.style.cssText += "translate: 12px; transition: none !important"
+  })
+  const { defects } = await page.evaluate(measure, width)
+
+  return !before.some((defect) => defect.includes("shifted on purpose")) && defects.some((defect) => defect.startsWith('off the grid: "shifted on purpose"'))
+}
 
 function report(path: string, width: number, defects: string[]) {
   if (defects.length === 0) return
@@ -214,34 +239,42 @@ try {
 
   assert(login.ok(), `sign-in failed with ${login.status()}`)
   const wanted = process.argv.slice(2)
-  const routes = wanted.length > 0 ? wanted : appRoutes()
-  const paths = await Promise.all(routes.map((route) => withId(signedIn.request, route)))
+  const routes = wanted.length > 0 ? wanted : appRoutes().map((route) => `${route}@${ROWS[route] ?? 0}`)
 
-  for (const path of paths) {
+  const pages = await Promise.all(routes.map(async (route) => {
+    const [path, least = "0"] = route.split("@")
+
+    return { path: await withId(signedIn.request, path), least: Number(least) }
+  }))
+
+  for (const { path, least } of pages) {
     const page = await (path === "/login" ? anonymous : signedIn).newPage()
 
     for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 900 })
-      await open(page, path)
+      await open(page, path, least)
       const { defects, rows } = await page.evaluate(measure, width)
-      report(path, width, [...defects, ...await measurePopups(page)])
 
-      if (shiftSeen !== true && width === 1440 && rows > 0) {
-        // The reduced-motion rule gives everything a tiny transition; without it the shift is there at once.
-        await page.addStyleTag({ content: "[data-slot=row] > [role=cell]:nth-child(2) { translate: 12px; transition: none !important }" })
-        shiftSeen = (await page.evaluate(measure, width)).defects.some((defect) => defect.startsWith("off the grid"))
+      if (rows < least) defects.push(`${rows} list rows, expected at least ${least}`)
+      defects.push(...await measurePopups(page))
+
+      if (width === 1440 && rows > 0) {
+        shifted += 1
+
+        if (!await shiftIsSeen(page, width, defects)) defects.push("the check did not notice a cell that was shifted on purpose")
       }
+
+      report(path, width, defects)
     }
 
     await page.close()
   }
 
-  console.log(`${paths.length} pages at ${WIDTHS.length} widths and ${popups} menus and dialogs, ${failures} with defects`)
+  console.log(`${pages.length} pages at ${WIDTHS.length} widths and ${popups} menus and dialogs, ${failures} with defects`)
 
-  if (shiftSeen === null) console.log("No page had a list row, so the row checks measured nothing.")
-  else if (!shiftSeen) console.log("The check did not notice a column that was shifted on purpose.")
+  if (shifted === 0) console.log("No page had a list row, so the row checks measured nothing.")
 } finally {
   await browser.close()
 }
 
-process.exitCode = failures === 0 && shiftSeen === true ? 0 : 1
+process.exitCode = failures === 0 ? 0 : 1

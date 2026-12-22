@@ -1,8 +1,7 @@
 import type { ReactNode } from "react"
-import { buildEvidenceLadder } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { liveMitigationStatus, type Mitigation } from "@/lib/api"
-import { evidenceReadAt, notChecked, rowsAreStale, type RuleStateContext } from "@/lib/rule-state"
+import { evidenceReadAt, exportIsEarlier, notChecked, rowsAreStale, seenInSpeaker, type RuleStateContext } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 interface ProofLine {
@@ -18,7 +17,6 @@ const NOTHING_SENT = "Nothing was sent; this is a dry run"
 
 function heldLine(mitigation: Mitigation, context: RuleStateContext): ProofLine {
   const label = "Held by the speaker"
-  const { speaker, controllerPop } = context.speakerEvidence
 
   if (mitigation.origin_mode === "dry-run") return { label, value: NOTHING_SENT, tone: "unknown" }
 
@@ -26,10 +24,12 @@ function heldLine(mitigation: Mitigation, context: RuleStateContext): ProofLine 
 
   if (mitigation.origin_mode !== "enforced") return { label, value: "Not checked. The origin of this rule is unknown.", tone: "unknown" }
 
-  const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop, refreshFailed: rowsAreStale(context.freshness) })
   const at = evidenceReadAt(mitigation, context)
 
-  switch (rungs.find((rung) => rung.id === "observed")!.state) {
+  // Read before the page stopped refreshing.
+  if (rowsAreStale(context.freshness)) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
+
+  switch (seenInSpeaker(mitigation, context)) {
     case "confirmed":
       return { label, value: "Yes, a matching rule", tone: "known", at }
     case "failed":
@@ -54,8 +54,8 @@ function exportedLine(mitigation: Mitigation, context: RuleStateContext, peerNam
   if (!evidence) return { label, value: "Not known", tone: "unknown" }
   const at = evidence.observed_at
 
-  // Retained from before this controller last lost ownership, or from a page that no longer refreshes.
-  if (evidence.historical || rowsAreStale(context.freshness)) return { label, value: "Seen earlier; unknown now", tone: "unknown", at }
+  // From before this controller last lost ownership or a peer session changed, or from a page that no longer refreshes.
+  if (at && (evidence.historical || exportIsEarlier(mitigation, context.health) || rowsAreStale(context.freshness))) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
 
   switch (evidence.status) {
     case "error":
@@ -83,7 +83,7 @@ export function proofLines(mitigation: Mitigation, context: RuleStateContext, pe
       label: "Accepted by the speaker",
       value: mitigation.origin_mode === "dry-run"
         ? NOTHING_SENT
-        : mitigation.announcement_outcome === "unconfirmed" ? "Unknown, the answer was lost" : "Not recorded",
+        : mitigation.announcement_outcome === "unconfirmed" ? "Not confirmed" : "Not recorded",
       tone: "unknown",
     },
     heldLine(mitigation, context),

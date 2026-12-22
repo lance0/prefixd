@@ -93,6 +93,12 @@ export interface LadderSpeakerEvidence {
   speaker: SpeakerInventoryEvidence
   /** `undefined` while loading, `null` when unknown. */
   controllerPop: string | null | undefined
+  /**
+   * Whether this read was sent after the client first saw the rule at all. Under
+   * one mitigation ID the controller changes only the end and the status, never
+   * the match or the action, so an extension does not make this read too old.
+   */
+  coversRule: (mitigation: Mitigation) => boolean
   /** Controller time of the last complete read, kept after a failed one; unset before the first. */
   lastReadAt?: string
 }
@@ -119,20 +125,26 @@ export function useLadderSpeakerEvidence(rows: Mitigation[] | undefined): Ladder
 
     if (current.every((version) => seenAt.has(version))) return
     const now = performance.now()
+    const keys = current.flatMap((version) => [version, version.split("@")[0]])
 
-    setSeenAt((previous) => new Map(current.map((version) => [version, previous.get(version) ?? now])))
+    setSeenAt((previous) => new Map(keys.map((key) => [key, previous.get(key) ?? now])))
     void mutate()
   }, [versions, seenAt, mutate])
 
   const requestedAt = query.data?.requestedAt
 
-  const speaker = speakerInventoryFromQuery(query, (mitigation) => {
-    const seen = seenAt.get(rowVersion(mitigation))
+  const sentAfter = (key: string) => {
+    const seen = seenAt.get(key)
 
     return requestedAt !== undefined && seen !== undefined && requestedAt > seen
-  })
+  }
 
-  return { speaker, controllerPop, lastReadAt: query.data?.read_at }
+  return {
+    speaker: speakerInventoryFromQuery(query, (mitigation) => sentAfter(rowVersion(mitigation))),
+    controllerPop,
+    coversRule: (mitigation) => sentAfter(mitigation.mitigation_id),
+    lastReadAt: query.data?.read_at,
+  }
 }
 
 const STATE_LABEL: Record<EvidenceState, string> = {
@@ -299,6 +311,29 @@ export function speakerRuleMatchesMitigation(rule: LocalFlowSpecRule, mitigation
   })
 }
 
+const routesByDestination = new WeakMap<LocalFlowSpecRule[], Map<string, LocalFlowSpecRule[]>>()
+const matches = new WeakMap<LocalFlowSpecRule[], WeakMap<Mitigation, boolean>>()
+
+/** The answer depends only on one read and one row, so it is kept until either is replaced. */
+function heldBySpeaker(routes: LocalFlowSpecRule[], mitigation: Mitigation): boolean {
+  const known = matches.get(routes) ?? new WeakMap<Mitigation, boolean>()
+  matches.set(routes, known)
+  const earlier = known.get(mitigation)
+
+  if (earlier !== undefined) return earlier
+  let byDestination = routesByDestination.get(routes)
+
+  if (!byDestination) {
+    byDestination = Map.groupBy(routes, (rule) => canonicalPrefix(rule.nlri.dst_prefix))
+    routesByDestination.set(routes, byDestination)
+  }
+
+  const found = (byDestination.get(canonicalPrefix(mitigation.dst_prefix)) ?? []).some((rule) => speakerRuleMatchesMitigation(rule, mitigation))
+  known.set(mitigation, found)
+
+  return found
+}
+
 function isLive(mitigation: Pick<Mitigation, "status">): boolean {
   return mitigation.status === "active" || mitigation.status === "escalated"
 }
@@ -356,7 +391,7 @@ function compareWithInventory(
 
   if (!speaker.covers(mitigation)) return { kind: "stale" }
 
-  return speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation))
+  return heldBySpeaker(speaker.routes, mitigation)
     ? { kind: "match", scope: speaker.observation_scope }
     : { kind: "miss", readAt: speaker.read_at }
 }
@@ -443,7 +478,7 @@ function exportLocalState(evidence: BlackholeExportEvidence): EvidenceRung {
   return { ...base, state: "confirmed", detail: "The speaker holds a local route for this mitigation." }
 }
 
-function observedRung(
+export function observedRung(
   mitigation: Mitigation,
   speaker: SpeakerInventoryEvidence | undefined,
   controllerPop: string | null | undefined,

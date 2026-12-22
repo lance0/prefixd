@@ -1,12 +1,12 @@
-import { render, screen, within } from "@testing-library/react"
-import { describe, expect, it, vi } from "vitest"
+import { act, render, screen, within } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Group } from "@/components/dashboard/group"
 import { LifeAxis, LifeLine, TimeLeft } from "@/components/dashboard/life-line"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Proof } from "@/components/dashboard/proof"
 import { AddressCell, Cell, ReportCell, Row, RowTable, RuleWhyCell, type Column } from "@/components/dashboard/row"
 import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
-import type { BlackholeExportEvidence, LocalFlowSpecRule, Mitigation } from "@/lib/api"
+import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation } from "@/lib/api"
 import { SCALES } from "@/lib/rule-scale"
 import type { RuleState, RuleStateContext } from "@/lib/rule-state"
 
@@ -30,6 +30,7 @@ function context(routes: LocalFlowSpecRule[] = [inSpeaker], page: "live" | "stal
   return {
     speakerEvidence: {
       controllerPop: "iad1",
+      coversRule: () => true,
       speaker: { state: "ready", read_at: at(-5), observation_scope: "accepted_local_flow_spec_rib", routes, covers: () => true },
     },
     health: undefined,
@@ -48,9 +49,26 @@ const exported: BlackholeExportEvidence = {
   ],
 }
 
+function healthWith({ historical }: { historical: boolean }): HealthResponse {
+  return {
+    status: "healthy", version: "0.0.0", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 1, database: "connected",
+    gobgp: { status: "connected" }, auth_mode: "credentials", bgp_session_up: true,
+    speaker: {
+      backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true },
+      flowspec_exports: { historical, observed_at: at(-9), rules: 1, counts: { committed: 1, withheld: 0, pending: 0 }, errors: 0, no_local_route: 0, unexported: [] },
+    },
+  }
+}
+
 const state = (id: RuleState["id"], line: RuleState["line"] = "none", group: RuleState["group"] = "not_confirmed"): RuleState => ({
   id, line, group, problem: null, detail: null,
 })
+
+/** The page's clock is the browser's until an answer carries a time. */
+function stopClock() {
+  beforeEach(() => vi.useFakeTimers({ now: NOW }))
+  afterEach(() => vi.useRealTimers())
+}
 
 const columns: Column[] = [{ label: "Address", span: 2 }, { label: "Rule", span: 3 }]
 
@@ -90,8 +108,10 @@ describe("row", () => {
 })
 
 describe("life line", () => {
+  stopClock()
+
   const line = (expiresAt: string, given: RuleState) =>
-    render(<LifeLine state={given} expiresAt={expiresAt} now={NOW} scale={SCALES[0]} />).container.querySelector("[data-slot=life-line]")
+    render(<LifeLine state={given} expiresAt={expiresAt} scale={SCALES[0]} />).container.querySelector("[data-slot=life-line]")
 
   it("is as long as the time left on the scale, in the kind of the state", () => {
     const held = line(at(900), state("held", "held", "held"))
@@ -114,7 +134,9 @@ describe("life line", () => {
 })
 
 describe("time left", () => {
-  const time = (expiresAt: string, given: RuleState) => render(<TimeLeft state={given} expiresAt={expiresAt} now={NOW} />).container
+  stopClock()
+
+  const time = (expiresAt: string, given: RuleState) => render(<TimeLeft state={given} expiresAt={expiresAt} />).container
 
   it("counts down, with the absolute end behind it", () => {
     const shown = time(at(272), state("held", "held", "held"))
@@ -129,6 +151,17 @@ describe("time left", () => {
       expect(within(shown).queryByRole("timer")).not.toBeInTheDocument()
       expect(shown).toHaveTextContent("17:04")
     }
+  })
+
+  it("shows the date of an end on another day, without a pointer", () => {
+    expect(time(at(-86_400), state("ended"))).toHaveTextContent("21 Dec 17:00")
+    expect(time(at(7 * 3600), state("withdrawing"))).toHaveTextContent("23 Dec 00:00")
+  })
+
+  it("counts down by itself", () => {
+    const shown = time(at(272), state("held", "held", "held"))
+    act(() => vi.advanceTimersByTime(2_000))
+    expect(within(shown).getByRole("timer")).toHaveTextContent("4:30")
   })
 
   it("never turns an unreadable end into a number", () => {
@@ -169,7 +202,7 @@ describe("proof", () => {
   })
 
   it.each([
-    [{ historical: true }, "Seen earlier; unknown now"],
+    [{ historical: true }, "Read earlier; unknown now"],
     [{ status: "error" }, "Could not be read"],
     [{ status: "unsupported" }, "Not reported by this speaker"],
     [{ status: "not_observed" }, "Not read yet"],
@@ -179,10 +212,33 @@ describe("proof", () => {
     expect(values({ ...rule, export_evidence: { ...exported, ...change } })["Exported to peers"]).toBe(expected)
   })
 
+  it("calls the exports earlier once health says that a session changed since, in both directions", () => {
+    const given = { ...context(), health: healthWith({ historical: true }) }
+
+    for (const evidence of [exported, { ...exported, peers: [] }, { ...exported, status: "no_local_route" as const }]) {
+      expect(values({ ...rule, export_evidence: evidence }, given)["Exported to peers"]).toBe("Read earlier; unknown now")
+    }
+
+    expect(values({ ...rule, export_evidence: exported }, { ...context(), health: healthWith({ historical: false }) })["Exported to peers"]).toBe("1 of 2, edge1")
+  })
+
+  it("names the time of the export read", () => {
+    render(<Proof mitigation={{ ...rule, export_evidence: exported }} context={context()} />)
+    expect(screen.getByRole("row", { name: /^Exported to peers/ })).toHaveTextContent("16:59:51 UTC")
+  })
+
+  it("does not say yes or no from an old speaker read", () => {
+    for (const routes of [[inSpeaker], []]) expect(values(rule, { ...context(routes), now: NOW + 71_000 })["Held by the speaker"]).toBe("Checking")
+  })
+
+  it("does not invent an answer that was lost", () => {
+    expect(values({ ...rule, announcement_outcome: "unconfirmed" })["Accepted by the speaker"]).toBe("Not confirmed")
+  })
+
   it("does not present earlier evidence as current on a stale page", () => {
     const shown = values({ ...rule, export_evidence: exported }, context([inSpeaker], "stale"))
-    expect(shown["Held by the speaker"]).toBe("Could not be read")
-    expect(shown["Exported to peers"]).toBe("Seen earlier; unknown now")
+    expect(shown["Held by the speaker"]).toBe("Read earlier; unknown now")
+    expect(shown["Exported to peers"]).toBe("Read earlier; unknown now")
   })
 
   it("does not check a rule that has ended", () => {

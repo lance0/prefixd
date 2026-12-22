@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { Mitigation } from "@/lib/api"
 import { durationWords, ruleWords, timeLeftWords } from "@/lib/rule-words"
 
-const base: Parameters<typeof ruleWords>[0] = { action_type: "police", rate_bps: 50_000_000, protocol: 17, dst_ports: [53] }
+const base: Parameters<typeof ruleWords>[0] = { action_type: "police", rate_bps: 50_000_000, dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53] }
 const plain = (value: string) => value.replaceAll("\u00a0", " ")
 
 const RULES: [string, Partial<Mitigation>][] = [
@@ -27,18 +27,35 @@ const RULES: [string, Partial<Mitigation>][] = [
   ["Mark UDP port 53, DSCP not reported", { action_type: "mark", dscp: null }],
 ]
 
+const blue = { name: "blue", identity: { family: "ipv4", rd: "64500:1" }, route_targets: [] } as const satisfies Mitigation["vpn_scope"]
+const discard: Partial<Mitigation> = { action_type: "discard", dst_ports: [], protocol: null }
+const anywhere: Partial<Mitigation> = { ...discard, dst_prefix: "" }
+
+/** Where a rule applies must be in the sentence: two such rules have the same address, "any". */
+const PLACES: [string, Partial<Mitigation>][] = [
+  ["Limit UDP port 53 from 198.51.100.0/24 to 50 Mbps", { src_prefix: "198.51.100.0/24" }],
+  ["Limit UDP port 53 in VPN blue to 50 Mbps", { vpn_scope: blue }],
+  ["Drop traffic from 198.51.100.0/24 to any destination in VPN blue", { ...anywhere, src_prefix: "198.51.100.0/24", vpn_scope: blue }],
+  ["Drop traffic from 2001:db8:1::/64 to any destination in VPN blue", { ...anywhere, src_prefix: "2001:db8:1::/64", vpn_scope: blue }],
+  ["Drop traffic from 198.51.100.0/24 to any destination", { ...anywhere, src_prefix: "198.51.100.0/24" }],
+  ["Drop non-first UDP fragments", { ...discard, protocol: 17, fragment: "non_first" }],
+  ["Drop non-first fragments", { ...discard, fragment: "non_first" }],
+  ["Drop UDP port 53, more conditions", { ...discard, protocol: 17, dst_ports: [53], fragment: "non_first" }],
+]
+
 const FURTHER: [string, Partial<Mitigation>][] = [
-  ["source prefix", { src_prefix: "198.51.100.0/24" }],
-  ["fragments", { fragment: "non_first" }],
   ["packet length", { packet_length: { min: 0, max: 100 } }],
   ["set TCP flags", { tcp_flags: { set: ["syn"] } }],
   ["clear TCP flags", { tcp_flags: { not_set: ["ack"] } }],
-  ["VPN", { vpn_scope: { name: "blue", identity: { family: "ipv4", rd: "64500:1" }, route_targets: [] } }],
   ["source ports beside destination ports", { src_ports: [123] }],
 ]
 
 describe("rule words", () => {
   it.each(RULES)("%s", (text, overrides) => {
+    expect(plain(ruleWords({ ...base, ...overrides }))).toBe(text)
+  })
+
+  it.each(PLACES)("names the place or the part: %s", (text, overrides) => {
     expect(plain(ruleWords({ ...base, ...overrides }))).toBe(text)
   })
 

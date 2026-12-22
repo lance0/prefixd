@@ -1,4 +1,4 @@
-import { buildEvidenceLadder, type LadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
+import { observedRung, type LadderSpeakerEvidence, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
 import { liveMitigationStatus, type HealthResponse, type Mitigation, type WithdrawalPending } from "./api"
 import { STALE_AFTER_MS, type FreshnessState } from "./freshness"
 import { durationWords } from "./rule-words"
@@ -8,8 +8,8 @@ export type RuleStateId =
   | "stale"
   | "still_in_speaker" | "removal_overdue" | "withdrawing"
   | "ended" | "not_active"
-  | "answer_lost" | "withdrawal_unknown" | "simulated" | "origin_unknown"
-  | "end_unreadable" | "time_up"
+  | "not_acknowledged" | "withdrawal_unknown" | "simulated" | "origin_unknown"
+  | "end_unreadable" | "time_up" | "not_removed"
   | "missing" | "not_exported"
   | "checking" | "speaker_unreadable" | "unsupported" | "other_location" | "blackhole"
   | "held"
@@ -38,6 +38,7 @@ export interface RuleStateContext {
    * rule list that keeps failing beside a working health read still looks live.
    */
   freshness: { page: FreshnessState; rowsAgeMs: number | null }
+  /** Controller time, from `controllerNow`. */
   now: number
   formatTime: (value: string) => string
 }
@@ -47,6 +48,9 @@ export interface RuleStateContext {
  * 120 s as the withdrawal signal in src/scheduler/operations.rs; keep them in step.
  */
 export const REMOVAL_OVERDUE_MS = 120_000
+
+/** Two missed 30 s polls and some room. An older read proves neither that a rule is held nor that it is missing. */
+export const SPEAKER_READ_MAX_AGE_MS = 75_000
 
 const NOTHING_SENT = "Added in dry run; nothing was sent."
 const ASSUME_ARRIVING = "Assume the traffic still arrives."
@@ -59,8 +63,8 @@ function sentences(...parts: (string | null)[]): string {
   return parts.filter((part) => part !== null).join(" ")
 }
 
-function pendingState(mitigation: Mitigation, pending: WithdrawalPending, now: number, context: RuleStateContext): RuleState {
-  const { speakerEvidence: { controllerPop }, health, formatTime } = context
+function pendingState(mitigation: Mitigation, pending: WithdrawalPending, context: RuleStateContext): RuleState {
+  const { speakerEvidence: { controllerPop }, health, now, formatTime } = context
   const requestedAt = Date.parse(pending.requested_at)
   const age = now - requestedAt
   const simulated = mitigation.origin_mode === "dry-run"
@@ -70,7 +74,7 @@ function pendingState(mitigation: Mitigation, pending: WithdrawalPending, now: n
 
   if (age < REMOVAL_OVERDUE_MS) {
     // The expiry pass records itself as the actor; no person withdrew that rule.
-    const who = pending.actor === "scheduler" ? "Its time ran out." : pending.actor ? `Withdrawn by ${pending.actor}.` : requested
+    const who = pending.actor === "scheduler" ? "Its time ran out." : pending.actor ? `Removal requested by ${pending.actor}.` : requested
 
     return { id: "withdrawing", group: "withdrawing", line: "none", problem: "Removal not confirmed.", detail: sentences(who, risk) }
   }
@@ -80,7 +84,7 @@ function pendingState(mitigation: Mitigation, pending: WithdrawalPending, now: n
   const retries = health?.mode === "enforced" && health.status !== "standby" && mitigation.pop === controllerPop
 
   // Only a read that began after the request can show that the rule outlived it.
-  if (observedRung(mitigation, context).state === "confirmed" && Date.parse(evidenceReadAt(mitigation, context) ?? "") > requestedAt) {
+  if (seenInSpeaker(mitigation, context) === "confirmed" && Date.parse(evidenceReadAt(mitigation, context) ?? "") > requestedAt) {
     const end = Date.parse(mitigation.expires_at)
 
     return {
@@ -103,8 +107,22 @@ function pendingState(mitigation: Mitigation, pending: WithdrawalPending, now: n
   }
 }
 
-function observedRung(mitigation: Mitigation, { speakerEvidence: { speaker, controllerPop } }: RuleStateContext) {
-  return buildEvidenceLadder(mitigation, { speaker, controllerPop }).find((rung) => rung.id === "observed")!
+function speakerReadIsOld({ speakerEvidence: { speaker }, now }: RuleStateContext): boolean {
+  return speaker.state === "ready" && !(now - Date.parse(speaker.read_at) <= SPEAKER_READ_MAX_AGE_MS)
+}
+
+/** The speaker read for the ladder, which then says "not yet" for a rule that the read cannot speak for. */
+export function currentSpeaker(context: RuleStateContext): SpeakerInventoryEvidence {
+  const { speaker, coversRule } = context.speakerEvidence
+
+  if (speaker.state !== "ready") return speaker
+
+  return { ...speaker, covers: speakerReadIsOld(context) ? () => false : coversRule }
+}
+
+/** The state of the ladder's "Seen" rung. */
+export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext) {
+  return observedRung(mitigation, currentSpeaker(context), context.speakerEvidence.controllerPop).state
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
@@ -130,21 +148,33 @@ export function evidenceReadAt(mitigation: Mitigation, { speakerEvidence: { spea
   return speaker.state === "ready" ? speaker.read_at : lastReadAt ?? null
 }
 
+function exportSummary(mitigation: Mitigation, health: HealthResponse | undefined) {
+  return mitigation.action_type === "blackhole" ? health?.speaker?.blackhole_exports : health?.speaker?.flowspec_exports
+}
+
+/**
+ * Whether a peer session changed since the last export read. A rule's own
+ * evidence does not notice that; health does, but only for the whole family, so
+ * no rule of the family can use the read then, for good news or for bad.
+ */
+export function exportIsEarlier(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
+  return exportSummary(mitigation, health)?.historical === true
+}
+
 function isUnexported(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
+  if (exportIsEarlier(mitigation, health)) return false
   const own = mitigation.export_evidence
 
   // The rule page also has the rule's own evidence, from the same reconciliation pass.
   if (own?.status === "observed" && !own.historical && own.warning) return true
 
-  const exports = mitigation.action_type === "blackhole" ? health?.speaker?.blackhole_exports : health?.speaker?.flowspec_exports
-
-  return Boolean(exports && !exports.historical && exports.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
+  return Boolean(exportSummary(mitigation, health)?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */
-function evidenceStates(mitigation: Mitigation, now: number, context: RuleStateContext): RuleState[] {
-  const { health, formatTime } = context
-  const seen = observedRung(mitigation, context).state
+function evidenceStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
+  const { health, now, formatTime } = context
+  const seen = seenInSpeaker(mitigation, context)
   const readAt = evidenceReadAt(mitigation, context)
   const found: RuleState[] = []
 
@@ -168,7 +198,9 @@ function evidenceStates(mitigation: Mitigation, now: number, context: RuleStateC
     })
   }
 
-  if (seen === "not_yet") {
+  if (seen === "not_yet" && speakerReadIsOld(context) && readAt !== null) {
+    unconfirmed("checking", null, `Checking the speaker. Last read ${formatTime(readAt)}.`)
+  } else if (seen === "not_yet") {
     unconfirmed("checking", null, `Checking the speaker. Added ${durationWords(now - Date.parse(mitigation.created_at))} ago.`)
   } else if (seen === "unknown") {
     unconfirmed("speaker_unreadable", "The speaker could not be read.", sentences(
@@ -189,7 +221,8 @@ function evidenceStates(mitigation: Mitigation, now: number, context: RuleStateC
   return found
 }
 
-function liveStates(mitigation: Mitigation, now: number, context: RuleStateContext): RuleState[] {
+function liveStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
+  const { now } = context
   const found: RuleState[] = []
 
   const unconfirmed = (id: RuleStateId, problem: string, detail: string) => {
@@ -200,12 +233,12 @@ function liveStates(mitigation: Mitigation, now: number, context: RuleStateConte
   const simulated = mitigation.origin_mode === "dry-run"
   const end = Date.parse(mitigation.expires_at)
 
-  if (pending) found.push(pendingState(mitigation, pending, now, context))
+  if (pending) found.push(pendingState(mitigation, pending, context))
 
   // Only a creation response has this outcome, and it never reports the withdrawal
   // state, so this must come before the unknown withdrawal state to be seen at all.
   if (mitigation.announcement_outcome === "unconfirmed") {
-    unconfirmed("answer_lost", "Saved; the speaker's answer was lost.", "This is not proof of success or failure.")
+    unconfirmed("not_acknowledged", "Saved; speaker acceptance not confirmed.", "This is not proof of success or failure.")
   }
 
   if (pending === undefined) {
@@ -224,14 +257,20 @@ function liveStates(mitigation: Mitigation, now: number, context: RuleStateConte
   if (!Number.isFinite(end)) {
     unconfirmed("end_unreadable", "The end time cannot be read.", "The rule may not end by itself.")
   } else if (end <= now) {
-    unconfirmed("time_up", "Time is up.", simulated ? NOTHING_SENT : "Removal is not confirmed yet.")
+    // Without a pending removal only a person can end this rule now. An unknown
+    // withdrawal state is already the first state, and says less.
+    if (pending === null && !simulated && now - end >= REMOVAL_OVERDUE_MS) {
+      found.push({ id: "not_removed", group: "needs_you", line: "none", problem: "Time is up, but nothing is removing it.", detail: "The rule may still be active." })
+    } else {
+      unconfirmed("time_up", "Time is up.", simulated ? NOTHING_SENT : "Removal is not confirmed yet.")
+    }
 
     return found
   }
 
   if (mitigation.origin_mode !== "enforced") return found
 
-  const evidence = evidenceStates(mitigation, now, context)
+  const evidence = evidenceStates(mitigation, context)
 
   // Being held does not answer an open question from above.
   return found.length > 0 ? [...found, ...evidence.filter((state) => state.id !== "held")] : evidence
@@ -253,14 +292,10 @@ export function ruleStates(mitigation: Mitigation, context: RuleStateContext): R
       : [{ id: "not_active", group: "not_confirmed", line: "none", problem: "Not active.", detail: `The stored status is ${status}.` }]
   }
 
-  // The controller stamped its own clock on this read, so a slow browser clock
-  // cannot make an ended rule or an overdue removal look younger than that.
-  const { speaker } = context.speakerEvidence
-  const now = Math.max(context.now, speaker.state === "ready" ? Date.parse(speaker.read_at) || 0 : 0)
   const end = Date.parse(mitigation.expires_at)
-  const states = liveStates(mitigation, now, context)
+  const states = liveStates(mitigation, context)
 
-  return end > now ? states : states.map((state) => ({ ...state, line: "none" }))
+  return end > context.now ? states : states.map((state) => ({ ...state, line: "none" }))
 }
 
 /** What the row says: the first match. */
@@ -306,11 +341,12 @@ const SHARED_PROBLEM = new Map<RuleStateId, { heading: string; note: string | nu
   ["still_in_speaker", { heading: "are still in the speaker after their removal was requested", note: null }],
   ["removal_overdue", { heading: "have waited 2 minutes or more for a confirmed removal", note: "The rules may still be active on the router until the deletion is confirmed." }],
   ["withdrawing", { heading: "have a removal that is not confirmed", note: "The rules may still be active on the router until the deletion is confirmed." }],
-  ["answer_lost", { heading: "are saved, but the speaker's answer was lost", note: "This is not proof of success or failure." }],
+  ["not_acknowledged", { heading: "are saved, but the speaker did not confirm that it accepted them", note: "This is not proof of success or failure." }],
   ["withdrawal_unknown", { heading: "have an unknown withdrawal state", note: "The controller did not report it." }],
   ["origin_unknown", { heading: "have an unknown origin", note: "These rules may have been simulations." }],
   ["end_unreadable", { heading: "have an end time that cannot be read", note: "These rules may not end by themselves." }],
   ["time_up", { heading: "have reached their end", note: "Removal is not confirmed yet." }],
+  ["not_removed", { heading: "have reached their end, but nothing is removing them", note: "The rules may still be active." }],
   ["missing", { heading: "are missing from the speaker", note: ASSUME_ARRIVING }],
   ["not_exported", { heading: "are not exported to any peer", note: ASSUME_ARRIVING }],
   ["checking", { heading: "are being checked against the speaker", note: null }],

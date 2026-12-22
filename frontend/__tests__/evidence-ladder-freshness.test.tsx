@@ -78,6 +78,30 @@ describe("ladder speaker evidence freshness", () => {
     await waitFor(() => expect(observed().state).toBe("failed"))
   })
 
+  it("keeps an earlier read for the rule state when only the end moved, but never one from before the rule", async () => {
+    const third = deferred<Response>()
+    let reads = 0
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+    controller.route("GET", "/v1/speaker/routes", () => (++reads <= 2 ? json(empty) : third.promise))
+
+    const { wrapper } = appWrapper({ withoutAuth: true })
+    const noRows: Mitigation[] = []
+    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+
+    await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
+    rerender({ rows: [row] })
+    expect(result.current.coversRule(row)).toBe(false)
+    await waitFor(() => expect(result.current.coversRule(row)).toBe(true))
+
+    const extended: Mitigation = { ...row, updated_at: "2026-10-18T12:00:00Z", expires_at: "2026-10-18T12:20:00Z" }
+    const later: Mitigation = { ...row, mitigation_id: "rule-2" }
+    rerender({ rows: [extended, later] })
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(3))
+    expect(result.current.coversRule(extended)).toBe(true)
+    expect(result.current.speaker.state === "ready" && result.current.speaker.covers(extended)).toBe(false)
+    expect(result.current.coversRule(later)).toBe(false)
+  })
+
   it("treats a status change that keeps updated_at as a new row version", async () => {
     const second = deferred<Response>()
     let reads = 0

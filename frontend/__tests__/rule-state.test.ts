@@ -61,10 +61,11 @@ interface Situation {
   health?: HealthResponse | null
   freshness?: RuleStateContext["freshness"]
   now?: number
+  coversRule?: boolean
 }
 
-function context({ speaker = holds, controllerPop = "iad1", lastReadAt, health: detail = health(), freshness = { page: "live", rowsAgeMs: 1_000 }, now = NOW }: Situation = {}): RuleStateContext {
-  return { speakerEvidence: { speaker, controllerPop, lastReadAt }, health: detail ?? undefined, freshness, now, formatTime }
+function context({ speaker = holds, controllerPop = "iad1", lastReadAt, coversRule = true, health: detail = health(), freshness = { page: "live", rowsAgeMs: 1_000 }, now = NOW }: Situation = {}): RuleStateContext {
+  return { speakerEvidence: { speaker, controllerPop, coversRule: () => coversRule, lastReadAt }, health: detail ?? undefined, freshness, now, formatTime }
 }
 
 function pending(secondsAgo: number, overrides: Partial<WithdrawalPending> = {}): WithdrawalPending {
@@ -106,23 +107,27 @@ const ROWS: Row[] = [
   ["3 old removal, the read is older than the request", { withdrawal_pending: pending(180) }, { speaker: read([inSpeaker], at(-181)) }, "removal_overdue", "needs_you", "none", `Removal not confirmed for 3 minutes. ${MAY}`],
   ["3 at exactly 120 s", { withdrawal_pending: pending(120) }, { speaker: empty }, "removal_overdue", "needs_you", "none", `Removal not confirmed for 2 minutes. ${MAY}`],
   ["3 unreadable request time", { withdrawal_pending: pending(0, { requested_at: "never" }) }, {}, "removal_overdue", "needs_you", "none", `Removal not confirmed. ${MAY}`],
-  ["4 new removal by a person", { withdrawal_pending: pending(119) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Withdrawn by oncall. ${MAY}`],
+  ["4 new removal by a person", { withdrawal_pending: pending(119) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Removal requested by oncall. ${MAY}`],
   ["4 new removal at the end", { withdrawal_pending: pending(10, { actor: "scheduler" }), expires_at: at(-11) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Its time ran out. ${MAY}`],
   ["4 new removal seen by a viewer", { withdrawal_pending: { requested_at: at(-10), operation_id: "op-1" } }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Removal requested at 11:59:50. ${MAY}`],
   ["5 withdrawal state absent", { withdrawal_pending: undefined }, {}, "withdrawal_unknown", "not_confirmed", "quiet", "Withdrawal state unknown. The controller did not report it."],
   ["6 dry run", { origin_mode: "dry-run" }, { speaker: empty }, "simulated", "simulated", "quiet", ""],
   ["7 unknown origin", { origin_mode: null }, {}, "origin_unknown", "not_confirmed", "quiet", "Origin unknown. This rule may have been a simulation."],
   ["7 origin absent", { origin_mode: undefined }, {}, "origin_unknown", "not_confirmed", "quiet", "Origin unknown. This rule may have been a simulation."],
-  ["8 answer lost", { announcement_outcome: "unconfirmed" }, {}, "answer_lost", "not_confirmed", "quiet", "Saved; the speaker's answer was lost. This is not proof of success or failure."],
+  ["8 speaker acceptance not confirmed", { announcement_outcome: "unconfirmed" }, {}, "not_acknowledged", "not_confirmed", "quiet", "Saved; speaker acceptance not confirmed. This is not proof of success or failure."],
   ["9 unreadable end", { expires_at: "" }, {}, "end_unreadable", "not_confirmed", "none", "The end time cannot be read. The rule may not end by itself."],
   ["10 time is up", { expires_at: at(0) }, {}, "time_up", "not_confirmed", "none", "Time is up. Removal is not confirmed yet."],
+  ["10 time was up less than 2 minutes ago", { expires_at: at(-119) }, {}, "time_up", "not_confirmed", "none", "Time is up. Removal is not confirmed yet."],
+  ["10 nothing removes it for 2 minutes", { expires_at: at(-120) }, {}, "not_removed", "needs_you", "none", "Time is up, but nothing is removing it. The rule may still be active."],
   ["11 missing", {}, { speaker: empty }, "missing", "needs_you", "broken", "Missing from the speaker. Not in the read at 11:59:55. Assume the traffic still arrives."],
   ["11 missing blackhole, on the rule page", { ...blackhole, export_evidence: ownEvidence({ status: "no_local_route" }) }, {}, "missing", "needs_you", "broken", "Missing from the speaker. Not in the read at 11:59:40. Assume the traffic still arrives."],
   ["12 not exported", {}, { health: health({ unexported }) }, "not_exported", "needs_you", "broken", "Not exported to any peer. The speaker holds it. Assume the traffic still arrives."],
   ["12 not exported, by the rule's own evidence", { export_evidence: ownEvidence({ counts: { committed: 0, withheld: 1, pending: 0 }, warning }) }, {}, "not_exported", "needs_you", "broken", "Not exported to any peer. The speaker holds it. Assume the traffic still arrives."],
   ["13 first read running", { created_at: at(-4) }, { speaker: { state: "loading" } }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 4 seconds ago."],
-  ["13 read predates the rule", { created_at: at(-4) }, { speaker: read([], at(-5), false) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 4 seconds ago."],
+  ["13 read predates the rule", { created_at: at(-4) }, { speaker: empty, coversRule: false }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 4 seconds ago."],
   ["13 announcement in flight at the read", { created_at: at(-6) }, { speaker: read([], at(-1)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 6 seconds ago."],
+  ["13 last read too old to show it held", {}, { speaker: read([inSpeaker], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
+  ["13 last read too old to show it missing", {}, { speaker: read([], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
   ["14 read failed", {}, { speaker: { state: "error" }, lastReadAt: at(-90) }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Last read 11:58:30. The rule may still be active."],
   ["14 never read", {}, { speaker: { state: "error" } }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. No earlier read is known. The rule may still be active."],
   ["15 unsupported", {}, { speaker: { state: "unsupported" } }, "unsupported", "not_confirmed", "quiet", "Not checked. This speaker does not list its rules."],
@@ -130,6 +135,8 @@ const ROWS: Row[] = [
   ["16 unknown location", {}, { controllerPop: null }, "other_location", "not_confirmed", "quiet", "Not checked. The location of this controller is not known."],
   ["17 blackhole", blackhole, {}, "blackhole", "not_confirmed", "quiet", "Not checked here. The speaker list does not include blackholes. Open the rule for details."],
   ["18 held", {}, {}, "held", "held", "held", ""],
+  ["18 held, the read is as old as allowed", {}, { speaker: read([inSpeaker], at(-75)) }, "held", "held", "held", ""],
+  ["18 held, extended after the read", { updated_at: at(-1) }, { speaker: read([inSpeaker], at(-5), false) }, "held", "held", "held", ""],
   ["18 held, legacy status", { status: "escalated" }, {}, "held", "held", "held", ""],
   ["18 held blackhole, on the rule page", { ...blackhole, export_evidence: ownEvidence() }, {}, "held", "held", "held", ""],
 ]
@@ -160,6 +167,7 @@ const PAIRS: Pair[] = [
   ["dry run + pending", { origin_mode: "dry-run", withdrawal_pending: pending(10) }, {}, ["withdrawing"]],
   ["dry run + withdrawal state absent", { origin_mode: "dry-run", withdrawal_pending: undefined }, {}, ["withdrawal_unknown", "simulated"]],
   ["dry run + time is up", { origin_mode: "dry-run", expires_at: at(-5) }, {}, ["simulated", "time_up"]],
+  ["dry run + time is up for long", { origin_mode: "dry-run", expires_at: at(-500) }, {}, ["simulated", "time_up"]],
   ["dry run + unreadable end", { origin_mode: "dry-run", expires_at: "" }, {}, ["simulated", "end_unreadable"]],
   ["dry run + missing", { origin_mode: "dry-run" }, { speaker: empty }, ["simulated"]],
   ["pending + missing", { withdrawal_pending: pending(10) }, { speaker: empty }, ["withdrawing"]],
@@ -167,8 +175,9 @@ const PAIRS: Pair[] = [
   ["old pending + time is up", { withdrawal_pending: pending(180), expires_at: at(-180) }, { speaker: empty }, ["removal_overdue"]],
   ["pending + unknown origin", { withdrawal_pending: pending(10), origin_mode: null }, {}, ["withdrawing", "origin_unknown"]],
   ["withdrawal state absent + missing", { withdrawal_pending: undefined }, { speaker: empty }, ["withdrawal_unknown", "missing"]],
-  ["withdrawal state absent + answer lost, as a creation response reports it", { withdrawal_pending: undefined, announcement_outcome: "unconfirmed" }, {}, ["answer_lost", "withdrawal_unknown"]],
-  ["withdrawal state absent + time is up", { withdrawal_pending: undefined, expires_at: at(-5) }, {}, ["withdrawal_unknown", "time_up"]],
+  ["withdrawal state absent + acceptance not confirmed, as a creation response reports it", { withdrawal_pending: undefined, announcement_outcome: "unconfirmed" }, {}, ["not_acknowledged", "withdrawal_unknown"]],
+  ["withdrawal state absent + time is up", { withdrawal_pending: undefined, expires_at: at(-500) }, {}, ["withdrawal_unknown", "time_up"]],
+  ["old pending + a match that is too old", { withdrawal_pending: pending(180) }, { speaker: read([inSpeaker], at(-90)) }, ["removal_overdue"]],
   ["unknown origin + missing", { origin_mode: null }, { speaker: empty }, ["origin_unknown"]],
   ["unreadable end + not exported", { expires_at: "" }, { health: health({ unexported }) }, ["end_unreadable", "not_exported"]],
   ["time is up + missing", { expires_at: at(-5) }, { speaker: empty }, ["time_up"]],
@@ -203,7 +212,7 @@ describe("what the state never claims", () => {
     const heldRows = [...ROWS.map(([name, overrides, situation]) => [name, overrides, situation] as const), ...PAIRS.map(([name, overrides, situation]) => [name, overrides, situation] as const)]
       .flatMap(([name, overrides, situation]) => (state(overrides, situation).group === "held" ? [name] : []))
 
-    expect(heldRows).toEqual(["18 held", "18 held, legacy status", "18 held blackhole, on the rule page"])
+    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page"])
   })
 
   it("keeps an unconfirmed removal visible on a stale row", () => {
@@ -240,6 +249,12 @@ describe("what the state never claims", () => {
     }
   })
 
+  it("does not use a rule's own export warning once health says that the reads are from before a session change", () => {
+    const evidence = { export_evidence: ownEvidence({ warning }) }
+    expect(state(evidence).id).toBe("not_exported")
+    expect(state(evidence, { health: health({ historical: true }) }).id).toBe("held")
+  })
+
   it("does not trust a historical unexported list", () => {
     expect(state({}, { health: health({ unexported, historical: true }) }).id).toBe("held")
     expect(state({ export_evidence: ownEvidence({ historical: true, warning }) }).id).toBe("held")
@@ -247,12 +262,6 @@ describe("what the state never claims", () => {
 
   it("still reports an unexported rule when some other export read failed", () => {
     expect(state({}, { health: health({ unexported, errors: 1 }) }).id).toBe("not_exported")
-  })
-
-  it("uses the controller time of the last read when the browser clock is slow", () => {
-    const slow = { now: NOW - 3_600_000 }
-    expect(state({ expires_at: at(-60) }, slow).id).toBe("time_up")
-    expect(state({ withdrawal_pending: pending(180) }, slow).group).toBe("needs_you")
   })
 
   it("keeps rows for up to 15 seconds after a failed refresh", () => {

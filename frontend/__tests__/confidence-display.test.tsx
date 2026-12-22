@@ -13,7 +13,7 @@ import { json, operatorResponse, renderApp, settle, signIn, useFakeController } 
 const controller = useFakeController()
 
 const event: Event = {
-  event_id: "event-1", external_event_id: null, source: "fastnetmon",
+  event_id: "event-1", external_event_id: null, action: "ban", source: "fastnetmon",
   event_timestamp: "2026-10-18T12:00:00Z", ingested_at: "2026-10-18T12:00:01Z",
   victim_ip: "203.0.113.10", vector: "udp_flood", protocol: 17,
   bps: null, pps: null, top_dst_ports_json: "[53]", confidence: 0.95,

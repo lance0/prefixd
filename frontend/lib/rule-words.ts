@@ -4,7 +4,7 @@ import { formatBps } from "./format"
 type RuleMatch = Pick<
   Mitigation,
   | "action_type" | "rate_bps" | "dscp" | "protocol" | "dst_ports" | "src_ports"
-  | "src_prefix" | "fragment" | "packet_length" | "tcp_flags" | "vpn_scope"
+  | "dst_prefix" | "src_prefix" | "fragment" | "packet_length" | "tcp_flags" | "vpn_scope"
 >
 
 const PROTOCOLS = new Map([[1, "ICMP"], [6, "TCP"], [17, "UDP"], [47, "GRE"], [50, "ESP"], [58, "ICMPv6"]])
@@ -27,8 +27,21 @@ function trafficWords(rule: RuleMatch): string {
 
   if (rule.src_ports?.length) return portWords(rule.protocol === null ? "traffic from" : name, "source ", rule.src_ports)
 
-  // Only TCP and UDP have ports, so "all" would add nothing to the others.
+  // The first fragment and whole packets are not in this match.
+  if (rule.fragment === "non_first") return rule.protocol === null ? "non-first fragments" : `non-first ${name} fragments`
+
+  // "All" is wrong beside a source or a VPN, and only TCP and UDP have ports to leave out.
+  if (rule.src_prefix || rule.vpn_scope) return name
+
   return rule.protocol === null || rule.protocol === 6 || rule.protocol === 17 ? `all ${name}` : name
+}
+
+/** The source and the VPN. The destination is the row's own address, unless the rule has none. */
+function placeWords(rule: RuleMatch): string {
+  const from = rule.src_prefix ? ` from ${rule.src_prefix}` : ""
+  const to = rule.dst_prefix ? "" : " to any destination"
+
+  return `${from}${to}${rule.vpn_scope ? ` in VPN ${rule.vpn_scope.name}` : ""}`
 }
 
 /** A match the sentence does not say. The rule page lists every one. */
@@ -36,9 +49,10 @@ function hasMoreConditions(rule: RuleMatch): boolean {
   const flags = rule.tcp_flags
 
   return Boolean(
-    rule.src_prefix || rule.fragment || rule.packet_length || rule.vpn_scope
+    rule.packet_length
     || flags?.set?.length || flags?.not_set?.length
-    || (rule.dst_ports.length > 0 && rule.src_ports?.length),
+    || (rule.dst_ports.length > 0 && rule.src_ports?.length)
+    || (rule.fragment && (rule.dst_ports.length > 0 || rule.src_ports?.length)),
   )
 }
 
@@ -48,7 +62,7 @@ function hasMoreConditions(rule: RuleMatch): boolean {
  */
 export function ruleWords(rule: RuleMatch): string {
   if (rule.action_type === "blackhole") return "Drop everything"
-  const traffic = trafficWords(rule)
+  const traffic = `${trafficWords(rule)}${placeWords(rule)}`
   const more = hasMoreConditions(rule) ? ", more conditions" : ""
 
   switch (rule.action_type) {

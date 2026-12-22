@@ -1,4 +1,5 @@
 import { parseDestination } from "./destination"
+import { recordAnswerTime } from "./controller-clock"
 import { recordApiResponse } from "./freshness"
 import apiErrorCodeFile from "./api-error-codes.json"
 import withdrawalNotSavedFile from "./withdrawal-not-saved.json"
@@ -760,6 +761,8 @@ export interface Event {
   ingested_at: string
   victim_ip: string
   vector: string
+  /** An unban says that the attack is over; it is never an attack itself. */
+  action: "ban" | "unban"
   protocol: number | null
   bps: number | null
   pps: number | null
@@ -1168,6 +1171,7 @@ async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
     throw failure
   }
 
+  recordAnswerTime(res.headers.get("date"))
   let text: string
 
   try {

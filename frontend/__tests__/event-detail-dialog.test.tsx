@@ -7,7 +7,7 @@ import { json, renderApp, useFakeController } from "./support/fake-controller"
 const controller = useFakeController()
 
 const events: Event[] = [1, 2, 3].map((n) => ({
-  event_id: `event-${n}`, external_event_id: null, source: "fastnetmon",
+  event_id: `event-${n}`, external_event_id: null, action: "ban", source: "fastnetmon",
   event_timestamp: new Date(Date.UTC(2026, 9, 22, 12) - n * 1000).toISOString(),
   ingested_at: new Date(Date.UTC(2026, 9, 22, 12) - n * 1000).toISOString(),
   victim_ip: `203.0.113.${n}`, vector: "udp_flood", protocol: 17, bps: 1000, pps: 10,

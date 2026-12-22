@@ -18,7 +18,7 @@ const mitigation: Mitigation = {
 }
 
 const event: Event = {
-  event_id: "7c1e2a90-35d4-4f08-b6e2-90a1d4c7f352", external_event_id: null, source: "fastnetmon",
+  event_id: "7c1e2a90-35d4-4f08-b6e2-90a1d4c7f352", external_event_id: null, action: "ban", source: "fastnetmon",
   event_timestamp: "2026-10-18T12:00:00Z", ingested_at: "2026-10-18T12:00:01Z",
   victim_ip: "198.51.100.7", vector: "syn_flood", protocol: 6,
   bps: null, pps: null, top_dst_ports_json: "[443]", confidence: 0.8,

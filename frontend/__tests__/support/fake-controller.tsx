@@ -6,6 +6,7 @@ import { Toaster, toast } from "sonner"
 import { SWRConfig, useSWRConfig, type ScopedMutator, type SWRConfiguration } from "swr"
 import { afterEach, beforeEach, vi } from "vitest"
 import { AuthProvider } from "@/hooks/use-auth"
+import { resetControllerClock } from "@/lib/controller-clock"
 import { resetApiReceipt } from "@/lib/freshness"
 import type { Operator, OperatorResponse } from "@/lib/auth"
 
@@ -126,6 +127,7 @@ export function useFakeController(): FakeController {
     controller.requests = []
     // API receipt is module-wide like the request cache; each test starts with no response.
     resetApiReceipt()
+    resetControllerClock()
     // A plain function, not a spy, so a test file resetting its own mocks cannot strip the fake.
     vi.stubGlobal("fetch", fakeFetch)
   })

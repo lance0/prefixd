@@ -1,10 +1,36 @@
-import type { Event, EventOutcome, Mitigation, SignalGroup } from "./api"
+import type { Event, EventsResponse, Mitigation, SignalGroup } from "./api"
 import type { CorroborationRequirement } from "./corroboration"
 import type { RuleGroup } from "./rule-state"
 
-/** A detector decided this rule. Rows from before decisions were stored have only the group. */
-export function madeByDetector(mitigation: Pick<Mitigation, "policy_decision" | "correlation">): boolean {
-  return Boolean(mitigation.policy_decision || mitigation.correlation)
+/** The loaded reports, newest first, as `/v1/events` returns them. */
+export type ReportPage = Pick<EventsResponse, "events" | "has_more">
+
+/** Whether every report that arrived since `since` is on this page. */
+export function reportsCover({ events, has_more }: ReportPage, since: number): boolean {
+  const oldest = events.at(-1)
+
+  return !has_more || (oldest !== undefined && Date.parse(oldest.ingested_at) < since)
+}
+
+/** Storing a report and what follows from it take one request, which is no longer than this. */
+const ONE_REQUEST_MS = 5_000
+
+/**
+ * Who made a rule. The controller names only a detector's decision, so a rule
+ * without one was added by hand only if the reports that could have made it are
+ * loaded and none of them did.
+ */
+export function ruleOrigin(
+  rule: Pick<Mitigation, "policy_decision" | "correlation" | "triggering_event_id" | "last_event_id" | "created_at">,
+  reports: ReportPage | undefined,
+): "detector" | "hand" | "unknown" {
+  if (rule.policy_decision || rule.correlation) return "detector"
+
+  if (!reports) return "unknown"
+
+  if (reports.events.some(({ event_id }) => event_id === rule.last_event_id || event_id === rule.triggering_event_id)) return "detector"
+
+  return reportsCover(reports, Date.parse(rule.created_at) - ONE_REQUEST_MS) ? "hand" : "unknown"
 }
 
 export interface WaitingAttack {
@@ -27,6 +53,8 @@ function waitingWords(group: SignalGroup, requirement: CorroborationRequirement,
   const reported = group.source_count === 1 && latest
     ? `Only ${latest.source} has reported it.`
     : `${countWords(group.source_count)} detector${group.source_count === 1 ? " has" : "s have"} reported it.`
+
+  if (latest?.outcome !== "awaiting_corroboration") return { problem: "Not known what this attack waits for.", detail: reported }
 
   if (requirement.kind !== "known") {
     return { problem: "Waiting for another detector.", detail: `The number needed is not known here. ${reported}` }
@@ -57,7 +85,8 @@ function waitingWords(group: SignalGroup, requirement: CorroborationRequirement,
  * An attack that has no rule because its playbook wants more detectors, or null.
  * The controller never judges a closed group or one past its window again, and
  * with correlation off nothing waits. A group whose latest report had another
- * outcome is held up by that, not by a missing detector.
+ * outcome is held up by that, not by a missing detector. Without a loaded report
+ * of this group, or with one that has no outcome, the reason is not known.
  *
  * `events` are the loaded reports, `liveRules` the active ones: a new group can
  * open for an attack that still has its earlier rule, so that is not "no rule yet".
@@ -74,52 +103,53 @@ export function waitingAttack(
   if (group.status !== "open" || group.corroboration_met || !(Date.parse(group.window_expires_at) > now)) return null
 
   if (requirement.kind === "correlation_off" || liveRules.some((rule) => sameAttack(rule, group))) return null
-  const latest = latestEvent(events.filter((event) => sameAttack(event, group)))
+  // The report that opens a group is stored just before the group.
+  const since = Date.parse(group.created_at) - ONE_REQUEST_MS
+
+  const [latest] = events
+    .filter((event) => event.action === "ban" && sameAttack(event, group) && Date.parse(event.ingested_at) >= since)
+    .toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))
 
   if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return null
 
   return waitingWords(group, requirement, latest)
 }
 
-function latestEvent(events: Event[]): Event | undefined {
-  return events.toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))[0]
+/** As long as a rule usually lasts after its last report. */
+export const RECENT_REPORT_MS = 15 * 60_000
+
+/** `AttackVector::unban_selects` in src/domain/event.rs: `unknown` ends any attack, and the UDP attacks are one family. */
+function unbanSelects(unban: string, attack: string): boolean {
+  const isUdp = (vector: string) => vector === "udp_flood" || vector === "udp_amplification"
+
+  return unban === "unknown" || unban === attack || (isUdp(unban) && isUdp(attack))
 }
 
-/** Outcomes of a detector saying the attack is over, or of a report that names no result. */
-const NOT_AN_ATTACK = new Set<EventOutcome>(["withdrawn", "no_active_mitigation", "unban_deferred", "not_recorded"])
-
-/** As long as a rule usually lasts after its last report. */
-const RECENT_REPORT_MS = 15 * 60_000
-
 /**
- * Addresses that were reported recently and got no rule, for example while
- * automation is paused. Without them the page would say "No attacks reported".
+ * Addresses that a detector reported in the last 15 minutes and has not called
+ * off since. A report counts whatever came of it, also without a recorded
+ * outcome, and only the same detector can call its own attack off.
  */
-export function reportedWithoutRule(events: Event[], ruleAddresses: ReadonlySet<string>, now: number): Set<string> {
-  const latest = new Map<string, Event>()
+export function reportedAddresses(events: Event[], now: number): Set<string> {
+  const oldestFirst = events
+    .filter((event) => now - Date.parse(event.ingested_at) <= RECENT_REPORT_MS)
+    .toReversed()
+    .toSorted((a, b) => Date.parse(a.ingested_at) - Date.parse(b.ingested_at))
 
-  for (const event of events) {
-    const key = `${event.victim_ip} ${event.vector}`
-    const other = latest.get(key)
+  let open: Event[] = []
 
-    if (!other || Date.parse(event.ingested_at) > Date.parse(other.ingested_at)) latest.set(key, event)
+  for (const event of oldestFirst) {
+    if (event.action === "ban") open.push(event)
+    else open = open.filter((ban) => ban.source !== event.source || ban.victim_ip !== event.victim_ip || !unbanSelects(event.vector, ban.vector))
   }
 
-  const addresses = new Set<string>()
-
-  for (const { victim_ip, outcome, ingested_at } of latest.values()) {
-    if (!outcome || NOT_AN_ATTACK.has(outcome) || ruleAddresses.has(victim_ip)) continue
-
-    if (now - Date.parse(ingested_at) <= RECENT_REPORT_MS) addresses.add(victim_ip)
-  }
-
-  return addresses
+  return new Set(open.map((ban) => ban.victim_ip))
 }
 
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
 export interface NowRow {
   address: string
-  detected: boolean
+  origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
 }
 
@@ -131,9 +161,9 @@ export type NowTitle =
   | {
       state: "current"
       rows: NowRow[]
-      /** From `reportedWithoutRule`. */
-      withoutRule: ReadonlySet<string>
-      /** False while the attack groups or reports are loading or could not be read. */
+      /** From `reportedAddresses`; also those that have a rule. */
+      reported: ReadonlySet<string>
+      /** True only when the groups are loaded and `reportsCover` the last 15 minutes. */
       reportsKnown: boolean
     }
 
@@ -153,37 +183,50 @@ function needWords(rows: NowRow[], attacked: ReadonlySet<string>): string | null
   return `${countWords(needing.size)} need${needing.size === 1 ? "s" : ""} you.`
 }
 
+/** Rules that no loaded report explains. Says "by hand" only when that is known of each. */
+function otherRules(rows: NowRow[], one: string, many: string): string {
+  const byHand = rows.every((row) => row.origin === "hand") ? " added by hand" : ""
+
+  return `${rows.length} rule${rows.length === 1 ? "" : "s"}${byHand} ${rows.length === 1 ? one : many} active.`
+}
+
 /** The title of the Now page. It never says more than "reported", and never "no attacks" when that is not known. */
 export function nowTitle(view: NowTitle): string {
   if (view.state === "loading") return "Loading."
 
   if (view.state === "failed") return "The rules could not be loaded."
-  const attacked = new Set(view.rows.flatMap((row) => (row.detected && row.group !== "ended" ? [row.address] : [])))
+  const live = view.rows.filter((row) => row.group !== "ended")
+  const attacked = new Set(live.flatMap((row) => (row.origin === "detector" ? [row.address] : [])))
 
   if (view.state === "stale") {
-    return `Last known at ${view.at}. ${attacked.size > 0 ? `Attacks were reported on ${addressWords(attacked.size)}.` : "No rule from a detector was active."}`
+    const others = live.some((row) => row.origin === "unknown") ? otherRules(live, "was", "were") : "No rule from a detector was active."
+
+    return `Last known at ${view.at}. ${attacked.size > 0 ? `Attacks were reported on ${addressWords(attacked.size)}.` : others}`
   }
 
-  const { rows, withoutRule, reportsKnown } = view
-  const reported = new Set([...attacked, ...withoutRule])
+  const { reportsKnown } = view
+  const reported = new Set([...attacked, ...view.reported])
 
   if (reported.size > 0) {
     const attacks = `${reported.size === 1 && reportsKnown ? "An attack is" : "Attacks"} reported on ${reportsKnown ? "" : "at least "}${addressWords(reported.size)}.`
+    // A waiting attack is a row of its own and says there that it has no rule.
+    const listed = new Set(live.map((row) => row.address))
+    const missing = [...reported].filter((address) => !listed.has(address)).length
 
-    const missing = withoutRule.size === 0
+    const without = missing === 0
       ? null
-      : attacked.size === 0 ? "No rule was added." : `${countWords(withoutRule.size)} ${withoutRule.size === 1 ? "has" : "have"} no rule.`
+      : missing === reported.size
+        ? missing === 1 ? "It has no rule." : "None of them has a rule."
+        : `${countWords(missing)} ${missing === 1 ? "has" : "have"} no rule.`
 
-    return [attacks, missing, needWords(rows, reported)].filter(Boolean).join(" ")
+    return [attacks, without, needWords(live, reported)].filter(Boolean).join(" ")
   }
 
   const none = reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown."
-  const needing = rows.filter((row) => row.group === "needs_you").length
+  const needing = live.filter((row) => row.group === "needs_you").length
 
   if (needing > 0) return `${none} ${countWords(needing)} rule${needing === 1 ? " needs" : "s need"} you.`
-  const manual = rows.filter((row) => row.group === "held" || row.group === "not_confirmed").length
+  const active = live.filter((row) => row.group === "held" || row.group === "not_confirmed")
 
-  if (manual > 0) return `${none} ${manual} rule${manual === 1 ? "" : "s"} added by hand ${manual === 1 ? "is" : "are"} active.`
-
-  return none
+  return active.length > 0 ? `${none} ${otherRules(active, "is", "are")}` : none
 }

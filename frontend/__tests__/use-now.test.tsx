@@ -1,0 +1,101 @@
+import { act, renderHook, waitFor } from "@testing-library/react"
+import type { ReactNode } from "react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { WebSocketProvider } from "@/components/websocket-provider"
+import { addressesInNeed, useNow } from "@/hooks/use-now"
+import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
+import { appWrapper, failure, json, useFakeController, type ApiRequest } from "./support/fake-controller"
+
+const controller = useFakeController()
+const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+
+function rule(id: string, victim_ip: string, overrides: Partial<Mitigation> = {}): Mitigation {
+  return {
+    mitigation_id: id, scope_hash: id, status: "active", customer_id: null, service_id: null, pop: "iad1", victim_ip, vector: "udp_flood",
+    action_type: "discard", rate_bps: null, dst_prefix: `${victim_ip}/32`, protocol: 17, dst_ports: [53], created_at: at(-600), updated_at: at(-600),
+    expires_at: at(900), withdrawn_at: null, withdrawal_pending: null, triggering_event_id: id, last_event_id: id, reason: "", acknowledged_at: null,
+    acknowledged_by: null, origin_mode: "enforced", ...overrides,
+  }
+}
+
+const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `${victim_ip}/32`, src_prefix: null, protocol: 17, dst_ports: [53] }, actions: [{ action_type: "discard" }] })
+
+const group = (victim_ip: string, overrides: Partial<SignalGroup> = {}): SignalGroup => ({
+  group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", ...overrides,
+})
+
+const report = (victim_ip: string, outcome: Event["outcome"]): Event => ({
+  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  action: "ban", protocol: 17, bps: 1, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
+})
+
+let mitigations: Mitigation[]
+let groups: SignalGroup[]
+let events: Event[]
+
+function show() {
+  const app = appWrapper({ withoutAuth: true })
+  const wrapper = ({ children }: { children: ReactNode }) => <app.wrapper><WebSocketProvider>{children}</WebSocketProvider></app.wrapper>
+
+  return { ...renderHook(() => useNow(), { wrapper }), handles: app.handles }
+}
+
+beforeEach(() => {
+  mitigations = [rule("held", "203.0.113.1"), rule("missing", "203.0.113.2")]
+  groups = []
+  events = []
+  vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+  controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
+  controller.route("GET", "/v1/health", () => json({ status: "ok", version: "test", auth_mode: "none" }))
+  controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+  controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: [route("203.0.113.1")] }))
+  controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: mitigations.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/signal-groups", () => json({ groups, count: groups.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/events", () => json({ events, count: events.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
+  controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [{ name: "udp_flood_large", match: { vector: "udp_flood" }, steps: [] }], total_playbooks: 1, loaded_at: at(0) }))
+})
+
+describe("what is going on now", () => {
+  it("reads live rules and unfinished removals, and counts the addresses that need a person", async () => {
+    groups = [group("198.51.100.40"), group("198.51.100.41"), group("203.0.113.1")]
+    events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "safelisted")]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBe("active,escalated,withdrawing")
+    expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"])
+    expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
+  })
+
+  it("reads the reports only when an attack may be waiting", async () => {
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    expect(controller.calls("GET", "/v1/events")).toHaveLength(0)
+  })
+
+  it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation"])("never counts zero when %s cannot be read", async (path) => {
+    mitigations = []
+    const seen: ApiRequest[] = []
+    controller.route("GET", path, (request) => {
+      seen.push(request)
+
+      return failure(503)
+    })
+
+    const { result } = show()
+    await waitFor(() => expect(seen).not.toHaveLength(0))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+  })
+
+  it("keeps the objects of a rule that did not change, so its row is not drawn again", async () => {
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"]))
+    const [before] = result.current.rules
+    mitigations = [mitigations[0], { ...mitigations[1], expires_at: at(1200) }]
+    await act(() => handles.mutate()("live-rules"))
+    await waitFor(() => expect(result.current.rules[1].mitigation.expires_at).toBe(mitigations[1].expires_at))
+    expect(result.current.rules[0].mitigation).toBe(before.mitigation)
+    expect(result.current.rules[0].state).toBe(before.state)
+  })
+})
