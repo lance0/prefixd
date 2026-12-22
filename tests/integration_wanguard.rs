@@ -201,6 +201,57 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
             .is_empty()
     );
 
+    // Control: outgoing and missing-direction anomalies select no root_path node.
+    for mutate in [
+        |value: &mut Value| value["anomaly"]["direction"] = Value::String("outgoing".into()),
+        |value: &mut Value| {
+            value["anomaly"]
+                .as_object_mut()
+                .unwrap()
+                .remove("direction");
+        },
+    ] {
+        let mut payload: Value = serde_json::from_str(FIXTURE).unwrap();
+        mutate(&mut payload);
+        let body_bytes = serde_json::to_vec(&payload).unwrap();
+        let (status, body) = post_signed(&app, &body_bytes, &signature(SECRET, &body_bytes)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "validation_failed", "{body}");
+        assert_eq!(
+            body["error"], "invalid request: no events extracted from payload",
+            "{body}"
+        );
+        assert!(repo.list_events(&list_events()).await.unwrap().is_empty());
+        assert!(
+            repo.list_mitigations(None, None, None, None, &list_params)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // Control: an incoming subnet anomaly maps no IP and stores nothing.
+    let mut subnet: Value = serde_json::from_str(FIXTURE).unwrap();
+    subnet["anomaly"]["prefix"] = Value::String("203.0.113.0/24".into());
+    let subnet_body = serde_json::to_vec(&subnet).unwrap();
+    let (status, body) = post_signed(&app, &subnet_body, &signature(SECRET, &subnet_body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 0, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "error", "{body}");
+    assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["results"][0]["error"], "invalid IP address in victim_ip",
+        "{body}"
+    );
+    assert!(repo.list_events(&list_events()).await.unwrap().is_empty());
+    assert!(
+        repo.list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     // The published sample, signed the way Wanguard signs it.
     let (status, body) = post_signed(
         &app,
@@ -225,10 +276,11 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     assert_eq!(event.pps, Some(1_843_200));
     assert_eq!(event.confidence, None);
     assert_eq!(event.action, "ban");
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
     assert_eq!(
         event.raw_details,
-        Some(serde_json::from_str(FIXTURE).unwrap()),
-        "the fixture is stored as raw_details"
+        Some(fixture["anomaly"].clone()),
+        "the selected anomaly object is stored as raw_details"
     );
     assert_eq!(event.outcome.outcome, EventOutcome::DryRun);
 
@@ -244,11 +296,42 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     assert_eq!(mitigation.action_params.rate_bps, Some(1_000_000));
     assert_eq!(mitigation.status, MitigationStatus::Active);
     assert_eq!(mitigation.origin_mode, Some(OperationMode::DryRun));
+    let initial_expiry = mitigation.expires_at;
     assert_eq!(
-        mitigation.expires_at - mitigation.created_at,
+        initial_expiry - mitigation.created_at,
         chrono::Duration::seconds(60),
         "the shipped unknown_conservative playbook TTL"
     );
+
+    // The page's Message as body template, after Wanguard expands its tokens.
+    let follow_up = serde_json::to_vec(&serde_json::json!({
+        "anomaly": {
+            "anomaly_id": "4711:10",
+            "prefix": "203.0.113.10",
+            "direction": "incoming",
+            "anomaly_bps": 1_200_000_000i64,
+            "anomaly_pps": 900_000i64,
+            "confidence": 0.8,
+        }
+    }))
+    .unwrap();
+    let (status, body) = post_signed(&app, &follow_up, &signature(SECRET, &follow_up)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "extended", "{body}");
+    let events = repo.list_events(&list_events()).await.unwrap();
+    assert_eq!(events.len(), 2, "the refresh adds a new event");
+    let refresh = events
+        .iter()
+        .find(|event| event.external_event_id.as_deref() == Some("wanguard-4711:10"))
+        .expect("the refresh event ID includes the duration");
+    assert_eq!(refresh.confidence, Some(0.8));
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 1, "the refresh extends the same rule");
+    assert!(mitigations[0].expires_at > initial_expiry);
     assert_eq!(speaker.announced_count().await, 0);
     assert!(speaker.list_active().await.unwrap().is_empty());
 
