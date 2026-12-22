@@ -162,7 +162,7 @@ services:
       - postgres-data:/pg16:ro,nocopy
       - postgres18-data:/pg18:ro,nocopy
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U prefixd"]
+      test: ["CMD-SHELL", "pg_isready -h postgres -U prefixd"]
       interval: 5s
       timeout: 5s
       retries: 5

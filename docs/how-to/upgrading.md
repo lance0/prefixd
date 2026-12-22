@@ -321,9 +321,12 @@ the restore block.
 
 Set `PREFIXD_POSTGRES_MAJOR=18` in `.env` (one line, not exported). The
 one-off restore has no TCP listener. It marks the new volume complete only
-after the transaction succeeds and the temporary server stops.
+after the transaction succeeds and the temporary server stops. The restore
+block runs `chmod 644` on `pre-restore.sql` so a container with `user:` can
+read it; the folder stays private, though the file can hold a password.
 
 ```bash
+chmod 644 "$backup/pre-restore.sql" &&
 docker compose run --rm --no-deps -T \
   -v "$backup/pre-restore.sql:/tmp/prefixd-pre-restore.sql:ro" \
   -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump" &&

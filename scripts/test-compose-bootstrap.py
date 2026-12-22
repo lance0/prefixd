@@ -37,7 +37,7 @@ case "$args" in
         fi
         echo "    image: postgres:16.16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
         echo "    volumes:"
-        if [[ -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ]]; then
+        if [[ ( -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ) || -n "${FAKE_EDITED_BASE:-}" ]]; then
             echo "      - type: bind"
             echo "        source: /custom/storage"
             echo "        target: /var/lib/postgresql/data"
@@ -84,7 +84,7 @@ case "$args" in
             [[ -z "${FAKE_VOLUME_FAIL_VOLUME:-}" || "${FAKE_VOLUME_FAIL_VOLUME}" == "$volume" ]]; then
             echo "permission denied" >&2; exit 1
         fi
-        [[ -z "${FAKE_FOREIGN_VOLUME:-}" ]] || { echo "foreign_$volume"; exit 0; }
+        [[ -z "${FAKE_VOLUME_NAMES:-}" ]] || { tr ',' '\n' <<<"$FAKE_VOLUME_NAMES"; exit 0; }
         case "$volume" in
             postgres-data) [[ -z "${FAKE_PG_VOLUME:-}" ]] || echo "$expected" ;;
             postgres18-data) [[ -z "${FAKE_PG18_VOLUME:-}" ]] || echo "$expected" ;;
@@ -611,6 +611,25 @@ class EnvFile(Harness):
             self.env_file().read_text(), "POSTGRES_PASSWORD=kept\nCOMPOSE_PROFILES=rustbgpd\n"
         )
 
+    def test_edited_base_storage_is_not_fresh(self):
+        result = self.run_script("env", "rustbgpd", edited_base="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("custom PostgreSQL storage", result.stderr)
+        self.assertFalse(self.env_file().exists())
+        self.assertFalse(any("-f docker-compose.yml" in call for call in self.calls()))
+
+    def test_custom_named_volume_is_accepted_and_multiple_are_refused(self):
+        self.env_file().write_text("POSTGRES_PASSWORD=kept\n")
+        result = self.run_script("env", "rustbgpd", volume_names="production-db")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.env_file().read_text(), "POSTGRES_PASSWORD=kept\nCOMPOSE_PROFILES=rustbgpd\n"
+        )
+        self.log.unlink()
+        result = self.run_script("env", "rustbgpd", volume_names="one,two")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Refusing to guess which storage", result.stderr)
+
     def test_init_mount_is_not_custom_storage(self):
         result = self.run_script("env", "rustbgpd", init_mount="1")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -653,7 +672,7 @@ class EnvFile(Harness):
                 {"volume_fail": "1", "volume_fail_volume": "postgres18-data"},
                 "cannot list Docker volumes",
             ),
-            ({"foreign_volume": "1"}, "Refusing to guess which storage"),
+            ({"volume_names": "one,two"}, "Refusing to guess which storage"),
         ):
             with self.subTest(fake=fake):
                 result = self.run_script("env", "rustbgpd", **fake)

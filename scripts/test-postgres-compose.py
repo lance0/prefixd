@@ -672,6 +672,8 @@ class PostgresCompose(unittest.TestCase):
         ]
         self.assertTrue(backup_lines, result.stdout)
         backup = Path(backup_lines[-1])
+        (backup / "pre-restore.sql").write_text("CREATE ROLE app_reader LOGIN;\n")
+        (backup / "pre-restore.sql").chmod(0o600)
         self.override.write_text(
             self.override.read_text().replace(
                 'volumes: ["./storage16:/var/lib/postgresql/data", "./storage16:/pg16:ro"]',
@@ -693,6 +695,30 @@ class PostgresCompose(unittest.TestCase):
         )
         self.assertEqual(self.sql("show server_version_num")[:2], "18")
         self.assertEqual(self.sql("select value from proof"), "orig")
+        self.assertEqual(
+            self.sql("select rolcanlogin from pg_roles where rolname = 'app_reader'"), "t"
+        )
+
+    def test_healthcheck_probes_controllers_postgres_hostname(self):
+        self.project()
+        self.postgres_override('command: ["postgres", "-c", "listen_addresses=postgres"]')
+        self.compose("up", "-d", "--wait", "postgres")
+        self.healthy("postgres")
+        self.assertEqual(self.sql("show listen_addresses"), "postgres")
+
+    def test_move_with_init_script_does_not_run_it_in_restore(self):
+        self.project()
+        init = self.root / "init.sql"
+        init.write_text("CREATE TABLE proof(value text); INSERT INTO proof VALUES ('initialized');")
+        init.chmod(0o644)
+        self.postgres_override('volumes: ["./init.sql:/docker-entrypoint-initdb.d/proof.sql:ro"]')
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.sql("select value from proof"), "initialized")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        guide(self.root, self.env, "rustbgpd", BEFORE, SELECT, RESTORE)
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+        self.assertEqual(self.sql("select value from proof"), "initialized")
 
     def test_shell_survives_failed_backup(self):
         self.project()

@@ -200,12 +200,12 @@ write_env() {
 # Init scripts, certificates and other unrelated mounts are ignored. Never
 # print the model.
 postgres_storage() {
-    POSTGRES_PASSWORD=unused docker compose "$@" config --format yaml postgres |
+    POSTGRES_PASSWORD=unused docker compose config --format yaml postgres |
         awk '
             /^      PGDATA:/ { print }
             /^      - type:/ { mount = $0; next }
-            /^        source:/ { mount = mount $0; volume = $2 ":" }
-            /^        target: \/var\/lib\/postgresql(\/|$)/ { print mount $0; used[volume]; seen = 1 }
+            /^        source:/ { mount = mount "\n" $0; volume = $2 ":" }
+            /^        target: \/var\/lib\/postgresql(\/|$)/ { print mount; print; used[volume]; seen = 1 }
             /^volumes:$/ { definitions = 1; next }
             /^[^ ]/ { definitions = 0 }
             definitions && /^  [^ ]/ { keep = $1 in used }
@@ -263,16 +263,22 @@ if [[ "$mode" == env ]]; then
             --filter "label=com.docker.compose.volume=$volume") ||
             die "cannot list Docker volumes, so cannot tell whether a database already exists; check that Docker runs and that you may use it, then rerun"
         [[ -n "$names" ]] || continue
-        expected="${project}_${volume}"
-        if [[ "$names" != "$expected" ]]; then
-            die "Docker returned '${names//$'\n'/, }' for Compose project $project volume $volume; expected '$expected'. Refusing to guess which storage belongs to this project; check the project name and the volume's Compose labels"
+        if [[ "$names" == *$'\n'* ]]; then
+            die "Docker returned multiple volumes for Compose project $project volume $volume: ${names//$'\n'/, }. Refusing to guess which storage belongs to this project; check the volume's Compose labels"
         fi
         existing_volumes+=("$volume")
     done
     if ((${#existing_volumes[@]} == 0)); then
         storage=$(postgres_storage) || die "cannot read the PostgreSQL storage configuration"
-        standard=$(postgres_storage -f docker-compose.yml) || die "cannot read the default PostgreSQL storage configuration"
-        if [[ "$storage" != "$standard" ]]; then
+        expected=$(
+            printf '%s\n' \
+                '      - type: volume' \
+                '        source: postgres-data' \
+                '        target: /var/lib/postgresql/data' \
+                '  postgres-data:' \
+                "    name: ${project}_postgres-data"
+        )
+        if [[ "$storage" != "$expected" ]]; then
             [[ -n "$kept_password" ]] ||
                 die "custom PostgreSQL storage may already contain a database; set POSTGRES_PASSWORD in $env_file to its password before rerunning"
             existing_volumes+=("custom storage")
