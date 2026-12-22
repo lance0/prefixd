@@ -5,12 +5,15 @@ import { toYaml } from "@/lib/config-revision"
 
 export const SECRET_ENV_PREFIX = "PREFIXD_WEBHOOK_"
 
-/** Anything but a prefixed variable name may be a secret typed in its place, so it is left out. */
+/** The controller's rule for an HMAC adapter's `secret_env`. */
+export const isSecretEnv = (name = "") => /^PREFIXD_WEBHOOK_[A-Z0-9_]+$/.test(name)
+
+/** Anything but a valid variable name may be a secret typed in its place, so it is left out. */
 function correlationText(config: CorrelationConfig): DraftText {
   const retype: string[] = []
 
   const adapters = config.webhook_adapters?.map((adapter) => {
-    if (adapter.auth.type !== "hmac" || !adapter.auth.secret_env || adapter.auth.secret_env.startsWith(SECRET_ENV_PREFIX)) return adapter
+    if (adapter.auth.type !== "hmac" || !adapter.auth.secret_env || isSecretEnv(adapter.auth.secret_env)) return adapter
     retype.push(`${adapter.name || "new adapter"} secret env var`)
 
     return { ...adapter, auth: { ...adapter.auth, secret_env: undefined } }

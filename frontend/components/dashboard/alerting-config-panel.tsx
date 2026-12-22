@@ -395,7 +395,7 @@ function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; tes
 export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) {
   const response = useAlertingConfig()
   const { data, error, isLoading, mutate: mutateAlerting } = response
-  const doc = useConfigDraft(response, getAlertingConfig)
+  const doc = useConfigDraft("alerting", response, getAlertingConfig)
   const { base, start, end, busy } = doc
   const { canEditAlerting, canReloadConfig } = usePermissions()
   const [testing, setTesting] = useState(false)

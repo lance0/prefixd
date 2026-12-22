@@ -39,7 +39,7 @@ describe("webhook adapter editor", () => {
     expect(secret).toHaveAccessibleDescription(/starting with PREFIXD_WEBHOOK_, holding at least 32 bytes/)
     expect(dialog.getByRole("textbox", { name: "source_id" })).toHaveAccessibleDescription(/Required on an HMAC adapter that maps action or is named in blackhole.detector_sources/)
     fireEvent.change(secret, { target: { value: "RADWARE_SECRET" } })
-    expect(dialog.getByText("auth.secret_env must start with PREFIXD_WEBHOOK_")).toBeInTheDocument()
+    expect(dialog.getByText("auth.secret_env must be PREFIXD_WEBHOOK_ followed by one or more of A-Z, 0-9 or _")).toBeInTheDocument()
     expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
   })
 

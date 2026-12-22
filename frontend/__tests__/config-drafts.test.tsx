@@ -6,6 +6,7 @@ import ConfigPage from "@/app/(dashboard)/config/page"
 import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import { RequireAuth } from "@/components/require-auth"
+import { CommandPalette } from "@/components/dashboard/command-palette"
 import { UserMenu } from "@/components/user-menu"
 import { diffLines } from "@/lib/config-revision"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
@@ -324,6 +325,24 @@ describe.each(editors)("$name", (editor) => {
     await editor.open()
     expect(editor.field()).toHaveDisplayValue(values.theirs)
   })
+
+  it("says that a save landed when the version after it cannot be read", async () => {
+    await draftIn(editor)
+    const read = "Your change was saved, but the latest version could not be read."
+    const saved = () => json({ ...editor.body(values.mine), loaded_at: "2026-12-21T09:00:00Z", events: [], revision: "rev-b" })
+    let down = true
+    controller.route("PUT", path, saved)
+    controller.route("GET", path, () => down ? failure(503) : saved())
+    fireEvent.click(editor.save())
+    expect(await screen.findByText(read)).toBeInTheDocument()
+    expect(saves(path)).toHaveLength(1)
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(screen.queryByText(/draft is still here/)).not.toBeInTheDocument()
+
+    down = false
+    fireEvent.click(button("Retry"))
+    await waitFor(() => expect(screen.queryByText(read)).not.toBeInTheDocument())
+  })
 })
 
 describe("reads and saves", () => {
@@ -353,7 +372,16 @@ describe("reads and saves", () => {
     })
     fireEvent.click(settings.save())
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
+    expect(screen.getByText(/the newer version may be your own save/)).toBeInTheDocument()
     expect(settings.save()).toBeDisabled()
+  })
+
+  it("does not call a refused save's newer version the operator's own", async () => {
+    await draftIn(settings)
+    documents.set(CORRELATION, "rev-b", settings.body("222"))
+    fireEvent.click(settings.save())
+    expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
+    expect(screen.queryByText(/may be your own save/)).not.toBeInTheDocument()
   })
 
   it("saves an HMAC adapter's variable name back with a settings change", async () => {
@@ -410,16 +438,47 @@ describe("a file edited on disk", () => {
     expect(await screen.findByText(/alerting\.yaml is invalid/)).toBeInTheDocument()
     expect(screen.getByText("This configuration file was edited on disk.")).toBeInTheDocument()
     expect(alerting.field()).toHaveDisplayValue("#mine")
+
+    const reads = controller.calls("GET", ALERTING).length
+    fireEvent.click(button("Retry"))
+    await waitFor(() => expect(controller.calls("GET", ALERTING)).toHaveLength(reads + 1))
+    await settle()
+    expect(screen.getByText("This configuration file was edited on disk.")).toBeInTheDocument()
+    expect(alerting.save()).toBeDisabled()
   })
 
-  it("explains a required restart", async () => {
+  it("keeps Save off until a reload no longer needs a restart", async () => {
     await draftIn(alerting)
     controller.route("PUT", ALERTING, () => conflict("restart_required"))
     fireEvent.click(alerting.save())
     expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeInTheDocument()
     expect(alerting.save()).toBeDisabled()
-    fireEvent.click(button("Check again"))
-    await waitFor(() => expect(alerting.save()).toBeEnabled())
+    const restart = () => screen.queryByText("The controller must be restarted to load this configuration.")
+
+    const readsAgain = async (name: string) => {
+      const reads = controller.calls("GET", ALERTING).length
+      await waitFor(() => expect(button(name)).toBeEnabled())
+      fireEvent.click(button(name))
+      await waitFor(() => expect(controller.calls("GET", ALERTING).length).toBeGreaterThan(reads))
+      await settle()
+    }
+
+    await readsAgain("Check again")
+    expect(restart()).toBeInTheDocument()
+    expect(alerting.save()).toBeDisabled()
+
+    let waiting = ["alerting.destinations"]
+    controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: waiting, timestamp: "x" }))
+    await readsAgain("Reload configuration")
+    expect(restart()).toBeInTheDocument()
+    expect(alerting.save()).toBeDisabled()
+
+    // Another section's pending restart does not hold this one.
+    waiting = ["bgp.mode"]
+    await readsAgain("Reload configuration")
+    expect(restart()).not.toBeInTheDocument()
+    expect(alerting.save()).toBeEnabled()
+    expect(alerting.field()).toHaveDisplayValue("#mine")
   })
 
   it("rereads every configuration section from the page's Reload", async () => {
@@ -445,6 +504,17 @@ describe("the draft in the review", () => {
     expect(screen.getByText(/Type these again: Slack 1 webhook URL\./)).toBeInTheDocument()
   })
 
+  it("leaves out a secret typed as an HMAC variable name", async () => {
+    const webhook = editors[4]
+    const app = await draftIn(webhook)
+    fireEvent.change(inDialog().getByLabelText("Secret env var"), { target: { value: "PREFIXD_WEBHOOK_X=typed-secret" } })
+    documents.set(CORRELATION, "rev-b", webhook.body("theirs"))
+    await refetch(app, webhook.key)
+    const { mine } = await openReview()
+    expect(mine).not.toHaveTextContent("typed-secret")
+    expect(screen.getByText(/Type these again: radware secret env var\./)).toBeInTheDocument()
+  })
+
   it("copies unfinished YAML exactly as typed", async () => {
     const copied = vi.fn()
     vi.stubGlobal("isSecureContext", true)
@@ -463,6 +533,16 @@ describe("the draft in the review", () => {
   it("marks added and removed lines, including moved ones", () => {
     const changes = diffLines("a\nb\nc\nd", "a\nc\nb\nx\nd").filter((line) => line.change).map((line) => `${line.change} ${line.text}`)
     expect(changes).toEqual(["removed b", "added b", "added x"])
+  })
+
+  it("shows a long changed region as replaced instead of comparing every pair of its lines", () => {
+    const lines = Array.from({ length: 10_000 }, (_, index) => `line ${index}`)
+    const edited = ["first", ...lines.slice(1, -1), "last"]
+    const matrix = vi.spyOn(globalThis, "Uint32Array")
+    const diff = diffLines(lines.join("\n"), edited.join("\n"))
+    expect(matrix).not.toHaveBeenCalled()
+    expect(diff.filter((line) => line.change === "removed").map((line) => line.text)).toEqual(lines)
+    expect(diff.filter((line) => line.change === "added").map((line) => line.text)).toEqual(edited)
   })
 })
 
@@ -537,6 +617,63 @@ describe("someone else signing in", () => {
     expect(saves(CORRELATION)).toHaveLength(0)
   })
 
+  /** Alice's save waits for a slow session check while another check finds Bob. */
+  async function overtakenCheck() {
+    const slow = deferred<Response>()
+    const checks = controller.calls("GET", "/v1/auth/me").length
+    controller.route("GET", "/v1/auth/me", () => slow.promise)
+    fireEvent.click(settings.save())
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
+    controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
+    fireEvent.focus(window)
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 2))
+    await settle()
+
+    return async () => {
+      slow.resolve(json(operatorResponse("admin")))
+      await settle()
+    }
+  }
+
+  it("does not save when the old person's session check answers last", async () => {
+    await draftBehindAuth()
+    const answer = await overtakenCheck()
+    expect(settings.field()).toHaveDisplayValue("300")
+    await answer()
+    expect(saves(CORRELATION)).toHaveLength(0)
+  })
+
+  it("does not count an overtaken session check as confirmation", async () => {
+    await draftIn(settings)
+    const answer = await overtakenCheck()
+    await answer()
+    expect(saves(CORRELATION)).toHaveLength(0)
+    expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
+  })
+
+  it("does not save once its editor is gone", async () => {
+    const app = await draftIn(settings)
+    const slow = deferred<Response>()
+    const checks = controller.calls("GET", "/v1/auth/me").length
+    controller.route("GET", "/v1/auth/me", () => slow.promise)
+    fireEvent.click(settings.save())
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
+    app.rerender(<p>Another page</p>)
+    slow.resolve(json(operatorResponse("admin")))
+    await settle()
+    expect(saves(CORRELATION)).toHaveLength(0)
+  })
+
+  it("saves nothing and keeps the draft when the session cannot be checked", async () => {
+    await draftBehindAuth()
+    controller.route("GET", "/v1/auth/me", () => failure(503))
+    fireEvent.click(settings.save())
+    expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
+    expect(saves(CORRELATION)).toHaveLength(0)
+    expect(settings.field()).toHaveDisplayValue("111")
+    expect(settings.save()).toBeEnabled()
+  })
+
   it("keeps the draft for the same person", async () => {
     await draftBehindAuth()
     const checks = controller.calls("GET", "/v1/auth/me").length
@@ -577,6 +714,19 @@ describe("leaving with unsaved changes", () => {
     fireEvent.mouseDown(mine, { button: 0 })
     expect(editor.field()).toBeVisible()
     expect(editor.field()).toHaveDisplayValue(editor.values.mine)
+  })
+
+  it.each([["Correlation", 0], ["Events", 1]])("the command palette opening %s asks %i times", async (page, times) => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    Element.prototype.scrollIntoView ??= vi.fn()
+    window.history.replaceState(null, "", "/correlation?tab=config")
+    const { router } = renderApp(<><ConfigTab /><CommandPalette open onOpenChange={vi.fn()} /></>, { url: "/correlation?tab=config" })
+    const field = await screen.findByLabelText("Window (seconds)")
+    fireEvent.change(field, { target: { value: "111" } })
+    confirm.mockReturnValue(false)
+    fireEvent.click(screen.getByRole("option", { name: new RegExp(page) }))
+    expect(confirm).toHaveBeenCalledTimes(times)
+    expect(router.push).toHaveBeenCalledTimes(1 - times)
   })
 
   it("asks before the dashboard's links, sign-out and closing the tab, until the draft is gone", async () => {

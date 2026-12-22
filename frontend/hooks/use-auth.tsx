@@ -22,7 +22,10 @@ interface AuthContextValue {
   isRetrying: boolean
   login: (credentials: LoginRequest) => Promise<void>
   logout: () => Promise<void>
-  /** Checks the session. Returns who is signed in now, or undefined when the controller did not answer. */
+  /**
+   * Checks the session. Returns who is signed in now, or undefined when nothing confirms it: the
+   * controller did not answer, or a newer check or sign-in replaced this one.
+   */
   refresh: () => Promise<Operator | null | undefined>
   /** Retry immediately and reset the backoff sequence. */
   retryNow: () => Promise<void>
@@ -66,7 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const user = await getCurrentUser()
 
-      if (!mounted.current || attempt !== requestId.current) return user
+      if (!mounted.current || attempt !== requestId.current) return undefined
 
       retryAttempt.current = 0
       clearRetry()

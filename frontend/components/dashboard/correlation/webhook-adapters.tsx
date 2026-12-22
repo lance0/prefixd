@@ -53,7 +53,8 @@ import {
   Loader2,
   Copy,
 } from "lucide-react"
-import { CorrelationAlerts, SECRET_ENV_PREFIX } from "./correlation-alerts"
+import { SavedUnread } from "@/components/dashboard/config-alerts"
+import { CorrelationAlerts, isSecretEnv, SECRET_ENV_PREFIX } from "./correlation-alerts"
 
 // The adapter name is its source, so it follows the token source rule without underscores.
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
@@ -61,7 +62,7 @@ const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) {
   const response = useCorrelationConfig()
   const { data, error, isLoading, mutate } = response
-  const doc = useConfigDraft(response, getCorrelationConfigResponse)
+  const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const { isAdmin } = usePermissions()
   const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
@@ -170,6 +171,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
       </CardHeader>
       <CardContent className="space-y-2">
         {isAdmin && locked ? <p className="text-xs text-muted-foreground">Save or cancel the correlation settings before you change adapters.</p> : null}
+        {open ? null : <SavedUnread draft={doc} />}
         <p className="text-xs text-muted-foreground">
           Generic webhook endpoints at{" "}
           <code className="px-1 py-0.5 bg-muted rounded">
@@ -747,13 +749,13 @@ export function validateAdapter(
     errors.push("fields.victim_ip is required")
   }
 
-  // The controller skips the credential checks for a disabled adapter until it is enabled.
   if (adapter.auth.type === "hmac" && !adapter.auth.secret_env) {
     errors.push("auth.secret_env is required for HMAC")
-  } else if (adapter.enabled && adapter.auth.type === "hmac" && !adapter.auth.secret_env?.startsWith(SECRET_ENV_PREFIX)) {
-    errors.push(`auth.secret_env must start with ${SECRET_ENV_PREFIX}`)
+  } else if (adapter.auth.type === "hmac" && !isSecretEnv(adapter.auth.secret_env)) {
+    errors.push(`auth.secret_env must be ${SECRET_ENV_PREFIX} followed by one or more of A-Z, 0-9 or _`)
   }
 
+  // The controller skips this check for a disabled adapter until it is enabled.
   if (adapter.enabled && adapter.auth.type === "hmac" && adapter.fields.action && !adapter.fields.source_id) {
     errors.push("fields.source_id is required when an HMAC adapter maps fields.action, so a replayed signed unban is recognized")
   }

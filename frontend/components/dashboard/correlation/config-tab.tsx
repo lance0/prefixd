@@ -42,6 +42,7 @@ import type {
 import { Plus, Pencil, Trash2, Save, Loader2, Link as LinkIcon } from "lucide-react"
 import Link from "next/link"
 
+import { SavedUnread } from "@/components/dashboard/config-alerts"
 import { CorrelationAlerts } from "./correlation-alerts"
 import { WebhookAdaptersEditor } from "./webhook-adapters"
 
@@ -65,7 +66,7 @@ export function ConfigTab({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) 
 function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
   const response = useCorrelationConfig()
   const { data, error, isLoading, mutate } = response
-  const doc = useConfigDraft(response, getCorrelationConfigResponse)
+  const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const { isAdmin } = usePermissions()
   const [formState, setFormState] = useState<CorrelationConfig | null>(null)
   const isDirty = formState !== null
@@ -247,7 +248,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
 
 function SignalSourceCards({ locked }: { locked: boolean }) {
   const response = useCorrelationConfig()
-  const doc = useConfigDraft(response, getCorrelationConfigResponse)
+  const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const { isAdmin } = usePermissions()
   const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
@@ -324,6 +325,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
           )}
         </div>
         {isAdmin && locked ? <p className="text-xs text-muted-foreground">Save or cancel the correlation settings before you change sources.</p> : null}
+        {open ? null : <SavedUnread draft={doc} />}
       </CardHeader>
       <CardContent className={sources.length === 0 ? "p-0" : undefined}>
         {sources.length === 0 ? (

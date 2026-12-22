@@ -71,10 +71,10 @@ describe("validateAdapter", () => {
     expect(errors).toContain("auth.secret_env is required for HMAC")
   })
 
-  it.each(["PATH", "RADWARE_WEBHOOK_SECRET", "prefixd_webhook_lower"])("refuses secret_env %s outside the PREFIXD_WEBHOOK_ namespace", (name) => {
-    const adapter = base()
+  it.each(["PATH", "prefixd_webhook_lower", "PREFIXD_WEBHOOK_", "PREFIXD_WEBHOOK_X=value"])("refuses secret_env %s, enabled or not", (name) => {
+    const adapter = { ...base(), enabled: name === "PATH" }
     adapter.auth = { type: "hmac", secret_env: name, header: "X-Signature-SHA256", algorithm: "sha256" }
-    expect(validateAdapter(adapter, [], true)).toContain("auth.secret_env must start with PREFIXD_WEBHOOK_")
+    expect(validateAdapter(adapter, [], true)).toContain("auth.secret_env must be PREFIXD_WEBHOOK_ followed by one or more of A-Z, 0-9 or _")
   })
 
   it("requires fields.source_id when an HMAC adapter maps fields.action", () => {
@@ -84,11 +84,11 @@ describe("validateAdapter", () => {
     expect(validateAdapter({ ...adapter, auth: { type: "bearer" as const } }, [], true)).toEqual([])
   })
 
-  it("skips the credential checks for a disabled adapter, as the controller does", () => {
+  it("skips the source_id check for a disabled adapter, as the controller does", () => {
     const adapter = { ...base(), enabled: false, fields: { ...base().fields, action: "$.action" } }
-    adapter.auth = { type: "hmac", secret_env: "RADWARE_SECRET", header: "X-Signature-SHA256", algorithm: "sha256" }
+    adapter.auth = { type: "hmac", secret_env: "PREFIXD_WEBHOOK_RADWARE", header: "X-Signature-SHA256", algorithm: "sha256" }
     expect(validateAdapter(adapter, [], true)).toEqual([])
-    expect(validateAdapter({ ...adapter, enabled: true }, [], true)).toHaveLength(2)
+    expect(validateAdapter({ ...adapter, enabled: true }, [], true)).toHaveLength(1)
   })
 
   it("does not require secret_env when auth type is bearer", () => {

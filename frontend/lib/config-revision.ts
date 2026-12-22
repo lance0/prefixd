@@ -24,6 +24,9 @@ export interface DiffLine {
   change: "added" | "removed" | null
 }
 
+/** 4 MB for each comparison, enough for a changed region of 1,000 lines. */
+const MAX_DIFF_CELLS = 1_000_000
+
 /** Lines of `after`, with the lines `before` had in their place marked removed. */
 export function diffLines(before: string, after: string): DiffLine[] {
   const a = before.trimEnd().split("\n")
@@ -39,8 +42,17 @@ export function diffLines(before: string, after: string): DiffLine[] {
   const oldLines = a.slice(start, a.length - end)
   const newLines = b.slice(start, b.length - end)
 
+  const head = b.slice(0, start).map(same)
+  const tail = b.slice(b.length - end).map(same)
+
+  // The matrix below grows with the square of the changed region; past the cap, show it as replaced.
+  if (oldLines.length * newLines.length > MAX_DIFF_CELLS) {
+    const marked = (lines: string[], change: DiffLine["change"]) => lines.map((text) => ({ text, change }))
+
+    return [...head, ...marked(oldLines, "removed"), ...marked(newLines, "added"), ...tail]
+  }
+
   // common[i][j] is the longest common run of lines from oldLines[i] and newLines[j] onward.
-  // ponytail: quadratic in the changed region; use a Myers diff if files reach many thousands of lines.
   const common = Array.from({ length: oldLines.length + 1 }, () => new Uint32Array(newLines.length + 1))
 
   for (let i = oldLines.length - 1; i >= 0; i--) {
@@ -64,5 +76,5 @@ export function diffLines(before: string, after: string): DiffLine[] {
     }
   }
 
-  return [...b.slice(0, start).map(same), ...middle, ...b.slice(b.length - end).map(same)]
+  return [...head, ...middle, ...tail]
 }

@@ -25,7 +25,7 @@ interface WorkspaceProps {
 
 export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyChange }: WorkspaceProps) {
   const { formatTime } = useTimeFormat()
-  const doc = useConfigDraft(response, getConfigPlaybooks)
+  const doc = useConfigDraft("playbooks", response, getConfigPlaybooks)
   const { base, start, end } = doc
   // Bumped by a save or a load, which replace the editor even when the revision did not change.
   const [round, setRound] = useState(0)

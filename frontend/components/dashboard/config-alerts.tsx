@@ -32,6 +32,7 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
 
   return (
     <>
+      <SavedUnread draft={draft} />
       {draft.unsupported ? (
         <Notice title="Saving from the dashboard is off.">
           This controller sends no configuration revision, so a save could overwrite another change. Upgrade the controller.
@@ -40,6 +41,7 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
       {conflict === "version_changed" ? (
         <Notice title="This configuration changed while you were editing.">
           {newer ? "Saving is off until you load the newer version." : "Saving is off until the newer version can be read."}
+          {draft.maybeOwn ? " Your last save got no clear answer, so the newer version may be your own save." : null}
         </Notice>
       ) : conflict === "file_changed" ? (
         <Notice
@@ -56,9 +58,16 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
         <Notice
           title="The controller must be restarted to load this configuration."
           action={(
-            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { void draft.retry() }}>
-              Check again
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {canReloadConfig ? (
+                <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { void draft.reload() }}>
+                  Reload configuration
+                </Button>
+              ) : null}
+              <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { void draft.retry() }}>
+                Check again
+              </Button>
+            </div>
           )}
         >
           Restart the controller, or put the alerting configuration in <code className="font-mono">alerting.yaml</code> and
@@ -77,6 +86,22 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
         <Review busy={busy} before={toText(base)} newer={toText(newer)} mine={mine} note={note} onLoad={onLoad} />
       ) : null}
     </>
+  )
+}
+
+/** After a save whose follow-up read failed; what is on screen may already be out of date. */
+export function SavedUnread<T>({ draft }: { draft: ConfigDraft<T> }) {
+  if (!draft.savedUnread) return null
+
+  return (
+    <Notice
+      title="Your change was saved, but the latest version could not be read."
+      action={(
+        <Button type="button" variant="outline" size="sm" disabled={draft.busy} onClick={() => { void draft.retry() }}>Retry</Button>
+      )}
+    >
+      This page shows your save. Someone else may have changed the configuration since.
+    </Notice>
   )
 }
 
