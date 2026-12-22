@@ -71,6 +71,32 @@ describe("menu", () => {
     expect(within(screen.getByRole("navigation", { name: "History" })).getByRole("link", { name: "Reports" })).toHaveAttribute("aria-current", "page")
   })
 
+  it("folds with a click on an empty part of it, and not with a link, the user menu or a drag", async () => {
+    await open("/events")
+    const sidebar = screen.getByRole("complementary", { name: "Menu" })
+    const button = screen.getByRole("button", { name: "Menu labels" })
+    const click = (element: Element, to = 0) => {
+      fireEvent.pointerDown(element, { clientX: 0, clientY: 0 })
+      fireEvent.click(element, { clientX: 0, clientY: to })
+    }
+    const before = button.getAttribute("aria-pressed")
+    const after = String(before !== "true")
+
+    click(within(sidebar).getByText("Rules"))
+    click(within(sidebar).getByText("prefixd"))
+    click(sidebar, 40)
+    click(within(sidebar).getByRole("button"))
+    fireEvent.click(await screen.findByRole("menu"))
+    expect(button).toHaveAttribute("aria-pressed", before)
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument())
+
+    click(within(sidebar).getByRole("navigation"))
+    expect(button).toHaveAttribute("aria-pressed", after)
+    click(sidebar)
+    expect(button).toHaveAttribute("aria-pressed", before)
+  })
+
   it("says when the location is unknown", async () => {
     controller.route("GET", "/v1/health/detail", () => failure(503))
     await open("/")

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type ReactElement } from "react"
+import { useRef, useState, type MouseEvent, type ReactElement } from "react"
 import Link from "next/link"
 import { usePathname, useSearchParams } from "next/navigation"
 import { Crosshair, History, LayoutDashboard, Menu, NotebookText, PanelLeft, Settings, Shield } from "lucide-react"
@@ -126,10 +126,36 @@ function MainMenu({ collapsed, onShortcuts, onLeave }: MenuProps) {
   )
 }
 
-/** The menu beside every page from a tablet's width on. */
-export function Sidebar({ collapsed, onShortcuts }: Omit<MenuProps, "onLeave">) {
+/** A pointer that moved further than this between press and release was dragging. */
+const DRAG_PX = 4
+
+/**
+ * The menu beside every page from a tablet's width on. A click where nothing else is
+ * to press folds it. That is an extra for the pointer: the button in the header does
+ * the same, with a name and with the keyboard.
+ */
+export function Sidebar({ collapsed, onToggle, onShortcuts }: Omit<MenuProps, "onLeave"> & { onToggle: () => void }) {
+  const pressed = useRef<{ x: number; y: number } | null>(null)
+
+  function onClick({ target, currentTarget, clientX, clientY }: MouseEvent) {
+    const from = pressed.current
+    pressed.current = null
+
+    // A click in the open user menu also arrives here, although it is drawn elsewhere.
+    if (!(target instanceof Element) || !currentTarget.contains(target) || target.closest("a, button")) return
+
+    if (from && Math.hypot(clientX - from.x, clientY - from.y) > DRAG_PX) return
+    onToggle()
+  }
+
   return (
-    <aside aria-label="Menu" id="sidebar" className={cn("sticky top-0 flex h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-150 max-md:hidden", collapsed ? "w-13" : "w-58")}>
+    <aside
+      aria-label="Menu"
+      id="sidebar"
+      onPointerDown={({ clientX, clientY }) => { pressed.current = { x: clientX, y: clientY } }}
+      onClick={onClick}
+      className={cn("sticky top-0 flex h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width,border-color] duration-150 hover:not-has-[:is(a,button):hover]:border-foreground/30 max-md:hidden", collapsed ? "w-13 cursor-e-resize" : "w-58 cursor-w-resize")}
+    >
       <MainMenu collapsed={collapsed} onShortcuts={onShortcuts} />
     </aside>
   )

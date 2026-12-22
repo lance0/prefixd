@@ -601,9 +601,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The dashboard has a new look, menu and main page.** The menu at the side
   has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
-  **Settings**. It folds to icons, and on a phone it opens as a drawer. The
-  main page has two views, **Overview** and **Live**; the browser remembers the
-  last one, and `/?view=live` opens Live directly.
+  **Settings**. A click on an empty part of it, or the button in the top bar,
+  folds it to icons; on a phone it opens as a drawer. The main page has two
+  views, **Overview** and **Live**; the browser remembers the last one, and
+  `/?view=live` opens Live directly.
   - Both views list what needs a person first: rules that are missing in the
     speaker or not removed, attacks that wait for another detector, and attacks
     whose rule failed, was refused by a limit, had a conflict or came while

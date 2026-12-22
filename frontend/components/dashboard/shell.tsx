@@ -112,7 +112,7 @@ export function Shell({ children }: { children: ReactNode }) {
     <NowProvider>
       <div className="flex min-h-dvh">
         <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-popover focus:p-3 focus:shadow-lg">Skip to content</a>
-        <Sidebar collapsed={collapsed} onShortcuts={showShortcuts} />
+        <Sidebar collapsed={collapsed} onToggle={toggle} onShortcuts={showShortcuts} />
         <div className="flex min-w-0 flex-1 flex-col">
           <header ref={bar} className="sticky top-0 z-20 border-b bg-background">
             <div className="flex h-14 items-center gap-2 px-4 lg:px-6">
