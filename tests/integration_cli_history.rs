@@ -673,22 +673,37 @@ async fn signal_groups_show_prints_the_group_and_its_events() {
     assert_eq!(code, Some(2));
 }
 
-/// The second page is held until the reader is gone, so its write always
-/// finds the pipe closed.
+/// Later pages wait until the reader is gone. A process another test is starting
+/// can keep the read end open a moment longer, so the second page may still be
+/// written; `held` makes that happen. The listing must then stop at a later page.
 #[tokio::test]
 async fn a_closed_pipe_ends_the_listing_quietly() {
+    use std::os::fd::AsFd;
     use tokio::io::AsyncReadExt;
     for (command, path, key) in LISTINGS {
-        for format in ["table", "json"] {
+        for (format, held) in [
+            ("table", false),
+            ("json", false),
+            ("table", true),
+            ("json", true),
+        ] {
             let closed = Arc::new(tokio::sync::Notify::new());
             let gate = closed.clone();
+            let third = Arc::new(tokio::sync::Notify::new());
+            let asked = third.clone();
             let app = Router::new().route(
                 path,
                 get(
                     move |Query(query): Query<HashMap<String, String>>| async move {
-                        if query.contains_key("cursor") {
+                        if let Some(cursor) = query.get("cursor") {
+                            if cursor != "x1.b" {
+                                asked.notify_one();
+                            }
                             gate.notified().await;
-                            return Json(page(key, &[row(2)], Some("x1.c")));
+                            // Let the next page through too.
+                            gate.notify_one();
+                            // A new cursor each time: a repeated one is an error.
+                            return Json(page(key, &[row(2)], Some(&format!("{cursor}c"))));
                         }
                         Json(page(key, &[row(1)], Some("x1.b")))
                     },
@@ -702,8 +717,15 @@ async fn a_closed_pipe_ends_the_listing_quietly() {
                 .unwrap();
             let mut stdout = child.stdout.take().unwrap();
             stdout.read_exact(&mut [0]).await.unwrap();
+            let copy = held.then(|| stdout.as_fd().try_clone_to_owned().unwrap());
             drop(stdout);
             closed.notify_one();
+            if copy.is_some() {
+                tokio::time::timeout(Duration::from_secs(15), third.notified())
+                    .await
+                    .expect("the second page is written while the copy is open");
+            }
+            drop(copy);
             let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
                 .await
                 .expect("prefixdctl finishes")
@@ -1004,14 +1026,14 @@ async fn preview_text_shows_the_match_the_rules_and_what_was_not_checked() {
         assert!(text.contains(expected), "{expected}\n---\n{text}");
     }
     // This report has no `disallowed_dst_ports`, like one from an older controller.
-    assert!(!text.contains("does not allow"), "{text}");
+    assert!(!text.contains("not allowed"), "{text}");
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn preview_text_names_the_inventory_for_ports_it_does_not_allow() {
-    const LIST: &str = "\nPorts this service does not allow in the inventory: 80, 123\n";
-    const REFUSED: &str = "\nThe inventory allows none of the sample's destination ports for this service.\n\
+    const LIST: &str = "\nPorts not allowed for UDP by this service's inventory: 80, 123\n";
+    const REFUSED: &str = "\nThis service's inventory allows none of the sample's destination ports for UDP.\n\
         prefixd refuses such a ban. It never makes a rule for all ports instead.\n";
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("request.json");
@@ -1031,6 +1053,7 @@ async fn preview_text_names_the_inventory_for_ports_it_does_not_allow() {
         ),
     ] {
         policy["disallowed_dst_ports"] = json!([80, 123]);
+        policy["disallowed_protocol"] = json!("udp");
         let body = preview_report(policy).to_string();
         let (api, _) = preview_controller(StatusCode::OK, body).await;
         let (code, stdout, stderr) = run(&api, &args).await;
@@ -1039,6 +1062,13 @@ async fn preview_text_names_the_inventory_for_ports_it_does_not_allow() {
         assert!(stdout.contains("\nPorts left out: 9999\n"), "{stdout}");
         assert_eq!(stdout.contains(REFUSED), refused, "{stdout}");
     }
+    // An older controller names neither the ports nor the protocol.
+    let old = preview_report(json!({"status": "refused", "code": "no_allowed_ports", "rules": []}));
+    let (api, _) = preview_controller(StatusCode::OK, old.to_string()).await;
+    let (code, stdout, stderr) = run(&api, &args).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    let expected = "\nThis service's inventory allows none of the sample's destination ports.\n";
+    assert!(stdout.contains(expected), "{stdout}");
 }
 
 #[tokio::test]
