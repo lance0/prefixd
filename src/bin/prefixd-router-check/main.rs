@@ -64,7 +64,7 @@ struct Rule {
 }
 
 impl Rule {
-    fn selector(&self) -> Option<(usize, String)> {
+    fn selector(&self) -> Option<observation::Selector> {
         let dst = self.dst_prefix?;
         let &[port] = self.dst_ports.as_deref()? else {
             return None;
@@ -77,14 +77,11 @@ impl Rule {
         {
             return None;
         }
-        let host = match dst {
-            IpNet::V4(v4) => v4.addr().to_string(),
-            IpNet::V6(_) => dst.to_string(),
-        };
-        Some((
-            usize::from(dst.addr().is_ipv6()),
-            format!("{host},*,proto=17,dstport={port}"),
-        ))
+        Some(observation::Selector {
+            host: dst.addr(),
+            protocol: self.protocol,
+            port: Some(port),
+        })
     }
 }
 
@@ -124,11 +121,25 @@ fn input<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
 fn report(rules: &[Rule], result: Check<observation::Snapshot>, json: bool) -> ExitCode {
     let mut code = 0;
     let mut rows = Vec::with_capacity(rules.len());
-    for (i, rule) in rules.iter().enumerate() {
-        let (state, reason) = match (rule.selector(), &result) {
+    let requests: Vec<_> = rules.iter().map(Rule::selector).collect();
+    if let Ok(snapshot) = &result {
+        for family in 0..2 {
+            if requests.iter().flatten().any(|key| key.family() == family) {
+                let version = if family == 0 { 4 } else { 6 };
+                match snapshot.skipped(family, &requests) {
+                    Ok([discard, police]) => {
+                        eprintln!("IPv{version} skipped: discard={discard} police={police}")
+                    }
+                    Err(reason) => eprintln!("IPv{version} skipped: unknown ({reason})"),
+                }
+            }
+        }
+    }
+    for (i, request) in requests.into_iter().enumerate() {
+        let (state, reason) = match (request, &result) {
             (None, _) => (State::Unsupported, "outside_profile"),
             (_, Err(reason)) => (State::Unknown, *reason),
-            (Some((family, key)), Ok(snapshot)) => snapshot.lookup(family, &key),
+            (Some(key), Ok(snapshot)) => snapshot.lookup(key),
         };
         code = code.max(match state {
             State::Installed => 0,

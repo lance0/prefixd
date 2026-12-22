@@ -2,7 +2,7 @@ use super::netconf::{Reply, frame};
 use super::observation::{authorize, epoch, sample, version};
 use super::*;
 
-// Trimmed NETCONF replies from the two Junos qualification runs. Standalone
+// Trimmed NETCONF replies from the Junos qualification runs. Standalone
 // replays use message-id 1. No credentials or unrelated filter data.
 fn fixture(name: &str) -> Reply {
     let bytes = std::fs::read_to_string(format!("tests/fixtures/junos/{name}.xml")).unwrap();
@@ -26,7 +26,17 @@ fn get(peer: &str, data: &[Reply]) -> observation::Snapshot {
     sample(data, &guard, &cfg)
 }
 
-const KEY: &str = "203.0.113.31,*,proto=17,dstport=9001";
+fn udp(host: &str, port: u16) -> observation::Selector {
+    observation::Selector {
+        host: host.parse().unwrap(),
+        protocol: Some(17),
+        port: Some(port),
+    }
+}
+
+fn hit() -> observation::Selector {
+    udp("203.0.113.31", 9001)
+}
 
 fn change_id(reply: &mut Reply) {
     reply.bytes = reply.bytes.replace(
@@ -45,12 +55,8 @@ fn distinct_router_id_identifies_active_and_hidden_paths() {
     }
     let guard = epoch(&fixture("uptime"), &peer, &config()).unwrap();
     let s = sample(&data, &guard, &config());
-    assert_eq!(s.lookup(0, KEY).0, State::Installed);
-    assert_eq!(
-        s.lookup(1, "2001:db8:bad::77/128,*,proto=17,dstport=9001")
-            .0,
-        State::Refused
-    );
+    assert_eq!(s.lookup(hit()).0, State::Installed);
+    assert_eq!(s.lookup(udp("2001:db8:bad::77", 9001)).0, State::Refused);
     assert_ne!(
         guard,
         epoch(&fixture("uptime"), &fixture("peer"), &config()).unwrap()
@@ -63,39 +69,271 @@ fn matching_router_id_does_not_excuse_another_gateway() {
     data[2].bytes = data[2]
         .bytes
         .replace("<gateway>198.51.100.10", "<gateway>198.51.100.11");
-    assert_eq!(get("peer", &data).lookup(0, KEY).0, State::Unknown);
+    assert_eq!(get("peer", &data).lookup(hit()).0, State::Unknown);
 }
 
 #[test]
 fn matching_gateway_does_not_excuse_another_router_id() {
     let mut data = pair();
     change_id(&mut data[2]);
-    assert_eq!(get("peer", &data).lookup(0, KEY).0, State::Unknown);
+    assert_eq!(get("peer", &data).lookup(hit()).0, State::Unknown);
 }
 
 #[test]
 fn both_families_distinguish_install_from_import_refusal() {
     let s = get("peer", &pair());
-    for (i, hit, refused) in [
-        (0, KEY, "192.0.2.77"),
-        (
-            1,
-            "2001:db8:113::31/128,*,proto=17,dstport=9001",
-            "2001:db8:bad::77/128",
-        ),
+    for (host, refused) in [
+        ("203.0.113.31", "192.0.2.77"),
+        ("2001:db8:113::31", "2001:db8:bad::77"),
     ] {
-        assert_eq!(s.lookup(i, hit).0, State::Installed);
-        assert_eq!(
-            s.lookup(i, &format!("{refused},*,proto=17,dstport=9001")).0,
-            State::Refused
-        );
+        assert_eq!(s.lookup(udp(host, 9001)).0, State::Installed);
+        assert_eq!(s.lookup(udp(refused, 9001)).0, State::Refused);
     }
 }
 
 #[test]
 fn same_destination_other_port_is_not_a_match() {
     let s = get("peer", &pair());
-    assert_eq!(s.lookup(0, &KEY.replace("9001", "9100")).0, State::Missing);
+    assert_eq!(s.lookup(udp("203.0.113.31", 9100)).0, State::Missing);
+}
+
+fn mixed() -> [Reply; 8] {
+    [
+        "rib", "firewall", "routes4", "hidden4", "filter4", "routes6", "hidden6", "filter6",
+    ]
+    .map(|name| fixture(&format!("mixed-{name}")))
+}
+
+fn change(data: &mut [Reply], indices: &[usize], from: &str, to: &str) {
+    for &i in indices {
+        assert!(data[i].bytes.contains(from), "{i}: {from}");
+        // The instance and full firewall replies also contain IPv6. Only
+        // mutate the IPv4 portion, so each case checks family isolation.
+        let end = match i {
+            0 => data[i]
+                .bytes
+                .find("inet6flow.0")
+                .unwrap_or(data[i].bytes.len()),
+            1 => data[i]
+                .bytes
+                .find("__flowspec_default_inet6__")
+                .unwrap_or(data[i].bytes.len()),
+            _ => data[i].bytes.len(),
+        };
+        let edited = data[i].bytes[..end].replace(from, to);
+        data[i].bytes.replace_range(..end, &edited);
+    }
+}
+
+#[test]
+fn mixed_disjoint_rules_and_skip_counts() {
+    let snapshot = get("mixed-peer", &mixed());
+    for host in ["203.0.113.31", "2001:db8:113::31"] {
+        let key = udp(host, 9001);
+        let other = udp(host, 9002);
+        assert_eq!(snapshot.lookup(key).0, State::Installed);
+        assert_eq!(snapshot.lookup(other), (State::Unknown, "different_action"));
+        assert_eq!(snapshot.lookup(udp(host, 9100)).0, State::Missing);
+        assert_eq!(
+            snapshot.skipped(key.family(), &[Some(key), Some(key)]),
+            Ok([1, 5])
+        );
+        assert_eq!(
+            snapshot.skipped(key.family(), &[Some(key), Some(other)]),
+            Ok([1, 4])
+        );
+    }
+    // A TCP-only rule does not cover UDP. A portless UDP or host rule does.
+    for host in ["203.0.113.35", "2001:db8:113::35"] {
+        assert_eq!(snapshot.lookup(udp(host, 9001)).0, State::Missing);
+    }
+    for host in [
+        "203.0.113.32",
+        "203.0.113.33",
+        "2001:db8:113::32",
+        "2001:db8:113::33",
+    ] {
+        assert_eq!(snapshot.lookup(udp(host, 9001)).0, State::Unknown);
+    }
+}
+
+#[test]
+fn mixed_overlap_blocks_even_an_exact_hit_in_either_order() {
+    for from in ["203.0.113.32,*", "203.0.113.33,*"] {
+        for order in ["term:1", "term:9"] {
+            let mut ordered = mixed();
+            change(&mut ordered, &[1, 2, 4], from, "203.0.113.31,*");
+            change(
+                &mut ordered,
+                &[2],
+                if from.contains(".32") {
+                    "term:5"
+                } else {
+                    "term:6"
+                },
+                order,
+            );
+            let s = get("mixed-peer", &ordered);
+            assert_eq!(s.lookup(hit()), (State::Unknown, "possibly_shadowed"));
+            assert_eq!(s.skipped(0, &[Some(hit())]), Ok([1, 4]));
+            assert_eq!(s.lookup(udp("203.0.113.99", 9001)).0, State::Missing);
+        }
+    }
+}
+
+#[test]
+fn unqualified_icmp_neighbors_make_udp_unknown() {
+    for (host, proto, wrong, routes, filter) in [
+        ("203.0.113.31", 1, 58, 2, 4),
+        ("2001:db8:113::31", 58, 1, 5, 7),
+    ] {
+        let request = udp(host, 9001);
+        let from = format!(",proto={proto}<");
+        // Change every view together: disagreement between RPCs must not
+        // be the reason these unqualified selectors are rejected.
+        for replacement in [
+            format!("proto={wrong}"),
+            format!("proto={proto},dstport=9001"),
+            format!("proto={proto},type=8"),
+            format!("proto={proto},code=0"),
+        ] {
+            let mut data = mixed();
+            for index in [1, routes, filter] {
+                assert!(data[index].bytes.contains(&from));
+                data[index].bytes = data[index]
+                    .bytes
+                    .replace(&from, &format!(",{replacement}<"));
+            }
+            assert_eq!(
+                get("mixed-peer", &data).lookup(request).0,
+                State::Unknown,
+                "{replacement}"
+            );
+        }
+        // A matching counter and policer for another host still don't
+        // qualify ICMP policing. Start with the portless TCP police path.
+        let mut data = mixed();
+        for index in [1, routes, filter] {
+            data[index].bytes = data[index]
+                .bytes
+                .replace(",proto=6<", &format!(",proto={proto}<"));
+        }
+        assert_eq!(get("mixed-peer", &data).lookup(request).0, State::Unknown);
+    }
+}
+
+#[test]
+fn mixed_inventory_must_reconcile_before_skipping() {
+    for (indices, from, to) in [
+        (&[0][..], "irib-route-count>7", "irib-route-count>6"),
+        (&[2], "total-route-count>7", "total-route-count>6"),
+        (&[3], "active-route-count>7", "active-route-count>6"),
+        (&[2], "9002", "9001"),
+        (&[1, 2, 4], "203.0.113.32,*", "203.0.113.0/24,*"),
+        (&[1, 2, 4], "dstport=9002", "srcport=9002"),
+        (&[1, 2, 4], "dstport=9002", "dstport=9002,..."),
+        (&[1, 2, 4], "203.0.113.33,*", "unreadable"),
+        (&[1, 4], "5M_203.0.113.31", "1M_203.0.113.31"),
+        (
+            &[1, 4],
+            "5M_203.0.113.31,*,proto=17,dstport=9002",
+            "5M_203.0.113.31,*,proto=17,dstport=9001",
+        ),
+        (&[1, 4], "5M_203.0.113.32,*", "5M_203.0.113.99,*"),
+        (&[4], "10M_", "1M_"),
+        (&[2], "rate-limit 5000kbps,count", "accept,count"),
+        (
+            &[2],
+            "rate-limit 10000kbps,count",
+            "rate-limit 1000kbps,count",
+        ),
+        (&[2], "traffic-rate:0:625000", "traffic-rate:0:625001"),
+        (&[2], "192.0.2.42", "192.0.2.43"),
+    ] {
+        let mut data = mixed();
+        change(&mut data, indices, from, to);
+        let s = get("mixed-peer", &data);
+        assert_eq!(s.lookup(hit()).0, State::Unknown, "{from} → {to}");
+        assert_eq!(s.lookup(udp("203.0.113.99", 9001)).0, State::Unknown);
+        assert!(s.skipped(0, &[Some(hit())]).is_err());
+        assert_eq!(s.lookup(udp("2001:db8:113::31", 9001)).0, State::Installed);
+    }
+}
+
+#[test]
+fn mixed_missing_or_duplicate_policer_is_not_disjoint_evidence() {
+    for copies in [0, 2] {
+        let mut data = mixed();
+        for index in [1, 4] {
+            let xml = &mut data[index].bytes;
+            let start = xml.find("<policer>").unwrap();
+            let end = xml.find("</policer>").unwrap() + "</policer>".len();
+            let replacement = xml[start..end].repeat(copies);
+            xml.replace_range(start..end, &replacement);
+        }
+        assert_eq!(get("mixed-peer", &data).lookup(hit()).0, State::Unknown);
+    }
+}
+
+#[test]
+fn mixed_skipped_keys_actions_and_queues_still_participate_in_stability() {
+    let mut data = mixed();
+    let first = get("mixed-peer", &data);
+    change(&mut data, &[1, 2, 4], "9002", "9003");
+    let moved = get("mixed-peer", &data);
+    assert_eq!(moved.lookup(hit()).0, State::Installed);
+    assert_ne!(first, moved);
+    change(
+        &mut data,
+        &[2],
+        "KRT in dfwd;\nAction(s): rate-limit 5000kbps,count",
+        "KRT queued (pending) change",
+    );
+    let pending = get("mixed-peer", &data);
+    assert_eq!(pending.lookup(hit()).0, State::Installed);
+    assert_ne!(moved, pending);
+    change(
+        &mut data,
+        &[2],
+        "traffic-rate:0:625000",
+        "traffic-rate:0:125000",
+    );
+    let replaced = get("mixed-peer", &data);
+    assert_eq!(replaced.lookup(hit()).0, State::Installed);
+    assert_ne!(pending, replaced);
+    change(
+        &mut data,
+        &[2],
+        "queued (pending) change",
+        "queued (pending) add",
+    );
+    assert_ne!(replaced, get("mixed-peer", &data));
+}
+
+#[test]
+fn mixed_import_refusal_requires_complete_hidden_subset() {
+    let mut data = pair();
+    let active = data[2].bytes.find("KRT in dfwd").unwrap();
+    let rate = data[2].bytes[active..].find("traffic-rate:0:0").unwrap() + active;
+    data[2].bytes.replace_range(
+        rate..rate + "traffic-rate:0:0".len(),
+        "traffic-rate:0:125000",
+    );
+    change(
+        &mut data,
+        &[2],
+        "discard,count",
+        "rate-limit 1000kbps,count",
+    );
+    for index in [1, 4] {
+        let xml = &mut data[index].bytes;
+        let end = xml.find("</filter-information>").unwrap();
+        xml.insert_str(end,"<policer><policer-name>1M_203.0.113.31,*,proto=17,dstport=9001</policer-name></policer>");
+    }
+    let refused = udp("192.0.2.77", 9001);
+    assert_eq!(get("peer", &data).lookup(refused).0, State::Refused);
+    data[3] = fixture("empty-routes4");
+    assert_eq!(get("peer", &data).lookup(refused).0, State::Unknown);
 }
 
 fn empty() -> [Reply; 8] {
@@ -115,18 +353,18 @@ fn empty() -> [Reply; 8] {
 #[test]
 fn named_zero_requires_successful_reads() {
     let mut data = empty();
-    assert_eq!(get("empty-peer", &data).lookup(0, KEY).0, State::Missing);
+    assert_eq!(get("empty-peer", &data).lookup(hit()).0, State::Missing);
     for i in 0..5 {
         data[i] = fixture("denied");
         assert_eq!(
-            get("empty-peer", &data).lookup(0, KEY).0,
+            get("empty-peer", &data).lookup(hit()).0,
             State::Unknown,
             "denied index {i}"
         );
         data = empty();
     }
     data[0].bytes = data[0].bytes.replace("inetflow.0", "other.0");
-    assert_eq!(get("empty-peer", &data).lookup(0, KEY).0, State::Unknown);
+    assert_eq!(get("empty-peer", &data).lookup(hit()).0, State::Unknown);
 }
 
 fn limit() -> [Reply; 8] {
@@ -153,7 +391,7 @@ fn three_of_five_and_queued_active_paths() {
     let s = get("limit-peer", &data);
     for last in 61..=65 {
         assert_eq!(
-            s.lookup(0, &KEY.replace(".31", &format!(".{last}"))).0,
+            s.lookup(udp(&format!("203.0.113.{last}"), 9001)).0,
             if last <= 63 {
                 State::Installed
             } else {
@@ -162,12 +400,13 @@ fn three_of_five_and_queued_active_paths() {
         );
     }
     data[2] = fixture("queued");
-    let key = KEY.replace(".31", ".61");
+    let key = udp("203.0.113.61", 9001);
     // Even a matching term from an older installation cannot overrule KRT.
-    assert_eq!(get("limit-peer", &data).lookup(0, &key).0, State::Pending);
+    assert_eq!(get("limit-peer", &data).lookup(key).0, State::Pending);
+    // An old term without a corresponding route cannot be attributed.
     data[1] = fixture("queued-filter");
     data[4] = fixture("queued-filter");
-    assert_eq!(get("limit-peer", &data).lookup(0, &key).0, State::Pending);
+    assert_eq!(get("limit-peer", &data).lookup(key).0, State::Unknown);
 }
 
 #[test]
@@ -185,11 +424,7 @@ fn reject_partial_foreign_and_mismatched_evidence() {
     ] {
         let mut data = pair();
         data[index].bytes = data[index].bytes.replace(from, to);
-        assert_eq!(
-            get("peer", &data).lookup(0, KEY).0,
-            State::Unknown,
-            "{from}"
-        );
+        assert_eq!(get("peer", &data).lookup(hit()).0, State::Unknown, "{from}");
     }
 }
 
@@ -230,11 +465,11 @@ async fn cutoff_and_resource_limits() {
         frame(&mut vec![b'x'; 4 * 1024 * 1024 + 1].as_slice()).await,
         Err("size_limit")
     );
-    for (tag, n) in [("x", 35), ("rt", 4097)] {
+    for (tag, n) in [("x", 35), ("rt", 4097), ("policer", 4097)] {
         let body = if tag == "x" {
             format!("{}{}", "<x>".repeat(n), "</x>".repeat(n))
         } else {
-            "<rt/>".repeat(n)
+            format!("<{tag}/>").repeat(n)
         };
         let mut info = fixture("software");
         info.bytes = info.bytes.replace(
@@ -254,7 +489,10 @@ async fn cutoff_and_resource_limits() {
 #[test]
 fn reject_extra_predicates_and_ssh_expansions() {
     let mut rule:Rule=serde_json::from_str(r#"{"dst_prefix":"203.0.113.31/32","protocol":17,"dst_ports":[9001],"action_type":"discard"}"#).unwrap();
-    assert_eq!(rule.selector(), Some((0, KEY.into())));
+    assert_eq!(rule.selector(), Some(hit()));
+    rule.action_type = Some("police".into());
+    assert!(rule.selector().is_none());
+    rule.action_type = Some("discard".into());
     rule.extra
         .insert("src_ports".into(), serde_json::json!([53]));
     assert!(rule.selector().is_none());
