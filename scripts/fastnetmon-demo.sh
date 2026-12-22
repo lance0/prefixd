@@ -30,7 +30,10 @@ die() {
 
 [[ $# -eq 0 ]] || { echo "usage: $0" >&2; exit 2; }
 packets=${FLOOD_PACKETS:-1000}
-[[ "$packets" =~ ^[1-9][0-9]{0,6}$ ]] || die "FLOOD_PACKETS must be a whole number from 1 to 9999999"
+# NetFlow v5 counts a flow's bytes in 32 bits, and each packet here has 512.
+max_packets=8388607
+[[ "$packets" =~ ^[1-9][0-9]{0,6}$ && "$packets" -le $max_packets ]] ||
+    die "FLOOD_PACKETS must be a whole number from 1 to $max_packets"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 token=.prefixd/cli.token
@@ -88,7 +91,7 @@ wait_for 150 idle ||
 find_ban() {
     api "/v1/events?source=fastnetmon&q=$victim&limit=20" \
         '[.events[] | select(.victim_ip == $victim and .action == "ban")][0]
-         | select(. != null) | [.event_id, .outcome // "none", .pps, .vector, .outcome_mitigation_ids[0] // "-"] | @tsv'
+         | select(. != null) | [.event_id, .outcome, .pps, .vector, .outcome_mitigation_ids[0] // "-"] | @tsv'
 }
 before=$(find_ban) || die "cannot list events (see the error above)"
 before=${before%%$'\t'*}
@@ -101,13 +104,18 @@ fnm python3 -I - 127.0.0.1:2055 "$victim" --port "$port" --packets "$packets" --
     <lab/interop/netflow_v5.py &
 flood=$!
 
+# An event is listed as not_recorded until prefixd finishes with it, and a
+# failed ban can still succeed when the notify script resends it.
+event='' outcome=''
 new_ban() {
     local line
     line=$(find_ban) || return 1
     IFS=$'\t' read -r event outcome pps vector mitigation <<<"$line"
-    [[ -n "$event" && "$event" != "$before" && "$outcome" != none ]]
+    [[ -n "$event" && "$event" != "$before" && "$outcome" != not_recorded && "$outcome" != failed ]]
 }
 if ! wait_for 45 new_ban; then
+    [[ -z "$event" || "$event" == "$before" ]] ||
+        die "prefixd stored FastNetMon's ban as event $event, but its outcome was still '$outcome' after 45 seconds; check: docker compose logs prefixd-rustbgpd"
     lines=$(new_log_lines)
     [[ -n "$lines" ]] ||
         die "FastNetMon did not ban $victim within 45 seconds; the flood was under the threshold, or FastNetMon did not receive it"

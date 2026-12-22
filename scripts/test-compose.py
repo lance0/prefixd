@@ -11,7 +11,9 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -606,6 +608,103 @@ done
                     self.assertFalse(inventory.exists())
                 finally:
                     docker(*base, "--profile", profile, "down", "--volumes", check=False)
+
+
+# Stands in for docker in the demo: jq runs on the host, over canned answers.
+# Each event listing takes the next outcome; the last one repeats.
+DEMO_DOCKER = r"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+
+args, state = sys.argv[1:], pathlib.Path(os.environ["DEMO_STATE"])
+
+
+def calls(name):
+    count = int((state / name).read_text()) if (state / name).exists() else 0
+    (state / name).write_text(str(count + 1))
+    return count
+
+
+if args[1] == "ps":
+    print("running")
+elif "bash" in args:
+    path, victim, port, jq = args[-4:]
+    if path.startswith("/v1/config"):
+        body = {"settings": {"mode": "dry-run"}}
+    elif path.startswith("/v1/mitigations?"):
+        body = {"count": 0}
+    elif path.startswith("/v1/events"):
+        outcomes = [None, *os.environ["DEMO_OUTCOMES"].split(",")]
+        outcome = outcomes[min(calls("events"), len(outcomes) - 1)]
+        event = {"event_id": "e1", "victim_ip": victim, "action": "ban", "vector": "udp_flood"}
+        ids = ["m1"] if outcome == "dry_run" else []
+        event |= {"pps": 3625, "outcome": outcome, "outcome_mitigation_ids": ids}
+        body = {"events": [event] if outcome else []}
+    else:
+        body = {"protocol": 17, "dst_prefix": victim + "/32", "dst_ports": [], "src_ports": []}
+        body |= {"action_type": "police", "rate_bps": 5000000, "expires_at": "later"}
+        body |= {"status": "withdrawn" if calls("rule") else "active"}
+        body |= {"withdrawn_at": "now", "reason": "Detector unban: fastnetmon"}
+    jq = ["jq", "-r", "--arg", "victim", victim, "--argjson", "port", port, jq]
+    sys.exit(subprocess.run(jq, input=json.dumps(body), text=True).returncode)
+"""
+
+
+class FastNetMonDemo(unittest.TestCase):
+    """scripts/fastnetmon-demo.sh against canned answers, with a 3-second event limit."""
+
+    def demo(self, outcomes, **settings):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for directory in ("scripts", "bin", "state", ".prefixd"):
+            (root / directory).mkdir()
+        (root / ".prefixd/cli.token").write_text("token\n")
+        (root / "lab").symlink_to(ROOT / "lab")
+        script = (ROOT / "scripts/fastnetmon-demo.sh").read_text()
+        self.assertIn("wait_for 45 new_ban", script)
+        (root / "scripts/demo.sh").write_text(script.replace("wait_for 45 ", "wait_for 3 "))
+        (root / "bin/docker").write_text(DEMO_DOCKER)
+        (root / "bin/docker").chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
+            "DEMO_STATE": str(root / "state"),
+            "DEMO_OUTCOMES": outcomes,
+            **settings,
+        }
+        return subprocess.run(
+            ["bash", root / "scripts/demo.sh"], env=env, text=True, capture_output=True, timeout=60
+        )
+
+    def test_waits_for_the_final_outcome(self):
+        for outcomes in ("dry_run", "not_recorded,dry_run", "not_recorded,failed,dry_run"):
+            with self.subTest(outcomes=outcomes):
+                result = self.demo(outcomes)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for outcome, message in (
+            ("not_recorded", "its outcome was still 'not_recorded'"),
+            ("failed", "its outcome was still 'failed'"),
+            ("safelisted", "outcome 'safelisted', not dry_run"),
+        ):
+            with self.subTest(outcome=outcome):
+                result = self.demo(outcome)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+
+    def test_flood_limit_is_the_most_a_record_can_encode(self):
+        sys.path.insert(0, str(ROOT / "lab/interop"))
+        self.addCleanup(sys.path.pop, 0)
+        from netflow_v5 import datagram
+
+        most = 8388607
+        datagram("203.0.113.10", 0, most, 1000)
+        with self.assertRaises(struct.error):
+            datagram("203.0.113.10", 0, most + 1, 1000)
+        result = self.demo("dry_run", FLOOD_PACKETS=str(most))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for packets in (most + 1, 9999999, 0):
+            with self.subTest(packets=packets):
+                result = self.demo("dry_run", FLOOD_PACKETS=str(packets))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"from 1 to {most}", result.stderr)
 
 
 def disposable_checkout(case):

@@ -82,6 +82,11 @@ With one setting changed in `prefixd-dry-run.yaml`, the Compose test that
 compares it with `configs/prefixd.yaml` failed. `docker compose config` without
 the overlay is identical to main for both speaker profiles.
 
+After these runs the demo changed: it now waits while an event's outcome is
+`not_recorded` or `failed`, and caps `FLOOD_PACKETS` at 8388607. From 03:00:48Z
+the new version refused an enforced controller and then passed in dry-run, on
+the same images. The other controls above were not repeated live.
+
 ## Your own traffic
 
 The tutorial's settings were tried with a replacement inventory, network list
