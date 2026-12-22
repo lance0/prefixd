@@ -5753,8 +5753,8 @@ a well-formed name absent from the log matches nothing. `q` never searches
 arbitrary details. The server normalizes the supplied UUID and address or
 network. `operation_id` only matches entries that record that operation.
 Invalid addresses in `victim_ip`, networks with host bits in `victim_ip`,
-conflicting addresses in `q` and `victim_ip`, invalid UUIDs, unknown actor
-types, `limit=0` and `start >= end` return `400`.
+conflicting addresses in `q` and `victim_ip`, invalid UUIDs and unknown
+actor types return `400`.
 
 `GET /v1/audit?q=203.0.113.10` includes withdrawals, expirations and every
 other action targeting a mitigation for that address, even when the audit

@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
-  Older controllers ignore new filters. `GET /v1/audit` now rejects zero
-  limits and empty or reversed time ranges with `400`.
+  Older controllers ignore new filters.
   Allow two extra PostgreSQL connections per controller for searches.
 - **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
   PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.

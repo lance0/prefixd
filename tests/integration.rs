@@ -17017,16 +17017,6 @@ mod list_filter_validation {
             ] {
                 let path = format!("/v1/{endpoint}?{query}");
                 let response = get(&app, &path, None).await;
-                if endpoint == "audit" && expected.is_empty() {
-                    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
-                    assert!(
-                        body(response).await["error"]
-                            .as_str()
-                            .unwrap()
-                            .contains("earlier than end")
-                    );
-                    continue;
-                }
                 assert_eq!(response.status(), StatusCode::OK, "{path}");
                 let json = body(response).await;
                 let ids: Vec<_> = json[rows]
@@ -17258,7 +17248,6 @@ mod list_filter_validation {
             ("victim_ip", "not-an-ip"),
             ("victim_ip", "192.0.2.1/24"),
             ("victim_ip", "192.0.2.1&q=192.0.2.2"),
-            ("limit", "0"),
             ("include_actions", "sometimes"),
         ]
         .into_iter()

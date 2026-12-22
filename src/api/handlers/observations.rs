@@ -151,9 +151,6 @@ pub async fn list_audit(
         search = None;
     }
     let limit = clamp_limit(query.limit.unwrap_or(100));
-    if limit == 0 {
-        return Ok(invalid("limit must be at least 1"));
-    }
     let cursor = match query.cursor.as_deref() {
         None => None,
         Some(value) => match decode_list_cursor(value, "a1.") {
@@ -167,9 +164,6 @@ pub async fn list_audit(
         Ok(bounds) => bounds,
         Err(error) => return Ok(AppError(error).into_response()),
     };
-    if start.zip(end).is_some_and(|(s, e)| s >= e) {
-        return Ok(invalid("start must be earlier than end"));
-    }
     let params = ListParams {
         limit: limit + 1,
         cursor,
