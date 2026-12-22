@@ -311,6 +311,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 30 days for each POP, up to about 400 MB. Each controller opens up to two
   more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
   `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
+- **[Compare observing playbooks with real decisions](docs/reference/api.md#observed-playbook-totals).**
+  `GET /v1/playbooks/observations` shows which events each policy would have
+  acted on by outcome, why it refused others, and how many new rules it would
+  have added and for how long. The default window is seven days.
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Settings → Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
