@@ -12,6 +12,7 @@
   "conflict": 409,
   "conflict_active_mitigation": 409,
   "conflict_ban_admission_unknown": 409,
+  "conflict_config_revision": 409,
   "conflict_dry_run_owner": 409,
   "conflict_last_admin": 409,
   "conflict_lifetime_state": 409,

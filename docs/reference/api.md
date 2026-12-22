@@ -4759,7 +4759,9 @@ GET /v1/config/inventory
 Authorization: Bearer <token>
 ```
 
-Returns customer/service/IP asset data from `inventory.yaml`.
+Returns customer/service/IP asset data from `inventory.yaml`. Inventory is
+read-only through the API; there is no `PUT /v1/config/inventory`. Edit
+`inventory.yaml` and use `POST /v1/config/reload`, or restart.
 
 **Response:**
 
@@ -4788,6 +4790,89 @@ Returns customer/service/IP asset data from `inventory.yaml`.
 }
 ```
 
+### Configuration revisions
+
+The playbook, alerting and correlation editors use an opaque `revision` to
+refuse a stale save. `GET` on each of those three endpoints includes a
+top-level `revision` string, and `PUT` must send the same value back, either
+as a top-level field of the request body (playbooks and alerting) or as the
+`"revision"` field beside `"config"` (correlation). The revision field is
+required in all three request schemas in the OpenAPI document.
+
+A revision is an HMAC-SHA256 over the section name, the source kind (inline
+`prefixd.yaml` or standalone file) and the exact YAML bytes that produced the
+running copy, each length-prefixed and keyed with a random process-local key
+created at startup. It is not a plain hash of the file and the key is never
+logged. The value is opaque; it changes on a successful write or reload of
+changed bytes, while a save that writes identical bytes keeps the same
+revision. Every revision changes when the controller restarts, so an open
+editor or script must fetch the current `revision` again after a restart.
+Formatting-only hand edits change the bytes and therefore conflict too. The
+same bytes in inline `prefixd.yaml` and a standalone file have different
+revisions because the source kind is part of the input; inline alerting and
+correlation never share a revision because the section name is too.
+
+Each `PUT` decodes the body shape before taking the section write lock.
+Under the lock it checks the running revision and the current source file
+bytes on disk (including the existence of a conflicting standalone target when
+the running section is inline). For alerting, it merges `***` sentinels with
+the running secrets before validating the candidate; playbooks and correlation
+validate after the revision check. It then saves, publishes and audits. A
+missing or empty revision returns `400 validation_failed` with
+`details.errors: ["revision is required"]`.
+
+A revision, running-copy or disk mismatch returns `409 conflict_config_revision`
+with `details.reason` and a fixed `error` message. Writes, publication and
+audit entries do not happen. The refusal never carries the current revision,
+file content or a secret. Scripts must stop and follow the reason instead of
+retrying the same revision:
+
+| `details.reason` | Fixed `error` message | Recovery |
+|---|---|---|
+| `version_changed` | `the running configuration is newer; fetch it and review your changes` | Fetch the latest `GET` and review the changes before sending its revision |
+| `file_changed` | `the configuration file on disk changed; reload the configuration, then fetch it` | `POST /v1/config/reload`, then fetch the loaded copy and send its revision |
+| `restart_required` | `the alerting configuration in prefixd.yaml differs from the running copy; restart the controller, or put the alerting you want in alerting.yaml and reload` | Restart the controller, or put the alerting you want in `alerting.yaml` and reload |
+
+A valid hand edit can be adopted with `POST /v1/config/reload`; an invalid one
+must be fixed first. Without `alerting.yaml`, reload compares inline alerting
+with the running copy using the same comparison as `restart_required`: equal
+alerting adopts the `prefixd.yaml` revision and source, while different
+alerting reports the `alerting` keys in `restart_required` and leaves saves
+returning `409 restart_required` rather than reading a stale or missing file.
+Deleting `alerting.yaml` and reloading follows the same rule.
+
+A serialized configuration larger than 4 MiB is refused with
+`400 validation_failed` before any backup or temporary file is written. A disk
+read failure during the check (missing, unreadable, not a regular file, or
+larger than 4 MiB) is `500 internal_error` with a fixed message and writes
+nothing; it is never treated as "unchanged". A missing source file returns a
+message telling the operator to restore the file or reload the configuration.
+Saves, reload, startup and `--check` refuse a FIFO or device as not a regular
+file instead of waiting on it. Reload and startup set no size limit.
+
+Just before it writes or publishes, each `PUT` and reload checks again that
+this controller still holds the [controller fence](../how-to/upgrading.md#controller-fence-and-rolling-deploys)
+it held when the request arrived. If it lost the fence while waiting, the
+request gets `503 standby`, or `503 fence_lost` if it has taken the fence back,
+and nothing is written or published. Losing the fence during the write itself
+is not detected.
+
+API `PUT`s and reload are serialized by the section locks. External editors do
+not take those locks, so a hand edit that lands exactly between the revision
+check and the atomic rename can still be overwritten. Use the API or an editor
+that respects the revision to avoid that window. Alerting revisions cover the
+stored file bytes, including inline secrets, never the redacted JSON response;
+`***` sent in a `PUT` is merged after the revision matches and before
+validation, and the new revision describes the merged file.
+
+Saves write a temporary file at `0600`, preserve an existing file's mode
+before the atomic rename, leave a new file at `0600`, and replace a `.yaml.bak`
+copy through a private temporary file whose mode is never wider than the file.
+The temporary file is removed on failure. A save makes the controller's user
+the file owner and its primary group the group owner unless the directory is
+setgid. See
+[keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
+
 ### Config Playbooks
 
 ```http
@@ -4811,7 +4896,8 @@ Returns playbook definitions from `playbooks.yaml`.
     }
   ],
   "total_playbooks": 1,
-  "loaded_at": "2026-02-18T12:00:00Z"
+  "loaded_at": "2026-02-18T12:00:00Z",
+  "revision": "1c4971a94cdec80a1e007e31dc8539a8c322bbe2c51d9a12ea16cddce05ca4c2"
 }
 ```
 
@@ -4823,6 +4909,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
+  "revision": "1c4971a94cdec80a1e007e31dc8539a8c322bbe2c51d9a12ea16cddce05ca4c2",
   "playbooks": [
     {
       "name": "udp_flood_police_first",
@@ -4835,7 +4922,12 @@ Content-Type: application/json
 }
 ```
 
-**Admin only.** Validates, writes to `playbooks.yaml` (with `.bak` backup), and hot-reloads. Returns the updated playbooks response on success.
+**Admin only.** Requires the current `revision` (see
+[configuration revisions](#configuration-revisions)). Checks it, validates,
+writes to `playbooks.yaml` (with `.bak` backup), and hot-reloads. Returns the
+updated playbooks response, including the new `revision`, on success. A
+conflict returns `409 conflict_config_revision` with `details.reason`; a
+serialized result over 4 MiB returns `400 validation_failed`.
 
 **Validation rules:**
 - Unique playbook names (max 128 UTF-8 bytes)
@@ -4917,7 +5009,8 @@ Returns configured alert destinations with secrets redacted.
       "operations": true
     }
   ],
-  "events": ["mitigation.created", "mitigation.expired"]
+  "events": ["mitigation.created", "mitigation.expired"],
+  "revision": "7504ac5e97f7fe049021b9b78ba68918337137446ece221098631c1635783146"
 }
 ```
 
@@ -4938,6 +5031,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
+  "revision": "7504ac5e97f7fe049021b9b78ba68918337137446ece221098631c1635783146",
   "destinations": [
     {
       "type": "slack",
@@ -4949,7 +5043,15 @@ Content-Type: application/json
 }
 ```
 
-**Admin only.** Validates, merges redacted secrets (`***`) with existing values, writes to `alerting.yaml` (with `.bak` backup), and hot-reloads the alerting service. Returns the updated config with secrets redacted.
+**Admin only.** Requires the current `revision` (see
+[configuration revisions](#configuration-revisions)). Checks it, merges
+redacted secrets (`***`) with existing values, then validates, writes to
+`alerting.yaml` (with `.bak` backup), and hot-reloads the alerting service.
+Returns the updated config with secrets redacted and the new `revision`. A
+conflict returns `409 conflict_config_revision` with `details.reason`; a
+serialized result over 4 MiB returns `400 validation_failed`. The revision
+covers the file bytes including real secrets, so a GET response's redacted JSON
+is not hashed; never derive a revision from it.
 
 **Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `secret`) equals `"***"`, the server carries forward the real secret from the matching existing destination. New destinations must provide actual secrets. A destination may keep an existing `*_env` key, with `"***"` beside it, only when its type, variable name and `events_url`, `url`, `chat_id` or `region` match a running destination. A new or changed `*_env` key returns 400 before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets. A generic destination's redacted `url`, `secret` and header values all come from one uniquely matching running generic destination, matched by `url_env`, by `url`, or, when the URL is also redacted, by being the only inline-URL generic destination. An unresolved or ambiguous match returns 400, so `"***"` is never saved.
 
@@ -5055,11 +5157,18 @@ Returns the correlation engine configuration with secrets redacted. See the [Cor
       }
     ]
   },
-  "loaded_at": "2026-02-22T21:00:00Z"
+  "loaded_at": "2026-02-22T21:00:00Z",
+  "revision": "e31c73fe7f6c7cec330b303b5c810cd0a0f62059a16d93b43f3bce1ed5dd3d81"
 }
 ```
 
-HMAC `secret_env` values are returned as-is (they name an environment variable, not a secret). No raw secret values are exposed.
+`secret_env` names the environment variable that holds an HMAC adapter's
+secret; the secret itself is never returned. The name is returned to every
+signed-in role, so an edited `GET` body can be sent back in the `PUT`. It must
+be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`, for a
+disabled adapter too. Anything else is refused by adapter name at startup, on
+reload and in a `PUT`, and is never repeated, in case a secret was put there by
+mistake.
 
 ### Update Correlation Config
 
@@ -5069,18 +5178,29 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-  "enabled": true,
-  "window_seconds": 300,
-  "min_sources": 2,
-  "confidence_threshold": 0.7,
-  "default_weight": 1.0,
-  "sources": {
-    "fastnetmon": { "weight": 1.0, "type": "detector", "mode": "primary" }
+  "revision": "e31c73fe7f6c7cec330b303b5c810cd0a0f62059a16d93b43f3bce1ed5dd3d81",
+  "config": {
+    "enabled": true,
+    "window_seconds": 300,
+    "min_sources": 2,
+    "confidence_threshold": 0.7,
+    "default_weight": 1.0,
+    "sources": {
+      "fastnetmon": { "weight": 1.0, "type": "detector", "mode": "primary" }
+    }
   }
 }
 ```
 
-**Admin only.** Validates the config, writes it to `correlation.yaml` (with `.bak` backup), and hot-reloads the in-memory correlation engine. Returns the updated config with secrets redacted.
+**Admin only.** Requires the current `revision` in the wrapper beside `config`
+(see [configuration revisions](#configuration-revisions)). Checks it, validates
+the config, writes it to `correlation.yaml` (with `.bak` backup), and
+hot-reloads the in-memory correlation engine. Returns the updated config with
+secrets redacted and the new `revision`. A conflict returns `409
+conflict_config_revision` with `details.reason`; a serialized result over
+4 MiB returns `400 validation_failed`. So does a malformed body, including an
+unwrapped correlation config sent without the `config` field; `details.errors`
+names the field, never its value.
 
 Validation rules (rejected with 400 on failure):
 - `window_seconds` must be > 0
@@ -5089,9 +5209,9 @@ Validation rules (rejected with 400 on failure):
 - `default_weight` must be >= 0.0
 - `confidence_decay_half_life_seconds` must be <= 10 × `window_seconds`
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
-- Webhook adapter `name` must match `[a-z0-9-]{1,64}` and be unique
+- Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
 
-**Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp.
+**Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
 **Error response (400):**
 
@@ -5148,7 +5268,15 @@ so a failed reload leaves the running configuration unchanged.
 `reloaded` lists the sections published. `restart_required` lists dotted
 `prefixd.yaml` keys whose file value differs from the running settings but are
 read only at startup; it names keys, never values. A key added or removed under
-a section, such as a map entry, reports the section's path.
+a section, such as a map entry, reports the section's path. Correlation also
+falls back to the inline `correlation` section of `prefixd.yaml` when
+`correlation.yaml` is absent. Without
+`alerting.yaml`, reload compares inline alerting with the running copy: equal
+alerting adopts the `prefixd.yaml` revision and source, while different
+alerting keeps the running copy and reports the `alerting` keys in
+`restart_required`; alerting `PUT`s then return `409 conflict_config_revision`
+with `details.reason: "restart_required"`. Add `alerting.yaml` and reload, or
+restart the controller, to recover.
 
 **Response (422 Unprocessable Entity):** a file failed to load or validate.
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`. Only
@@ -5886,6 +6014,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_pair_overlap` | 409 | Victim/source overlaps live or pending intent |
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
+| `conflict_config_revision` | 409 | A configuration write's revision does not match the running copy or its file; `details.reason` is `version_changed`, `file_changed` or `restart_required`; nothing was written |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
 | `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 

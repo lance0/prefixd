@@ -9,6 +9,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Add configuration revisions to every config `PUT`.** `GET
+  /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
+  now return an opaque top-level `revision`, and their `PUT` requests must send
+  it back. Playbooks and alerting take a top-level `revision` field;
+  correlation now takes `{"config": {...}, "revision": "..."}`. Missing
+  revision is `400 validation_failed`; a mismatch returns `409
+  conflict_config_revision` with `details.reason` `version_changed`,
+  `file_changed` or `restart_required` and a fixed recovery message. Revisions
+  are keyed HMAC-SHA256 over the section, inline or standalone source, and
+  bytes, so a restart changes every revision, equal bytes across a source
+  switch differ, and inline alerting and correlation never share one. Without
+  `alerting.yaml`, reload compares inline alerting with the running copy:
+  equal alerting adopts the `prefixd.yaml` revision and source, while different
+  alerting reports `restart_required` and alerting saves return `409
+  restart_required` instead of `500`. Alerting `***` secrets merge after the
+  revision check and before validation. Serialized saves over 4 MiB are `400
+  validation_failed`. Saves, reload, startup and `prefixd --check` refuse a
+  FIFO or device in place of a configuration file instead of waiting on it.
+  Saves write a `0600` temporary file, preserve an existing file's mode, keep
+  new files `0600`, replace `.yaml.bak` copies through a private temporary
+  file without a wider mode, and remove temporary files on failure; a save
+  makes the controller's user the file owner and its primary group the group
+  owner unless the directory is setgid. Update the dashboard, scripts and
+  how-to clients, check existing `alerting.yaml`, `correlation.yaml` and
+  `.bak` modes and group access (use `chgrp` and `chmod g+s` on the directory
+  to keep operator access), and note that external edits can still race the
+  check-to-rename window. Inventory has no `PUT`. See
+  [configuration revisions](docs/reference/api.md#configuration-revisions),
+  [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
+  and
+  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
+- **`GET /v1/config/correlation` returns `secret_env` again.** An HMAC adapter's
+  `auth.secret_env` is the name of an environment variable, and the `GET` left
+  it out while the `PUT` required it, so every dashboard correlation save
+  failed once such an adapter existed. Every signed-in role can now read the
+  name; the variable's value is never returned.
+- **Rename HMAC `secret_env` variables that are not plain names.** The value
+  must be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`,
+  even on a disabled adapter. Startup, reload and `PUT` refuse anything else
+  without repeating it, since it may be a secret pasted into the wrong field.
+  Run `prefixd --check` first. See
+  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
+- **Upgrade the dashboard with the controller, then reload open tabs.** An
+  older dashboard or tab cannot save, and a new dashboard turns Save off
+  against an older controller. Neither writes anything.
+- **A malformed correlation `PUT` names the field.** The `400` said only
+  `invalid request`; `details.errors` now names the field, never its value.
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
@@ -244,6 +291,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dashboard's playbook, alerting and correlation editors no longer
+  overwrite another person's save. After a conflict, or when a newer version
+  arrives during an edit, saving stays off and the newer version is shown
+  beside the draft, which can be copied before the newer version replaces it.
+  Editors lock while a save runs, and the dashboard asks before its own links,
+  shortcuts or sign-out drop unsaved changes.
 - **[Connect Kentik with a Custom Webhook](docs/how-to/detectors/kentik.md).**
   The recipe maps one incoming destination-IP host alarm through the generic
   webhook adapter with a bearer header, filters active alarms only so a cleared

@@ -63,7 +63,7 @@ completely; the two are never merged.
 
 | | `alerting.yaml` | Inline `alerting` in `prefixd.yaml` |
 |---|---|---|
-| Read at | Startup and [reload](../reference/configuration.md#hot-reload) | Startup only |
+| Read at | Startup and [reload](../reference/configuration.md#hot-reload) | Startup; reload compares it with the running copy (equal adopts `prefixd.yaml` as the save source, different needs a restart or `alerting.yaml`) |
 | Written by the dashboard editor | Yes | No; the first editor save creates `alerting.yaml`, which then wins |
 | Compose location | `prefixd-config` volume | `configs/prefixd.yaml` (GoBGP: `configs/prefixd-gobgp.yaml`) in the checkout, mounted read-only |
 | systemd location | `/etc/prefixd/alerting.yaml` | `/etc/prefixd/prefixd.yaml` |
@@ -381,9 +381,14 @@ secrets shown as `***`. Editing and sending a test alert need the admin role.
 3. Choose events per destination, or leave them unset to use the global list.
    Check **Operational incidents** on each destination that should receive
    [operational incidents](#send-operational-incidents).
-4. Select **Save**. The controller validates the whole configuration, writes
-   `alerting.yaml`, keeps the previous file as `alerting.yaml.bak` and applies
-   it at once. The audit log records the change and who made it.
+4. Select **Save**. The controller merges `***` secrets with the running
+   destinations, validates the whole configuration, writes `alerting.yaml` at
+   mode `0600` (or preserves the existing file's mode), keeps the previous
+   file as `alerting.yaml.bak` without widening its mode, and applies it at
+   once. A save makes the controller's user the file owner and its primary
+   group the group owner unless the directory is setgid; see
+   [keeping configuration file access](upgrading.md#keep-configuration-file-access-after-upgrading).
+   The audit log records the change and who made it.
 
 An existing secret stays `***` in the form; leave it to keep the stored value.
 The editor cannot add a `*_env` key or point one at a new destination, because
@@ -393,8 +398,14 @@ that would let an administrator send any controller variable, such as
 can change its events, as long as the destination's type, variable and
 `chat_id`, `events_url`, `region` or generic `url` stay the same.
 
-The same operations are available as `GET` and `PUT /v1/config/alerting`; see
-the [API reference](../reference/api.md#alerting-config).
+The same operations are available as `GET` and `PUT /v1/config/alerting`; the
+`PUT` requires the opaque `revision` returned by `GET`. A missing revision is
+`400 validation_failed`. A stale revision, hand-edited file or inline alerting
+that differs from the running copy returns `409 conflict_config_revision` with
+`details.reason`: `version_changed` means fetch and review, `file_changed`
+means reload and then fetch, and `restart_required` means restart the
+controller or put the alerting you want in `alerting.yaml` and reload. See the
+[API reference](../reference/api.md#alerting-config).
 
 ## Choose events per destination
 

@@ -1,15 +1,25 @@
 mod inventory;
 mod playbooks;
+mod revision;
 mod settings;
 mod vpn_scope;
 
 pub use inventory::*;
 pub use playbooks::*;
+pub(crate) use revision::{
+    ConfigReadFailure, ConfigRevisionKey, ConfigSourceKind, open_config_file, read_config_bytes,
+    read_optional_config_bytes,
+};
 pub use settings::*;
 pub use vpn_scope::*;
 
 use anyhow::Result;
-use std::path::Path;
+use std::fmt;
+use std::fs::{File, Metadata, Permissions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 /// Startup, check and reload all require these files. Only the two standalone
 /// overrides may fall back to inline settings.
@@ -19,9 +29,11 @@ pub(crate) fn read_required(path: &Path) -> std::io::Result<String> {
     read_optional(path)?.ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
-/// Read once, following configured symlinks. An inaccessible target is not absent.
+/// Read once, following configured symlinks. An inaccessible target is not absent,
+/// and a FIFO or device is refused rather than waited on: reload reads under the
+/// lifecycle lock.
 pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    match open_config_file(path).and_then(std::io::read_to_string) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A dangling symlink still selects this file, not the inline settings.
@@ -35,25 +47,182 @@ pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
-/// Editors must not follow a symlink, including a dangling link at the backup.
-pub(crate) fn backup_config(path: &Path) -> Result<()> {
-    fn present(path: &Path) -> Result<bool> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_symlink() => {
-                anyhow::bail!("refusing to write {} through symlink", path.display())
-            }
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => anyhow::bail!("cannot inspect {}: {error}", path.display()),
-        }
+/// A configuration write that was refused before changing the configuration.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConfigWriteError {
+    #[error("the serialized configuration exceeds the 4 MiB limit; nothing was saved")]
+    TooLarge,
+    #[error("{0:#}")]
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ConfigWriteError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Remove a temporary file unless its rename succeeded.
+struct TempPath {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPath {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
 
-    if present(path)? {
-        let backup = path.with_extension("yaml.bak");
-        present(&backup)?;
-        std::fs::copy(path, &backup)?;
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mode_bits(metadata: &Metadata) -> u32 {
+    metadata.permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+fn permissions_from_mode(mode: u32) -> Permissions {
+    Permissions::from_mode(mode)
+}
+
+fn existing_regular(path: &Path, action: &str) -> Result<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!("refusing to {action} {} through symlink", path.display())
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            anyhow::bail!(
+                "refusing to {action} {}: not a regular file",
+                path.display()
+            )
+        }
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => anyhow::bail!("cannot inspect {}: {error}", path.display()),
+    }
+}
+
+fn create_private_temp(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(permissions_from_mode(0o600))?;
+    Ok(file)
+}
+
+fn set_mode(file: &File, metadata: &Metadata) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return file.set_permissions(permissions_from_mode(mode_bits(metadata)));
+    #[cfg(not(unix))]
+    return file.set_permissions(metadata.permissions().clone());
+}
+
+fn temp_path(parent: &Path, name: &str, suffix: &str) -> PathBuf {
+    parent.join(format!(".{name}.{suffix}-{}", uuid::Uuid::new_v4()))
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.yaml")
+}
+
+/// Write the `.yaml.bak` copy through a private temporary file and an atomic
+/// rename, so it is never more readable than the source file and an existing
+/// backup owned by another user is replaced rather than modified.
+fn write_backup(path: &Path, original: &Metadata) -> Result<()> {
+    let backup = path.with_extension("yaml.bak");
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?;
+    let backup_name = file_name(&backup);
+
+    // Refuse to write through a symlink or non-regular backup target.
+    let _ = existing_regular(&backup, "back up")?;
+
+    let tmp = temp_path(parent, backup_name, "bak-tmp");
+    let mut cleanup = TempPath::new(tmp.clone());
+    let mut input = open_config_file(path)?;
+    let mut output = create_private_temp(&tmp)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
+    set_mode(&output, original)?;
+    drop(output);
+    std::fs::rename(&tmp, &backup)?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn write_config_file_inner(path: &Path, yaml: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?;
+    let existing = existing_regular(path, "write")?;
+    let desired_mode = existing.as_ref().map_or(0o600, |metadata| {
+        #[cfg(unix)]
+        {
+            mode_bits(metadata)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            0o600
+        }
+    });
+    if let Some(metadata) = &existing {
+        write_backup(path, metadata)?;
+    }
+
+    let name = file_name(path);
+    let tmp = temp_path(parent, name, "tmp");
+    let mut cleanup = TempPath::new(tmp.clone());
+    let mut tmp_file = create_private_temp(&tmp)?;
+    tmp_file.write_all(yaml.as_bytes())?;
+    tmp_file.sync_all()?;
+    #[cfg(unix)]
+    if desired_mode != 0o600 {
+        tmp_file.set_permissions(permissions_from_mode(desired_mode))?;
+    }
+    #[cfg(not(unix))]
+    if let Some(metadata) = &existing {
+        set_mode(&tmp_file, metadata)?;
+    }
+    drop(tmp_file);
+    std::fs::rename(&tmp, path)?;
+    cleanup.disarm();
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Write one config file with a backup and atomic replacement. Every config
+/// editor uses this helper so backups, symlink checks, permissions and
+/// durability stay one contract.
+pub(crate) fn write_config_file(
+    path: &Path,
+    yaml: &str,
+) -> std::result::Result<(), ConfigWriteError> {
+    if yaml.len() as u64 > revision::MAX_CONFIG_CHECK_BYTES {
+        return Err(ConfigWriteError::TooLarge);
+    }
+    write_config_file_inner(path, yaml).map_err(ConfigWriteError::Failed)
 }
 
 /// Fixed parsing policy for operator-owned configuration. No includes or interpolation.
@@ -431,6 +600,42 @@ impl ConfigCheck {
     }
 }
 
+/// Exact bytes read for one config section at startup, so revisions describe
+/// the running copy rather than a later reread.
+#[derive(Clone)]
+pub struct StartupConfigSource {
+    pub bytes: Vec<u8>,
+    pub file: &'static str,
+}
+
+impl StartupConfigSource {
+    pub(crate) fn kind(&self) -> ConfigSourceKind {
+        if self.file == "prefixd.yaml" {
+            ConfigSourceKind::Inline
+        } else {
+            ConfigSourceKind::Standalone
+        }
+    }
+}
+
+impl fmt::Debug for StartupConfigSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StartupConfigSource")
+            .field("file", &self.file)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The three editable sections' startup source bytes and file names.
+#[derive(Debug, Clone)]
+pub struct StartupConfigSources {
+    pub playbooks: StartupConfigSource,
+    pub correlation: StartupConfigSource,
+    pub alerting: StartupConfigSource,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub settings: Settings,
@@ -440,6 +645,7 @@ pub struct AppConfig {
     pub alerting_source: &'static str,
     /// Keys the loader ignores and reports at startup.
     pub unknown_keys: Vec<UnknownKey>,
+    startup_sources: Option<StartupConfigSources>,
 }
 
 impl AppConfig {
@@ -453,15 +659,41 @@ impl AppConfig {
                 inventory: Some(inventory),
                 playbooks: Some(playbooks),
                 alerting_source,
+                playbooks_bytes,
+                correlation_source,
+                correlation_bytes,
+                alerting_bytes,
             } if check.is_ok() => Ok(Self {
                 settings,
                 inventory,
                 playbooks,
                 alerting_source,
                 unknown_keys: check.unknown_keys,
+                startup_sources: Some(StartupConfigSources {
+                    playbooks: StartupConfigSource {
+                        bytes: playbooks_bytes.unwrap_or_default(),
+                        file: "playbooks.yaml",
+                    },
+                    correlation: StartupConfigSource {
+                        bytes: correlation_bytes.unwrap_or_default(),
+                        file: correlation_source,
+                    },
+                    alerting: StartupConfigSource {
+                        bytes: alerting_bytes.unwrap_or_default(),
+                        file: alerting_source,
+                    },
+                }),
             }),
             _ => anyhow::bail!("{}", check.errors.join("\n")),
         }
+    }
+
+    /// Take the startup bytes so the caller can drop them once the revisions
+    /// are made.
+    pub fn take_startup_sources(&mut self) -> StartupConfigSources {
+        self.startup_sources
+            .take()
+            .expect("startup sources were already taken")
     }
 
     /// Validate every file startup loads, then run [`AppConfig::preflight_errors`],
@@ -580,8 +812,10 @@ impl AppConfig {
         let alerting_file = read_optional(&path("alerting.yaml"));
         let correlation_file = read_optional(&path("correlation.yaml"));
         let mut settings = None;
+        let mut main_bytes = None;
         let [main_file, inventory_file, playbooks_file] = REQUIRED_FILES;
         if let Some(content) = read(&mut check, main_file) {
+            main_bytes = Some(content.as_bytes().to_vec());
             match Settings::from_yaml(&content) {
                 Ok((loaded, keys)) => {
                     check.validated.push("prefixd.yaml");
@@ -598,10 +832,14 @@ impl AppConfig {
             }
         }
 
+        let mut correlation_source = "prefixd.yaml";
+        let mut correlation_bytes = main_bytes.clone();
         match correlation_file {
             Err(error) => check.fail(&path("correlation.yaml"), error),
             Ok(None) => {}
             Ok(Some(content)) => {
+                correlation_source = "correlation.yaml";
+                correlation_bytes = Some(content.as_bytes().to_vec());
                 match crate::correlation::CorrelationConfig::from_yaml(&content) {
                     Ok((correlation, keys)) => {
                         check.validated.push("correlation.yaml");
@@ -632,6 +870,7 @@ impl AppConfig {
         // A present alerting.yaml replaces inline alerting. Either one gets the
         // destination checks reload and the alerting editor apply.
         let mut alerting_source = "prefixd.yaml";
+        let mut alerting_bytes = main_bytes.clone();
         match alerting_file {
             Err(error) => check.fail(&path("alerting.yaml"), error),
             Ok(None) => {
@@ -641,23 +880,26 @@ impl AppConfig {
                     }
                 }
             }
-            Ok(Some(content)) => match crate::alerting::AlertingConfig::from_yaml(&content) {
-                Ok((alerting, keys)) => {
-                    check.validated.push("alerting.yaml");
-                    alerting_source = "alerting.yaml";
-                    check.unknown(&path("alerting.yaml"), keys);
-                    for error in alerting.load_errors() {
-                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+            Ok(Some(content)) => {
+                alerting_source = "alerting.yaml";
+                alerting_bytes = Some(content.as_bytes().to_vec());
+                match crate::alerting::AlertingConfig::from_yaml(&content) {
+                    Ok((alerting, keys)) => {
+                        check.validated.push("alerting.yaml");
+                        check.unknown(&path("alerting.yaml"), keys);
+                        for error in alerting.load_errors() {
+                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                        }
+                        for error in alerting.validate() {
+                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                        }
+                        if let Some(settings) = settings.as_mut() {
+                            settings.alerting = alerting;
+                        }
                     }
-                    for error in alerting.validate() {
-                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
-                    }
-                    if let Some(settings) = settings.as_mut() {
-                        settings.alerting = alerting;
-                    }
+                    Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
                 }
-                Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
-            },
+            }
         }
 
         let inventory = read(&mut check, inventory_file).and_then(|content| {
@@ -672,7 +914,9 @@ impl AppConfig {
                 }
             }
         });
+        let mut playbooks_bytes = None;
         let playbooks = read(&mut check, playbooks_file).and_then(|content| {
+            playbooks_bytes = Some(content.as_bytes().to_vec());
             match Playbooks::from_yaml(&content) {
                 Ok(playbooks) => {
                     check.validated.push("playbooks.yaml");
@@ -690,6 +934,10 @@ impl AppConfig {
             inventory,
             playbooks,
             alerting_source,
+            playbooks_bytes,
+            correlation_source,
+            correlation_bytes,
+            alerting_bytes,
         };
         (loaded, check)
     }
@@ -701,6 +949,10 @@ struct Loaded {
     inventory: Option<Inventory>,
     playbooks: Option<Playbooks>,
     alerting_source: &'static str,
+    playbooks_bytes: Option<Vec<u8>>,
+    correlation_source: &'static str,
+    correlation_bytes: Option<Vec<u8>>,
+    alerting_bytes: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -1824,5 +2076,155 @@ customers:
         )
         .unwrap();
         assert_yaml_save_contract(&alerting, |path| alerting.save(path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_write_keeps_private_or_existing_modes_and_never_widens_the_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let temporary_entries = || {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".tmp-"))
+                .collect::<Vec<_>>()
+        };
+
+        let fresh = directory.path().join("fresh.yaml");
+        write_config_file(&fresh, "fresh: true\n").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        assert!(!fresh.with_extension("yaml.bak").exists());
+        assert!(temporary_entries().is_empty());
+
+        let restrictive = directory.path().join("restrictive.yaml");
+        std::fs::write(&restrictive, "old: true\n").unwrap();
+        std::fs::set_permissions(&restrictive, Permissions::from_mode(0o640)).unwrap();
+        let backup = restrictive.with_extension("yaml.bak");
+        std::fs::write(&backup, "older backup\n").unwrap();
+        std::fs::set_permissions(&backup, Permissions::from_mode(0o644)).unwrap();
+        write_config_file(&restrictive, "new: true\n").unwrap();
+        assert_eq!(mode(&restrictive), 0o640);
+        assert_eq!(mode(&backup), 0o640);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "old: true\n");
+        assert_eq!(
+            std::fs::read_to_string(&restrictive).unwrap(),
+            "new: true\n"
+        );
+        assert!(temporary_entries().is_empty());
+
+        let private = directory.path().join("private.yaml");
+        std::fs::write(&private, "old: true\n").unwrap();
+        std::fs::set_permissions(&private, Permissions::from_mode(0o600)).unwrap();
+        let private_backup = private.with_extension("yaml.bak");
+        std::fs::write(&private_backup, "older backup\n").unwrap();
+        std::fs::set_permissions(&private_backup, Permissions::from_mode(0o644)).unwrap();
+        write_config_file(&private, "new: true\n").unwrap();
+        assert_eq!(mode(&private), 0o600);
+        assert_eq!(mode(&private_backup), 0o600);
+        assert!(temporary_entries().is_empty());
+
+        // A stricter old backup is replaced without chmodding it in place.
+        let read_only_backup = directory.path().join("readonly-bak.yaml");
+        std::fs::write(&read_only_backup, "old original\n").unwrap();
+        std::fs::set_permissions(&read_only_backup, Permissions::from_mode(0o644)).unwrap();
+        let read_only_backup_file = read_only_backup.with_extension("yaml.bak");
+        std::fs::write(&read_only_backup_file, "strict old backup\n").unwrap();
+        std::fs::set_permissions(&read_only_backup_file, Permissions::from_mode(0o400)).unwrap();
+        write_config_file(&read_only_backup, "new original\n").unwrap();
+        assert_eq!(mode(&read_only_backup), 0o644);
+        assert_eq!(mode(&read_only_backup_file), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&read_only_backup_file).unwrap(),
+            "old original\n"
+        );
+
+        // With no original, an old backup is left alone.
+        let stale = directory.path().join("stale.yaml");
+        let stale_backup = stale.with_extension("yaml.bak");
+        std::fs::write(&stale_backup, "older backup\n").unwrap();
+        std::fs::set_permissions(&stale_backup, Permissions::from_mode(0o644)).unwrap();
+        write_config_file(&stale, "new: true\n").unwrap();
+        assert_eq!(mode(&stale), 0o600);
+        assert_eq!(mode(&stale_backup), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&stale_backup).unwrap(),
+            "older backup\n"
+        );
+    }
+
+    #[test]
+    fn temp_path_cleanup_removes_the_file_unless_disarmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("secret.tmp");
+        std::fs::write(&path, "secret").unwrap();
+        {
+            let _cleanup = TempPath::new(path.clone());
+        }
+        assert!(!path.exists());
+
+        std::fs::write(&path, "kept").unwrap();
+        {
+            let mut cleanup = TempPath::new(path.clone());
+            cleanup.disarm();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
+    }
+
+    #[test]
+    fn oversized_config_is_refused_before_backup_or_temp_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("alerting.yaml");
+        let backup = path.with_extension("yaml.bak");
+        std::fs::write(&path, "original: true\n").unwrap();
+        std::fs::write(&backup, "older backup\n").unwrap();
+        let oversized = "x".repeat((revision::MAX_CONFIG_CHECK_BYTES as usize) + 1);
+        let error = write_config_file(&path, &oversized).unwrap_err();
+        assert!(matches!(error, ConfigWriteError::TooLarge));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original: true\n");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "older backup\n");
+        let left: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "left temporary files: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_config_write_removes_its_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("alerting.yaml");
+        std::fs::write(&path, "original: true\n").unwrap();
+        // A directory as the backup target fails after the writer has inspected
+        // the original, before a temporary file can survive.
+        let backup = path.with_extension("yaml.bak");
+        std::fs::create_dir(&backup).unwrap();
+        assert!(write_config_file(&path, "new: true\n").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original: true\n");
+
+        let locked = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(locked.path(), Permissions::from_mode(0o500)).unwrap();
+        let target = locked.path().join("config.yaml");
+        let failed = write_config_file(&target, "new: true\n");
+        std::fs::set_permissions(locked.path(), Permissions::from_mode(0o700)).unwrap();
+        if failed.is_err() {
+            let left: Vec<_> = std::fs::read_dir(locked.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert!(left.is_empty(), "left temporary files: {left:?}");
+        }
     }
 }

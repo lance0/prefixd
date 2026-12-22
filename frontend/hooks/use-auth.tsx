@@ -22,7 +22,11 @@ interface AuthContextValue {
   isRetrying: boolean
   login: (credentials: LoginRequest) => Promise<void>
   logout: () => Promise<void>
-  refresh: () => Promise<void>
+  /**
+   * Checks the session. Returns who is signed in now, or undefined when nothing confirms it: the
+   * controller did not answer, or a newer check or sign-in replaced this one.
+   */
+  refresh: () => Promise<Operator | null | undefined>
   /** Retry immediately and reset the backoff sequence. */
   retryNow: () => Promise<void>
 }
@@ -38,7 +42,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const requestId = useRef(0)
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retryAttempt = useRef(0)
-  const refreshRef = useRef<() => Promise<void>>(async () => {})
+  const refreshRef = useRef<() => Promise<Operator | null | undefined>>(async () => undefined)
 
   const clearRetry = useCallback(() => {
     if (retryTimer.current !== null) {
@@ -65,14 +69,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const user = await getCurrentUser()
 
-      if (!mounted.current || attempt !== requestId.current) return
+      if (!mounted.current || attempt !== requestId.current) return undefined
 
       retryAttempt.current = 0
       clearRetry()
       setIsRetrying(false)
       setOperator(user)
+
+      return user
     } catch (error) {
-      if (!mounted.current || attempt !== requestId.current) return
+      if (!mounted.current || attempt !== requestId.current) return undefined
 
       const failure = error instanceof Error ? error : new Error("Failed to reach the controller")
 
@@ -85,6 +91,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setIsRetrying(false)
         setOperator(null)
       }
+
+      return undefined
     }
   }, [clearRetry, scheduleRetry])
 
@@ -113,6 +121,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearRetry()
     }
   }, [refresh, clearRetry])
+
+  // Another tab may have signed in as someone else.
+  useEffect(() => {
+    const check = () => { void refreshRef.current() }
+
+    window.addEventListener("focus", check)
+
+    return () => window.removeEventListener("focus", check)
+  }, [])
 
   useEffect(() => {
     const handleAuthExpired = () => {

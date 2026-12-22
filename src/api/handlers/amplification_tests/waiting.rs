@@ -243,7 +243,7 @@ async fn current_policy_must_still_reach_the_exact_rule() {
             assert_eq!(books.matches(from).count(), 1, "{case}");
             books.replace(from, &to)
         };
-        *f.state.playbooks.write().await = Playbooks::from_yaml(&books).unwrap();
+        f.state.playbooks.write().await.value = Playbooks::from_yaml(&books).unwrap();
         if renews {
             assert_eq!(grow(&f, "l1", "a").await.status, "extended", "{case}");
         } else {
@@ -255,7 +255,7 @@ async fn current_policy_must_still_reach_the_exact_rule() {
     let (f, _) = waiting(&blackhole_books(), |_| {});
     earn(&f, "s1", "a").await;
     let books = blackhole_books().replace(floor, "min_bps: 1, min_pps: 10}");
-    *f.state.playbooks.write().await = Playbooks::from_yaml(&books).unwrap();
+    f.state.playbooks.write().await.value = Playbooks::from_yaml(&books).unwrap();
     for (id, pps, status) in [
         ("below", 9, "awaiting_corroboration"),
         ("at", 10, "extended"),

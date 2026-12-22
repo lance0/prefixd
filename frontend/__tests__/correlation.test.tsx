@@ -51,6 +51,7 @@ const samplePlaybooks: ConfigPlaybooksResponse = {
   playbooks: [{ name: "udp_flood_default", match: { vector: "udp_flood" }, steps: [] }],
   total_playbooks: 1,
   loaded_at: new Date().toISOString(),
+  revision: "test-playbooks-revision",
 }
 
 // fastnetmon reported recently; alertmanager is configured but has not been seen.

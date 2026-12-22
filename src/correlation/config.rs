@@ -1,12 +1,24 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 
 /// Adapter secrets live in this namespace, so a configuration change cannot
 /// point an adapter at a guessable variable such as `PATH` (ADR 034 §5).
 pub const WEBHOOK_SECRET_ENV_PREFIX: &str = "PREFIXD_WEBHOOK_";
+
+/// Whether an HMAC adapter's `secret_env` is a variable name: the prefix, then
+/// one or more of `A-Z`, `0-9` or `_`. Anything else may be a secret pasted in
+/// its place, so it is refused and never repeated.
+fn is_webhook_secret_env(name: &str) -> bool {
+    name.strip_prefix(WEBHOOK_SECRET_ENV_PREFIX)
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        })
+}
 /// Shortest adapter secret accepted: 256 bits.
 pub const MIN_WEBHOOK_SECRET_BYTES: usize = 32;
 
@@ -306,39 +318,19 @@ impl CorrelationConfig {
 
     /// Save correlation config to a YAML file with atomic write and backup.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let path = path.as_ref();
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid correlation config path"))?;
-        let tmp_path = parent.join(format!(
-            ".{}.tmp-{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("correlation.yaml"),
-            uuid::Uuid::new_v4()
-        ));
+        self.save_with_bytes(path)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    }
 
-        crate::config::backup_config(path)?;
-
-        let yaml = serde_saphyr::to_string(self)?;
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-
-        tmp_file.write_all(yaml.as_bytes())?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-
-        std::fs::rename(&tmp_path, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-        })?;
-
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-
-        Ok(())
+    /// Save and return the exact bytes written, for the config revision.
+    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
+        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
+        crate::config::write_config_file(path.as_ref(), &yaml)?;
+        Ok(yaml.into_bytes())
     }
 
     /// Every check, including the ones that read `prefixd.yaml` (ADR 034 §5).
@@ -396,11 +388,8 @@ impl CorrelationConfig {
                             "webhook_adapter '{name}': an HMAC adapter that maps fields.action must map fields.source_id, so a replayed signed unban reuses its original targets"
                         ));
                     }
-                    if !secret_env.starts_with(WEBHOOK_SECRET_ENV_PREFIX) {
-                        errors.push(format!(
-                            "webhook_adapter '{name}': auth.secret_env must name a variable starting with {WEBHOOK_SECRET_ENV_PREFIX}"
-                        ));
-                    } else if check_secrets {
+                    // `validate_fields` refuses a malformed name.
+                    if check_secrets && is_webhook_secret_env(secret_env) {
                         // The value is the credential: never echo it.
                         match std::env::var_os(secret_env) {
                             None => errors.push(format!(
@@ -533,9 +522,9 @@ impl CorrelationConfig {
                 algorithm,
             } = &adapter.auth
             {
-                if secret_env.trim().is_empty() {
+                if !is_webhook_secret_env(secret_env) {
                     errors.push(format!(
-                        "webhook_adapter '{}': auth.secret_env must not be empty for HMAC",
+                        "webhook_adapter '{}': auth.secret_env must be {WEBHOOK_SECRET_ENV_PREFIX} followed by one or more of A-Z, 0-9 or _",
                         adapter.name
                     ));
                 }
@@ -583,14 +572,20 @@ impl CorrelationConfig {
             .map(|a| {
                 let auth_json = match &a.auth {
                     super::webhook::WebhookAuth::Hmac {
-                        secret_env: _,
+                        secret_env,
                         header,
                         algorithm,
-                    } => serde_json::json!({
-                        "type": "hmac",
-                        "header": header,
-                        "algorithm": algorithm,
-                    }),
+                    } => {
+                        let mut auth = serde_json::json!({
+                            "type": "hmac",
+                            "header": header,
+                            "algorithm": algorithm,
+                        });
+                        if is_webhook_secret_env(secret_env) {
+                            auth["secret_env"] = secret_env.as_str().into();
+                        }
+                        auth
+                    }
                     super::webhook::WebhookAuth::Bearer => serde_json::json!({ "type": "bearer" }),
                     super::webhook::WebhookAuth::None => serde_json::json!({ "type": "none" }),
                 };
@@ -1286,7 +1281,7 @@ sources:
             description: String::new(),
             enabled: true,
             auth: super::super::webhook::WebhookAuth::Hmac {
-                secret_env: "RADWARE_SECRET".into(),
+                secret_env: "PREFIXD_WEBHOOK_RADWARE".into(),
                 header: "X-Signature-SHA256".into(),
                 algorithm: "sha256".into(),
             },
@@ -1308,6 +1303,57 @@ sources:
             confidence_scale: None,
             source_id_prefix: None,
             transforms: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn redacted_names_only_namespaced_secret_variables() {
+        let mut config = CorrelationConfig::default();
+        let mut adapter = webhook_adapter_for_tests();
+        for (secret_env, shown) in [
+            ("PREFIXD_WEBHOOK_RADWARE_2", true),
+            ("pasted-secret", false),
+            ("PREFIXD_WEBHOOK_RADWARE=pasted-secret", false),
+            ("PREFIXD_WEBHOOK_pasted", false),
+            ("PREFIXD_WEBHOOK_RADWARE\n", false),
+            ("PREFIXD_WEBHOOK_", false),
+        ] {
+            if let super::super::webhook::WebhookAuth::Hmac {
+                secret_env: env, ..
+            } = &mut adapter.auth
+            {
+                *env = secret_env.into();
+            }
+            config.webhook_adapters = vec![adapter.clone()];
+            let view = config.redacted();
+            assert_eq!(
+                view["webhook_adapters"][0]["auth"].get("secret_env"),
+                shown.then(|| secret_env.into()).as_ref()
+            );
+
+            // The editor sends the view back unchanged.
+            let edited: CorrelationConfig = serde_json::from_value(view).unwrap();
+            let errors = edited.validate_fields();
+            if shown {
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(
+                    serde_json::to_value(&edited).unwrap(),
+                    serde_json::to_value(&config).unwrap()
+                );
+            } else {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].contains("'radware'") && errors[0].contains("auth.secret_env"));
+                assert!(!errors[0].contains("pasted"));
+                for enabled in [true, false] {
+                    config.webhook_adapters[0].enabled = enabled;
+                    let ingest = IngestAuthorization {
+                        auth_mode: crate::config::AuthMode::Credentials,
+                        detector_sources: &[],
+                        prefix_sources: &[],
+                    };
+                    assert_eq!(config.validate(&ingest), errors, "enabled: {enabled}");
+                }
+            }
         }
     }
 
