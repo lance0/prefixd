@@ -218,20 +218,19 @@ throughout. This is for the shipped single database and an unused
 `postgres18-data`. Rehearse first. Allow room for both clusters and a private
 backup off the volume. Freeze inputs and retries, record installed rules and
 pending withdrawals, and stop all other controllers, including standbys.
-Leave the speaker running. Without renewal rustbgpd withdraws leased rules
-within the remaining lease. Only still-eligible rules can return. Unleased
-rules, including GoBGP's, can outlive their TTL. Postpone if that is unsafe.
+Leave the speaker running. **Do not move during an attack.** Expect routers
+to lose leased rules until the controller is back: rustbgpd withdraws them
+within the remaining lease (60 seconds by default). Only still-eligible rules
+can return. In one small rehearsal, stopping the controller through seeing
+it healthy again took 87 seconds, even with the `.env` edit automated.
+That is an example, not a maintenance window. Unleased rules, including
+GoBGP's, can outlive their TTL.
 
 **Move.** Run in Bash from the checkout. Stop on any error. For GoBGP set
 `controller=prefixd-gobgp` instead. Keep this shell open.
 
 ```bash
-set -eo pipefail
 controller=prefixd-rustbgpd
-umask 077
-backup=$(mktemp -d "$HOME/prefixd-pg16.XXXXXXXX")
-echo "$backup"
-docker compose stop "$controller"
 rows() {
   docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
 SELECT max(version) FROM schema_migrations;
@@ -240,9 +239,12 @@ SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM public.%I t
 FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C" \gexec
 SQL
 }
-rows > "$backup/before"
-docker compose exec -T postgres pg_dump -Fc -U prefixd prefixd > "$backup/final.dump"
-test -s "$backup/final.dump"
+backup=$(mktemp -d "$HOME/prefixd-pg16.XXXXXXXX") &&
+echo "$backup" &&
+docker compose stop "$controller" &&
+rows > "$backup/before" &&
+docker compose exec -T postgres pg_dump -Fc -U prefixd prefixd > "$backup/final.dump" &&
+test -s "$backup/final.dump" &&
 docker compose stop postgres
 ```
 
@@ -251,10 +253,27 @@ one-off restore has no TCP listener. It marks the new volume complete only
 after the transaction succeeds and the temporary server stops.
 
 ```bash
-docker compose run --rm --no-deps -T -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump"
-docker compose up -d --wait postgres
-rows > "$backup/after"
+docker compose run --rm --no-deps -T -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump" &&
+docker compose up -d --wait postgres &&
+rows > "$backup/after" &&
 cmp "$backup/before" "$backup/after"
+```
+
+**If restore failed**, keep 18 selected and all controllers stopped. Wait
+for the one-off container to exit. Set the failed copy aside without deleting
+it, fix the cause, then repeat the restore block above with the same dump.
+Do not retry an old dump if a controller has run since the backup.
+
+```bash
+docker compose stop postgres &&
+docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
+  cd /var/lib/postgresql
+  test -f .restoring && test ! -e .restored || exit 1
+  if test -d 18; then
+    saved=$(mktemp -d failed.XXXXXXXX)
+    mv 18 "$saved/"
+    echo "Saved failed copy in $saved"
+  fi'
 ```
 
 **Check.** Require a silent `cmp` (schema version and per-table row hashes).
@@ -274,7 +293,7 @@ restore process. With 18 still selected, invalidate the restored copy so it
 cannot later replace newer intent. This leaves both volumes in place.
 
 ```bash
-docker compose stop postgres
+docker compose stop postgres &&
 docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
   cd /var/lib/postgresql
   if test -f .restored; then mv .restored .restoring; fi'
@@ -283,14 +302,14 @@ docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
 Set `PREFIXD_POSTGRES_MAJOR=16` in `.env`, then:
 
 ```bash
-docker compose up -d --wait postgres
-rows > "$backup/back"
-cmp "$backup/before" "$backup/back"
+docker compose up -d --wait postgres &&
+rows > "$backup/back" &&
+cmp "$backup/before" "$backup/back" &&
 docker compose start "$controller"
 ```
 
-Repeat the same operational checks. Keep interrupted or rejected 18 storage
-isolated; retry only with a verified unused destination. Never use `down -v`.
+Repeat the same operational checks. Keep the rejected 18 copy isolated.
+Never use `down -v`.
 After a controller starts on 18, recover on 18: the 16 copy can now resurrect
 withdrawn rules or lose pending deletions.
 

@@ -153,7 +153,12 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
       POSTGRES_DB: prefixd
     volumes:
-      - ./scripts/postgres-guard.sh:/postgres-guard.sh:ro
+      - type: bind
+        source: ./scripts/postgres-guard.sh
+        target: /postgres-guard.sh
+        read_only: true
+        bind:
+          create_host_path: false
       - postgres-data:/pg16:ro,nocopy
       - postgres18-data:/pg18:ro,nocopy
     healthcheck:

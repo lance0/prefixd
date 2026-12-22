@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 checkout = runpy.run_path(str(ROOT / "scripts/test-compose.py"))["disposable_checkout"]
 GUIDE = (ROOT / "docs/how-to/upgrading.md").read_text().split("## PostgreSQL 16 to 18\n")[1]
-BEFORE, RESTORE, START, RETIRE, BACK = re.findall(
+BEFORE, RESTORE, RETRY, START, RETIRE, BACK = re.findall(
     r"```bash\n(.*?)```", GUIDE.split("\n## ")[0], re.S
 )
 
@@ -127,15 +127,124 @@ class PostgresCompose(unittest.TestCase):
         self.assertIn(reason, refused.stderr)
         self.assertIn("PostgreSQL 16 to 18", refused.stderr)
 
-    def test_legacy_plain_up(self):
-        release = subprocess.check_output(
-            ["git", "show", "v0.30.0:docker-compose.yml"], cwd=ROOT, timeout=10
+    def postgres_override(self, settings):
+        self.override.write_text(
+            self.override.read_text().replace("  postgres:\n", f"  postgres:\n    {settings}\n")
         )
+
+    def test_custom_command_and_init(self):
+        for major in (16, 18):
+            with self.subTest(major=major):
+                self.project()
+                with self.dotenv.open("a") as file:
+                    file.write(f"PREFIXD_POSTGRES_MAJOR={major}\n")
+                init = self.root / "init.sql"
+                init.write_text("CREATE TABLE proof AS SELECT 'initialized' AS value;")
+                init.chmod(0o644)
+                self.postgres_override(
+                    'command: ["postgres", "-c", "max_connections=321"]\n'
+                    '    environment: {POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"}\n'
+                    "    shm_size: 128m\n"
+                    '    volumes: ["./init.sql:/docker-entrypoint-initdb.d/proof.sql:ro"]'
+                )
+                self.compose("up", "-d", "--wait", "postgres")
+                self.assertEqual(self.sql("show max_connections"), "321")
+                self.assertEqual(
+                    self.sql("select datcollate from pg_database where datname=current_database()"),
+                    "C",
+                )
+                self.assertEqual(self.sql("select value from proof"), "initialized")
+                self.assertIn(
+                    "131072", self.compose("exec", "-T", "postgres", "df", "-k", "/dev/shm").stdout
+                )
+                self.override.write_text(
+                    self.override.read_text().replace(
+                        '"postgres", "-c", "max_connections=321"', '"-c", "max_connections=234"'
+                    )
+                )
+                self.compose("up", "-d", "--wait", "postgres")
+                self.assertEqual(self.sql("show max_connections"), "234")
+
+    def legacy_compose(self):
+        base = self.root / "docker-compose.yml"
+        base.write_bytes(
+            subprocess.check_output(
+                ["git", "show", "v0.30.0:docker-compose.yml"], cwd=ROOT, timeout=10
+            )
+        )
+        return base
+
+    def test_legacy_bind(self):
+        for subdir in ("", "/cluster"):
+            with self.subTest(subdir=subdir):
+                self.project()
+                storage = self.root / "storage"
+                storage.mkdir()
+                path = "/var/lib/postgresql/data"
+                self.postgres_override(
+                    f'user: "{os.getuid()}:{os.getgid()}"\n'
+                    f'    environment: {{PGDATA: "{path}{subdir}"}}\n'
+                    f'    volumes: ["./storage:{path}"]'
+                )
+                base = self.legacy_compose()
+                self.compose("up", "-d", "--wait", "postgres")
+                old = self.seed(16)
+                shutil.copy(ROOT / base.name, base)
+                self.compose("up", "-d")
+                self.healthy("postgres")
+                self.assertEqual(self.identity(16), old)
+                self.compose("down")
+                storage.rename(self.root / "previous")
+                storage.mkdir()
+                self.refused("PGDATA" if subdir else "named PostgreSQL volume")
+
+    def test_custom_18_markers(self):
+        self.project(bootstrap=True)
+        storage = self.root / "storage"
+        storage.mkdir()
+        self.postgres_override(
+            f'user: "{os.getuid()}:{os.getgid()}"\n'
+            '    volumes: ["./storage:/var/lib/postgresql", "./storage:/pg18:ro"]'
+        )
+        self.compose("up", "-d", "--wait", "postgres")
+        old = self.seed(18)
+        self.compose("down")
+        self.override.write_text(self.override.read_text().replace(', "./storage:/pg18:ro"', ""))
+        (storage / ".restoring").touch()
+        self.refused("restore incomplete")
+        (storage / ".restoring").rename(storage / ".restored")
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.identity(18), old)
+
+    def test_missing_guard_keeps_running_database(self):
+        self.project()
+        base = self.legacy_compose()
+        self.compose("up", "-d", "--wait", "postgres")
+        old = self.seed(16)
+        container = self.compose("ps", "-q", "postgres").stdout.strip()
+
+        def started():
+            return subprocess.check_output(
+                ["docker", "inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", container],
+                timeout=15,
+            )
+
+        original = started()
+        shutil.copy(ROOT / base.name, base)
+        guard = self.root / "scripts/postgres-guard.sh"
+        guard.unlink()
+        result = self.compose("up", "-d", "postgres", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(guard.name, result.stderr)
+        self.assertFalse(guard.exists())
+        self.assertEqual(started(), original)
+        self.assertEqual(self.identity(16), old)
+
+    def test_legacy_plain_up(self):
         for profile in ("rustbgpd", "gobgp"):
             with self.subTest(profile=profile):
                 self.project(profile)
-                base = self.root / "docker-compose.yml"
-                base.write_bytes(release)
+                base = self.legacy_compose()
                 self.compose("up", "-d", "--wait", "--no-build")
                 old = self.seed(16)
                 previous = self.compose("ps", "-q", "postgres").stdout
@@ -255,6 +364,7 @@ class PostgresCompose(unittest.TestCase):
             )
             saved = self.sql(pending)
             self.assertTrue(saved)
+            started = time.monotonic()
             guide(self.root, self.env, "rustbgpd", BEFORE, SELECT, RESTORE)
             self.assertEqual(self.sql("show server_version_num")[:2], "18")
             self.assertEqual(self.sql(pending), saved)
@@ -268,6 +378,10 @@ class PostgresCompose(unittest.TestCase):
         self.assertEqual([m for m in before_start if m.startswith("Add")], baseline)
         guide(self.root, self.env, "rustbgpd", "controller=prefixd-rustbgpd", START)
         self.healthy(controller)
+        print(
+            f"Controller stop through healthy (leased={leased}): {time.monotonic() - started:.1f}s",
+            flush=True,
+        )
         port = self.compose("port", controller, "8080").stdout.strip()
         deadline = time.monotonic() + 120
         while True:
@@ -345,11 +459,9 @@ class PostgresCompose(unittest.TestCase):
 
     def test_interrupted_restore(self):
         self.project()
-        self.compose("up", "-d", "--wait", "postgres")
+        self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
         old = self.seed(16)
-        self.compose("stop", "postgres")
-        with self.dotenv.open("a") as file:
-            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
+        guide(self.root, self.env, "rustbgpd", BEFORE, SELECT)
         self.refused("restore incomplete")
         # No archive on stdin: initdb succeeds, pg_restore must fail, normal up must not adopt it.
         failed = self.compose(
@@ -361,6 +473,50 @@ class PostgresCompose(unittest.TestCase):
         self.dotenv.write_text(self.dotenv.read_text().replace("MAJOR=18", "MAJOR=16"))
         self.compose("up", "-d", "--wait", "postgres")
         self.assertEqual(self.identity(16), old)
+        self.compose("stop", "postgres")
+        self.dotenv.write_text(self.dotenv.read_text().replace("MAJOR=16", "MAJOR=18"))
+        rows = BEFORE[BEFORE.index("rows()") : BEFORE.index("backup=")]
+        guide(
+            self.root,
+            self.env,
+            "rustbgpd",
+            rows,
+            'backup=$(echo "$HOME"/prefixd-pg16.*)',
+            RETRY,
+            RESTORE,
+        )
+        self.assertEqual(self.sql("select value from proof"), old.split("|")[1])
+        self.compose(
+            "exec",
+            "-T",
+            "postgres",
+            "sh",
+            "-ec",
+            "test -s /var/lib/postgresql/failed.*/18/docker/PG_VERSION",
+        )
+
+    def test_shell_survives_failed_backup(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        # No schema_migrations table yet: rows must fail without stopping postgres.
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                BEFORE
+                + """
+status=$?
+test "$status" -ne 0 && test -d "$backup" && type -t rows &&
+test ! -e "$backup/final.dump" && touch "$HOME/survived"
+""",
+            ],
+            cwd=self.root,
+            env={**self.env, "HOME": str(self.root)},
+            timeout=60,
+            check=True,
+        )
+        self.assertTrue((self.root / "survived").exists())
+        self.assertEqual(self.sql("select 1"), "1")
 
     def test_wrong_storage(self):
         self.project(bootstrap=True)
