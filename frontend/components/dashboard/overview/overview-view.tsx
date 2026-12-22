@@ -136,7 +136,7 @@ function endedWords(count: number, endedIs: OverviewData["endedIs"]): string | n
 
   if (endedIs === "unknown") return "Ended rules are unknown"
 
-  if (endedIs === "newest") return count === 0 ? "None known to have ended" : `${count} or more ended this hour`
+  if (endedIs === "newest") return count === 0 ? "None known to have ended" : `${count}+ ended this hour`
 
   return `${count === 0 ? "None" : count} ended this hour`
 }
