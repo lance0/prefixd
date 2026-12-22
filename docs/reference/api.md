@@ -4815,6 +4815,13 @@ nothing; it is never treated as "unchanged". A missing source file returns a
 message telling the operator to restore the file or reload the configuration.
 FIFOs and devices are opened nonblocking and refused as not regular files.
 
+Just before it writes or publishes, each `PUT` and reload checks again that
+this controller still holds the [controller fence](../how-to/upgrading.md#controller-fence-and-rolling-deploys)
+it held when the request arrived. If it lost the fence while waiting, the
+request gets `503 standby`, or `503 fence_lost` if it has taken the fence back,
+and nothing is written or published. Losing the fence during the write itself
+is not detected.
+
 API `PUT`s and reload are serialized by the section locks. External editors do
 not take those locks, so a hand edit that lands exactly between the revision
 check and the atomic rename can still be overwritten. Use the API or an editor
@@ -5120,7 +5127,12 @@ Returns the correlation engine configuration with secrets redacted. See the [Cor
 }
 ```
 
-HMAC `secret_env` values are returned as-is (they name an environment variable, not a secret). No raw secret values are exposed.
+`secret_env` names the environment variable that holds an HMAC adapter's
+secret; the secret itself is never returned. The name is returned to every
+signed-in role when it starts with `PREFIXD_WEBHOOK_`, so an edited `GET` body
+can be sent back in the `PUT`. Any other value, which only a disabled adapter
+can hold, is left out in case a secret was put there by mistake. The `PUT` then
+refuses the adapter by name until you set `auth.secret_env`.
 
 ### Update Correlation Config
 
@@ -5161,7 +5173,7 @@ Validation rules (rejected with 400 on failure):
 - `default_weight` must be >= 0.0
 - `confidence_decay_half_life_seconds` must be <= 10 × `window_seconds`
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
-- Webhook adapter `name` must match `[a-z0-9-]{1,64}` and be unique
+- Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 

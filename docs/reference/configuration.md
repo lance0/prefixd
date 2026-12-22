@@ -873,11 +873,20 @@ only the active adapters need their secrets in the environment. Only an
 absent `correlation.yaml` selects inline settings. A dangling symlink,
 unreadable file or invalid configuration stops loading.
 The authenticated correlation editor saves to this standalone file, so saved
-changes also survive a daemon restart. The dashboard editors for playbooks,
-alerting and correlation keep unsaved drafts across failed refetches and newer
-saved versions. A dirty editor names what changed and requires reviewing the
-newer version before saving; discarding replaces the draft with the latest
-version, while a clean editor follows it.
+changes also survive a daemon restart.
+
+The dashboard's playbook, alerting and correlation editors save against the
+version they opened. If a newer version arrives while you have unsaved changes,
+or the controller refuses the save with a conflict, saving stays off. **Review
+the newer version** shows it beside your draft, with the changed lines marked,
+and lets you copy the draft; typed secrets are left out and listed so you can
+type them again. **Load the newer version** then replaces the draft, and you
+make the change again. Correlation settings, sources and webhook adapters share
+one file, so sources and adapters are locked while the settings have unsaved
+changes. The dashboard asks before you leave a page with unsaved changes through
+its own links, shortcuts or sign-out, or close the tab. It cannot ask when you
+use the browser's Back button, and it drops drafts when the session ends or a
+different person or role signs in.
 
 The multi-signal correlation engine groups related attack events from multiple detection sources and uses corroboration to make high-confidence mitigation decisions.
 

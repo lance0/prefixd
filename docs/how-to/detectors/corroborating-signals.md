@@ -39,69 +39,38 @@ sources:
       - customer_id    # Or any group for this customer
 ```
 
-Apply the change through the dashboard's **Config → Correlation** editor, or
-send the complete configuration as JSON (the API does not accept YAML). The
-route needs an Admin session or an admin API token; the header is read from a
-file descriptor (`-H @<(...)`, bash), so the token stays off the command line.
-Prepare the edit in two separate blocks: the first fetches the revision before
-copying the live base into a private temporary directory; the second sends the
-file after you edit it:
+Apply the change under **Correlation → Configuration** in the dashboard, or
+through the API, which takes JSON. The API needs an admin API token in
+`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Fetch the
+running configuration with its `revision`:
 
 ```bash
-(
-  umask 077
-  edit_dir="$HOME/prefixd-config-edit"
-  mkdir -m 700 -- "$edit_dir"
-  # Fetch the revision first, then copy the file that revision belongs to.
-  curl -fsS https://prefixd.example.com/v1/config/correlation \
-      -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-      -o "$edit_dir/live.json"
-  revision=$(jq -er '.revision' "$edit_dir/live.json")
-  # In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
-  cp /etc/prefixd/correlation.yaml "$edit_dir/correlation.yaml"
-  python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-    < "$edit_dir/correlation.yaml" > "$edit_dir/correlation.json"
-  cp "$edit_dir/correlation.json" "$edit_dir/original.json"
-  printf 'Edit %s/correlation.json, then run the send block (revision %s).\n' \
-    "$edit_dir" "$revision"
-)
+file=prefixd-correlation.json
+if [ -e "$file" ]; then
+  echo "$file is left from an earlier edit; send it or delete it first." >&2
+else
+  curl -fsS https://prefixd.example.com/v1/config/correlation -o "$file" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN")
+fi
 ```
+
+Edit `config` in that file and leave `revision` alone, then send the file back:
 
 ```bash
-(
-  umask 077
-  edit_dir="$HOME/prefixd-config-edit"
-  if cmp -s "$edit_dir/correlation.json" "$edit_dir/original.json"; then
-    echo "Edit $edit_dir/correlation.json before running the send block." >&2
-  else
-    revision=$(jq -er '.revision' "$edit_dir/live.json")
-    jq -n --slurpfile config "$edit_dir/correlation.json" --arg revision "$revision" \
-        '{config: $config[0], revision: $revision}' > "$edit_dir/put.json"
-    status=$(curl -sS -o "$edit_dir/reply.json" -w '%{http_code}' \
-        -X PUT https://prefixd.example.com/v1/config/correlation \
-        -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-        -H 'Content-Type: application/json' \
-        --data-binary @"$edit_dir/put.json")
-    case "$status" in
-      200) echo "Configuration saved."; rm -rf -- "$edit_dir" ;;
-      409) echo "Configuration changed; follow details.reason, then review and retry." >&2 ;;
-      *) cat "$edit_dir/reply.json" >&2 ;;
-    esac
-  fi
-)
+curl -sS --fail-with-body -X PUT https://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+  -H 'Content-Type: application/json' \
+  --data-binary @prefixd-correlation.json && rm prefixd-correlation.json
 ```
 
-The PUT replaces the entire file, so start from the live configuration rather
-than a checkout copy. In Compose the checkout file is not the live
-`/etc/prefixd/correlation.yaml` in `prefixd-config`. `GET` returns an opaque
-`revision` that the PUT must send beside `config`; do not send the `GET` body
-back as the PUT body because it omits HMAC adapter `secret_env` fields. Stop on
-`409 conflict_config_revision` and use its `details.reason`:
+The `PUT` replaces the whole file, without the comments of a hand-written one,
+and takes effect at once. A refusal changes nothing and keeps your edited file.
+On `409 conflict_config_revision`, rename that file, follow `details.reason`,
+fetch again and repeat your change:
 
-- `version_changed`: the running copy is newer. Fetch it, review your changes
-  against it, and use its revision.
-- `file_changed`: the file on disk changed. Run `POST /v1/config/reload`, then
-  fetch the reloaded configuration and use its revision.
+- `version_changed`: someone saved a newer configuration.
+- `file_changed`: the file on disk was edited. Run `POST /v1/config/reload`
+  before you fetch.
 
 The validator rejects:
 

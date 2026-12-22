@@ -34,14 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   how-to clients, check existing `alerting.yaml`, `correlation.yaml` and
   `.bak` modes and group access (use `chgrp` and `chmod g+s` on the directory
   to keep operator access), and note that external edits can still race the
-  check-to-rename window. Inventory has no `PUT`. The dashboard keeps unsaved
-  drafts across failed refetches and newer versions, names what changed, and
-  requires reviewing a newer version before a stale draft can overwrite it;
-  discarding replaces the draft with the latest configuration. See
+  check-to-rename window. Inventory has no `PUT`. See
   [configuration revisions](docs/reference/api.md#configuration-revisions),
   [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
   and
   [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
+- **`GET /v1/config/correlation` returns `secret_env` again.** An HMAC adapter's
+  `auth.secret_env` is the name of an environment variable, and the `GET` left
+  it out while the `PUT` required it, so every dashboard correlation save
+  failed once such an adapter existed. Every signed-in role can now read names
+  that start with `PREFIXD_WEBHOOK_`; any other value stays out of the reply.
+  The variable's value is never returned.
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
@@ -273,6 +276,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dashboard's playbook, alerting and correlation editors no longer
+  overwrite another person's save. After a conflict, or when a newer version
+  arrives during an edit, saving stays off and the newer version is shown
+  beside the draft, which can be copied before the newer version replaces it.
+  Editors lock while a save runs, and the dashboard asks before its own links,
+  shortcuts or sign-out drop unsaved changes.
 - A `possible late add` warning names the matching withdrawal when an
   unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
   expiry. The rule stays in the unknown count. See

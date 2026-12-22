@@ -101,68 +101,41 @@ webhook_adapters:
 
 In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; editing `configs/correlation.yaml` in the checkout has
-no effect. Apply the change with **Config → Correlation** in the dashboard, or
-send the complete configuration as JSON. Prepare the edit in two separate
-blocks: the first fetches the revision before copying the controller's file
-into a private temporary directory; the second sends it after you edit:
+no effect. Add the adapter under **Correlation → Configuration** in the
+dashboard, or through the API, which takes JSON. The API needs an admin API
+token in `PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line.
+Fetch the running configuration with its `revision`:
 
 ```bash
-(
-  umask 077
-  edit_dir="$HOME/prefixd-config-edit"
-  mkdir -m 700 -- "$edit_dir"
-  # Fetch the revision first, then copy the file that revision belongs to.
-  curl -fsS http://prefixd.example.com/v1/config/correlation \
-    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-    -o "$edit_dir/live.json"
-  revision=$(jq -er '.revision' "$edit_dir/live.json")
-  # In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
-  cp /etc/prefixd/correlation.yaml "$edit_dir/correlation.yaml"
-  python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-    < "$edit_dir/correlation.yaml" > "$edit_dir/correlation.json"
-  cp "$edit_dir/correlation.json" "$edit_dir/original.json"
-  printf 'Edit %s/correlation.json to add the adapter, then run the send block (revision %s).\n' \
-    "$edit_dir" "$revision"
-)
+file=prefixd-correlation.json
+if [ -e "$file" ]; then
+  echo "$file is left from an earlier edit; send it or delete it first." >&2
+else
+  curl -fsS http://prefixd.example.com/v1/config/correlation -o "$file" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN")
+fi
 ```
+
+Edit `config` in that file and leave `revision` alone, then send the file back:
 
 ```bash
-(
-  umask 077
-  edit_dir="$HOME/prefixd-config-edit"
-  if cmp -s "$edit_dir/correlation.json" "$edit_dir/original.json"; then
-    echo "Edit $edit_dir/correlation.json before running the send block." >&2
-  else
-    revision=$(jq -er '.revision' "$edit_dir/live.json")
-    jq -n --slurpfile config "$edit_dir/correlation.json" --arg revision "$revision" \
-      '{config: $config[0], revision: $revision}' > "$edit_dir/put.json"
-    status=$(curl -sS -o "$edit_dir/reply.json" -w '%{http_code}' \
-      -X PUT http://prefixd.example.com/v1/config/correlation \
-      -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-      -H 'Content-Type: application/json' \
-      --data-binary @"$edit_dir/put.json")
-    case "$status" in
-      200) echo "Configuration saved."; rm -rf -- "$edit_dir" ;;
-      409) echo "Configuration changed; follow details.reason, then review and retry." >&2 ;;
-      *) cat "$edit_dir/reply.json" >&2 ;;
-    esac
-  fi
-)
+curl -sS --fail-with-body -X PUT http://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+  -H 'Content-Type: application/json' \
+  --data-binary @prefixd-correlation.json && rm prefixd-correlation.json
 ```
 
-The route needs an Admin session or an admin API token in `PREFIXD_TOKEN`.
-The GET's opaque `revision` must accompany the `config` object, but do not
-send the `GET` response back as the PUT body: `GET` omits HMAC adapter
-`secret_env` fields. Edit the controller's `correlation.yaml` copy instead. A
-missing revision returns `400`; a conflict returns `409
-conflict_config_revision` with `details.reason`. Stop and recover from that
-reason: `version_changed` means fetch and review the newer copy;
-`file_changed` means `POST /v1/config/reload`, then fetch.
+The `PUT` replaces the whole file, without the comments of a hand-written one,
+and takes effect at once. A refusal changes nothing and keeps your edited file.
+On `409 conflict_config_revision`, rename that file, follow `details.reason`,
+fetch again and repeat your change:
 
-No restart is required, and the request replaces the whole file rather than
-merging with it. If you edit the file in the volume directly,
-`POST /v1/config/reload` re-reads it, including the inline `prefixd.yaml`
-correlation fallback when `correlation.yaml` is absent.
+- `version_changed`: someone saved a newer configuration.
+- `file_changed`: the file on disk was edited. Run `POST /v1/config/reload`
+  before you fetch.
+
+If you edit the file in the volume directly, `POST /v1/config/reload` re-reads
+it.
 
 ### 3. Configure Radware to POST
 
