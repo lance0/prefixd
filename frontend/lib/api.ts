@@ -2354,19 +2354,6 @@ export function serverErrors(input: Error): string[] {
 }
 
 // Parallel fetch for dashboard data (async-parallel pattern)
-export async function getDashboardData(): Promise<{
-  health: HealthResponse
-  stats: Stats
-  mitigations: Mitigation[]
-}> {
-  const [health, stats, mitigationsResp] = await Promise.all([
-    getHealthDetail(),
-    getStats(),
-    getMitigations({ status: ["active", "escalated"], limit: 100 }),
-  ])
-
-  return { health, stats, mitigations: mitigationsResp.mitigations }
-}
 
 // Operator management (admin only)
 
@@ -2781,35 +2768,6 @@ export async function previewEvent(event: SampleBan, policy: PreviewPolicy): Pro
     method: "POST",
     body: JSON.stringify({ event, policy }),
   })
-}
-
-// Timeseries
-
-export interface TimeseriesBucket {
-  bucket: string
-  count: number
-}
-
-export interface TimeseriesResponse {
-  metric: string
-  buckets: TimeseriesBucket[]
-}
-
-export async function getTimeseries(params?: {
-  metric?: string
-  range?: string
-  bucket?: string
-}): Promise<TimeseriesResponse> {
-  const searchParams = new URLSearchParams()
-
-  if (params?.metric) searchParams.set("metric", params.metric)
-
-  if (params?.range) searchParams.set("range", params.range)
-
-  if (params?.bucket) searchParams.set("bucket", params.bucket)
-  const query = searchParams.toString()
-
-  return fetchApi<TimeseriesResponse>(`/v1/stats/timeseries${query ? `?${query}` : ""}`)
 }
 
 // IP History

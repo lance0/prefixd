@@ -89,11 +89,10 @@ export function RuleRate({ row, attack }: { row: RuleRow; attack: Attack | null 
 
 /** A line without axes; the number beside it says what it is. Plain SVG, since there can be many. */
 export function Spark({ attack, color, className }: { attack: Attack; color: string; className?: string }) {
-  const { points } = attack
-  const top = Math.max(1, ...points.map(({ bps }) => bps))
-  const first = points[0].t
-  const whole = Math.max(1, (points.at(-1)?.t ?? first) - first)
-  const line = points.map(({ t, bps }) => `${(((t - first) / whole) * 100).toFixed(1)},${(31 - (bps / top) * 29).toFixed(1)}`).join(" ")
+  const { times, bps } = attack
+  const top = Math.max(1, ...bps)
+  const whole = Math.max(1, times[times.length - 1] - times[0])
+  const line = bps.map((rate, index) => `${(((times[index] - times[0]) / whole) * 100).toFixed(1)},${(31 - (rate / top) * 29).toFixed(1)}`).join(" ")
 
   return (
     <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true" className={cn("overflow-visible", className)}>

@@ -11,8 +11,10 @@ export interface Attack {
   key: string
   address: string
   vector: string
-  /** 0 where nothing was reported. A report without a rate adds nothing here. */
-  points: { t: number; bps: number }[]
+  /** The same list for all attacks of an answer. */
+  times: number[]
+  /** The rate at each of the `times`, 0 where nothing was reported. A report without a rate adds nothing here. */
+  bps: number[]
   /** The latest report that is not a call-off. */
   last: Event
   /** The latest reports, newest first. */
@@ -44,8 +46,8 @@ function timesOf(start: number, end: number): number[] {
   return [...times, end]
 }
 
-function pointsOf(bans: Event[], times: number[]): Attack["points"] {
-  const points = times.map((t) => ({ t, bps: 0 }))
+function ratesOf(bans: Event[], times: number[]): number[] {
+  const rates = times.map(() => 0)
 
   for (const { bps, ingested_at } of bans) {
     const at = Date.parse(ingested_at)
@@ -53,12 +55,20 @@ function pointsOf(bans: Event[], times: number[]): Attack["points"] {
     if (bps === null) continue
 
     for (let index = times.findLastIndex((t) => t < at) + 1; index < times.length && times[index] < at + REPORT_HOLDS_MS; index++) {
-      points[index].bps = Math.max(points[index].bps, bps)
+      rates[index] = Math.max(rates[index], bps)
     }
   }
 
-  return points
+  return rates
 }
+
+/** By the latest report. An attack without news keeps its object, so nothing about it is drawn again. */
+const built = new WeakMap<Event, { start: number; end: number; reports: Event[]; attack: Attack }>()
+
+/** The last result for each window, since more than one part of a page asks for the same. */
+const results = new WeakMap<ReportPage, Map<number, AttackRates>>()
+
+const sameList = <T>(a: T[], b: T[]) => a.length === b.length && a.every((item, index) => item === b[index])
 
 /**
  * The reported rate of every attack over the window that ends at `end`. Where the
@@ -66,6 +76,16 @@ function pointsOf(bans: Event[], times: number[]): Attack["points"] {
  * without data must not look like a time without attacks.
  */
 export function attackRates(page: ReportPage, end: number, windowMs: number): AttackRates {
+  const last = results.get(page)?.get(windowMs)
+
+  if (last?.span[1] === end) return last
+  const found = addUp(page, end, windowMs)
+  results.set(page, (results.get(page) ?? new Map<number, AttackRates>()).set(windowMs, found))
+
+  return found
+}
+
+function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
   const wanted = end - windowMs
   const shortened = !reportsCover(page, wanted)
   const oldest = page.events.at(-1)
@@ -89,22 +109,29 @@ export function attackRates(page: ReportPage, end: number, windowMs: number): At
     const [last] = bans
 
     if (!last) return []
+    const earlier = built.get(last)
+
+    if (earlier && earlier.start === start && earlier.end === end && earlier.attack.open === open.has(key) && sameList(earlier.reports, group)) return [earlier.attack]
     const rates = bans.flatMap(({ bps }) => (bps === null ? [] : [bps]))
 
-    return [{
-      key, address: last.victim_ip, vector: last.vector, points: pointsOf(bans, times), last,
+    const attack: Attack = {
+      key, address: last.victim_ip, vector: last.vector, times, bps: ratesOf(bans, times), last,
       recent: group.slice(0, 6),
       detectors: [...new Set(bans.map(({ source }) => source))].toSorted(),
       peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,
       reports: bans.length,
       open: open.has(key),
-    }]
+    }
+
+    built.set(last, { start, end, reports: group, attack })
+
+    return [attack]
   })
 
   return { span: [start, end], shortened, attacks }
 }
 
-export const rateNow = (attack: Attack | null | undefined) => attack?.points.at(-1)?.bps ?? 0
+export const rateNow = (attack: Attack | null | undefined) => attack?.bps.at(-1) ?? 0
 
 /* The colors of the chart --------------------------------------------------- */
 
@@ -132,6 +159,7 @@ export function assignSlots(held: ReadonlyMap<string, number>, attacks: Sized[])
 
   // What is over comes first in the line of those that give up their color, then the smallest.
   const order = attacks.toSorted((a, b) => Number(b.open) - Number(a.open) || size(b.key) - size(a.key))
+  const place = new Map(order.map(({ key }, index) => [key, index]))
 
   for (const { key, open } of order) {
     if (slots.has(key)) continue
@@ -143,12 +171,11 @@ export function assignSlots(held: ReadonlyMap<string, number>, attacks: Sized[])
       continue
     }
 
-    if (!open) continue
-    const last = order.findLast((other) => slots.has(other.key))
-    const slot = last && slots.get(last.key)
+    const [last, slot] = [...slots].reduce((a, b) => ((place.get(a[0]) ?? 0) > (place.get(b[0]) ?? 0) ? a : b))
 
-    if (!last || slot === undefined || (last.open && size(key) < CLEARLY_LARGER * Math.max(1, size(last.key)))) continue
-    slots.delete(last.key)
+    // The attacks after this one are smaller, so they get no color either.
+    if (!open || (known.get(last)?.open && size(key) < CLEARLY_LARGER * Math.max(1, size(last)))) break
+    slots.delete(last)
     slots.set(key, slot)
   }
 

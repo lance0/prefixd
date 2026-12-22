@@ -14,21 +14,18 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
-    "@number-flow/react": "0.6.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "d3-shape": "3.2.1",
     "geist": "1.10.0",
     "js-yaml": "^5.6.1",
     "lucide-react": "^1.95.0",
-    "motion": "^15.0.3",
     "next": "^16.5.3",
     "next-themes": "^0.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "recharts": "3.11.3",
     "swr": "^2.5.1",
-    "tailwind-merge": "^3.7.3",
-    "tailwindcss-animate": "^1.0.7"
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.99.0",
@@ -36,6 +33,7 @@
     "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
+    "@types/d3-shape": "3.2.0",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

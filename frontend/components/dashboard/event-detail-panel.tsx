@@ -1,7 +1,6 @@
 "use client"
 
 import { useRef, useState, type RefObject } from "react"
-import { motion } from "motion/react"
 import { X, Copy, Check, ExternalLink } from "lucide-react"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
@@ -15,7 +14,6 @@ import type { Event } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { toast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
-import { useReducedMotion } from "@/hooks/use-reduced-motion"
 import { isConfidence } from "@/lib/confidence"
 import { MISSING, formatBps, formatPps, formatRelative } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -49,7 +47,6 @@ function parsePorts(portsJson: string): number[] {
 export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDetailPanelProps) {
   const { formatTime } = useTimeFormat()
   const [copied, setCopied] = useState<string | null>(null)
-  const reducedMotion = useReducedMotion()
   const openerRef = useRef<HTMLElement | null>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
 
@@ -92,13 +89,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
         }}
         className="inset-y-0 right-0 left-auto block h-dvh max-h-none w-full max-w-lg translate-x-0 translate-y-0 overflow-visible rounded-none border-0 bg-transparent p-0 shadow-none data-open:animate-none data-closed:animate-none max-md:p-0"
       >
-        <motion.div
-          initial={reducedMotion ? false : { x: "100%", opacity: 0.5 }}
-          animate={{ x: 0, opacity: 1 }}
-          exit={reducedMotion ? undefined : { x: "100%", opacity: 0.5 }}
-          transition={{ duration: 0.15, ease: "easeOut" }}
-          className="h-full overflow-y-auto overscroll-contain border-l bg-popover shadow-md"
-        >
+        <div className="h-full overflow-y-auto overscroll-contain bg-popover shadow-md ring-1 ring-foreground/10 duration-150 animate-in slide-in-from-right">
           <DialogTitle className="sr-only">Event details</DialogTitle>
           <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b bg-popover px-4 py-3">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -228,7 +219,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
                 View mitigations for {event.victim_ip}
             </Button>
           </div>
-        </motion.div>
+        </div>
       </DialogContent>
     </Dialog>
   )

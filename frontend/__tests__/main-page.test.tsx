@@ -99,6 +99,21 @@ describe.each(views)("the %s", (view) => {
     expect(document.querySelector("[data-item]")).toBe(within(needs).getAllByRole("button")[0])
   })
 
+  it("waits for the speaker before it draws a rule, but not for long", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      controller.route("GET", "/v1/speaker/routes", () => new Promise<Response>(() => {}))
+      await open(view)
+      await act(() => vi.advanceTimersByTimeAsync(500))
+      expect(screen.queryAllByRole("button", { name: "203.0.113.1" })).toHaveLength(0)
+      await act(() => vi.advanceTimersByTimeAsync(1500))
+      expect((await screen.findAllByRole("button", { name: "203.0.113.1" })).length).toBeGreaterThan(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("says that attacks may be missing when the groups cannot be read", async () => {
     controller.route("GET", "/v1/signal-groups", () => failure(500))
     await open(view)

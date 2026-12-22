@@ -170,7 +170,7 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
     if (operations.reason !== "not_confirmed") return { id: "operations", serious: true, lead: "Operations incident state is unavailable." }
     const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
 
-    // Otherwise the Live panel says it; it is normal for a few minutes after a start.
+    // otherwise the connection panel says it; it is normal for a few minutes after a start.
     if (oldest < OLD_WITHDRAWAL_SECONDS) return null
 
     return {
@@ -269,6 +269,9 @@ export function ControllerStrip() {
   const [first, ...others] = useWarnings()
 
   if (!first) return null
+
+  // Said, but not shown: a line that comes and goes would move the page with every load.
+  if (first.id === "checking") return <p role="status" aria-label="Controller warning" className="sr-only">{first.lead}</p>
 
   const Icon = first.serious ? TriangleAlert : CircleAlert
 

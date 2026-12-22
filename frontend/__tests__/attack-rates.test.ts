@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { Event } from "@/lib/api"
 import { assignSlots, attackRates, MINUTE, rateNow, type Attack } from "@/lib/attack-rates"
-import { highestTotal, markersOf, seriesOf, stack } from "@/lib/rates-chart"
+import { highestTotal, layersOf, markersOf, rateTicks, seriesOf, stack } from "@/lib/rates-chart"
 import { ENDED, ruleRow, type RuleRow } from "@/lib/rule-row"
 
 const end = Date.parse("2026-12-22T12:00:00Z")
@@ -22,17 +22,23 @@ const page = (events: Event[], has_more = false) => ({ events, has_more })
 describe("the reported rate of each attack", () => {
   it("holds the highest report of the last two minutes and is 0 only where nothing was reported", () => {
     const { attacks: [attack], shortened } = attackRates(page([report("203.0.113.1", 10, 5e9), report("203.0.113.1", 10.5, 8e9), report("203.0.113.1", 70, 1e9)]), end, HOUR)
-    const at = (ago: number) => attack.points.find(({ t }) => t === end - ago * MINUTE)?.bps
+    const at = (ago: number) => attack.bps[attack.times.indexOf(end - ago * MINUTE)]
 
     expect(shortened).toBe(false)
     expect([at(11), at(10), at(9), at(8)]).toEqual([0, 8e9, 8e9, 0])
     expect(attack.peak).toBe(8e9)
   })
 
+  it("adds up each window of the same reports", () => {
+    const reports = page([report("203.0.113.1", 1, 5e9)])
+    expect(attackRates(reports, end, HOUR).span).toEqual([end - HOUR, end])
+    expect(attackRates(reports, end, 15 * MINUTE).span).toEqual([end - 15 * MINUTE, end])
+  })
+
   it("begins where the loaded reports begin, and says so, instead of drawing zero", () => {
     const partial = attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, HOUR)
     expect(partial).toMatchObject({ shortened: true, span: [end - 20 * MINUTE, end] })
-    expect(partial.attacks[0].points[0].t).toBe(end - 20 * MINUTE)
+    expect(partial.attacks[0].times[0]).toBe(end - 20 * MINUTE)
 
     // The same reports answer a shorter window in full.
     expect(attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, 15 * MINUTE)).toMatchObject({ shortened: false, span: [end - 15 * MINUTE, end] })
@@ -114,5 +120,20 @@ describe("the stacked chart", () => {
     expect(seriesOf(attacks, slotOf).map(({ label }) => label)).toEqual(["203.0.113.1", "2 more"])
     expect(highestTotal(attacks)).toBe(12)
     expect(attacks.map(rateNow)).toEqual([3, 4, 5])
+  })
+})
+
+describe("the scales of the chart", () => {
+  it.each([[0, [0, 0.5, 1]], [8.8e9, [0, 5e9, 10e9]], [23.7e9, [0, 10e9, 20e9, 30e9]], [6e9, [0, 2e9, 4e9, 6e9]], [6.1e9, [0, 2.5e9, 5e9, 7.5e9]]])("ends above %d", (highest, ticks) => {
+    expect(rateTicks(highest)).toEqual(ticks)
+  })
+
+  it("stacks the series so that the top line is the total", () => {
+    const { attacks } = attackRates(page([report("203.0.113.1", 1, 3e9), report("203.0.113.2", 1, 1e9)]), end, HOUR)
+    const slotOf = ({ key }: { key: string }) => (key.startsWith("203.0.113.1") ? 0 : null)
+    const points = stack(attacks, slotOf)
+    const layers = layersOf(points, seriesOf(attacks, slotOf))
+    expect(layers.map(({ key, low, high }) => [key, low.at(-1), high.at(-1)])).toEqual([["other", 0, 1e9], ["s0", 1e9, 4e9]])
+    expect(points.at(-1)?.total).toBe(4e9)
   })
 })

@@ -1,7 +1,7 @@
 "use client"
 
-import { useId, useMemo } from "react"
-import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from "recharts"
+import { memo, useId, useMemo, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { area, curveMonotoneX } from "d3-shape"
 import { ShieldCheck } from "lucide-react"
 import { Swatch } from "@/components/dashboard/overview/legend"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -9,25 +9,27 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useMedia } from "@/hooks/use-media"
 import { MINUTE, type Attack, type AttackRates } from "@/lib/attack-rates"
 import { formatBps } from "@/lib/format"
-import { clockTicks, markersOf, seriesOf, stack, type Point, type Series, type SlotOf } from "@/lib/rates-chart"
+import { clockTicks, layersOf, markersOf, rateTicks, seriesOf, stack, type Layer, type Point, type Series, type SlotOf } from "@/lib/rates-chart"
 import { actionWords, type RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
-const TICK = { fill: "var(--muted-foreground)", fontSize: 12 }
+// An open page draws this again every few seconds for days, so it is plain SVG that
+// stretches, with words in HTML above it. Nothing is measured, so nothing jumps.
 
 const MOST_NAMED = 6
 
-function MarkerButton({ viewBox, rows, onSelect }: { viewBox?: { x?: number; y?: number }; rows: RuleRow[]; onSelect: (id: string) => void }) {
+/** Above the chart and not part of it, since the chart library works through each line of its own for every change. */
+const MarkerLine = memo(function MarkerLine({ left, rows, onSelect }: { left: string; rows: RuleRow[]; onSelect: (id: string) => void }) {
   const { formatClock } = useTimeFormat()
   const [first] = rows
 
   return (
-    <foreignObject x={(viewBox?.x ?? 0) - 12} y={(viewBox?.y ?? 0) - 26} width={24} height={24} className="overflow-visible">
+    <div className="pointer-events-none absolute top-1.5 bottom-7 flex w-6 -translate-x-1/2 flex-col items-center gap-0.5" style={{ left }}>
       <Tooltip>
         <TooltipTrigger
           aria-label={rows.length === 1 ? `Rule added for ${first.address}` : `${rows.length} rules added about ${formatClock(first.start)}`}
           onClick={() => onSelect(first.id)}
-          className="flex size-6 items-center justify-center rounded-full bg-background text-[11px] font-medium text-foreground tabular-nums ring-1 ring-foreground/25 hover:ring-foreground/60"
+          className="pointer-events-auto flex size-6 shrink-0 items-center justify-center rounded-full bg-background text-[11px] font-medium text-foreground tabular-nums ring-1 ring-foreground/25 hover:ring-foreground/60"
         >
           {rows.length === 1 ? <ShieldCheck className="size-3.5" /> : rows.length > 99 ? "99+" : rows.length}
         </TooltipTrigger>
@@ -38,9 +40,10 @@ function MarkerButton({ viewBox, rows, onSelect }: { viewBox?: { x?: number; y?:
           {rows.length > MOST_NAMED ? <span className="block">and {rows.length - MOST_NAMED} more</span> : null}
         </TooltipContent>
       </Tooltip>
-    </foreignObject>
+      <span aria-hidden="true" className="flex-1 border-l border-dashed border-foreground/22" />
+    </div>
   )
-}
+}, (a, b) => a.left === b.left && a.onSelect === b.onSelect && a.rows.length === b.rows.length && a.rows.every((row, index) => row.id === b.rows[index].id))
 
 function RateTooltip({ point, series }: { point: Point | undefined; series: Series[] }) {
   const { formatClock } = useTimeFormat()
@@ -65,11 +68,121 @@ function RateTooltip({ point, series }: { point: Point | undefined; series: Seri
   )
 }
 
-/** The rate at its line, with a rim in the page's color so that it reads on top of the areas. */
-function InsideTick({ y = 0, payload }: { y?: number | string; payload?: { value: number } }) {
-  return payload?.value
-    ? <text x="100%" dx={-16} y={Number(y) + 15} textAnchor="end" fontSize={12} fill="var(--foreground)" fillOpacity={0.8} stroke="var(--background)" strokeOpacity={0.7} strokeWidth={3} paintOrder="stroke">{formatBps(payload.value)}</text>
-    : <g />
+const percent = (share: number) => `${(share * 100).toFixed(2)}%`
+
+/** What is under the pointer, or at the place that was chosen with the arrow keys. */
+function Reader({ times, words, children }: { times: number[]; words: (index: number) => string; children: (index: number) => ReactNode }) {
+  const [held, setHeld] = useState<number | null>(null)
+  const { formatClock } = useTimeFormat()
+  const last = times.length - 1
+  const index = held === null ? null : Math.min(held, last)
+  const start = times[0]
+  const whole = Math.max(1, times[last] - start)
+
+  function onPointerMove({ clientX, currentTarget }: PointerEvent) {
+    const { left, width } = currentTarget.getBoundingClientRect()
+    const at = start + ((clientX - left) / Math.max(1, width)) * whole
+    const next = times.findIndex((t) => t >= at)
+    const after = next === -1 ? last : next
+    setHeld(after > 0 && at - times[after - 1] < times[after] - at ? after - 1 : after)
+  }
+
+  function onKeyDown(event: KeyboardEvent) {
+    const from = index ?? last
+    const to = { ArrowLeft: from - 1, ArrowRight: from + 1, Home: 0, End: last }[event.key]
+
+    if (to === undefined) return
+    event.preventDefault()
+    setHeld(Math.min(last, Math.max(0, to)))
+  }
+
+  const share = index === null ? 0 : (times[index] - start) / whole
+
+  return (
+    <div
+      role="slider"
+      tabIndex={0}
+      aria-label="Time on the chart"
+      aria-valuemin={0}
+      aria-valuemax={last}
+      aria-valuenow={index ?? last}
+      aria-valuetext={`${formatClock(times[index ?? last])}, ${words(index ?? last)}`}
+      onPointerMove={onPointerMove}
+      onPointerLeave={() => setHeld(null)}
+      onKeyDown={onKeyDown}
+      onBlur={() => setHeld(null)}
+      className="absolute inset-0 touch-pan-y rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {index === null ? null : (
+        <>
+          <span className="absolute inset-y-0 w-px bg-foreground/30" style={{ left: percent(share) }} />
+          <div className="pointer-events-none absolute top-1 z-10" style={share > 0.5 ? { right: `calc(${percent(1 - share)} + 12px)` } : { left: `calc(${percent(share)} + 12px)` }}>{children(index)}</div>
+        </>
+      )}
+    </div>
+  )
+}
+
+interface PlotProps {
+  times: number[]
+  layers: Layer[]
+  /** Minutes between the words of the time scale. */
+  every?: number
+  isWall?: boolean
+  words: (index: number) => string
+  tip: (index: number) => ReactNode
+  /** Drawn over the areas. */
+  children?: ReactNode
+  className?: string
+}
+
+/** Areas over time with their scales. */
+function Plot({ times, layers, every, isWall = false, words, tip, children, className }: PlotProps) {
+  const { formatTick } = useTimeFormat()
+  const id = useId().replaceAll(":", "")
+  const start = times[0]
+  const whole = Math.max(1, times[times.length - 1] - start)
+  const scale = rateTicks(Math.max(0, ...layers.flatMap(({ high }) => high)))
+  const top = scale[scale.length - 1]
+
+  const paths = useMemo(() => layers.map(({ key, color, low, high }) => {
+    const band = area<number>().curve(curveMonotoneX).digits(1)
+      .x((t) => ((t - start) / whole) * 1000)
+      .y0((_, index) => 1000 - (low[index] / top) * 1000)
+      .y1((_, index) => 1000 - (high[index] / top) * 1000)
+
+    return { key, color, fill: band(times) ?? "", line: band.lineY1()(times) ?? "" }
+  }), [layers, times, start, whole, top])
+
+  return (
+    <div data-slot="chart" className={cn("relative isolate w-full min-w-0 text-xs text-muted-foreground tabular-nums contain-[layout]", className)}>
+      <div className={cn("absolute right-0 bottom-7", isWall ? "top-8 left-0" : "top-2 left-16")}>
+        {scale.map((value) => <span key={value} aria-hidden="true" className="absolute inset-x-0 border-t" style={{ bottom: percent(value / top) }} />)}
+        <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true" className="absolute inset-0 size-full">
+          <defs>
+            {layers.map(({ key, color }) => (
+              <linearGradient key={key} id={`${id}-${key}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={color} stopOpacity={0.5} />
+                <stop offset="100%" stopColor={color} stopOpacity={0.08} />
+              </linearGradient>
+            ))}
+          </defs>
+          {paths.map(({ key, color, fill, line }) => (
+            <g key={key}>
+              <path d={fill} fill={`url(#${id}-${key})`} />
+              <path d={line} fill="none" stroke={color} strokeWidth={isWall ? 2 : 1.5} vectorEffect="non-scaling-stroke" />
+            </g>
+          ))}
+        </svg>
+        {scale.map((value) => (isWall
+          ? value > 0 ? <span key={value} aria-hidden="true" className="absolute right-4 mt-1 text-foreground/80 [text-shadow:0_0_3px_var(--background),0_0_3px_var(--background)]" style={{ top: percent(1 - value / top) }}>{formatBps(value)}</span> : null
+          : <span key={value} aria-hidden="true" className="absolute right-full mr-2 translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{value === 0 ? "0" : formatBps(value)}</span>))}
+        {clockTicks([start, start + whole], every).map((t) => <span key={t} aria-hidden="true" className="absolute top-full mt-2 -translate-x-1/2" style={{ left: percent((t - start) / whole) }}>{formatTick(t)}</span>)}
+        <Reader times={times} words={words}>{tip}</Reader>
+      </div>
+      {children}
+    </div>
+  )
 }
 
 interface RatesChartProps {
@@ -82,81 +195,56 @@ interface RatesChartProps {
   className?: string
 }
 
+const NONE: RuleRow[] = []
+
+const ignore = () => {}
+
 /** The reported traffic of all attacks, stacked. */
-export default function RatesChart({ rates: { attacks, span }, slotOf, kind = "card", rules = [], onSelect = () => {}, className }: RatesChartProps) {
-  const { formatTick } = useTimeFormat()
-  const id = useId().replaceAll(":", "")
+export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind = "card", rules = NONE, onSelect = ignore, className }: RatesChartProps) {
   const isPhone = useMedia("(max-width: 767px)")
   const isWall = kind === "wall"
-  const points = useMemo(() => stack(attacks, slotOf), [attacks, slotOf])
-  const series = seriesOf(attacks, slotOf)
   const markers = isWall ? markersOf(rules, span, (isPhone ? 8 : 3) * MINUTE) : []
 
+  const { points, series, times, layers } = useMemo(() => {
+    const stacked = stack(attacks, slotOf)
+    const shown = seriesOf(attacks, slotOf)
+
+    return { points: stacked, series: shown, times: stacked.map(({ t }) => t), layers: layersOf(stacked, shown) }
+  }, [attacks, slotOf])
+
   return (
-    <div data-slot="chart" className={cn("w-full min-w-0 overflow-hidden text-xs [&_.recharts-cartesian-grid_line]:stroke-border [&_.recharts-surface]:outline-hidden", className)}>
-      <ResponsiveContainer initialDimension={{ width: 800, height: 240 }}>
-        <AreaChart data={points} margin={{ top: isWall ? 32 : 8, right: 0, bottom: 0, left: 0 }}>
-          <defs>
-            {series.map(({ key, color }) => (
-              <linearGradient key={key} id={`${id}-${key}`} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor={color} stopOpacity={0.5} />
-                <stop offset="100%" stopColor={color} stopOpacity={0.08} />
-              </linearGradient>
-            ))}
-          </defs>
-          <CartesianGrid vertical={false} />
-          {isWall
-            ? <YAxis orientation="right" mirror tickCount={4} tickLine={false} axisLine={false} tick={InsideTick} />
-            : <YAxis width={62} tickCount={4} tick={TICK} tickLine={false} axisLine={false} tickFormatter={(value: number) => (value === 0 ? "0" : formatBps(value))} />}
-          <XAxis dataKey="t" type="number" domain={[span[0], span[1]]} ticks={clockTicks(span)} tick={TICK} tickLine={false} axisLine={false} tickMargin={8} interval="equidistantPreserveStart" minTickGap={24} tickFormatter={(value: number) => formatTick(value)} />
-          <ChartTooltip isAnimationActive={false} cursor={{ stroke: "var(--foreground)", strokeOpacity: 0.3 }} content={({ active, payload }) => <RateTooltip point={active ? payload?.[0]?.payload : undefined} series={series} />} />
-          {series.toReversed().map(({ key, color }) => (
-            <Area key={key} dataKey={key} stackId="attacks" type="monotone" stroke={color} strokeWidth={isWall ? 2 : 1.5} fill={`url(#${id}-${key})`} isAnimationActive={false} />
-          ))}
-          {markers.map(({ t, rows }) => (
-            <ReferenceLine key={rows[0].id} x={t} stroke="var(--foreground)" strokeOpacity={0.22} strokeDasharray="2 4" label={<MarkerButton rows={rows} onSelect={onSelect} />} />
-          ))}
-        </AreaChart>
-      </ResponsiveContainer>
-    </div>
+    <Plot
+      times={times}
+      layers={layers}
+      isWall={isWall}
+      words={(index) => (points[index].total > 0 ? formatBps(points[index].total) : "no reports")}
+      tip={(index) => <RateTooltip point={points[index]} series={series} />}
+      className={className}
+    >
+      {markers.map(({ t, rows }) => <MarkerLine key={rows[0].id} left={percent((t - span[0]) / (span[1] - span[0]))} rows={rows} onSelect={onSelect} />)}
+    </Plot>
   )
-}
+})
 
 /** One attack alone, for the panel and the page of a rule. */
-export function AttackChart({ attack, color, className }: { attack: Attack; color: string; className?: string }) {
-  const { formatTick } = useTimeFormat()
-  const id = useId().replaceAll(":", "")
-  const span = [attack.points[0].t, attack.points.at(-1)?.t ?? 0] as const
+export function AttackChart({ attack: { times, bps }, color, className }: { attack: Attack; color: string; className?: string }) {
+  const { formatClock } = useTimeFormat()
+
+  const layers = useMemo(() => [{ key: "rate", color, low: bps.map(() => 0), high: bps }], [bps, color])
+  const words = (index: number) => (bps[index] > 0 ? formatBps(bps[index]) : "No reports")
 
   return (
-    <div data-slot="chart" className={cn("w-full min-w-0 overflow-hidden text-xs [&_.recharts-cartesian-grid_line]:stroke-border [&_.recharts-surface]:outline-hidden", className)}>
-      <ResponsiveContainer initialDimension={{ width: 340, height: 130 }}>
-        <AreaChart data={attack.points} margin={{ top: 6, right: 4, bottom: 0, left: 0 }}>
-          <defs>
-            <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={color} stopOpacity={0.3} />
-              <stop offset="100%" stopColor={color} stopOpacity={0.02} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid vertical={false} />
-          <YAxis width={66} tickCount={3} tick={TICK} tickLine={false} axisLine={false} tickFormatter={(value: number) => (value === 0 ? "0" : formatBps(value))} />
-          <XAxis dataKey="t" type="number" domain={[span[0], span[1]]} tick={TICK} tickLine={false} axisLine={false} tickMargin={8} ticks={clockTicks(span, 20)} tickFormatter={(value: number) => formatTick(value)} />
-          <ChartTooltip
-            isAnimationActive={false}
-            cursor={{ stroke: "var(--foreground)", strokeOpacity: 0.3 }}
-            content={({ active, payload }) => {
-              const point: Attack["points"][number] | undefined = active ? payload?.[0]?.payload : undefined
-
-              return point ? (
-                <div className="flex gap-4 rounded-lg bg-popover px-3 py-2 text-xs tabular-nums shadow-lg ring-1 ring-foreground/10">
-                  <span className="text-muted-foreground">{formatTick(point.t)}</span><span className="font-medium">{point.bps > 0 ? formatBps(point.bps) : "No reports"}</span>
-                </div>
-              ) : null
-            }}
-          />
-          <Area dataKey="bps" type="monotone" stroke={color} strokeWidth={1.75} fill={`url(#${id})`} isAnimationActive={false} />
-        </AreaChart>
-      </ResponsiveContainer>
-    </div>
+    <Plot
+      times={times}
+      layers={layers}
+      every={20}
+      words={words}
+      tip={(index) => (
+        <div className="flex gap-4 rounded-lg bg-popover px-3 py-2 whitespace-nowrap shadow-lg ring-1 ring-foreground/10">
+          <span>{formatClock(times[index])}</span><span className="font-medium text-popover-foreground">{words(index)}</span>
+        </div>
+      )}
+      className={className}
+    />
   )
 }

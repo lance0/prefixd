@@ -1,7 +1,7 @@
 import { MINUTE, slotColor, type Attack, type Slot } from "./attack-rates"
 import { vectorName, type RuleRow } from "./rule-row"
 
-// What the chart draws, without the chart library.
+// What the chart draws.
 
 type SeriesKey = "s0" | "s1" | "s2" | "s3" | "other"
 
@@ -37,18 +37,47 @@ export function seriesOf(attacks: Attack[], slotOf: SlotOf): Series[] {
 
 /** The rates of all attacks at each time, those without a color added together. */
 export function stack(attacks: Attack[], slotOf: SlotOf): Point[] {
-  const rows = (attacks[0]?.points ?? []).map(({ t }): Point => ({ t, total: 0, s0: 0, s1: 0, s2: 0, s3: 0, other: 0 }))
+  const rows = (attacks[0]?.times ?? []).map((t): Point => ({ t, total: 0, s0: 0, s1: 0, s2: 0, s3: 0, other: 0 }))
 
   for (const attack of attacks) {
     const key = keyOf(slotOf(attack))
 
-    attack.points.forEach(({ bps }, index) => {
+    attack.bps.forEach((bps, index) => {
       rows[index][key] += bps
       rows[index].total += bps
     })
   }
 
   return rows
+}
+
+/** An area between two lines. */
+export interface Layer {
+  key: string
+  color: string
+  low: number[]
+  high: number[]
+}
+
+/** The series on top of each other, the first one at the top. */
+export function layersOf(points: Point[], series: Series[]): Layer[] {
+  let low = points.map(() => 0)
+
+  return series.toReversed().map(({ key, color }) => {
+    const below = low
+    low = below.map((value, index) => value + points[index][key])
+
+    return { key, color, low: below, high: low }
+  })
+}
+
+/** Round rates from 0 to at least the highest one, about four of them. */
+export function rateTicks(highest: number): number[] {
+  const least = Math.max(1, highest) / 3
+  const power = 10 ** Math.floor(Math.log10(least))
+  const step = ([1, 2, 2.5, 5].find((factor) => factor * power >= least) ?? 10) * power
+
+  return Array.from({ length: Math.ceil(Math.max(1, highest) / step) + 1 }, (_, index) => index * step)
 }
 
 /** Round times inside the span, so that no label hangs over an edge. */
@@ -93,9 +122,11 @@ export function markersOf(rows: RuleRow[], [start, end]: readonly [number, numbe
   })
 }
 
-/** Of all attacks together, over the same points. */
+/** Of all attacks together, at the same times. */
 export function highestTotal(attacks: Attack[]): number {
-  const { points = [] } = attacks[0] ?? {}
+  const totals = (attacks[0]?.times ?? []).map(() => 0)
 
-  return points.reduce((highest, _, index) => Math.max(highest, attacks.reduce((sum, attack) => sum + attack.points[index].bps, 0)), 0)
+  for (const { bps } of attacks) bps.forEach((rate, index) => { totals[index] += rate })
+
+  return Math.max(0, ...totals)
 }

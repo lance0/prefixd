@@ -1,7 +1,6 @@
 "use client"
 
 import { useState, type ReactNode } from "react"
-import NumberFlow from "@number-flow/react"
 import dynamic from "next/dynamic"
 import { ChevronRight, CircleHelp } from "lucide-react"
 import { Address, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
@@ -32,20 +31,16 @@ export interface Selection {
 
 const UNITS = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"]
 
-/** One decimal, so that the number and its unit keep their width while it moves. */
+/** One decimal, so that the number and its unit keep their width while it changes. */
 export function BigRate({ bps, unitClassName }: { bps: number; unitClassName?: string }) {
   const step = bps < 1000 ? 0 : Math.min(UNITS.length - 1, Math.floor(Math.log10(bps) / 3))
 
   return (
     <span className="inline-flex items-baseline gap-1.5 proportional-nums">
-      <NumberFlow value={bps / 1000 ** step} format={step > 0 ? { minimumFractionDigits: 1, maximumFractionDigits: 1 } : { maximumFractionDigits: 0 }} />
+      {(bps / 1000 ** step).toFixed(step > 0 ? 1 : 0)}
       <span className={cn("text-base font-normal tracking-normal text-muted-foreground", unitClassName)}>{UNITS[step]}</span>
     </span>
   )
-}
-
-export function BigCount({ value }: { value: number }) {
-  return <NumberFlow value={value} className="proportional-nums" />
 }
 
 const MOST_NEEDS = 4

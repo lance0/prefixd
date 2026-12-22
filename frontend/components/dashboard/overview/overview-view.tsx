@@ -1,9 +1,9 @@
 "use client"
 
-import { memo, useState, type ReactNode } from "react"
+import { memo, useDeferredValue, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowDown, ArrowUp, ShieldCheck, TriangleAlert } from "lucide-react"
-import { BigCount, BigRate, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, RouterNote, RuleAction, RuleEnd, RuleRate, Spark, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -13,7 +13,7 @@ import { useAttackRates } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
 import { MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { formatBps } from "@/lib/format"
-import { highestTotal, seriesOf } from "@/lib/rates-chart"
+import { seriesOf } from "@/lib/rates-chart"
 import { matchWords, vectorName, type RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 import { Legend } from "./legend"
@@ -31,8 +31,7 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
 }
 
 function Stats({ data }: { data: OverviewData }) {
-  const { attacks, rates, rules, ended, ruleOf, health, status, total } = data
-  const highest = highestTotal(attacks)
+  const { attacks, rates, rules, ended, ruleOf, health, status, total, highest } = data
   const open = attacks.filter((attack) => attack.open)
   const silent = open.filter(({ peak }) => peak === null).length
   const covered = open.filter((attack) => ruleOf(attack)).length
@@ -45,18 +44,18 @@ function Stats({ data }: { data: OverviewData }) {
   return (
     <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">
       <Stat label="Reported traffic" value={hasReports && total !== null ? <BigRate bps={total} /> : unknown(rates.status === "loading")} note={!hasReports ? null : silent > 0 ? `${silent} ${silent === 1 ? "attack has" : "attacks have"} no rate` : highest > 0 ? `Highest ${formatBps(highest)}` : "Nothing this hour"} />
-      <Stat label="Attacks" value={hasReports ? <BigCount value={open.length} /> : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : open.length === 0 ? "None reported now" : covered === open.length ? "All have a rule" : `${covered} with a rule, ${open.length - covered} without`} />
-      <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? <BigCount value={rules.length} /> : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : `${ended.length === 0 ? "None" : ended.length} ended this hour`} />
-      <Stat label="Routers connected" value={health ? (routers ? <><BigCount value={routers.up} /><span className="text-base font-normal tracking-normal text-muted-foreground"> of {routers.watched}</span></> : <span className="text-muted-foreground">Not observed</span>) : unknown(status === "loading" || status === "current")} note={health ? (health.automation?.state === "active" ? "Automation is on" : health.automation?.state === "paused" ? "Automation is paused" : "Automation state is unknown") : null} />
+      <Stat label="Attacks" value={hasReports ? open.length : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : open.length === 0 ? "None reported now" : covered === open.length ? "All have a rule" : `${covered} with a rule, ${open.length - covered} without`} />
+      <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : `${ended.length === 0 ? "None" : ended.length} ended this hour`} />
+      <Stat label="Routers connected" value={health ? (routers ? <>{routers.up}<span className="text-base font-normal tracking-normal text-muted-foreground"> of {routers.watched}</span></> : <span className="text-muted-foreground">Not observed</span>) : unknown(status === "loading" || status === "current")} note={health ? (health.automation?.state === "active" ? "Automation is on" : health.automation?.state === "paused" ? "Automation is paused" : "Automation state is unknown") : null} />
     </dl>
   )
 }
 
 const RANGES = [[15, "15m"], [30, "30m"], [60, "1h"]] as const
 
-function Traffic({ data: { slotOf } }: { data: OverviewData }) {
+const Traffic = memo(function Traffic({ slotOf }: Pick<OverviewData, "slotOf">) {
   const [minutes, setMinutes] = useState<number>(60)
-  const rates = useAttackRates(minutes * MINUTE)
+  const rates = useDeferredValue(useAttackRates(minutes * MINUTE))
   const series = seriesOf(rates.attacks, slotOf)
   const coverage = useCoverage(rates)
 
@@ -79,7 +78,7 @@ function Traffic({ data: { slotOf } }: { data: OverviewData }) {
       </CardContent>
     </Card>
   )
-}
+})
 
 /** Drawn at once. More of them would make every second expensive, and nobody reads that far here. */
 const MOST_ROWS = 50
@@ -114,7 +113,7 @@ const RuleLine = memo(function RuleLine({ row, attack, color, isSelected, onSele
       <td className="max-w-0 min-w-0 pr-3 pl-4 @2xl:pl-2">
         <span className="flex items-center gap-2">
           <StatusDot tone={row.tone} className="@2xl:hidden" />
-          <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm"><Address>{row.address}</Address></button>
+          <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
           <span className="truncate text-muted-foreground @max-2xl:hidden">{row.service}</span>
         </span>
         <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
@@ -172,7 +171,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
             <tr className="h-9 border-t bg-muted/40 text-xs text-muted-foreground">
               {columns.map(([key, label]) => (
                 <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.isDown ? "descending" : "ascending") : undefined} className={cn("text-left font-normal", CELL[key], key === "status" && "pl-4", key === "address" && "w-1/3 pl-4 @2xl:pl-2", key === "end" && "pr-4")}>
-                  <button type="button" onClick={() => toggle(key)} className={cn("inline-flex items-center gap-1 rounded-sm whitespace-nowrap hover:text-foreground", sort?.key === key && "text-foreground")}>
+                  <button type="button" onClick={() => toggle(key)} className={cn("inline-flex h-9 items-center gap-1 rounded-sm whitespace-nowrap hover:text-foreground", sort?.key === key && "text-foreground")}>
                     {label}{sort?.key === key ? (sort.isDown ? <ArrowDown aria-hidden="true" className="size-3" /> : <ArrowUp aria-hidden="true" className="size-3" />) : null}
                   </button>
                 </th>
@@ -190,17 +189,17 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
 }
 
 /** Numbers, the traffic of the last hour, and the rules. */
-export function OverviewView({ data, selection }: { data: OverviewData; selection: Selection }) {
+export const OverviewView = memo(function OverviewView({ data, selection }: { data: OverviewData; selection: Selection }) {
   const isQuiet = data.status === "current" && data.rules.length === 0
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <Stats data={data} />
-      <Traffic data={data} />
+      <Traffic slotOf={data.slotOf} />
       <div className={cn("grid grid-cols-[minmax(0,1fr)] gap-4", isQuiet && "@4xl:grid-cols-[2fr_1fr]")}>
         <RulesTable data={data} selection={selection} />
         {isQuiet ? <Ready health={data.health} /> : null}
       </div>
     </div>
   )
-}
+})

@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo } from "react"
+import { useDeferredValue, useMemo } from "react"
 import useSWR, { unstable_serialize, useSWRConfig } from "swr"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { getEvents, type Event } from "@/lib/api"
@@ -48,6 +48,7 @@ function same(a: Event, b: Event): boolean {
 async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
   const readAt = controllerNow()
   const [newest] = known?.events ?? []
+  const held = new Map(known?.events.map((event) => [event.event_id, event]))
   const again = newest ? Date.parse(newest.ingested_at) - READ_AGAIN_MS : null
   const from = again === null ? undefined : new Date(again).toISOString()
   const read: Event[] = []
@@ -57,7 +58,11 @@ async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
 
   for (let count = 0; count < MOST_PAGES; count++) {
     const answer = await getEvents({ limit: PAGE, start: from, cursor })
-    read.push(...answer.events)
+    read.push(...answer.events.map((event) => {
+      const last = held.get(event.event_id)
+
+      return last && same(last, event) ? last : event
+    }))
     cursor = answer.next_cursor ?? undefined
     more = answer.has_more
 
@@ -74,7 +79,7 @@ async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
   const page: ReportPage = { events: kept < all.length ? all.slice(0, kept) : all, has_more: beyond || kept < all.length }
 
   // The same object when nothing changed, so that nothing is added up again.
-  const unchanged = known && known.has_more === page.has_more && known.events.length === page.events.length && page.events.every((event, index) => same(event, known.events[index]))
+  const unchanged = known && known.has_more === page.has_more && known.events.length === page.events.length && page.events.every((event, index) => event === known.events[index])
 
   return { page: unchanged ? known : page, readAt }
 }
@@ -91,20 +96,25 @@ const NOTHING: ReportPage = { events: [], has_more: false }
 export function useAttackRates(windowMs: number): AttackRatesView {
   const { cache } = useSWRConfig()
 
-  const { data, error } = useSWR<Loaded>(KEY, () => {
+  const { data: latest, error } = useSWR<Loaded>(KEY, () => {
     // SAFETY: only this hook writes under its key.
     const known = cache.get(unstable_serialize(KEY))?.data as Loaded | undefined
 
     return loadReports(known?.page)
   }, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
 
+  // Adding up takes a while with many attacks, so it does not hold up what is due at once.
+  const data = useDeferredValue(latest)
   const readAt = data?.readAt ?? null
   // Between two answers the end moves with the clock; without answers it stays.
   const isStale = useEverySecond((now) => (readAt !== null && now - readAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
-  const tick = useEverySecond((now) => Math.floor(now / 10_000) * 10_000)
+  const tick = useDeferredValue(useEverySecond((now) => Math.floor(now / 10_000) * 10_000))
   const end = isStale && readAt !== null ? readAt : tick
   const page = data?.page
   const rates = useMemo(() => attackRates(page ?? NOTHING, end, windowMs), [page, end, windowMs])
 
-  return { ...rates, page, status: page ? (isStale ? "stale" : "current") : error ? "failed" : "loading" }
+  const status = page ? (isStale ? "stale" : "current") : error ? "failed" : "loading"
+
+  // The same object until something changes, so that a second in which nothing did draws nothing.
+  return useMemo(() => ({ ...rates, page, status }), [rates, page, status])
 }

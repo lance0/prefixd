@@ -130,23 +130,36 @@ function unbanSelects(unban: string, attack: string): boolean {
   return unban === "unknown" || unban === attack || (isUdp(unban) && isUdp(attack))
 }
 
+/** The chart and the title ask the same about thousands of reports. */
+const lastOpen = new WeakMap<Event[], { now: number; open: Event[] }>()
+
 /**
  * The reports of attacks that a detector made in the last 15 minutes and has not
  * called off since. A report counts whatever came of it, also without a recorded
  * outcome, and only the same detector can call its own attack off.
  */
 export function openReports(events: Event[], now: number): Event[] {
+  const last = lastOpen.get(events)
+
+  if (last?.now === now) return last.open
+
   const oldestFirst = events
-    .filter((event) => now - Date.parse(event.ingested_at) <= RECENT_REPORT_MS)
+    .flatMap((event) => {
+      const at = Date.parse(event.ingested_at)
+
+      return now - at <= RECENT_REPORT_MS ? [{ event, at }] : []
+    })
     .toReversed()
-    .toSorted((a, b) => Date.parse(a.ingested_at) - Date.parse(b.ingested_at))
+    .toSorted((a, b) => a.at - b.at)
 
   let open: Event[] = []
 
-  for (const event of oldestFirst) {
+  for (const { event } of oldestFirst) {
     if (event.action === "ban") open.push(event)
     else open = open.filter((ban) => ban.source !== event.source || ban.victim_ip !== event.victim_ip || !unbanSelects(event.vector, ban.vector))
   }
+
+  lastOpen.set(events, { now, open })
 
   return open
 }

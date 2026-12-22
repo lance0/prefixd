@@ -213,11 +213,6 @@
   font-feature-settings: "ss09";
 }
 
-/* The fading edge of a rolling number must not move it off its line. */
-number-flow-react {
-  --number-flow-mask-height: 0.05em;
-  line-height: 1.1;
-}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -1,6 +1,6 @@
 "use client"
 
-import { useMemo } from "react"
+import { useDeferredValue, useEffect, useMemo, useState } from "react"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useMitigations } from "@/hooks/use-api"
@@ -10,6 +10,7 @@ import type { HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
 import { nowTitle, reportedAddresses, reportsCover, RECENT_REPORT_MS, ruleOrigin, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
+import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
 
 /** Something that waits for a person: a rule in trouble, or an attack that has no rule yet. */
@@ -25,6 +26,8 @@ export interface Need {
 
 /** Everything that the Overview and the Live view show. */
 export interface OverviewData {
+  /** False until the first answers are in, so that they are drawn in one step and nothing moves after it. */
+  isSettled: boolean
   status: NowView["status"]
   /** One sentence about now. It never says more than is known. */
   title: string
@@ -44,6 +47,8 @@ export interface OverviewData {
   namesOf: (address: string) => { customer: string; service: string } | null
   /** All rates added up, or null when none of the open attacks was reported with one. */
   total: number | null
+  /** The highest sum of the last hour. */
+  highest: number
   health: HealthResponse | undefined
 }
 
@@ -85,16 +90,60 @@ export function useNames(): Names {
   }, [data])
 }
 
+function sameFields<T extends object>(a: T, b: T): boolean {
+  if (a === b) return true
+  const [left, right] = [Object.values(a), Object.values(b)]
+
+  return left.length === right.length && left.every((value, index) => value === right[index])
+}
+
+/** The same list as last time while its items say the same. The clock asks every second, and most seconds change nothing. */
+function useSteady<T extends object>(list: T[]): T[] {
+  const [held, setHeld] = useState(list)
+
+  if (held === list || (held.length === list.length && list.every((item, index) => sameFields(item, held[index])))) return held
+  setHeld(list)
+
+  return list
+}
+
+/** A slow answer does not hold back the others for longer than this. */
+const LONGEST_WAIT_MS = 1_500
+
+/** True from the first time that everything is loaded, or when that takes too long. */
+function useSettled(isLoaded: boolean): boolean {
+  const [isSettled, setIsSettled] = useState(isLoaded)
+
+  if (isLoaded && !isSettled) setIsSettled(true)
+
+  useEffect(() => {
+    const timer = setTimeout(() => setIsSettled(true), LONGEST_WAIT_MS)
+
+    return () => clearTimeout(timer)
+  }, [])
+
+  return isSettled || isLoaded
+}
+
 export function useOverview(): OverviewData {
-  const view = useNowView()
+  // The states are worked out at once for every page; what this page makes of them can wait for a key or a click.
+  const view = useDeferredValue(useNowView())
   const rates = useAttackRates(HOUR)
   const past = useMitigations({ status: ["expired", "withdrawn"], limit: 100 }).data?.mitigations ?? NO_ROWS
   const names = useNames()
   const { formatClock } = useTimeFormat()
-  const { status, waiting } = view
+  const { status, waiting, context: { speakerEvidence: { speaker }, health: detail } } = view
   const { attacks: found, page, span: [, end] } = rates
 
-  const rules = view.rules.map(({ mitigation, state }) => ruleRow(mitigation, state, names)).toSorted(byUrgency)
+  const rows = useSteady(view.rules.map(({ mitigation, state }) => ruleRow(mitigation, state, names)))
+
+  const { rules, ruleOf } = useMemo(() => {
+    const sorted = rows.toSorted(byUrgency)
+    // The first one is the one that is listed first, which needs a person most.
+    const byAttack = new Map(sorted.toReversed().map((row) => [attackKey(row.mitigation), row]))
+
+    return { rules: sorted, ruleOf: ({ key }: Pick<Attack, "key">) => byAttack.get(key) ?? null }
+  }, [rows])
 
   const ended = useMemo(() => past
     .map((mitigation) => ruleRow(mitigation, ENDED, names))
@@ -102,29 +151,30 @@ export function useOverview(): OverviewData {
     .filter((row) => row.end > end - HOUR)
     .toSorted((a, b) => b.end - a.end), [past, names, end])
 
-  const { attacks, byKey, slotOf } = useMemo(() => {
+  const { attacks, attackOf, slotOf, total, highest } = useMemo(() => {
     slots = assignSlots(slots, found.filter(({ peak }) => peak !== null))
     const colors = slots
     const place = ({ key }: Attack) => colors.get(key) ?? colors.size
+    const byKey = new Map(found.map((attack) => [attack.key, attack]))
+    const open = found.filter((attack) => attack.open)
 
     return {
       slotOf: ({ key }: Pick<Attack, "key">): Slot => colors.get(key) ?? null,
       attacks: found.toSorted((a, b) => Number(b.open) - Number(a.open) || place(a) - place(b) || (b.peak ?? 0) - (a.peak ?? 0) || a.key.localeCompare(b.key)),
-      byKey: new Map(found.map((attack) => [attack.key, attack])),
+      attackOf: (rule: Pick<Mitigation, "victim_ip" | "vector">) => byKey.get(attackKey(rule)) ?? null,
+      total: open.length === 0 || open.some(({ peak }) => peak !== null) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
+      highest: highestTotal(found),
     }
   }, [found])
 
-  // The first one is the one that is listed first, which needs a person most.
-  const ruleByKey = new Map(rules.toReversed().map((row) => [attackKey(row.mitigation), row]))
-
-  const needs: Need[] = [
+  const needs = useSteady<Need>([
     ...rules.flatMap((rule): Need[] => (rule.tone === "bad"
       ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule }]
       : [])),
     ...waiting.map(({ group, attack }): Need => ({
       id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `No rule yet. ${attack.problem}`, detail: attack.detail, rule: null,
     })),
-  ]
+  ])
 
   const reported = useMemo(() => reportedAddresses(page?.events ?? [], end), [page, end])
 
@@ -142,14 +192,13 @@ export function useOverview(): OverviewData {
         }
       : { state: status })
 
-  return {
-    status, title, needs, rules, ended, rates, attacks,
-    needsUnknown: view.attacks === "unknown" && status === "current",
-    slotOf,
-    total: attacks.some(({ open, peak }) => open && peak !== null) || attacks.every(({ open }) => !open) ? attacks.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
-    attackOf: (rule) => byKey.get(attackKey(rule)) ?? null,
-    ruleOf: ({ key }) => ruleByKey.get(key) ?? null,
-    namesOf: (address) => names.byAddress.get(address) ?? null,
-    health: status === "current" ? view.context.health : undefined,
-  }
+  const needsUnknown = view.attacks === "unknown" && status === "current"
+  const health = status === "current" ? view.context.health : undefined
+  const namesOf = useMemo(() => (address: string) => names.byAddress.get(address) ?? null, [names])
+
+  const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
+
+  return useMemo(() => ({
+    isSettled, status, title, needs, needsUnknown, rules, ended, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
+  }), [isSettled, status, title, needs, needsUnknown, rules, ended, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
 }

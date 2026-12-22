@@ -1,17 +1,17 @@
 "use client"
 
-import { memo, type ReactNode } from "react"
+import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigCount, BigRate, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
 import type { OverviewData } from "@/hooks/use-overview"
 import { attackKey, MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { formatBps } from "@/lib/format"
-import { clockTicks, highestTotal, seriesOf } from "@/lib/rates-chart"
+import { clockTicks, seriesOf } from "@/lib/rates-chart"
 import { actionWords, matchWords, noRuleWords, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
@@ -25,8 +25,8 @@ function Figure({ label, children, aside }: { label: string; children: ReactNode
 }
 
 function Hero({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { attacks, rates, rules, ended, slotOf, status, total } = data
-  const highest = highestTotal(attacks)
+  const { attacks, rates, rules, ended, slotOf, status, total, highest } = data
+  const both = useMemo(() => [...rules, ...ended], [rules, ended])
   const series = seriesOf(attacks, slotOf)
   const coverage = useCoverage(rates)
   const hasReports = rates.page !== undefined
@@ -42,12 +42,12 @@ function Hero({ data, selection }: { data: OverviewData; selection: Selection })
             {hasReports && total !== null ? <BigRate bps={total} unitClassName="text-2xl tracking-tight" /> : rates.status === "loading" ? <Skeleton className="h-12 w-52" /> : <span className="text-3xl tracking-tight text-muted-foreground">Unknown</span>}
           </dd>
         </div>
-        <Figure label="Attacks">{hasReports ? <BigCount value={attacks.filter((attack) => attack.open).length} /> : unknown(rates.status === "loading")}</Figure>
-        <Figure label="Active rules" aside={<RouterNote />}>{hasRules ? <BigCount value={rules.length} /> : unknown(status === "loading")}</Figure>
+        <Figure label="Attacks">{hasReports ? attacks.filter((attack) => attack.open).length : unknown(rates.status === "loading")}</Figure>
+        <Figure label="Active rules" aside={<RouterNote />}>{hasRules ? rules.length : unknown(status === "loading")}</Figure>
         <Figure label="Highest this hour">{hasReports ? (highest > 0 ? formatBps(highest) : "None") : unknown(rates.status === "loading")}</Figure>
       </dl>
-      <div className={cn("mt-3 h-52", series.length > 0 && "-mx-4 lg:-mx-6")}>
-        {series.length > 0 ? <RatesChart kind="wall" rates={{ ...rates, attacks }} slotOf={slotOf} rules={[...rules, ...ended]} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
+      <div className={cn("mt-3 h-52", (series.length > 0 || rates.status === "loading") && "-mx-4 lg:-mx-6")}>
+        {series.length > 0 ? <RatesChart kind="wall" rates={rates} slotOf={slotOf} rules={both} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
       </div>
       <div className="mt-2 flex min-h-4 flex-wrap justify-between gap-x-8 gap-y-1 text-xs text-muted-foreground"><Legend series={series} className="text-foreground" />{coverage ? <p>{coverage}</p> : null}</div>
     </section>
@@ -97,6 +97,8 @@ function Attacks({ data, selection }: { data: OverviewData; selection: Selection
   const { attacks, ruleOf, slotOf, namesOf } = data
   const open = attacks.filter((attack) => attack.open)
   const shown = open.slice(0, MOST_CARDS)
+
+  if (data.rates.status === "loading") return <Skeleton className="h-60" />
 
   if (open.length === 0) return null
 
@@ -214,7 +216,7 @@ function Timeline({ data: { rules, ended, rates: { span: [, end] }, status }, se
 }
 
 /** For a screen on a wall: the traffic from edge to edge, the attacks as cards, the rules on a time line. */
-export function LiveView({ data, selection }: { data: OverviewData; selection: Selection }) {
+export const LiveView = memo(function LiveView({ data, selection }: { data: OverviewData; selection: Selection }) {
   const isQuiet = data.status === "current" && data.rules.length === 0 && data.attacks.every((attack) => !attack.open)
 
   return (
@@ -225,4 +227,4 @@ export function LiveView({ data, selection }: { data: OverviewData; selection: S
       {isQuiet ? <Ready health={data.health} /> : null}
     </div>
   )
-}
+})

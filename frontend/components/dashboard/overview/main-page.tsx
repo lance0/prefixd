@@ -1,14 +1,15 @@
 "use client"
 
-import { useEffect, useEffectEvent, useRef, useState } from "react"
+import { useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import { LiveView } from "@/components/dashboard/overview/live-view"
 import { OverviewView } from "@/components/dashboard/overview/overview-view"
 import { Needs, type Selection } from "@/components/dashboard/overview/parts"
 import { AttackPanel, RulePanel } from "@/components/dashboard/rule-details"
-import { useView } from "@/components/dashboard/view-switch"
+import { useView, type View } from "@/components/dashboard/view-switch"
 import { useWithdraw, WithdrawProvider } from "@/components/dashboard/withdraw-provider"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
+import { Skeleton } from "@/components/ui/skeleton"
 import { useMedia } from "@/hooks/use-media"
 import { useOverview, type Need, type OverviewData } from "@/hooks/use-overview"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -76,9 +77,26 @@ const main = () => document.getElementById("main-content")
 /** Dialogs and menus that are open, other than the details. */
 const OTHER_LAYER = ':is([role="dialog"], [role="alertdialog"], [role="menu"])[data-open]:not([data-details])'
 
+/** The outline of the page. */
+function Loading({ view }: { view: View }) {
+  const card = "h-[111px]"
+
+  return (
+    <div aria-hidden="true" className="grid gap-4">
+      {view === "live" ? <Skeleton className="h-83" /> : null}
+      <div className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4"><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /></div>
+      {view === "live" ? null : <Skeleton className="h-88" />}
+      <Skeleton className="h-74" />
+    </div>
+  )
+}
+
 function Content() {
   const view = useView()
   const data = useOverview()
+  // The large parts are drawn in small steps, so that new data never holds up a key or a click.
+  const deferred = useDeferredValue(data)
+  const later = deferred.isSettled ? deferred : data
   const router = useRouter()
   const withdraw = useWithdraw()
   const { canWithdraw } = usePermissions()
@@ -87,7 +105,7 @@ function Content() {
   const [selected, setSelected] = useState<string | null>(null)
   const subject = useSubject(selected, data)
   const popup = useRef<HTMLDivElement>(null)
-  const selection: Selection = { id: selected, select: setSelected }
+  const selection = useMemo((): Selection => ({ id: selected, select: setSelected }), [selected])
 
   function close() {
     const from = selected
@@ -142,8 +160,12 @@ function Content() {
     <div data-shows-rules data-wide={view === "live" || (isWide && panel) ? "" : undefined} className="flex">
       <div className={cn("@container grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-4 pt-5", isWide && panel && "pr-6")}>
         <h1 className="min-h-7 text-xl font-semibold tracking-tight text-balance">{data.title}</h1>
-        <Needs data={data} selection={selection} />
-        {view === "live" ? <LiveView data={data} selection={selection} /> : <OverviewView data={data} selection={selection} />}
+        {data.isSettled ? (
+          <>
+            <Needs data={data} selection={selection} />
+            {view === "live" ? <LiveView data={later} selection={selection} /> : <OverviewView data={later} selection={selection} />}
+          </>
+        ) : <Loading view={view} />}
       </div>
       {isWide ? (panel ? (
         <aside data-details aria-label="Details" className="sticky top-(--bar) -mr-6 -mb-16 flex h-[calc(100dvh-var(--bar))] w-100 shrink-0 flex-col border-l bg-card">{panel}</aside>

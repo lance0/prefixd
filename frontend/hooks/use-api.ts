@@ -231,18 +231,6 @@ export function useAuditLog(params?: Parameters<typeof api.getAuditLog>[0] | nul
   })
 }
 
-// Parallel fetch all dashboard data in one request (async-parallel pattern)
-export function useDashboard() {
-  return useSWR(
-    "dashboard",
-    api.getDashboardData,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-      revalidateOnFocus: true,
-    }
-  )
-}
-
 // Operator management (admin only); `enabled: false` skips the request for other roles.
 export function useOperators(enabled = true) {
   return useSWR(
@@ -329,19 +317,6 @@ export function useConfigPlaybooks(enabled = true) {
     enabled ? "config-playbooks" : null,
     api.getConfigPlaybooks,
     { refreshInterval: 0, revalidateOnFocus: true }
-  )
-}
-
-export function useTimeseries(metric?: string, range?: string, bucket?: string) {
-  const key = ["timeseries", metric || "mitigations", range || "24h", bucket || "1h"]
-
-  return useSWR(
-    key,
-    () => api.getTimeseries({ metric, range, bucket }),
-    {
-      refreshInterval: 30000,
-      revalidateOnFocus: true,
-    }
   )
 }
 

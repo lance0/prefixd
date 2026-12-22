@@ -234,14 +234,26 @@ function sameStrings(left: string[] | null | undefined, right: string[] | null |
 
 /** Compare prefixes as the backend does: `2001:0DB8::1/128` and `2001:db8::1/128` are one route. */
 function samePrefix(left: string | null | undefined, right: string | null | undefined): boolean {
-  return canonicalPrefix(left) === canonicalPrefix(right)
+  return left === right || canonicalPrefix(left) === canonicalPrefix(right)
 }
+
+/** Every rule is compared again with each read of the speaker, and its prefix stays the same. */
+const canonical = new Map<string, string>()
+
+const MOST_PREFIXES = 10_000
 
 function canonicalPrefix(value: string | null | undefined): string {
   if (!value) return ""
-  const parsed = parseDestination(value)
+  const known = canonical.get(value)
 
-  return parsed?.networkAligned ? parsed.prefix : value.trim()
+  if (known !== undefined) return known
+  const parsed = parseDestination(value)
+  const prefix = parsed?.networkAligned ? parsed.prefix : value.trim()
+
+  if (canonical.size >= MOST_PREFIXES) canonical.clear()
+  canonical.set(value, prefix)
+
+  return prefix
 }
 
 function sameTcpFlags(
@@ -656,7 +668,8 @@ export function EvidenceLadder({
   const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop, refreshFailed })
 
   if (compact) {
-    const name = `Evidence for ${mitigation.victim_ip}: ${rungs.map((rung) => `${rung.shortLabel} ${displayState(rung)}`).join(", ")}`
+    // The same words as on the screen, for voice control.
+    const name = `Evidence for ${mitigation.victim_ip}: ${rungs.map((rung) => `${rung.shortLabel}: ${displayState(rung)}`).join(" ")}`
 
     // One tab stop per ladder. The list row navigates on click, so the trigger keeps
     // its own clicks and activation keys from reaching the row.
