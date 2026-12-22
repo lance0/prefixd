@@ -281,6 +281,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Review configuration changes before saving.** Playbook, alerting and
+  correlation editors in the dashboard open one review dialog before sending a
+  save. It names playbook mode, action, addition, removal and order changes;
+  alerting destination, operational incident and event-filter changes; and
+  correlation enabled state, thresholds, sources and adapter changes. Below
+  that, it diffs the version the draft started from against the exact request
+  body with three context lines and a **Show all lines** control. Secret values
+  never appear: changed alerting secrets read `changed`, and headers and
+  correlation HMAC `secret_env` values are masked. A playbook switch to
+  observe runs its controller check first and shows the takeover confirmations
+  in the same dialog. Editing, a reload or a new revision closes the dialog and
+  keeps the draft; a save with no changes sends nothing and says so. See the
+  [configuration guide](docs/reference/configuration.md#correlation).
 - **[Observe a playbook before enforcing it](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it).**
   Set `mode: observe` on a playbook to keep it out of every real decision.
   Before a switch to observe, prefixd names the playbooks that may take over,

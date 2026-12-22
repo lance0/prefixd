@@ -883,17 +883,34 @@ The authenticated correlation editor saves to this standalone file, so saved
 changes also survive a daemon restart.
 
 The dashboard's playbook, alerting and correlation editors save against the
-version they opened. If a newer version arrives while you have unsaved changes,
-or the controller refuses the save with a conflict, saving stays off. **Review
-the newer version** shows it beside your draft, with the changed lines marked,
-and lets you copy the draft; typed secrets are left out and listed so you can
-type them again. **Load the newer version** then replaces the draft, and you
-make the change again. Correlation settings, sources and webhook adapters share
-one file, so sources and adapters are locked while the settings have unsaved
-changes. The dashboard asks before you leave a page with unsaved changes through
-its own links, shortcuts or sign-out, or close the tab. It cannot ask when you
-use the browser's Back button, and it drops drafts when the session ends or a
-different person or role signs in.
+version they opened. **Save** or **Apply** first opens one review dialog showing
+the configuration that will be sent against the version the draft started from.
+Above the diff it names the changes that matter: playbooks that start or stop
+enforcing, change action, appear, disappear or move; destinations added or
+removed, operational alerts turned on or off, and event filters; correlation
+turned on or off, thresholds, sources, and adapters. The diff shows three lines
+around each change, with **Show all lines** for the rest. Added and removed
+lines have `+` and `−` markers as well as different backgrounds. Confirming
+sends the exact draft that was shown. A save with no changes sends nothing and
+says `No changes to save.` Typed or saved secret values are never shown: a
+changed alerting destination secret reads `changed` in the diff, and headers and
+correlation HMAC `secret_env` values are masked the same way. Switching a
+playbook to **Observe** checks takeovers first; the same review dialog then
+holds the diff and the takeover confirmations, so there is never a second
+dialog. Editing, a reload, or a new configuration revision closes the review
+dialog and keeps the draft; late answers do not reopen it.
+
+If a newer version arrives while you have unsaved changes, or the controller
+refuses the save with a conflict, saving stays off. **Review the newer version**
+shows it beside your draft, with the changed lines marked, and lets you copy the
+draft; typed secrets are left out and listed so you can type them again. **Load
+the newer version** then replaces the draft, and you make the change again.
+Correlation settings, sources and webhook adapters share one file, so sources
+and adapters are locked while the settings have unsaved changes. The dashboard
+asks before you leave a page with unsaved changes through its own links,
+shortcuts or sign-out, or close the tab. It cannot ask when you use the browser's
+Back button, and it drops drafts when the session ends or a different person or
+role signs in.
 
 The multi-signal correlation engine groups related attack events from multiple detection sources and uses corroboration to make high-confidence mitigation decisions.
 
@@ -1858,18 +1875,18 @@ Switching an enforced playbook to **Observe** is its own save. A controller
 that refuses a second switch or a save that also changes another playbook's
 policy, name or order returns `400`; the dashboard shows that message as sent
 and keeps the draft. Before saving, the dashboard asks the controller to check
-the switch (`check_only`) and shows a confirmation dialog with the playbooks
-that may take over and their actions, whether nothing may match, and the active
-rules recorded under the playbook's name with their expiry. A null rule result
-says the controller could not check, not zero. When a discard or blackhole
-playbook may take over, the operator must tick a confirmation naming that pair
-and what it does to traffic: a discard drops the matching traffic, and a
-blackhole drops all traffic to the target. The save sends exactly the checked
-pairs in `confirm_takeover`. If the controller answers `409
-takeover_unconfirmed`, the dashboard shows the new list and asks again. Any
-edit, a check-time conflict, or a new configuration revision or load clears
-the confirmation. A check-time conflict shows the same recovery notice as a
-save conflict and keeps the draft.
+the switch (`check_only`) and then opens the one review dialog with the changes
+to save, the playbooks that may take over and their actions, whether nothing may
+match, and the active rules recorded under the playbook's name with their
+expiry. A null rule result says the controller could not check, not zero. When a
+discard or blackhole playbook may take over, the operator must tick a
+confirmation naming that pair and what it does to traffic: a discard drops the
+matching traffic, and a blackhole drops all traffic to the target. The save
+sends exactly the checked pairs in `confirm_takeover`. If the controller
+answers `409 takeover_unconfirmed`, the dashboard shows the new list and asks
+again in the same dialog. Any edit, a check-time conflict, or a new
+configuration revision or load closes it and keeps the draft. A check-time
+conflict shows the same recovery notice as a save conflict.
 
 Switching an observing playbook to **Enforce** applies to new reports. An
 attack already running gets no rule if its detector keeps sending the same
