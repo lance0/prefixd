@@ -165,7 +165,7 @@ services:
     restart: unless-stopped
 
   rustbgpd:
-    image: ${PREFIXD_RUSTBGPD_IMAGE:-ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231}
+    image: ${PREFIXD_RUSTBGPD_IMAGE:-ghcr.io/lance0/rustbgpd:0.89.1@sha256:4523d2ef3103273820e1b33c1a3a3b8c52fa6da203b0ae2f5f4131185502df11}
     profiles: [rustbgpd]
     container_name: prefixd-rustbgpd
     user: "999:999"

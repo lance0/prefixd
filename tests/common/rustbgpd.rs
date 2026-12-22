@@ -35,6 +35,27 @@ pub const REFUSED_RELEASE: (&str, &str, &str) = (
     "50ac4c66474a615fc383513d2ad42624361030ae",
 );
 
+/// The qualified release under test: `PREFIXD_RUSTBGPD_TEST_VERSION`, or the
+/// newest one, which Compose ships. Any other version is refused.
+pub fn release() -> (String, serde_json::Value) {
+    let releases: std::collections::HashMap<String, serde_json::Value> =
+        serde_json::from_str(include_str!("../fixtures/rustbgpd/releases.json")).unwrap();
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or_else(|_| {
+        let parts =
+            |v: &&String| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap()).collect() };
+        releases.keys().max_by_key(parts).unwrap().clone()
+    });
+    let release = releases
+        .get(&version)
+        .unwrap_or_else(|| panic!("unqualified release {version}"));
+    (version, release.clone())
+}
+
+/// The version every fixture daemon must report.
+pub fn release_version() -> String {
+    release().0
+}
+
 pub struct Speaker {
     pub container: ContainerAsync<GenericImage>,
     pub endpoint: String,
@@ -198,11 +219,8 @@ hold_time = 9
         unicast: bool,
         observation_neighbors: bool,
     ) -> Self {
-        let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
-        let releases: serde_json::Value =
-            serde_json::from_str(include_str!("../fixtures/rustbgpd/releases.json")).unwrap();
-        let release = &releases[&version];
-        let image = release["image"].as_str().expect("unknown test release");
+        let (version, release) = release();
+        let image = release["image"].as_str().unwrap();
         let source = release["source_commit"].as_str().unwrap();
         Self::start_release(
             (&version, image, source),

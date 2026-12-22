@@ -169,7 +169,8 @@ class Profiles(unittest.TestCase):
                     self.assertEqual(ports[0]["target"], target)
                     self.assertEqual(ports[0]["published"], published)
                 if profile == "rustbgpd":
-                    expected = RUSTBGPD_IMAGE or releases["0.88.0"]["image"]
+                    # Compose ships the newest qualified release, the last entry.
+                    expected = RUSTBGPD_IMAGE or list(releases.values())[-1]["image"]
                     self.assertEqual(services[profile]["image"], expected)
                     self.assertEqual(services[profile]["user"], "999:999")
                     self.assertIn("prefixd", services[selected]["networks"]["default"]["aliases"])

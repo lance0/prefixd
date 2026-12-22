@@ -33,8 +33,9 @@ pub struct RustBgpdAnnouncer {
 
 /// The oldest daemon prefixd runs against. 0.86.0 adds paged FlowSpec reads;
 /// 0.87.0 requires TLS 1.3 with X25519MLKEM768 or P-384 for gRPC TLS, tightens
-/// injection checks and validates local blackholes against the local AS. 0.88.0 is the
-/// only qualified release.
+/// injection checks and validates local blackholes against the local AS. The
+/// qualified releases, this one and newer, are in
+/// `tests/fixtures/rustbgpd/releases.json`.
 pub(crate) const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
 
 #[path = "rustbgpd_guarded.rs"]
@@ -3542,6 +3543,7 @@ mod tests {
                 (4, ">=468 & <=65536"),
                 (5, "0x02"),
                 (5, "0x0002"),
+                (5, "0x0002/any"),
                 (5, "0x0001/match"),
                 (5, "0x0003/match"),
                 (5, "!0x0002/match"),
@@ -3644,6 +3646,7 @@ mod tests {
             // Any other bitmask form is not prefixd's and fails the read.
             for value in [
                 "0x0012",
+                "0x0012/any",
                 "0x12/match",
                 "0x0012/match, 0x0004/match",
                 "0x0002/match & 0x0010/match",

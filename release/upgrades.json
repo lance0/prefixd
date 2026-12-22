@@ -12,7 +12,8 @@
   "rustbgpd": {
     "minimum": "0.88.0",
     "qualified": [
-      "0.88.0"
+      "0.88.0",
+      "0.89.1"
     ]
   },
   "releases": {
