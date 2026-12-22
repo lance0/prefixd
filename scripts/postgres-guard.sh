@@ -10,10 +10,24 @@ case "$PG_MAJOR" in
     18) data=$root/18/docker ;;
     *) fail 'Restore the shipped PostgreSQL image.' ;;
 esac
+as_postgres() {
+    if [[ $(id -u) == 0 ]]; then
+        gosu postgres "$@"
+    else
+        "$@"
+    fi
+}
 # Existing installations may have their own storage. Never initialize there.
 if [[ ! -s $PGDATA/PG_VERSION || ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
     [[ $PGDATA == "$data" ]] || fail 'Restore the shipped PGDATA.'
-    if [[ ! $root -ef /pg$PG_MAJOR ]] || grep -q " $root/" /proc/self/mountinfo; then
+    nested=
+    while read -r _ _ _ _ mountpoint _; do
+        if [[ $mountpoint == "$root"/* ]]; then
+            nested=1
+            break
+        fi
+    done < /proc/self/mountinfo
+    if [[ ! $root -ef /pg$PG_MAJOR || -n $nested ]]; then
         fail 'Restore the named PostgreSQL volume and remove nested mounts.'
     fi
 fi
@@ -25,12 +39,12 @@ elif [[ ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
     [[ -s /pg16/PG_VERSION && ! -e $PGDATA ]] || fail 'Restore requires a source and an unused destination.'
     touch "$root/.restoring"
     docker-enforce-initdb.sh </dev/null
-    gosu postgres pg_ctl -w start -o "-c listen_addresses=''"
+    as_postgres pg_ctl -w start -o "-c listen_addresses=''"
     if [[ -s /tmp/prefixd-pre-restore.sql ]]; then
-        gosu postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd < /tmp/prefixd-pre-restore.sql
+        as_postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd < /tmp/prefixd-pre-restore.sql
     fi
     pg_restore --exit-on-error --single-transaction -U prefixd -d prefixd
-    gosu postgres pg_ctl -w stop
+    as_postgres pg_ctl -w stop
     mv "$root/.restoring" "$root/.restored"
     exit 0
 elif [[ -e $root/.restoring || ( -e $root/.restored && ! -s $PGDATA/PG_VERSION ) ||

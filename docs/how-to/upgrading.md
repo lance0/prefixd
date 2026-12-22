@@ -213,9 +213,11 @@ named volumes do not import their configuration.
 
 ## PostgreSQL 16 to 18
 
-**Before.** Use the same release, project, POP, mode, speaker and password
-throughout. This is for the shipped single database and an unused
-`postgres18-data`. Rehearse first. Allow room for both clusters and a private
+ **Before.** Use the same release, project, POP, mode, speaker and password
+ throughout. This is for the shipped single database and an unused
+ `postgres18-data`. A Compose `user:` override needs a bind-mounted storage
+ folder owned by that user; the shipped named volumes are created for root.
+Rehearse first. Allow room for both clusters and a private
 backup off the volume. Freeze inputs and retries, record installed rules and
 pending withdrawals, and stop all other controllers, including standbys.
 Leave the speaker running. **Do not move during an attack.** Expect routers

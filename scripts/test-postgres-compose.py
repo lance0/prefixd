@@ -144,6 +144,33 @@ class PostgresCompose(unittest.TestCase):
             self.override.read_text().replace("  postgres:\n", f"  postgres:\n    {settings}\n")
         )
 
+    def host_root_command(self, script, mount):
+        args = ["docker", "run", "--rm", "--user", "0", "--entrypoint", "sh"]
+        if cpus := os.environ.get("PREFIXD_TEST_CPUSET"):
+            args += ["--cpuset-cpus", cpus]
+        args += [
+            "-v",
+            f"{mount}:/host-target",
+            "postgres:16.16-alpine",
+            "-ec",
+            script,
+        ]
+        subprocess.run(args, text=True, capture_output=True, timeout=60, check=True)
+
+    def host_var_lib_command(self, script):
+        self.host_root_command(script, "/var/lib")
+
+    def host_var_lib_dir(self, name, parent_existed):
+        self.host_var_lib_command(f"mkdir -p '/host-target/postgresql/{name}'")
+
+        def remove():
+            script = f"rm -rf '/host-target/postgresql/{name}'"
+            if not parent_existed:
+                script += "; rmdir /host-target/postgresql 2>/dev/null || true"
+            self.host_var_lib_command(script)
+
+        self.addCleanup(remove)
+
     def test_custom_command_and_init(self):
         for major in (16, 18):
             with self.subTest(major=major):
@@ -625,6 +652,73 @@ class PostgresCompose(unittest.TestCase):
         self.compose("up", "-d", "--wait", "postgres")
         self.assertEqual(self.sql("show server_version_num")[:2], "18")
         self.assertEqual(self.sql("select value from proof"), "initialized")
+
+    def test_bind_mount_with_host_path_under_var_lib_postgresql(self):
+        name = f"prefixd-pg18-bind-{uuid.uuid4().hex}"
+        parent_existed = Path("/var/lib/postgresql").exists()
+        self.host_var_lib_dir(name, parent_existed)
+        self.project()
+        with self.dotenv.open("a") as file:
+            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
+        source = f"/var/lib/postgresql/{name}"
+        self.postgres_override(f'volumes: ["{source}:/var/lib/postgresql", "{source}:/pg18:ro"]')
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+
+    def test_move_with_postgres_user_override(self):
+        self.project()
+        storage16 = self.root / "storage16"
+        storage18 = self.root / "storage18"
+        storage16.mkdir()
+        storage18.mkdir()
+
+        def remove_storage():
+            self.compose("down", "-t", "2", "-v", "--remove-orphans", check=False)
+            self.host_root_command(
+                "rm -rf /host-target/storage16 /host-target/storage18", self.root
+            )
+
+        self.addCleanup(remove_storage)
+        self.host_root_command(
+            "chown -R 70:70 /host-target/storage16 /host-target/storage18", self.root
+        )
+        self.postgres_override(
+            'user: "70:70"\n'
+            '    volumes: ["./storage16:/var/lib/postgresql/data", "./storage16:/pg16:ro"]'
+        )
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        result = self.run_before()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup_lines = [
+            line for line in result.stdout.splitlines() if line.startswith(str(self.root))
+        ]
+        self.assertTrue(backup_lines, result.stdout)
+        backup = Path(backup_lines[-1])
+        self.override.write_text(
+            self.override.read_text().replace(
+                'volumes: ["./storage16:/var/lib/postgresql/data", "./storage16:/pg16:ro"]',
+                "volumes:\n"
+                '      - "./storage16:/pg16:ro"\n'
+                '      - "./storage18:/var/lib/postgresql"\n'
+                '      - "./storage18:/pg18:ro"',
+            )
+        )
+        with self.dotenv.open("a") as file:
+            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
+        guide(
+            self.root,
+            self.env,
+            "rustbgpd",
+            BEFORE[BEFORE.index("extras()") : BEFORE.index("backup=")],
+            f"backup={shlex.quote(str(backup))}",
+            RESTORE,
+        )
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+        self.assertEqual(self.sql("select value from proof"), "orig")
 
     def test_shell_survives_failed_backup(self):
         self.project()

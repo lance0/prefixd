@@ -196,161 +196,22 @@ write_env() {
 }
 
 # Labels cannot identify a bind mount or external volume. Compare only storage
-# mounts (at or below /var/lib/postgresql or the configured PGDATA), the
-# top-level volume definitions those mounts use, and a non-default PGDATA.
+# mounts (at or below /var/lib/postgresql) and the volume definitions they use.
 # Init scripts, certificates and other unrelated mounts are ignored. Never
 # print the model.
 postgres_storage() {
     POSTGRES_PASSWORD=unused docker compose "$@" config --format yaml postgres |
         awk '
-            { lines[++count] = $0 }
-            function trim(text) {
-                sub(/^[ \t]+/, "", text)
-                sub(/[ \t]+$/, "", text)
-                return text
-            }
-            function unquote(text,    first, last) {
-                first = substr(text, 1, 1)
-                last = substr(text, length(text), 1)
-                if ((first == "\"" && last == "\"") || (first == sprintf("%c", 39) && last == sprintf("%c", 39))) {
-                    return substr(text, 2, length(text) - 2)
-                }
-                return text
-            }
-            function value_of(text, key,    value) {
-                if (text ~ ("^" key ": ")) {
-                    value = substr(text, length(key) + 3)
-                    return trim(value)
-                }
-                return ""
-            }
-            function is_storage(target) {
-                if (target == "/var/lib/postgresql" || index(target, "/var/lib/postgresql/") == 1) return 1
-                if (configured != "" && (target == configured || index(target, configured "/") == 1)) return 1
-                return 0
-            }
-            function start_mount(text) {
-                text = trim(text)
-                sub(/^- /, "", text)
-                mount = text
-                mtype = value_of(text, "type")
-                source = value_of(text, "source")
-                target = value_of(text, "target")
-            }
-            function append_mount(text) {
-                text = trim(text)
-                sub(/^- /, "", text)
-                mount = mount "|" text
-                if (mtype == "" && text ~ /^type: /) mtype = value_of(text, "type")
-                if (source == "" && text ~ /^source: /) source = value_of(text, "source")
-                if (target == "" && text ~ /^target: /) target = value_of(text, "target")
-            }
-            function flush_mount() {
-                if (!has_mount) return
-                if (is_storage(target)) {
-                    lines_out[++out_count] = "mount|" mount
-                    if (mtype == "volume" && source != "") used[source] = 1
-                }
-                has_mount = 0
-                mount = mtype = source = target = ""
-            }
-            function flush_definition() {
-                if (definition_key != "" && (definition_key in used)) {
-                    lines_out[++out_count] = "definition|" definition_key "|" definition
-                }
-                definition_key = ""
-                definition = ""
-            }
-            END {
-                service = in_postgres = in_environment = 0
-                image = pgdata = ""
-                for (i = 1; i <= count; i++) {
-                    line = lines[i]
-                    if (line == "services:") { service = 1; continue }
-                    if (service && line ~ /^[^ ]/) { service = 0; continue }
-                    if (!service) continue
-                    if (line ~ /^  [^ ]/) {
-                        in_postgres = (line == "  postgres:")
-                        in_environment = 0
-                        continue
-                    }
-                    if (!in_postgres) continue
-                    if (line ~ /^    environment:$/) { in_environment = 1; continue }
-                    if (in_environment && line ~ /^      [^ ]/) {
-                        raw = trim(line)
-                        if (raw ~ /^PGDATA[ ]*:/) {
-                            sub(/^PGDATA[ ]*:[ ]*/, "", raw)
-                            pgdata = unquote(trim(raw))
-                        }
-                        continue
-                    }
-                    if (line ~ /^    [^ ]/) in_environment = 0
-                    if (line ~ /^    image: /) {
-                        raw = trim(line)
-                        image = value_of(raw, "image")
-                    }
-                }
-                default_pgdata = image ~ /postgres:18/ ? "/var/lib/postgresql/18/docker" : "/var/lib/postgresql/data"
-                configured = pgdata != "" ? pgdata : default_pgdata
-                if (pgdata != "" && pgdata != default_pgdata) {
-                    lines_out[++out_count] = "pgdata|" pgdata
-                }
-                service = in_postgres = in_volumes = has_mount = saw_volumes = 0
-                mount = mtype = source = target = ""
-                for (i = 1; i <= count; i++) {
-                    line = lines[i]
-                    if (line == "services:") { service = 1; continue }
-                    if (service && line ~ /^[^ ]/) { flush_mount(); service = 0; continue }
-                    if (!service) continue
-                    if (line ~ /^  [^ ]/) {
-                        flush_mount()
-                        in_postgres = (line == "  postgres:")
-                        in_volumes = 0
-                        continue
-                    }
-                    if (!in_postgres) continue
-                    if (in_volumes) {
-                        if (line ~ /^      - /) {
-                            flush_mount()
-                            has_mount = 1
-                            start_mount(line)
-                            continue
-                        }
-                        if (line ~ /^        / && has_mount) { append_mount(line); continue }
-                        flush_mount()
-                        in_volumes = 0
-                    }
-                    if (line == "    volumes:") {
-                        in_volumes = 1
-                        has_mount = 0
-                        saw_volumes = 1
-                    }
-                }
-                flush_mount()
-                in_top = 0
-                definition_key = definition = ""
-                for (i = 1; i <= count; i++) {
-                    line = lines[i]
-                    if (line == "volumes:") { in_top = 1; continue }
-                    if (!in_top) continue
-                    if (line ~ /^[^ ]/) { flush_definition(); in_top = 0; continue }
-                    if (line ~ /^  [^ ]/) {
-                        flush_definition()
-                        definition_key = trim(line)
-                        sub(/:$/, "", definition_key)
-                        definition_key = unquote(definition_key)
-                        continue
-                    }
-                    if (line ~ /^    /) {
-                        raw = trim(line)
-                        definition = definition == "" ? raw : definition "|" raw
-                    }
-                }
-                flush_definition()
-                if (!saw_volumes) exit 1
-                for (i = 1; i <= out_count; i++) print lines_out[i]
-            }
-        ' | LC_ALL=C sort
+            /^      PGDATA:/ { print }
+            /^      - type:/ { mount = $0; next }
+            /^        source:/ { mount = mount $0; volume = $2 ":" }
+            /^        target: \/var\/lib\/postgresql(\/|$)/ { print mount $0; used[volume]; seen = 1 }
+            /^volumes:$/ { definitions = 1; next }
+            /^[^ ]/ { definitions = 0 }
+            definitions && /^  [^ ]/ { keep = $1 in used }
+            definitions && keep { print }
+            END { if (!seen) exit 1 }
+        '
 }
 
 if [[ "$mode" == env ]]; then
