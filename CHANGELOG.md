@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Stage the Compose upgrade](docs/how-to/upgrading.md#docker-compose-upgrade).**
+  Keep the speaker running. Replace the controller alone, verify the rules
+  at the receiver, then switch clients and reload dashboard tabs. The new
+  `prefixdctl speaker list-routes` needs `read_at` from the new controller.
+  An older dashboard cannot save configuration.
+- **Migrations 029–032 are one-way.** Stop inputs and all controllers sharing
+  the database, including standbys, then take and verify the final backup.
+  A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
+  To go back, isolate detectors and restore that backup. A restore can revive
+  withdrawn rules and lose pauses, consumed event IDs and token revocations.
+  `prefixdctl rollback` cannot undo these migrations.
+- **Budget for more rules per detector ban.** Instead of rejecting a long
+  destination port list with `422`, prefixd can split the first eight distinct
+  service-allowed ports across several rules and divide the police rate among
+  them. Each rule uses quota. Repeats count once in new manual and detector
+  rules. Existing rules keep their terms. [Review limits and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
 - **Check each rule in multi-rule ban responses.** Some saved rules can now
   return `unconfirmed` sooner, without an add attempt. The next successful
   reconciliation pass can install missing rules that are still eligible.
@@ -26,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch differ, and inline alerting and correlation never share one. Without
   `alerting.yaml`, reload compares inline alerting with the running copy:
   equal alerting adopts the `prefixd.yaml` revision and source, while different
-  alerting reports `restart_required` and alerting saves return `409
-  restart_required` instead of `500`. Alerting `***` secrets merge after the
+  alerting blocks saves with `409 conflict_config_revision` and
+  `details.reason: restart_required`. Alerting `***` secrets merge after the
   revision check and before validation. Serialized saves over 4 MiB are `400
   validation_failed`. Saves, reload, startup and `prefixd --check` refuse a
   FIFO or device in place of a configuration file instead of waiting on it.
@@ -44,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
   and
   [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
-- **`GET /v1/config/correlation` returns `secret_env` again.** An HMAC adapter's
+- **`GET /v1/config/correlation` now returns `secret_env`.** An HMAC adapter's
   `auth.secret_env` is the name of an environment variable, and the `GET` left
   it out while the `PUT` required it, so every dashboard correlation save
   failed once such an adapter existed. Every signed-in role can now read the
@@ -55,11 +71,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without repeating it, since it may be a secret pasted into the wrong field.
   Run `prefixd --check` first. See
   [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
-- **Upgrade the dashboard with the controller, then reload open tabs.** An
-  older dashboard or tab cannot save, and a new dashboard turns Save off
-  against an older controller. Neither writes anything.
-- **A malformed correlation `PUT` names the field.** The `400` said only
-  `invalid request`; `details.errors` now names the field, never its value.
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
@@ -75,28 +86,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Update log alerts that match the old messages. See
   [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
   [summary fields](docs/reference/speaker-backends.md#export-evidence).
-- **Review database timeout alerts and log filters.** A client deadline on a
-  write or idle path now reports `cause=client_deadline` in lifecycle logs,
-  so an alert that filters on `cause=pool_timeout` misses it. The same
-  deadline outside a lifecycle phase now logs `error=database work timed out
-  before commit` instead of the SQLx pool timeout text, without `operation`,
-  `phase` or `cause`. This affects the backlog health, hostgroup and detector
-  unban, API token lookup and incident evaluation warnings, and the
-  `prefixdctl tokens verify` error. The text names the client deadline; it
-  does not mean a commit was skipped. See
-  [Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).
+- **[Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).**
+  More write and idle paths report `cause=client_deadline` rather than
+  `cause=pool_timeout`. Outside lifecycle phases match `database work timed
+  out before commit`. The message identifies a deadline, not proof that
+  nothing committed.
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize
   recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
-- **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
-  list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
-  newer CLI fails against an older controller.
-- **Expect new alert rules to fire.** The shipped
-  [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
-  `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
-  `PrefixdQuotaRefused`. Existing deployments may begin receiving these alerts;
-  configure routing or thresholds before loading the updated file. No metric
-  was renamed or removed, but zero-valued `prefixd_alerts_sent_total{status="error"}`,
+- **Review new alerts before loading the [rules](grafana/prometheus-alerts.yml).**
+  Check routing and thresholds for missing targets and fence data, stalled
+  drains, withdrawals, speaker observation, reconciliation, BGP, quota,
+  alert delivery, token expiry and automation pauses. Manual creation no
+  longer counts storage errors as guardrail rejections. Match source-only
+  refusals on `InvalidSourceOnly` instead of `unknown`.
+  Zero-valued `prefixd_alerts_sent_total{status="error"}`,
   `prefixd_alerts_dropped_total`, and bounded
   `prefixd_event_rule_quota_rejections_total` series are now exported from
   startup. Every controller adds `prefixd_build_info`; active controllers add
@@ -112,6 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branching on `code`. Boundary rejections such as malformed JSON, unknown
   routes, wrong methods, oversized bodies, body timeouts and rate limiting now
   return the same JSON shape instead of an empty or plain-text body.
+  Read config validation lists from `details.errors`, not top-level `errors`.
+  Malformed correlation fields now get field-specific errors instead of an
+  empty `400`.
   See [Error Responses](docs/reference/api.md#error-responses).
 - **Send detector bodies without duplicate JSON keys.** An event, batch item,
   corroborator signal or Alertmanager, FastNetMon or generic webhook payload
@@ -146,72 +153,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are still ignored, and a failed inventory reload still keeps the previous
   inventory. Run `prefixd --check --config /etc/prefixd` before upgrading. See
   [inventory keys](docs/how-to/upgrading.md#check-inventory-keys).
-- **Read configuration validation messages from `details.errors`.** Validation
-  failures on configuration writes no longer carry a top-level `errors` list;
-  the same list moved to `details.errors`.
 - **Read the diversion withdrawal marker.** `POST /v1/diversions/{id}/withdraw`
   errors now include `withdrawal`: `not_saved`, `unknown` or `pending`.
   `not_saved` means the controller refused before any durable write; `unknown`
   means the write's outcome is unconfirmed; `pending` means withdrawal intent
-  was saved and completion is unconfirmed. Upgrade the dashboard and
-  `prefixdctl` with the controller; an older controller omits the field, and
-  the new clients treat a missing marker as unknown. See
-  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
-- **Update withdrawal clients, including the dashboard and `prefixdctl`.**
-  Replace `not_active` with `mitigation_not_active` and `wrong_pop` with
-  `conflict_wrong_pop`. Handle specific `conflict_*` codes, `fence_lost`
-  separately from `standby`, and `storage_unavailable` instead of assuming
-  `unavailable` or `withdrawal_not_saved`. Refusals before the handler no
-  longer use `unauthorized` or `invalid_request`: a `401` carries
-  `authentication_required` or the specific credential code (such as
-  `invalid_token`, `token_expired`, `token_revoked` or `session_ended`), and a
-  rejected body carries `validation_failed`, `malformed_json`, `invalid_body`
-  or `unsupported_media_type`. A withdrawal `500` now carries
-  `mutation_outcome_unknown` instead of `withdrawal_unknown`, still with
-  `"withdrawal": "unknown"`. Use `withdrawal`, not `code`, to decide whether a
-  request was saved. See the [upgrade guide](docs/how-to/upgrading.md).
-- **Expect logout errors when the session is not deleted.**
-  `POST /v1/auth/logout` now answers `503` `storage_unavailable` when
-  deleting the session fails because the session store is unavailable (it was
-  a generic `500`), and `500` `internal_error` when the delete fails for
-  another reason. In both cases the session
-  stays valid; treat it as still signed in and retry. A store failure while
-  loading the session or its user, before logout runs, is now also `503`,
-  with no cookie change. See [Logout](docs/reference/api.md#logout).
-- **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
-  Back up PostgreSQL and stop all controllers sharing it first. The migration
-  is one-way. Older events show no port coverage.
-- **Database schema 31 is one-way.** Back up PostgreSQL and stop all
-  controllers sharing it first. Migration 031 adds the
-  `operations_incidents` table. Upgrade controllers sharing a database
-  together; older binaries refuse schema 31 and downgrade requires a restore.
-  Existing alert destinations receive no new events until they set
-  `operations: true`.
-  See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
-- **[Upgrade controllers together for migration 032](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
-  Back up PostgreSQL and stop all controllers sharing it first. Downgrading
-  requires a restore. Older rows have no recorded policy decision or
-  correlation explanation.
+  was saved and completion is unconfirmed. Treat a missing marker as unknown.
+  See [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
+- **Check [withdrawal answers](docs/how-to/upgrading.md#withdrawal-answers).**
+  Only `200` means complete. `202` means saved but unconfirmed. Check
+  `withdrawal` on errors: `not_saved` applies to this attempt only. Check
+  state before retrying `unknown`, including a lost initial commit reply
+  (`503 withdrawal_unknown`) or `500 mutation_outcome_unknown`. An inactive
+  mitigation returns `400 mitigation_not_active`. Inspect every bulk item:
+  `failed` counts only `not_saved`, not `pending` or `unknown`.
+- **[Retry an unconfirmed logout](docs/reference/api.md#logout).** A failed
+  session delete could return success in 0.30.0. Expect `503 storage_unavailable`
+  or `500 internal_error`. The session may still be valid. A storage failure
+  loading the session or user also returns `503` without a cookie change.
+- **Allow gaps in historical records.** Older events have no [port coverage](docs/how-to/upgrading.md#record-event-port-coverage).
+  Older mitigations have no [recorded policy decision](docs/how-to/upgrading.md#policy-decisions-and-migration-032)
+  or reconstructed explanation. New detector mitigations report correlation
+  at admission, not the group's current state. WebSocket mitigation messages
+  can now carry that snapshot instead of `null`.
+- **[Opt in to operations alerts](docs/how-to/upgrading.md#operations-incidents-and-migration-031).**
+  Existing destinations receive no incident events until you set `operations: true`.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
   change rolls back. See
   [Remove from Safelist](docs/reference/api.md#remove-from-safelist).
-- **[Keep detectors away before you go back to 0.30.0](docs/how-to/upgrading.md#schema-029-is-one-way).**
-  Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
-  does not handle it. Restoring an older backup loses an active pause, the event
-  IDs it used up and every token revocation since the backup.
-- **Upgrade every controller on a database together.** A running 0.30.0
-  controller that takes the fence ignores a pause.
 - **Accept the new ban status `paused`.** Scripts that read the status of a ban
   or the outcome of an event must treat it as received and not acted on, and must
   not resend it.
 - **[Run `prefixd --check` on `playbooks.yaml`](docs/how-to/upgrading.md#check-playbook-order-and-matchers).**
   Startup now refuses a playbook that an earlier one makes unreachable and
-  applies every check the playbook editor applies. A `udp_amplification` event
+  applies every check the playbook editor applies. The shipped ICMP discard
+  warns about a missing size floor but still passes. A `udp_amplification` event
   that falls back to `udp_flood` uses the `udp_flood` playbook's correlation
-  thresholds. Stop every controller that shares the database before starting
-  this release; signal groups open at that point keep their old pass until
+  thresholds. Open signal groups keep their old pass until
   their window ends. Before a downgrade, restore the earlier file or remove the
   playbooks that use the new `match` fields. Deleting only the fields makes a
   narrow playbook match every event of its vector.
@@ -237,17 +216,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Update detector clients](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
   Handle `awaiting_corroboration` instead of `accepted` when a ban falls
   short of the group's confidence or source minimum.
-- **Update withdrawal scripts and separately installed `prefixdctl`.**
-  A withdrawal now answers `200` only when completion committed, `202` when
-  intent is saved but completion is unconfirmed, and `503`
-  `withdrawal_unknown` when the initial withdrawal COMMIT reply was lost. Bulk
-  `failed` now counts only `not_saved` items, and result statuses replace
-  `error` with `not_saved` or `unknown`. Old clients treat any `2xx` as done;
-  accept only `200` and inspect every bulk item. See
-  [Withdrawal answers](docs/how-to/upgrading.md#withdrawal-answers).
-- **Allow an unknown active count.** Update `prefixdctl` and
-  [health checks](docs/how-to/upgrading.md#after-0300) to accept
-  `active_mitigations: null` when PostgreSQL cannot answer. Shutdown logs now
+- **[Allow incomplete health checks](docs/how-to/upgrading.md#update-monitoring).**
+  Health detail can return `503` after five seconds, including authentication.
+  Treat `speaker.scrubbers_unavailable: true` and `active_mitigations: null`
+  as unknown. Shutdown logs now
   omit `active_mitigations` when the count is unknown;
   [update log parsers](docs/how-to/upgrading.md#update-monitoring) to treat a
   missing field as unknown, not zero.
@@ -286,26 +258,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **Don't assume `remaining_seconds` is at most `lease_seconds`.** At adoption
-  it starts from the remaining milliseconds rustbgpd reports, measured from
-  the request start and rounded up for display. A renewal attempt can shorten
-  that estimate even if the reply is lost.
-- **Update lease state monitors, dashboards and doctor parsers.** Health and
-  `prefixd_injection_lease_state{state}` add `estimate_lapsed` and `unknown`,
-  and `expired` now means a complete speaker read confirmed the held lease
-  generation is no longer live. Health adds the `lease_estimate_lapsed` and
-  `lease_unknown` degraded reasons. `prefixdctl doctor` reports
-  `estimate_lapsed` unobserved unless renewal is overdue or stopped or the
-  generation is missing. Confirmed `expired` takes precedence. Allow for
-  `stale` after a handoff or generation loss and `consumed` when a positive
-  sample has no safe time left, alongside `read_failed`, `timeout` and
-  unobserved `unsupported`.
-  Update filters that page only on `expired`, `lease_expired` or the old
-  estimated-deadline behavior; `renewal_overdue`, the independent
-  `prefixd_injection_lease_renewal_overdue` gauge and
-  `PrefixdLeasedMitigationsAtRisk` are unchanged and still fire. Deploy the
-  matching dashboard and `prefixdctl`. See
-  [update lease state monitors](docs/how-to/upgrading.md#update-lease-state-monitors).
+- **[Update lease state monitors](docs/how-to/upgrading.md#update-lease-state-monitors).**
+  Health and `prefixd_injection_lease_state{state}` add `estimate_lapsed`
+  and `unknown`. Only a complete speaker read can confirm `expired` for
+  the held generation. Watch `lease_estimate_lapsed`, `lease_unknown` and
+  the independent renewal-overdue gauge too. Adoption uses the speaker's
+  remaining time, rounded up, which can exceed `lease_seconds`. An unanswered
+  renewal can shorten the estimate.
 
 ### Security
 
@@ -678,7 +637,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Errors carry an allowlisted `error`, a stable `code` and `withdrawal` set to
   `not_saved` or `unknown`: pre-save failures and storage outages are
   `not_saved`, a lost initial withdrawal COMMIT reply is `503` with code
-  `withdrawal_unknown`, and a non-active mitigation uses code `not_active`.
+  `withdrawal_unknown`, and a non-active mitigation uses code `mitigation_not_active`.
   Stored-data decode errors keep `500`. Bulk withdrawal keeps HTTP `200` with
   `withdrawn`, `pending`, `failed` (now only `not_saved`) and `unknown` counts,
   and per-item results carry `status` `withdrawn`, `pending`, `not_saved` or
@@ -822,7 +781,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   even if the previous controller used a longer or shorter lease. A missing
   generation now stops startup even on a row awaiting removal. See
   [injection lease recovery](docs/reference/speaker-backends.md#injection-lease).
-- **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
+- **Diversion withdrawal storage failures before commit report `not_saved`.**
   A pool checkout or statement failure before COMMIT, including a database
   timeout, now returns `503 storage_unavailable` with
   `"withdrawal": "not_saved"` instead of a `500`. Only a lost initial COMMIT
@@ -924,10 +883,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
   startup refusal.
-- **Doctor keeps a current-tenure export inventory failure as a failed check.**
-  After a fence regain it no longer reports the failure as historical while
-  retaining routes from the earlier tenure; an earlier tenure's failure stays
-  historical.
 - **`prefixdctl` human output escapes invisible format characters.** Besides
   control characters, table and text output now escapes line and paragraph
   separators, bidirectional controls, zero-width characters other than the
@@ -1020,8 +975,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same transaction as the change, so an audit failure rolls it back. Saved
   withdrawals from an add still finish if the entry is deleted.
 - **Signal groups keep customer, service and interface dimensions that join after the read.** A stale save now unions them with the stored values instead of dropping them, as POPs already did.
-- **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
-  in the database and answer with a database error that a retry could not fix.
 - **Safelist additions show when covered rules may remain in place.** The
   dashboard and `prefixdctl safelist add` now surface `withdrawal_error` as a
   warning instead of unqualified success, list withdrawn mitigation IDs, link

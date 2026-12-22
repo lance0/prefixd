@@ -3423,9 +3423,10 @@ Sign-out only clears a session. It does not revoke a client certificate.
 
 | Status | Meaning |
 | --- | --- |
-| `503` | `storage_unavailable`: deleting the session failed because the session store is unavailable. The session stays valid; retry. |
-| `500` | `internal_error`: the session could not be deleted for another reason. The session stays valid. |
+| `503` | `storage_unavailable`: the session store could not confirm deletion. |
+| `500` | `internal_error`: sign-out failed for another reason. |
 
+The session may still be valid. Retry when storage recovers.
 On an error the cookie is not cleared, and the response carries the standard
 JSON error body with its `code`.
 

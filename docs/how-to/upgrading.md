@@ -1,5 +1,211 @@
 # Upgrade Guide
 
+## Docker Compose Upgrade
+
+**From 0.30.0, replace the controller and dashboard separately.** A plain
+`docker compose up -d` also replaces PostgreSQL and the speaker because
+[container logging changed](#compose-container-log-limits). That drops BGP
+sessions. Leave the [full restart](#full-profile-maintenance) for a quiet window.
+
+These steps assume the shipped rustbgpd profile, one active controller,
+local HTTP, the bootstrap operator token and named volumes. Keep rustbgpd
+0.88.0 running. Keep the same Compose project, POP, mode, speaker target,
+`.env`, mounts and overrides. Save the old image references and back up the
+configuration **including the named volume**. Never use `down -v` to upgrade.
+For [GoBGP or a legacy Compose stack](#other-compose-profiles), read the
+exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager.
+
+### Stage the images
+
+Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
+directory. Run one block at a time in the same shell. **Stop on any error.**
+Keep the old controller running through preflight. Stage the target Compose
+file in the same deployment directory without replacing your configuration.
+
+For a release, [verify the upgrade](#verify-before-upgrading) and
+[verify the signed release](#verify-a-signed-release). Set `manifest` to the
+verified target manifest you kept. Select both images by digest. Compose
+defaults to the release pinned in the checkout, which could still be 0.30.0.
+
+```bash
+export PREFIXD_IMAGE PREFIXD_DASHBOARD_IMAGE
+PREFIXD_IMAGE=$(jq -er '.images.controller | .repository + "@" + .index_digest' "$manifest") &&
+PREFIXD_DASHBOARD_IMAGE=$(jq -er '.images.dashboard | .repository + "@" + .index_digest' "$manifest") &&
+docker pull "$PREFIXD_IMAGE" &&
+docker pull "$PREFIXD_DASHBOARD_IMAGE"
+```
+
+For a **source rehearsal instead**, set `source_dir` to the target checkout
+and choose unused local tags:
+
+```bash
+export PREFIXD_IMAGE=prefixd:upgrade PREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:upgrade
+docker build -t "$PREFIXD_IMAGE" "$source_dir" &&
+docker build -t "$PREFIXD_DASHBOARD_IMAGE" "$source_dir/frontend"
+```
+
+Keep these image settings for subsequent commands, including future restarts.
+`PREFIXD_IMAGE` also selects the initializer. Run the **new** binary against
+the mounted files, not `exec` in the running container:
+
+```bash
+dc() { docker compose --profile rustbgpd "$@"; }
+ctl() {
+  dc exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd \
+    prefixdctl "$@" < .prefixd/cli.token
+}
+dc run --rm --no-deps -T prefixd-rustbgpd --check --config /etc/prefixd
+```
+
+Require `configuration OK`. Correct errors and review warnings before
+continuing. The shipped `icmp_flood_discard` warns that it has no size
+floor. This check skips the live speaker and database.
+
+### Controller restart
+
+Stop detector delivery and queued retries outside prefixd, freeze operator
+writes and let pending withdrawals finish. Record the rules on each receiving
+router. For example, on a rustbgpd receiver, run
+`rbgp flowspec received 192.0.2.2 --family ipv4_flowspec` with your
+speaker address, management socket and each applicable family. Record the
+controller view too. Set `api` to your trusted local origin if not using
+`http://localhost`. Keep the token on stdin:
+
+```bash
+rules() {
+  dc exec -T postgres psql -X -U prefixd -d prefixd -v ON_ERROR_STOP=1 \
+    -c 'SELECT count(*) AS rows FROM mitigations' \
+    -c "SELECT mitigation_id, victim_ip, expires_at, expires_at - now() AS time_left
+        FROM mitigations WHERE status IN ('active','escalated') ORDER BY expires_at"
+}
+lease() {
+  printf 'Authorization: Bearer %s\n' "$(<.prefixd/cli.token)" |
+    curl -fsS -H @- "${api:-http://localhost}/v1/health/detail" |
+    jq -e '.speaker.lease'
+}
+ctl status && ctl speaker list-routes && rules && lease
+```
+
+Expect healthy, enforced, connected, the intended sessions Established and,
+for live leased rules, a live lease with no overdue renewal. Compare matches,
+actions and owners, not just counts. The local list covers FlowSpec only.
+Check blackholes and diversions separately if used.
+
+**Will the rules last?** Time a rehearsal on a comparable database. Allow
+for shutdown (30 seconds of drain plus up to 30 seconds for open connections),
+backup, verification, migration lock waits, startup and successful renewal.
+Add a margin. Fit that total inside **both** the shortest rule lifetime and
+the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
+0.30.0 can overestimate after adoption. Confirm a recent successful renewal,
+not just a live session. The default 60-second lease renews about every 20
+seconds, so only about 40 seconds may remain when you begin.
+
+If time is short or unknown, postpone and resume inputs on the old stack.
+If the lease lapses, rustbgpd removes
+the rules until prefixd restores still-eligible intent. A rule past its TTL
+may not return. Conversely, an unleased rule can outlive its TTL while
+controller cleanup is stopped.
+
+Stop **every** controller sharing the database, standby included. Repeat the
+stop on each host before taking one final backup. No rolling upgrade.
+Use private storage with room for the dump and a test restore. This example
+checks the dump in a fresh database on the same PostgreSQL server:
+
+```bash
+dc stop prefixd-rustbgpd
+```
+
+```bash
+umask 077
+backup=$(mktemp -d "$HOME/prefixd-backup.XXXXXXXX") &&
+echo "$backup" &&
+probe="verify_${backup##*.}" &&
+dc exec -T postgres pg_dump -U prefixd prefixd > "$backup/final.sql" &&
+test -s "$backup/final.sql" &&
+dc exec -T postgres createdb -U prefixd "$probe" &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d "$probe" \
+  < "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d "$probe" \
+  -c 'SELECT max(version) AS schema, (SELECT count(*) FROM mitigations) AS rows FROM schema_migrations' &&
+dc exec -T postgres dropdb -U prefixd "$probe"
+```
+
+Expect schema **28** and the original row count (including history). Keep the
+dump off the database volume. If verification fails, do not migrate. While
+the database is still unchanged, restart the original container with
+`dc start prefixd-rustbgpd` and check coverage before retrying.
+
+Start the new controller alone. It applies migrations before serving requests.
+
+```bash
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
+ctl migrations && ctl status && ctl speaker list-routes && rules && lease
+```
+
+```bash
+dc exec -T prefixd-rustbgpd bash -c '
+  exec 3<>/dev/tcp/127.0.0.1/8080 &&
+  printf "GET /metrics HTTP/1.0\r\n\r\n" >&3 &&
+  cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
+```
+
+Expect migrations 029–032 once, schema **32/32**, healthy status, no pending
+withdrawals and the same eligible IDs, expiry times, rules and lease generation.
+Wait for a successful pass. Expect zero failed passes and zero repairs.
+[Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
+Check session uptime, withdrawals and the same rules at each receiver again.
+Neither local acceptance nor a received route proves enforcement.
+
+If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
+[ownership and pending work](#pending-withdrawals-and-rollback) and the
+receiver before proceeding. A failed start may already have migrated the
+database. **After migration, roll back only by restoring the final backup
+to a fresh database.** The old binary refuses schema 32. A restore can
+reactivate rules withdrawn after the dump and lose newer pauses and token
+revocations. [Isolate detectors and reconcile against the speaker before
+reconnecting](#schema-029-is-one-way).
+
+### Update the clients
+
+After controller verification, install the matching standalone `prefixdctl`
+and replace the dashboard. The new CLI needs `read_at` for `speaker list-routes`;
+the old one can mistake a pending withdrawal for completion.
+
+```bash
+dc up -d --no-deps --no-build dashboard
+```
+
+Reload open tabs, sign in and check the active rules. An old tab cannot save
+configuration. Finish the [detector client updates](#update-the-api-clients),
+then resume inputs. If you have standbys, start only upgraded ones and check
+for `standby` without `--wait`.
+
+### Full profile maintenance
+
+**The next plain `up` still recreates the speaker and database** when you
+adopt the new Compose logging settings, even after a successful staged
+upgrade. Schedule it when no attack is running. BGP sessions drop and the
+shipped peers lose the rules until sessions return and the speaker advertises
+them again. Reconnect backoff can outlast container readiness. Save logs
+and [check your logging driver](#compose-container-log-limits) first.
+
+```bash
+dc up -d --no-build
+```
+
+Repeat the controller and receiver checks above before resuming traffic.
+Expect repairs if the speaker lost local rules.
+
+### Other Compose profiles
+
+For GoBGP use profile `gobgp`, service `prefixd-gobgp` and
+`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you recreate
+GoBGP, recreate the namespace owner and controller together with
+`docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
+Do not enable both profiles. Older deployments with the `prefixd` service and
+`./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);
+named volumes do not import their configuration.
+
 ## After 0.30.0
 
 ### Identify the running build
@@ -21,13 +227,10 @@ them at runtime has no effect. No Compose changes are required.
 
 ### Update the API clients
 
-Upgrade the controller first, then update `prefixdctl` and the dashboard and
-[reinstall the bundled script](detectors/fastnetmon.md#installation) on each
+[Reinstall the bundled script](detectors/fastnetmon.md#installation) on each
 FastNetMon host. Keep `curl` and `jq` installed. Older controllers and proxies
 that strip the JSON `code` field can prevent HTTP retries and leave withdrawal
-outcomes unknown. The CLI's numeric exit codes have not changed. A dashboard
-running against an older controller does not redirect to sign-in when the
-session expires, so upgrade the controller first.
+outcomes unknown. Handle [exit 9 on a partial safelist result](../reference/cli.md#add-to-safelist).
 
 The script resends the same event ID on transport failures and recognized
 retryable errors. For `rate_limited`, it waits `retry_after_seconds` up to
@@ -64,7 +267,8 @@ revision, so clients must `GET` again after a restart. Without `alerting.yaml`,
 reload compares inline alerting with the running copy: equal alerting adopts
 `prefixd.yaml` as the save source, while different alerting reports the
 `alerting` keys in `restart_required` and alerting saves return `409
-restart_required`. Deleting `alerting.yaml` and reloading follows the same
+conflict_config_revision` with `details.reason: restart_required`.
+Deleting `alerting.yaml` and reloading follows the same
 rule; add `alerting.yaml` and reload or restart to recover. Alerting `***`
 sentinels are merged after the revision check and before validation. An
 external editor can still write between the check and the atomic rename.
@@ -136,9 +340,8 @@ single and bulk withdrawal, safelist additions, automation pause and resume,
 and diversion creation and withdrawal, plus the safelist `prefix` and VPN
 `scope` paths.
 Withdrawal routes keep `"withdrawal": "not_saved"`. Earlier releases answered
-`500` for manual, VPN and safelist writes, accepted some escaped NUL values in
-audit or diversion snapshots and lifetime extensions, and gave a generic
-`invalid_reason` or reason-text error on withdrawals and automation. The list
+`500` for manual, VPN and safelist writes and accepted some escaped NUL values in
+audit or diversion snapshots and lifetime extensions. The list
 filters `GET /v1/mitigations` (`customer_id`, `victim_ip`),
 `GET /v1/signal-groups` (`vector`) and `GET /v1/signals/corroborator/cache`
 (`source`) now return `400 validation_failed` for NUL instead of `500`;
@@ -197,8 +400,7 @@ mode. Use a client certificate for API access and switch to
 
 ### Reading peer state across versions
 
-Older controllers omit `router_sessions.admin_state` from health detail
-and `admin_state` from doctor peer checks. Treat a missing field as unavailable,
+0.30.0 has no `router_sessions` block or doctor report. Treat a missing field as unavailable,
 not as evidence that a peer is enabled. The [health detail reference](../reference/api.md#health-detail-authenticated)
 lists the values. The `bgp_sessions` map and `prefixd_bgp_session_up` still
 report only the BGP session state.
@@ -211,9 +413,9 @@ has too little time left to start a statement. Keep the causes separate
 when diagnosing pool pressure. These are [log fields](../reference/speaker-backends.md#scheduler-database-waits),
 not new Prometheus metrics.
 
-Outside a lifecycle phase, a client deadline now logs `error=database work
-timed out before commit` instead of `database error: pool timed out while
-waiting for an open connection`. These lines carry no `operation`, `phase` or
+Outside a lifecycle phase, match `error=database work timed out before commit`
+for a client deadline. The backlog and incident warnings are new. These
+lines carry no `operation`, `phase` or
 `cause`:
 
 - `withdrawal backlog health check failed`
@@ -492,18 +694,11 @@ applies. Update the dashboard with the controller.
 
 ### Withdrawal answers
 
-Upgrade the dashboard and `prefixdctl` with the controller. In scripts, replace
-`not_active` with `mitigation_not_active` and `wrong_pop` with `conflict_wrong_pop`.
-Handle specific `conflict_*` codes, distinguish `fence_lost` from `standby`,
-and expect `storage_unavailable` for storage outages. `withdrawal_not_saved`
-is no longer a catch-all. Refusals before the handler no longer use
-`unauthorized` or `invalid_request`. A `401` carries `authentication_required`
-or the specific credential code, such as `invalid_token`, `token_expired`,
-`token_revoked` or `session_ended`. A rejected body carries `validation_failed`,
-`malformed_json`, `invalid_body` or `unsupported_media_type`. A session failure
-can return `500` with `mutation_outcome_unknown` (formerly `withdrawal_unknown`)
-and `"withdrawal": "unknown"`; check state before retrying. Configuration
-clients now read validation lists from `details.errors`.
+0.30.0 could return a bare status even after saving a withdrawal. Read the
+new `withdrawal` marker before retrying. Use `code` for the cause, including
+`mitigation_not_active`, `conflict_wrong_pop`, `fence_lost`, `standby` and
+`storage_unavailable`. A `500 mutation_outcome_unknown` with
+`"withdrawal": "unknown"` requires a state check too.
 
 Operator withdrawals now report whether completion was confirmed. A `200` is
 the terminal mitigation response and the only answer that means done. A `202`
@@ -525,14 +720,10 @@ Diversion withdrawals report the same outcome in every error response through
 `withdrawal`: `not_saved` before any durable write, `unknown` when the initial
 save's outcome is unconfirmed, and `pending` when withdrawal intent is saved
 but completion is unconfirmed. `fence_lost` and `conflict_scrubber_state` can
-arrive in either the `not_saved` or `pending` case, so read the marker. Upgrade
-the dashboard and `prefixdctl` with the controller; clients that do not know
-the field must treat a missing marker as unknown. See
+arrive in either the `not_saved` or `pending` case. Treat a missing marker as unknown. See
 [manual scrubber diversion](../reference/api.md#manual-scrubber-diversion).
 
-The dashboard ships with the controller release. Upgrade any separately
-installed `prefixdctl` with the controller: an older CLI treats any `2xx` as
-complete, so it reports a saved `202` withdrawal as done. The new CLI exits 0
+The new CLI exits 0
 only for `200` and exits 1 for both `202` and `503` unknown, with text that
 tells them apart.
 
@@ -613,8 +804,7 @@ unchanged. No speaker upgrade or routing change is required.
 In a doctor report, confirmed `expired` takes precedence over
 `renewal_stopped`, `renewal_overdue` and `missing_generation`; those failures
 precede uncertain evidence. A zero or missing local countdown never passes or
-fails as `expired`. Failures take precedence over incomplete evidence, so
-exit 10 and exit 11 keep their meanings. The report shape is unchanged.
+fails as `expired`. Failures (exit 10) take precedence over incomplete evidence (exit 11).
 
 - **Health reasons.** Health adds the `lease_estimate_lapsed` and
   `lease_unknown` degraded reasons, alongside `lease_renewal_failing` and the
@@ -629,16 +819,15 @@ exit 10 and exit 11 keep their meanings. The report shape is unchanged.
   `state="expired"` or health reason `lease_expired` should also match
   `estimate_lapsed` and `unknown` (or their health reasons) and the
   independent overdue gauge. Treat `expired` as confirmed death of the old
-  pair, not as an elapsed deadline. Update doctor parsers and allowlists for
-  `estimate_lapsed`, `read_failed`, `timeout`, `stale`, `consumed` and `unsupported`.
-- **Metrics.** `prefixd_injection_lease_state{state}` is one-hot over all eight
-  labels, including `estimate_lapsed` and `unknown`, and exports every label
-  at zero in every deployment. It is built from one snapshot per scrape,
+  pair, not as an elapsed deadline.
+- **Metrics.** `prefixd_injection_lease_state{state}` reports one state at
+  1 and the other seven at 0, including `estimate_lapsed` and `unknown`
+  among the eight states. It is built from one snapshot per scrape,
   matching health detail at that scrape, so overlapping scrapes cannot leave
   it non-one-hot and a stalled renewal task cannot freeze `live`.
 - **Dashboard.** The dashboard shows warnings for `estimate_lapsed` and
   `unknown`, keeps `expired` as confirmed expiry, and treats the new health
-  reasons. Upgrade the dashboard and `prefixdctl` with the controller.
+  reasons as degraded.
 
 See [health detail](../reference/api.md#health-detail-authenticated),
 [metrics](../reference/api.md#metrics),
@@ -648,7 +837,7 @@ See [health detail](../reference/api.md#health-detail-authenticated),
 
 ### Update monitoring
 
-Update health checks and `prefixdctl` before upgrading the controller.
+Prepare health checks before upgrading the controller.
 A failed database read returns `active_mitigations: null` rather than zero.
 Treat `speaker.scrubbers_unavailable: true` as unknown, not disabled.
 Handle `503` without a health report when the five-second request deadline
@@ -686,15 +875,11 @@ migrations and refuses a database newer than the binary. A running process
 can still see a different version after another controller migrates the
 shared database or an operator restores an older backup.
 
-During a shared-database upgrade, `schema_mismatch` is expected on every
-controller not yet upgraded: the first new controller migrated the database
-under it. Finish upgrading every controller on that database; the reason
-clears as each one restarts on the new binary. Do not restart an older
-binary against a newer database, because startup refuses it. Outside an
-upgrade, a mismatch means a controller or a restored backup is on the wrong
-version: check which database and controller versions are in use. On
-`schema_unavailable`, confirm the migration history and database access
-before continuing. Neither condition changes readiness or transfers
+Stop all controllers sharing a database before migrating it. Do not leave an
+older controller running to watch for `schema_mismatch`: 0.30.0 cannot report
+it and ignores automation pauses. If you see `schema_mismatch`, check the
+deployment and restored database versions. On `schema_unavailable`, confirm
+migration history and database access before continuing. Neither condition changes readiness or transfers
 ownership to a standby.
 
 ### Review router session health
@@ -2876,135 +3061,18 @@ is; it is the one that runs.
 
 ---
 
-## Docker Compose Upgrade
-
-These commands update a deployment already using the profiles and named volumes
-below. An earlier stack with the `prefixd` service and `./configs` bind mount is
-outside this procedure: its configuration is not imported, and its container
-name conflicts with the new controller. Keep that deployment intact; do not run
-these commands against it. Upgrade it with the
-[v0.19.1 Compose route](#compose-keep-your-file-and-pin-the-image) instead.
-
-Select exactly one profile and its matching controller service:
-
-| Backend | Profile | Controller service | Main configuration |
-| --- | --- | --- | --- |
-| rustbgpd | `rustbgpd` | `prefixd-rustbgpd` | `configs/prefixd.yaml` |
-| GoBGP | `gobgp` | `prefixd-gobgp` | `configs/prefixd-gobgp.yaml` |
-
-The examples below use rustbgpd. For GoBGP, substitute both the profile and
-controller service. A command without `--profile` selects a controller only
-through `COMPOSE_PROFILES` in `.env`, which
-`scripts/compose-bootstrap.sh env <profile>` records; an explicit `--profile` replaces it for that command. Do not enable
-both profiles. Profile selection does not change an existing database's
-speaker ownership binding.
-
-Keep your existing configuration and image references before pulling code. The
-checkout's main-config examples select different immutable targets; retain your
-deployment's settings when updating them. Named configuration volumes are seeded
-only when files are missing; updating a checkout does not replace persisted
-inventory or playbooks. Never use `down -v` during an upgrade.
-
-For published images, select the controller and dashboard references you have
-qualified. The same `PREFIXD_IMAGE` also selects the initializer. Without explicit
-overrides Compose uses moving `main` tags; see
-[image selection](deployment.md#image-publication-and-selection).
-
-```bash
-# 1. Back up the database
-docker compose exec -T postgres pg_dump -U prefixd prefixd > backup-$(date +%F).sql
-
-# 2. Pull latest code
-git pull origin main
-
-# 3. Pull selected published images; do not build local source
-docker compose --profile rustbgpd pull
-
-# 4. Restart (prefixd applies migrations on startup)
-docker compose --profile rustbgpd up -d --no-build
-
-# 5. Verify
-curl --fail http://localhost/v1/health
-docker compose logs prefixd-rustbgpd
-docker compose exec prefixd-rustbgpd prefixdctl migrations
-```
-
-Verify authenticated health, ownership, peer observation and reconciliation
-before resuming inputs. Public liveness alone does not establish routing health.
-
-For a source build, replace steps 3–4 with local image overrides. Keep these
-values set for subsequent Compose commands:
-
-```bash
-export PREFIXD_IMAGE=prefixd:local
-export PREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:local
-docker compose --profile rustbgpd build
-docker compose --profile rustbgpd up -d --pull missing --no-build
-```
-
-The build supplies the local controller/initializer and dashboard tags; startup
-can still pull missing speaker and infrastructure images.
-
-### Controller restart
-
-Replacing only the controller can preserve the independent speaker's sessions:
-
-1. Pull the selected published image, or build it with the local overrides above,
-   while the old controller is running.
-2. Run `docker compose --profile rustbgpd up -d --no-deps --no-build prefixd-rustbgpd`
-   to replace only the controller. For GoBGP, use profile `gobgp` and service
-   `prefixd-gobgp`. If GoBGP itself is recreated, recreate both the namespace
-   owner and controller together:
-   `docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
-   The old controller drains for `shutdown.drain_timeout_seconds` (30), then
-   gives open connections up to 30 seconds before it exits; the Compose
-   `stop_grace_period` of 65 seconds lets both finish.
-3. Verify API availability, ownership, speaker observation and reconciliation
-   after startup; no fixed recovery time is guaranteed.
-4. The speaker may retain announcements while prefixd restarts. Application TTL
-   expiry pauses during controller downtime and resumes with reconciliation.
-   With the shipped rustbgpd config's
-   [leased FlowSpec](../reference/configuration.md#leased-flowspec), rustbgpd
-   keeps leased rules only until the old controller's lease runs out. It
-   renews about every `blackhole.lease_seconds / 3`, so as little as two
-   thirds of a lease (about 40 of the default 60 seconds) can remain when it
-   stops. Start the new controller before then, or the leased rules are
-   withdrawn until it re-adds them at startup.
-
-The API is unavailable during replacement and unleased rules can outlive their
-deadlines until cleanup resumes. This is not a zero-downtime promise.
-
----
 
 ## Bare Metal Upgrade
 
-```bash
-(
-# 1. Back up the database
-# Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
-  test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
+[Verify the release](#verify-a-signed-release) and run the new `prefixd
+--check` with the service environment and configuration. Follow the same
+[lease and backup checks](#controller-restart) without the Compose wrapper:
+stop inputs and all writers (`sudo systemctl stop prefixd` on each host),
+then take and test the final PostgreSQL backup. Keep the speaker running.
 
-# 2. Build new version
-git pull origin main
-cargo build --release
-
-# 3. Stop the daemon
-sudo systemctl stop prefixd
-
-# 4. Install new binary
-sudo cp target/release/prefixd /usr/local/bin/
-sudo cp target/release/prefixdctl /usr/local/bin/
-
-# 5. Start (migrations run automatically)
-sudo systemctl start prefixd
-
-# 6. Verify
-prefixdctl status
-prefixdctl migrations
-)
-```
+Install the verified daemon and start it with `sudo systemctl start prefixd`.
+Check migrations, authenticated health, reconciliation and receiving routers
+before [switching clients](#update-the-clients) and resuming inputs.
 
 ---
 
