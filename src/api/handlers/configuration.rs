@@ -9,11 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
 
+use super::observe::{SwitchReport, audit_mode_changes, read_live_rules, report_switches};
 use super::{AppError, ErrorResponse};
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
-use crate::config::{ConfigReadFailure, ConfigWriteError};
+use crate::config::{ConfigReadFailure, ConfigWriteError, ConfirmedTakeover};
 use crate::error::{ApiErrorCode, PrefixdError};
 use crate::fence::Turn;
 use crate::state::{ConfigRevisionError, ReloadError};
@@ -87,6 +88,12 @@ pub struct ReloadResponse {
     reloaded: Vec<String>,
     /// `prefixd.yaml` keys that differ from the running config but take effect only after a restart
     restart_required: Vec<String>,
+    /// Playbooks that enforced before this reload and now only observe. The file
+    /// is the operator's own edit, so a reload reports and never refuses.
+    observe_switches: Vec<SwitchReport>,
+    /// The file switched more than one playbook or also changed others, so
+    /// `observe_switches` may lack a playbook or something that takes over.
+    observe_switches_incomplete: bool,
     /// Reload timestamp
     timestamp: String,
 }
@@ -111,16 +118,20 @@ pub async fn reload_config(
     principal: AuthPrincipal,
 ) -> Result<Response, StatusCode> {
     use crate::domain::OperatorRole;
-    let _operator = require_role(&principal, OperatorRole::Admin)?;
+    let operator = require_role(&principal, OperatorRole::Admin)?;
 
     match state.reload_config_in(&turn).await {
         Ok(report) => {
             crate::observability::CONFIG_RELOADS
                 .with_label_values(&["success"])
                 .inc();
+            audit_mode_changes(&state, &operator.username, &report.mode_changes).await;
+            let live = read_live_rules(&state, &report.observe_switches).await;
             Ok(Json(ReloadResponse {
                 reloaded: report.reloaded,
                 restart_required: report.restart_required,
+                observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
+                observe_switches_incomplete: report.observe_switches_incomplete,
                 timestamp: chrono::Utc::now().to_rfc3339(),
             })
             .into_response())
@@ -278,6 +289,10 @@ pub struct ConfigPlaybooksResponse {
     total_playbooks: usize,
     loaded_at: String,
     revision: String,
+    /// Playbooks this save moves from enforce to observe, with what may answer
+    /// their reports instead. Omitted from a `GET`, and when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    observe_switches: Vec<SwitchReport>,
 }
 
 #[utoipa::path(
@@ -296,18 +311,22 @@ pub async fn get_config_playbooks(
     require_auth(&principal)?;
 
     let playbooks_guard = state.playbooks.read().await;
-    let playbooks = playbooks_guard.playbooks.clone();
+    let playbooks = playbooks_guard
+        .value
+        .clone()
+        .with_explicit_modes()
+        .playbooks;
     let total_playbooks = playbooks.len();
     let revision = playbooks_guard.revision.clone();
-    drop(playbooks_guard);
-
     let loaded_at = state.playbooks_loaded_at.read().await.to_rfc3339();
+    drop(playbooks_guard);
 
     Ok(Json(ConfigPlaybooksResponse {
         total_playbooks,
         playbooks,
         loaded_at,
         revision,
+        observe_switches: Vec::new(),
     }))
 }
 
@@ -350,6 +369,14 @@ pub struct UpdatePlaybooksRequest {
     #[serde(default)]
     #[schema(required = true)]
     revision: String,
+    /// Every discard and blackhole takeover in the refusal's or the check's
+    /// `observe_switches`, exactly as reported.
+    #[serde(default)]
+    confirm_takeover: Vec<ConfirmedTakeover>,
+    /// Check everything and report `observe_switches`, but save nothing. The
+    /// answer then carries the running playbooks and revision.
+    #[serde(default)]
+    check_only: bool,
 }
 
 #[utoipa::path(
@@ -359,10 +386,10 @@ pub struct UpdatePlaybooksRequest {
     request_body = UpdatePlaybooksRequest,
     responses(
         (status = 200, description = "Updated playbook definitions", body = ConfigPlaybooksResponse),
-        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, or revision is missing"),
+        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, revision is missing, mode is missing while a playbook observes, or a switch to observe is mixed with other playbook changes"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
+        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required. Or takeover_unconfirmed; details.observe_switches lists what may take over. Nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
         (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
     )
@@ -397,34 +424,94 @@ pub async fn update_playbooks(
     let UpdatePlaybooksRequest {
         playbooks,
         revision,
+        confirm_takeover,
+        check_only,
     } = body;
-    let new_playbooks = Playbooks { playbooks };
-
-    // Serialize concurrent updates and keep in-memory state consistent with disk updates.
-    let mut playbooks_guard = state.playbooks.write().await;
+    let mut new_playbooks = Playbooks { playbooks };
     let playbooks_path = state.playbooks_path();
+
+    // Check and report on a snapshot. Every ban's playbook read waits for the
+    // write lock, so only the revision check and the write happen under it.
+    let (running, loaded_at) = {
+        let guard = state.playbooks.read().await;
+        if let Err(error) =
+            state.check_config_revision("playbooks", &revision, &guard, &playbooks_path)
+        {
+            return Ok(config_revision_refused("playbooks", error));
+        }
+        // Under the same guard, as a save publishes them.
+        let loaded_at = *state.playbooks_loaded_at.read().await;
+        (guard.value.clone(), loaded_at)
+    };
+    let mut errors = check_playbooks(&state, &new_playbooks);
+    errors.extend(new_playbooks.missing_mode_errors(&running));
+    if running.mixes_a_switch(&new_playbooks) {
+        errors.push(
+            "Move one enforced playbook to observe at a time, and save policy, name or order changes separately."
+                .into(),
+        );
+    }
+    if !errors.is_empty() {
+        return Ok(validation_failed(errors));
+    }
+    new_playbooks.normalize_modes();
+    let yaml = match new_playbooks.to_checked_yaml() {
+        Ok(yaml) => yaml,
+        Err(error) => return Ok(config_write_refused("playbooks", error)),
+    };
+    let mode_changes = running.mode_changes(&new_playbooks);
+    let switches = running.observe_switches(&new_playbooks, &mode_changes);
+    let live = read_live_rules(&state, &switches).await;
+    let observe_switches = report_switches(switches, &confirm_takeover, live.as_deref());
+    if check_only {
+        return Ok(Json(ConfigPlaybooksResponse {
+            total_playbooks: running.playbooks.len(),
+            playbooks: running.with_explicit_modes().playbooks,
+            loaded_at: loaded_at.to_rfc3339(),
+            revision,
+            observe_switches,
+        })
+        .into_response());
+    }
+    if observe_switches
+        .iter()
+        .any(|report| report.needs_confirmation)
+    {
+        return Ok((
+            ApiErrorCode::TakeoverUnconfirmed.status(),
+            Json(
+                ErrorResponse::new(
+                    ApiErrorCode::TakeoverUnconfirmed,
+                    "a discard or blackhole playbook may take over; list each takeover in confirm_takeover to save",
+                )
+                .with_details(serde_json::json!({ "observe_switches": observe_switches })),
+            ),
+        )
+            .into_response());
+    }
+
+    // The same revision means the same running list as the snapshot.
+    let mut playbooks_guard = state.playbooks.write().await;
     if let Err(error) =
         state.check_config_revision("playbooks", &revision, &playbooks_guard, &playbooks_path)
     {
         return Ok(config_revision_refused("playbooks", error));
     }
-
-    let errors = check_playbooks(&state, &new_playbooks);
-    if !errors.is_empty() {
-        return Ok(validation_failed(errors));
-    }
-
     if let Err(error) = turn.ensure_request() {
         return Ok(AppError(error).into_response());
     }
 
     let old_count = playbooks_guard.playbooks.len();
-    let bytes = match new_playbooks.save_with_bytes(&playbooks_path) {
-        Ok(bytes) => bytes,
-        Err(error) => return Ok(config_write_refused("playbooks", error)),
-    };
+    if let Err(error) = crate::config::write_config_file(&playbooks_path, &yaml) {
+        return Ok(config_write_refused("playbooks", error));
+    }
     playbooks_guard.value = new_playbooks.clone();
-    state.record_config_write("playbooks", &mut playbooks_guard, &bytes, &playbooks_path);
+    state.record_config_write(
+        "playbooks",
+        &mut playbooks_guard,
+        yaml.as_bytes(),
+        &playbooks_path,
+    );
     let revision = playbooks_guard.revision.clone();
     let loaded_at = chrono::Utc::now();
     *state.playbooks_loaded_at.write().await = loaded_at;
@@ -446,6 +533,7 @@ pub async fn update_playbooks(
     if let Err(e) = state.repo.insert_audit(&audit).await {
         tracing::warn!(target: "prefixd::api::handlers", error = %e, "failed to insert audit entry for playbook update");
     }
+    audit_mode_changes(&state, &operator.username, &mode_changes).await;
 
     tracing::info!(target: "prefixd::api::handlers",
         operator = %operator.username,
@@ -455,9 +543,10 @@ pub async fn update_playbooks(
 
     Ok(Json(ConfigPlaybooksResponse {
         total_playbooks: new_playbooks.playbooks.len(),
-        playbooks: new_playbooks.playbooks,
+        playbooks: new_playbooks.with_explicit_modes().playbooks,
         loaded_at: loaded_at.to_rfc3339(),
         revision,
+        observe_switches,
     })
     .into_response())
 }
@@ -942,6 +1031,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
                     revision: old.clone(),
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             ));
             let mut second = Box::pin(update_playbooks(
@@ -951,6 +1042,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
                     revision: old,
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
@@ -1029,6 +1122,55 @@ mod tests {
         }
     }
 
+    /// Checks run on a snapshot, so a change made since then must still win: the
+    /// revision is checked again under the write lock. A check of a list too
+    /// large to save fails like the save.
+    #[tokio::test]
+    async fn a_change_after_the_snapshot_refuses_the_save() {
+        let (dir, state) = test_state();
+        let mut playbooks: Playbooks =
+            crate::config::parse_yaml(include_str!("../../../configs/playbooks.yaml")).unwrap();
+        let revision = state.playbooks.read().await.revision.clone();
+        let save = |playbooks: &Playbooks, revision: &str, check_only| {
+            Box::pin(update_playbooks(
+                State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
+                admin(),
+                Ok(ApiJson(UpdatePlaybooksRequest {
+                    playbooks: playbooks.playbooks.clone(),
+                    revision: revision.into(),
+                    confirm_takeover: Vec::new(),
+                    check_only,
+                })),
+            ))
+        };
+        let path = dir.path().join("playbooks.yaml");
+        // The save has checked its snapshot and waits to write.
+        let reading = state.playbooks.read().await;
+        let mut waiting = save(&playbooks, &revision, false);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        std::fs::write(&path, "playbooks: []\n").unwrap();
+        drop(reading);
+        let (status, body) = finish(waiting).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"playbooks: []\n");
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            finish(save(&playbooks, &revision, false)).await.0,
+            StatusCode::OK
+        );
+        let saved = std::fs::read(&path).unwrap();
+        let revision = state.playbooks.read().await.revision.clone();
+        playbooks.playbooks[0].match_criteria.source = Some("a".repeat(5 << 20));
+        for check_only in [true, false] {
+            let (status, body) = finish(save(&playbooks, &revision, check_only)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{check_only}");
+            assert_eq!(body["code"], "validation_failed", "{check_only}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
     /// Loses the fence, or loses and retakes it, while `request` waits for a
     /// lock, then returns the answer.
     async fn lose_fence_while_waiting<G, F, R>(
@@ -1071,6 +1213,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: example.playbooks.clone(),
                     revision,
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             );
             let guard = state.playbooks.write().await;

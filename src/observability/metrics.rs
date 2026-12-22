@@ -261,6 +261,15 @@ pub static EVENT_RULE_QUOTA_REJECTIONS: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+// Observe mode (ADR 044). Playbook names stay in the API, not in labels.
+pub static PLAYBOOKS_OBSERVING: Lazy<Gauge> = Lazy::new(|| {
+    register_gauge!(
+        "prefixd_playbooks_observing",
+        "Loaded playbooks that only observe and install no rules"
+    )
+    .unwrap()
+});
+
 // Controller fence metrics (ADR 027)
 pub static CONTROLLER_FENCE_ACTIVE: Lazy<Gauge> = Lazy::new(|| {
     register_gauge!(
@@ -995,6 +1004,7 @@ pub fn init_metrics(pop: &str) {
             }
         }
     }
+    Lazy::force(&PLAYBOOKS_OBSERVING);
     Lazy::force(&CONTROLLER_FENCE_ACTIVE);
     Lazy::force(&BLACKHOLE_DETECTOR_UNLEASED);
     BLACKHOLE_REPLACED.with_label_values(&[pop]);

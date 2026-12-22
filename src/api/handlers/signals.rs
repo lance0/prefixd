@@ -2028,7 +2028,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
     let resolved_playbook = group
         .playbook_name
         .as_deref()
-        .and_then(|name| playbooks.playbooks.iter().find(|p| p.name == name));
+        .and_then(|name| playbooks.enforced_named(name));
     let playbook_override_for_decay = resolved_playbook.and_then(|p| p.correlation.as_ref());
     let half_life = correlation_config.effective_decay_half_life(playbook_override_for_decay);
     let triples: Vec<crate::correlation::ConfidenceTriple> = events

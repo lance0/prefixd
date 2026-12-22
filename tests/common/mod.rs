@@ -300,6 +300,7 @@ pub fn test_playbooks() -> Playbooks {
                     ..PlaybookMatch::new(AttackVector::UdpFlood)
                 },
                 correlation: None,
+                mode: None,
                 unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Police),
@@ -319,6 +320,7 @@ pub fn test_playbooks() -> Playbooks {
                     ..PlaybookMatch::new(AttackVector::SynFlood)
                 },
                 correlation: None,
+                mode: None,
                 unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Discard),

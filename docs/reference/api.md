@@ -294,12 +294,19 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
 - `correlation_enabled` and the selected playbook's effective `thresholds`
   describe configuration, not corroboration. If `corroborating_only` is true,
   that source can't submit a ban, even with correlation disabled.
+- `policy.observed` has one entry for each
+  [observing playbook](configuration.md#observe-a-playbook-before-enforcing-it)
+  that would answer the sample if it alone were switched to enforce, with its
+  `status`, `code`, `thresholds`, `rules` and `omitted_dst_ports`. These
+  playbooks never appear as the selected one, and `attempts` shows them as
+  `observing`. A `status` of `too_large` means its rules would take the whole
+  answer past 256, so they are left out. The real result always comes first.
 - `not_checked` lists quotas, safelist, pause, existing and pending rules,
   diversions, correlation group, detector credentials, adapter mapping,
   duplicates, speaker and router. The sample source doesn't grant permission to
   ingest.
 
-Invalid input, more than 256 playbooks or generated rules, or a report
+Invalid input, more than 256 playbooks or real rules, or a report
 over 1 MiB returns `400`. `details.errors` names the field and problem, not the
 value; malformed JSON gives a position in `details.reason`. A body that isn't
 `application/json` returns `415`. A request over 1 MiB returns `413`. Authentication
@@ -4461,6 +4468,10 @@ non-dry-run mitigations for this POP, `status` does not change, but
 exist but none is Established. Standby reports `standby` with empty `reasons`;
 dry-run and no-peer configurations do not add `router_session_down`.
 
+`observing_playbooks` lists the loaded playbooks that only
+[observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
+no rules. It does not change `status`.
+
 `automation` is this POP's [pause state](#automation-pause): `active`, `paused`
 or `unknown` when the read failed. A pause is a choice, not a fault: it does not
 change `status` and adds no entry to `reasons`. The `PrefixdAutomationPaused`
@@ -4984,7 +4995,8 @@ GET /v1/config/playbooks
 Authorization: Bearer <token>
 ```
 
-Returns playbook definitions from `playbooks.yaml`.
+Returns playbook definitions from `playbooks.yaml`. Every playbook names its
+`mode`, `enforce` or `observe`, even when the file leaves it out.
 
 **Response:**
 
@@ -4993,6 +5005,7 @@ Returns playbook definitions from `playbooks.yaml`.
   "playbooks": [
     {
       "name": "udp_flood_police_first",
+      "mode": "enforce",
       "match": { "vector": "udp_flood", "require_top_ports": false },
       "steps": [
         { "action": "police", "rate_bps": 5000000, "ttl_seconds": 120 }
@@ -5033,7 +5046,66 @@ updated playbooks response, including the new `revision`, on success. A
 conflict returns `409 conflict_config_revision` with `details.reason`; a
 serialized result over 4 MiB returns `400 validation_failed`.
 
+**Switching a playbook to observe.** When the save moves an enforced playbook to
+[observe](configuration.md#observe-a-playbook-before-enforcing-it), the answer
+adds `observe_switches`, one entry per playbook:
+
+```json
+{
+  "playbook": "udp_flood_large",
+  "may_take_over": [{ "playbook": "udp_flood_default", "action": "discard" }],
+  "may_match_nothing": false,
+  "needs_confirmation": true,
+  "live_rules": [
+    {
+      "mitigation_id": "550e8400-e29b-41d4-a716-446655440000",
+      "victim_ip": "203.0.113.10",
+      "action_type": "police",
+      "rate_bps": 5000000,
+      "expires_at": "2026-12-22T12:02:00Z"
+    }
+  ],
+  "live_rule_count": 1,
+  "unattributed_rule_count": 0
+}
+```
+
+- `may_take_over` names the enforced playbooks that may answer its events, with
+  the strongest action of each one's first step. `may_match_nothing` says that
+  some or all events may match no enforced playbook. Both come from the
+  matchers alone, so they say what may happen, not what will.
+- `live_rules` lists active rules at this POP that were created under the
+  playbook's current name, latest expiry first, at most 100. `live_rule_count`
+  counts them all. The switch leaves them in place. Dry-run rules are left out.
+  `unattributed_rule_count` counts active rules that may belong to any playbook:
+  the stored decision can't be read, or the rule is older than stored decisions
+  and isn't known to be manual. All three are null when the rules could not be read within a second.
+  The list is a snapshot: rules created under an older name, or by a ban in
+  progress, may be missing.
+- If a discard or blackhole playbook may take over, the save returns `409
+  takeover_unconfirmed` with the same list in `details.observe_switches` and
+  writes nothing. To save, send every such takeover in `confirm_takeover`,
+  exactly as reported:
+  `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
+- With `"check_only": true`, the request runs the same checks and returns
+  `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
+  and `loaded_at` are then the running ones. It needs the same Admin role as a save.
+
+**A switch to observe is its own save.** A save can move one enforced playbook to
+observe. A save that does so, or that adds, renames or edits an observing one,
+must keep every enforced playbook with the same name, policy and order, and
+can't add another. Otherwise it returns `400 validation_failed`. Moving a
+playbook from observe to enforce has no such limit. To swap a tuned copy in,
+[enforce it and remove the original in one save](configuration.md#observe-a-playbook-before-enforcing-it).
+
+A switch in either direction is audited as `change_playbook_mode`.
+
+While any playbook observes, a save must send `mode` for every playbook.
+Without it the save returns `400 validation_failed`, so a client that doesn't
+know the field can't start enforcing a playbook by accident.
+
 **Validation rules:**
+- `mode` is `enforce` or `observe`; at most eight playbooks can observe
 - Unique playbook names (max 128 UTF-8 bytes)
 - Valid vector (`udp_flood`, `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood`, `unknown`)
 - At least one step per playbook
@@ -5053,7 +5125,7 @@ serialized result over 4 MiB returns `400 validation_failed`.
   and no `match` field may be `null`; omit a field to leave it unset
 - `match.min_pps` and `match.min_bps` must be at most 9007199254740991, the
   largest safe integer in JavaScript
-- No playbook may be covered by an earlier one
+- No playbook may be covered by an earlier enforced one
   ([match criteria](configuration.md#playbooks-that-can-never-be-selected))
 
 Startup, reload and `prefixd --check` apply the same rules. `GET` omits unset
@@ -5363,6 +5435,8 @@ POST /v1/config/reload
 {
   "reloaded": ["inventory", "playbooks", "correlation", "alerting"],
   "restart_required": ["timers.reconciliation_interval_seconds"],
+  "observe_switches": [],
+  "observe_switches_incomplete": false,
   "timestamp": "2026-02-22T21:00:00Z"
 }
 ```
@@ -5381,6 +5455,14 @@ alerting keeps the running copy and reports the `alerting` keys in
 `restart_required`; alerting `PUT`s then return `409 conflict_config_revision`
 with `details.reason: "restart_required"`. Add `alerting.yaml` and reload, or
 restart the controller, to recover.
+
+`observe_switches` lists the playbooks this reload moved from enforce to
+observe, in the shape described under [Update Playbooks](#update-playbooks). A
+reload never asks for confirmation. `needs_confirmation` marks a switch that a
+`PUT` would have refused without one. `observe_switches_incomplete` is true when
+the file moved more than one playbook, or also changed others in a way a `PUT`
+refuses. A renamed or edited playbook that now observes, or a playbook that takes
+over from two switched ones, may then be missing from the list.
 
 **Response (422 Unprocessable Entity):** a file failed to load or validate.
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`. Only
@@ -5764,6 +5846,10 @@ The capability gauge identifies an unavailable observer, not freshness of a
 supported observer. The Grafana session panel uses an instant query so retired
 peers are not displayed from historical samples.
 
+`prefixd_playbooks_observing` counts the loaded playbooks that only
+[observe](configuration.md#observe-a-playbook-before-enforcing-it). Playbook
+names are in the health detail, not in labels.
+
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's
 fence and `0` in standby. Alert when no controller for a fence domain reports
 `1`. Use a trusted scrape label `fence_domain` shared only by replicas for
@@ -6123,6 +6209,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_config_revision` | 409 | A configuration write's revision does not match the running copy or its file; `details.reason` is `version_changed`, `file_changed` or `restart_required`; nothing was written |
+| `takeover_unconfirmed` | 409 | A playbook save would let a discard or blackhole playbook take over from one switched to observe; `details.observe_switches` names them; nothing was written |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
 | `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 

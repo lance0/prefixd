@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::bgp::FlowSpecMatchSupport;
-use crate::config::{GuardrailsConfig, Inventory};
+use crate::config::{GuardrailsConfig, Inventory, MAX_OBSERVING, PlaybookMode};
 use crate::domain::{
     ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, FragmentMatch, MatchCriteria,
     MatchedConstraints, MatchedFloor, PacketLengthRange, canonical_ports,
@@ -22,10 +22,18 @@ pub struct Playbooks {
     pub playbooks: Vec<Playbook>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Playbook {
     pub name: String,
+    /// An `observe` playbook never acts on a report, and nothing records what
+    /// it would have done. Absent means `enforce`; answers always name it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub mode: Option<PlaybookMode>,
     #[serde(rename = "match")]
     pub match_criteria: PlaybookMatch,
     /// Per-playbook correlation override. When present, overrides global
@@ -60,7 +68,7 @@ impl EventScope {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookMatch {
     pub vector: AttackVector,
@@ -183,7 +191,7 @@ impl PlaybookMatch {
 
     /// Whether every event `later` matches also matches `self`, so an entry
     /// after `self` could never be selected.
-    fn covers(&self, later: &Self) -> bool {
+    pub(super) fn covers(&self, later: &Self) -> bool {
         let equal = |mine: &Option<String>, theirs| mine.is_none() || mine == theirs;
         let floor = |mine: Option<u64>, theirs: Option<u64>| {
             mine.is_none_or(|mine| theirs.is_some_and(|theirs| mine <= theirs))
@@ -218,7 +226,7 @@ impl PlaybookMatch {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookStep {
     /// The single rule's action. Absent when the step carries `rules`, so a
@@ -263,7 +271,7 @@ impl PlaybookAction {
 
 /// One rule of a multi-rule step. Unknown keys fail closed: ignoring a match
 /// key would widen the rule.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookRule {
     #[serde(rename = "match")]
@@ -274,7 +282,7 @@ pub struct PlaybookRule {
 }
 
 /// Narrowing components of a rule. Every rule matches UDP to the victim host.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookRuleMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,7 +418,8 @@ impl Playbooks {
     /// [`Playbooks::load`] for an already-read document, so validation can run
     /// without a file, as `--check` does.
     pub fn from_yaml(content: &str) -> Result<Self> {
-        let playbooks: Playbooks = crate::config::parse_yaml(content)?;
+        let mut playbooks: Playbooks = crate::config::parse_yaml(content)?;
+        playbooks.normalize_modes();
         playbooks.ensure_valid()?;
         Ok(playbooks)
     }
@@ -812,6 +821,9 @@ impl Playbooks {
         for warning in self.catch_all_warnings() {
             tracing::warn!(%warning, "playbook has no measurement floor");
         }
+        for warning in self.observe_warnings() {
+            tracing::warn!(%warning, "playbook only observes");
+        }
         for warning in self.unban_hold_warnings(settings) {
             tracing::warn!(%warning, "detector unban hold exceeds a playbook TTL");
         }
@@ -839,6 +851,12 @@ impl Playbooks {
             return nul_names;
         }
 
+        let observing = self.observing().count();
+        if observing > MAX_OBSERVING {
+            errors.push(format!(
+                "{observing} playbooks observe; at most {MAX_OBSERVING} may observe at a time"
+            ));
+        }
         errors.extend(self.playbook_errors());
         for (i, pb) in self.playbooks.iter().enumerate() {
             let ctx = format!("playbook[{}] ({:?})", i, pb.name);
@@ -893,13 +911,14 @@ impl Playbooks {
             }
         }
 
-        // The first match in file order wins, so an entry an earlier one covers
-        // is dead policy that looks live.
+        // The first enforced match in file order wins, so an entry an earlier
+        // one covers is dead policy that looks live. An observing playbook
+        // hides nothing: a copy may be tried above the original.
         for (j, later) in self.playbooks.iter().enumerate() {
-            if let Some((i, earlier)) = self.playbooks[..j]
-                .iter()
-                .enumerate()
-                .find(|(_, earlier)| earlier.match_criteria.covers(&later.match_criteria))
+            if let Some((i, earlier)) =
+                self.playbooks[..j].iter().enumerate().find(|(_, earlier)| {
+                    !earlier.is_observing() && earlier.match_criteria.covers(&later.match_criteria)
+                })
             {
                 errors.push(format!(
                     "playbook[{j}] ({:?}) can never be selected: playbook[{i}] ({:?}) comes first and matches every event it matches; remove one, move {:?} first or narrow {:?}",
@@ -913,28 +932,26 @@ impl Playbooks {
 
     /// Save playbooks to a YAML file, creating a .bak backup first.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.save_with_bytes(path)
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
+        let yaml = self.to_checked_yaml()?;
+        Ok(crate::config::write_config_file(path.as_ref(), &yaml)?)
     }
 
-    /// Save and return the exact bytes written, for the config revision.
-    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
+    /// What a save writes, after every check a save makes on it.
+    pub(crate) fn to_checked_yaml(
         &self,
-        path: P,
-    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
+    ) -> std::result::Result<String, crate::config::ConfigWriteError> {
         self.ensure_valid()?;
         let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
-        crate::config::write_config_file(path.as_ref(), &yaml)?;
-        Ok(yaml.into_bytes())
+        crate::config::check_config_size(&yaml)?;
+        Ok(yaml)
     }
 
-    /// The first match in file order. There is no priority and no preference
-    /// for a narrower playbook.
+    /// The first enforced match in file order. There is no priority and no
+    /// preference for a narrower playbook.
     pub fn find_playbook(&self, event: &PlaybookQuery<'_>) -> Option<&Playbook> {
         self.playbooks
             .iter()
-            .find(|playbook| playbook.match_criteria.matches(event))
+            .find(|playbook| !playbook.is_observing() && playbook.match_criteria.matches(event))
     }
 
     pub fn get_initial_step<'a>(&self, playbook: &'a Playbook) -> Option<&'a PlaybookStep> {
@@ -956,6 +973,7 @@ mod tests {
                 ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
+            mode: None,
             unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
@@ -1778,6 +1796,7 @@ playbooks:
                     confidence_threshold: Some(0.8),
                     ..Default::default()
                 }),
+                mode: None,
                 unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Police),

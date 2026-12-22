@@ -875,3 +875,61 @@ async fn a_change_between_the_read_and_the_write_wins() {
         assert_eq!(after > row.expires_at, case == "control", "{case}");
     }
 }
+
+/// An observing playbook above, below or equal to the small one changes nothing
+/// about the renewal, and one that itself observes renews nothing.
+#[tokio::test]
+async fn an_observing_playbook_changes_no_renewal_after_a_refusal() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let plain = discard_books();
+    let mut cases = vec![("none", plain.clone())];
+    for (name, floor, rate, ttl) in [("tuned", 0, 3_000_000, 600), ("equal", 1, 2_000_000, 120)] {
+        let observer = format!(
+            "  - name: {name}
+    mode: observe
+    match: {{vector: udp_flood, min_bps: {floor}}}
+    correlation: {{min_sources: 1}}
+    unban_hold_seconds: 30
+    steps: [{{action: police, rate_bps: {rate}, ttl_seconds: {ttl}}}]
+"
+        );
+        let small = "  - name: small";
+        cases.push((name, plain.replace(small, &format!("{observer}{small}"))));
+        if name == "tuned" {
+            // Below, only a different match is not covered by `small`.
+            cases.push(("below", format!("{plain}{observer}")));
+        }
+    }
+    let mut expected = None;
+    for (case, books) in cases {
+        let (f, clock) = waiting(&books, |_| {});
+        let earned = earn(&f, "s1", "a").await;
+        advance(&clock, 100);
+        let (error, renewed) = refuse(&f, sized_event("l1", "a", Some(5000))).await;
+        let renewed = renewed.unwrap_or_else(|| panic!("{case}: not renewed"));
+        let rows = rows(&f).await;
+        assert_eq!(rows.len(), 1, "{case}");
+        let left = |at: DateTime<Utc>| (at - clock.now()).num_seconds();
+        let result = (
+            error.code(),
+            error.public_message(),
+            renewed["playbook"].clone(),
+            renewed["rate_bps"].clone(),
+            rows[0].mitigation_id == earned.mitigation_id,
+            left(rows[0].expires_at),
+            rows[0].unban_hold_until.map(left),
+            rows[0].policy_record().unwrap().selection.clone(),
+            f.speaker.mutation_calls(),
+        );
+        assert_eq!(result.2, "small", "{case}");
+        assert_eq!(result, *expected.get_or_insert(result.clone()), "{case}");
+
+        let mut guard = f.state.playbooks.write().await;
+        let mut books = guard.value.playbooks.iter_mut();
+        let small = books.find(|book| book.name == "small").unwrap();
+        small.mode = Some(crate::config::PlaybookMode::Observe);
+        drop(guard);
+        let code = ApiErrorCode::DestinationPortsRequired;
+        assert_lapses(&f, "l2", code, case).await;
+    }
+}

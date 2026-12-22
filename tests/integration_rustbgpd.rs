@@ -2826,6 +2826,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
             ..PlaybookMatch::new(AttackVector::UdpFlood)
         },
         correlation: None,
+        mode: None,
         unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(PlaybookAction::Discard),

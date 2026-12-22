@@ -75,6 +75,7 @@ pub use signals::{
 
 mod doctor;
 pub(crate) mod event_preview;
+mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 
 mod health;
@@ -2451,7 +2452,9 @@ async fn admit_ban(
     let snapshot = {
         let playbooks = state.playbooks.read().await;
         let correlation = state.correlation_config.read().await;
-        Arc::new((playbooks.clone(), correlation.clone()))
+        // Observing playbooks do not exist for a ban: they never select, renew a
+        // rule, also after a refusal, name a signal group or pass one (ADR 044).
+        Arc::new((playbooks.value.clone().enforced(), correlation.clone()))
     };
     trace.policy = Some(snapshot.clone());
     let (playbooks, correlation_config) = &*snapshot;
@@ -8543,6 +8546,7 @@ playbooks:
     }
 
     mod add_window;
+    mod observe;
     mod preview;
     mod waiting;
 

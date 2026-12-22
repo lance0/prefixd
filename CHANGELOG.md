@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return `unconfirmed` sooner, without an add attempt. The next successful
   reconciliation pass can install missing rules that are still eligible.
   See [Interactive speaker deadline](docs/reference/speaker-backends.md#interactive-speaker-deadline).
+- **`GET /v1/config/playbooks` now returns `mode` for every playbook.** Send it
+  back in the `PUT`. Without it, the save is refused while any playbook
+  observes. Before going back to an older version, delete each observing
+  playbook from `playbooks.yaml` and remove any other `mode` line: older
+  versions refuse the field, and removing only the field makes the playbook
+  [enforce](docs/how-to/upgrading.md#playbooks-that-only-observe).
 - **Add configuration revisions to every config `PUT`.** `GET
   /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
   now return an opaque top-level `revision`, and their `PUT` requests must send
@@ -275,6 +281,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Observe a playbook before enforcing it](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it).**
+  Set `mode: observe` on a playbook to keep it out of every real decision.
+  Before a switch to observe, prefixd names the playbooks that may take over,
+  or that nothing may match, and lists the live rules that stay. A save needs a
+  confirmation when a discard or blackhole playbook may take over, and moves
+  one playbook at a time without other changes to enforced ones. The event
+  preview shows what an observing playbook would send. This version does not
+  record what it would have done with real events.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning

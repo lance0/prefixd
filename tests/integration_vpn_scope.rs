@@ -521,6 +521,7 @@ fn prefix_state(
             ..PlaybookMatch::new(AttackVector::UdpFlood)
         },
         correlation: None,
+        mode: None,
         unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(PlaybookAction::Discard),

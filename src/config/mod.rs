@@ -1,10 +1,12 @@
 mod inventory;
+mod observe;
 mod playbooks;
 mod revision;
 mod settings;
 mod vpn_scope;
 
 pub use inventory::*;
+pub use observe::*;
 pub use playbooks::*;
 pub(crate) use revision::{
     ConfigReadFailure, ConfigRevisionKey, ConfigSourceKind, open_config_file, read_config_bytes,
@@ -219,10 +221,15 @@ pub(crate) fn write_config_file(
     path: &Path,
     yaml: &str,
 ) -> std::result::Result<(), ConfigWriteError> {
+    check_config_size(yaml)?;
+    write_config_file_inner(path, yaml).map_err(ConfigWriteError::Failed)
+}
+
+pub(crate) fn check_config_size(yaml: &str) -> std::result::Result<(), ConfigWriteError> {
     if yaml.len() as u64 > revision::MAX_CONFIG_CHECK_BYTES {
         return Err(ConfigWriteError::TooLarge);
     }
-    write_config_file_inner(path, yaml).map_err(ConfigWriteError::Failed)
+    Ok(())
 }
 
 /// Fixed parsing policy for operator-owned configuration. No includes or interpolation.
@@ -721,6 +728,7 @@ impl AppConfig {
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
                     .chain(playbooks.catch_all_warnings())
+                    .chain(playbooks.observe_warnings())
                     .chain(
                         loaded
                             .inventory

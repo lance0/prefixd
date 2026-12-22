@@ -140,6 +140,8 @@ pub async fn list_audit(
 pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     crate::observability::metrics::update_speaker_metrics(state.announcer.as_ref());
     crate::observability::metrics::update_lease_metrics(state.lease.as_deref());
+    crate::observability::metrics::PLAYBOOKS_OBSERVING
+        .set(state.playbooks.read().await.observing().count() as f64);
     if let Some(pool) = &state.db_pool {
         crate::observability::metrics::update_db_pool_metrics(pool);
     }
