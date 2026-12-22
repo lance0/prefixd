@@ -295,6 +295,9 @@ pub struct AlertmanagerAlertResult {
     /// Stable machine-readable error code when this alert failed; omitted on success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
+    /// `renewed`: the smaller rule renewed after this event's rule was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
     /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
     /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -453,7 +456,11 @@ async fn ingest_alertmanager_inner(
                 processed += 1;
                 results.push(result);
             }
-            Err(AlertError { code, message }) => {
+            Err(AlertError {
+                code,
+                message,
+                details,
+            }) => {
                 failed += 1;
                 retry |= code.status().is_server_error();
                 results.push(AlertmanagerAlertResult {
@@ -464,6 +471,7 @@ async fn ingest_alertmanager_inner(
                     mitigation_id: None,
                     error: Some(message),
                     code: Some(code),
+                    details,
                     reason: None,
                     warning: None,
                 });
@@ -496,6 +504,7 @@ async fn ingest_alertmanager_inner(
 struct AlertError {
     code: ApiErrorCode,
     message: String,
+    details: Option<serde_json::Value>,
 }
 
 impl AlertError {
@@ -503,6 +512,7 @@ impl AlertError {
         Self {
             code: ApiErrorCode::ValidationFailed,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -510,6 +520,7 @@ impl AlertError {
         Self {
             code: error.code(),
             message: error.public_message(),
+            details: ErrorResponse::from_error(&error).details,
         }
     }
 }
@@ -610,6 +621,7 @@ async fn process_alertmanager_alert(
                     mitigation_id: resp.mitigation_id,
                     error: None,
                     code: None,
+                    details: None,
                     reason: resp.reason,
                     warning: resp.warning,
                 }),
@@ -628,6 +640,7 @@ async fn process_alertmanager_alert(
                 mitigation_id: resp.mitigation_id,
                 error: None,
                 code: None,
+                details: None,
                 reason: resp.reason,
                 warning: resp.warning,
             }),
@@ -639,6 +652,7 @@ async fn process_alertmanager_alert(
                 mitigation_id: None,
                 error: None,
                 code: None,
+                details: None,
                 reason: None,
                 warning: None,
             }),
@@ -870,7 +884,7 @@ fn classify_fastnetmon(
         (status = 400, description = "Malformed payload, an unsupported `alert_scope`, or a total-hostgroup ban without exactly one network or with malformed counters"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
-        (status = 422, description = "Guardrail refusal, including every detector prefix admission check"),
+        (status = 422, description = "Guardrail refusal, including every detector prefix admission check. `details.renewed` names a smaller rule that was renewed instead of expiring"),
         (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
         (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. A resend is safe"),
     )
@@ -1191,6 +1205,9 @@ pub struct WebhookEventResult {
     /// Stable machine-readable error code when this event failed; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
+    /// `renewed`: the smaller rule renewed after this event's rule was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
     /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
     /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1396,6 +1413,7 @@ async fn ingest_webhook_inner(
                     mitigation_id: None,
                     error: Some(message),
                     code: Some(code),
+                    details: None,
                     reason: None,
                     warning: None,
                 });
@@ -1415,6 +1433,7 @@ async fn ingest_webhook_inner(
                         adapter.name
                     )),
                     code: Some(ApiErrorCode::ValidationFailed),
+                    details: None,
                     reason: None,
                     warning: None,
                 });
@@ -1432,6 +1451,7 @@ async fn ingest_webhook_inner(
                             mitigation_id: resp.mitigation_id,
                             error: None,
                             code: None,
+                            details: None,
                             reason: resp.reason,
                             warning: resp.warning,
                         });
@@ -1449,6 +1469,7 @@ async fn ingest_webhook_inner(
                             mitigation_id: None,
                             error: Some(e.public_message()),
                             code: Some(e.code()),
+                            details: None,
                             reason: None,
                             warning: None,
                         });
@@ -1473,6 +1494,7 @@ async fn ingest_webhook_inner(
                             mitigation_id: resp.mitigation_id,
                             error: None,
                             code: None,
+                            details: None,
                             reason: resp.reason,
                             warning: resp.warning,
                         });
@@ -1488,6 +1510,7 @@ async fn ingest_webhook_inner(
                             mitigation_id: None,
                             error: None,
                             code: None,
+                            details: None,
                             reason: None,
                             warning: None,
                         });
@@ -1505,6 +1528,7 @@ async fn ingest_webhook_inner(
                             mitigation_id: None,
                             error: Some(e.public_message()),
                             code: Some(e.code()),
+                            details: ErrorResponse::from_error(&e).details,
                             reason: None,
                             warning: None,
                         });

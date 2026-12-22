@@ -407,6 +407,43 @@ confidence normalization. Generic webhook adapters
 retain their configured scaling and clamping to 0–1. Rejected confidence does not consume the external event ID; corrected
 retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
+### Rule renewed after a refusal
+
+When a ban's rule is refused but the
+[smaller rule that already works was renewed](configuration.md#keep-a-working-rule-after-a-refusal),
+the status, `code` and `error` stay those of the refusal and `details.renewed`
+names the rule:
+
+```json
+{
+  "code": "destination_ports_required",
+  "error": "guardrail violation: UDP/TCP detector discard requires destination ports",
+  "details": {
+    "renewed": {
+      "mitigation_id": "550e8400-e29b-41d4-a716-446655440000",
+      "action_type": "police",
+      "rate_bps": 2000000,
+      "expires_at": "2026-12-22T14:05:00+00:00",
+      "playbook": "small"
+    }
+  }
+}
+```
+
+`expires_at` is the rule's expiry after the renewal, and `playbook` is the one
+that created it. Batch, Alertmanager and generic webhook results carry the same
+`details` on the refused item, which still counts as rejected or failed. Without
+a confirmed renewal the field is absent. If the database's reply to the renewal's
+commit is lost, the rule's expiry may have moved: the audit entry and the stored
+reason say that the renewal is unconfirmed.
+
+An event that was stored before the refusal keeps the outcome
+`guardrail_rejected`. Its `outcome_reason` ends with
+`renewed <mitigation_id> instead` or `the renewal of <mitigation_id> is
+unconfirmed`, and `outcome_mitigation_ids` stays empty. If
+the refusal came before storage, the same event ID can be sent again and can
+renew the rule again.
+
 ### Interrupted ban retries
 
 Ban deduplication is per source and external `event_id`. A final outcome or
@@ -5040,8 +5077,9 @@ adds `observe_switches`, one entry per playbook:
 - `live_rules` lists active rules at this POP that were created under the
   playbook's current name, latest expiry first, at most 100. `live_rule_count`
   counts them all. The switch leaves them in place. Dry-run rules are left out.
-  `unattributed_rule_count` counts active rules whose stored playbook can't be
-  read. All three are null when the rules could not be read within a second.
+  `unattributed_rule_count` counts active rules that may belong to any playbook:
+  the stored decision can't be read, or the rule is older than stored decisions
+  and isn't known to be manual. All three are null when the rules could not be read within a second.
   The list is a snapshot: rules created under an older name, or by a ban in
   progress, may be missing.
 - If a discard or blackhole playbook may take over, the save returns `409
@@ -5050,14 +5088,15 @@ adds `observe_switches`, one entry per playbook:
   exactly as reported:
   `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
 - With `"check_only": true`, the request runs the same checks and returns
-  `observe_switches`, but saves and audits nothing. `playbooks` and `revision`
-  are then the running ones. It needs the same Admin role as a save.
+  `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
+  and `loaded_at` are then the running ones. It needs the same Admin role as a save.
 
-**A switch to observe is its own save.** A save that moves a playbook to
-observe, or adds, renames or edits an observing one, must keep every enforced
-playbook with the same name, policy and order, and can't add another. Otherwise
-it returns `400 validation_failed`; save the other edits separately. Moving a
-playbook from observe to enforce has no such limit.
+**A switch to observe is its own save.** A save can move one enforced playbook to
+observe. A save that does so, or that adds, renames or edits an observing one,
+must keep every enforced playbook with the same name, policy and order, and
+can't add another. Otherwise it returns `400 validation_failed`. Moving a
+playbook from observe to enforce has no such limit. To swap a tuned copy in,
+[enforce it and remove the original in one save](configuration.md#observe-a-playbook-before-enforcing-it).
 
 A switch in either direction is audited as `change_playbook_mode`.
 
@@ -5421,8 +5460,9 @@ restart the controller, to recover.
 observe, in the shape described under [Update Playbooks](#update-playbooks). A
 reload never asks for confirmation. `needs_confirmation` marks a switch that a
 `PUT` would have refused without one. `observe_switches_incomplete` is true when
-the file also changed other playbooks in a way a `PUT` refuses. A renamed or
-edited playbook that now observes may then be missing from the list.
+the file moved more than one playbook, or also changed others in a way a `PUT`
+refuses. A renamed or edited playbook that now observes, or a playbook that takes
+over from two switched ones, may then be missing from the list.
 
 **Response (422 Unprocessable Entity):** a file failed to load or validate.
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`. Only
@@ -5631,7 +5671,10 @@ with `actor_type: "detector"`, `actor_id` set to the event `source`,
 `prefixd_guardrail_rejections_total` reason, such as `Safelisted`,
 `QuotaExceeded` or `DetectorPrefixNotAllowed`, or `Conflict`), `reason` (the error the
 detector received) and `stored`. When `stored` is `false` the refusal came
-before storage and `target_id` names no event row. This entry is written in
+before storage and `target_id` names no event row. `renewed` is present when a
+[smaller rule was renewed](#rule-renewed-after-a-refusal), and
+`renewal_unconfirmed` holds a mitigation ID when the database didn't confirm the
+renewal. This entry is written in
 addition to any `reject_rule` entries for the same event.
 
 Every blackhole add the speaker accepts, at admission and on repair or leased

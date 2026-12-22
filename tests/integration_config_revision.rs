@@ -1633,6 +1633,10 @@ playbooks:
             b.swap(0, 1);
             b[0]["match"]["min_pps"] = json!(9);
         }),
+        ("two switches", |b, _| {
+            b[0]["mode"] = json!("observe");
+            b[1]["mode"] = json!("observe");
+        }),
         ("promote another", |b, _| {
             b[0]["mode"] = json!("observe");
             b[2]["mode"] = json!("enforce");
@@ -1645,7 +1649,9 @@ playbooks:
         assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
         let text = body.to_string();
         assert!(
-            text.contains("save those edits separately"),
+            text.contains(
+                "Move one enforced playbook to observe at a time, and save policy, name or order changes separately."
+            ),
             "{case}: {text}"
         );
         assert_eq!(file(), THREE, "{case}");
@@ -1682,4 +1688,71 @@ playbooks:
         reload_ok(&f.app).await["observe_switches_incomplete"],
         false
     );
+}
+
+/// `amp` answers no report without a library port, so `flood` gets those until
+/// both observe. Then `catch_all` discards them. One save would confirm that
+/// under `amp` alone, so it takes two, in either order.
+#[tokio::test]
+async fn two_playbooks_move_to_observe_in_two_saves() {
+    const FALLBACK: &str = "
+playbooks:
+  - name: amp
+    match: {vector: udp_amplification, source: a}
+    steps:
+      - ttl_seconds: 120
+        rules: [{match: {src_ports: from_event}, action: police, rate_bps: 5000000}]
+  - name: catch_all
+    match: {vector: udp_amplification}
+    steps: [{action: discard, ttl_seconds: 120}]
+  - name: flood
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+";
+    let takeover = json!([{"playbook": "amp", "takes_over": "catch_all", "action": "discard"}]);
+    let confirm = json!({"confirm_takeover": takeover});
+    for order in [[0, 2], [2, 0]] {
+        let (dir, f) = observe_fixture(AuthMode::None, FALLBACK).await;
+        let mut books = observe_books(FALLBACK);
+        for book in books["playbooks"].as_array_mut().unwrap() {
+            book["mode"] = json!("enforce");
+        }
+        let mut both = books.clone();
+        for i in order {
+            both["playbooks"][i]["mode"] = json!("observe");
+        }
+        let (status, body) = put_books(&f, &[], both, confirm.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        for i in order {
+            books["playbooks"][i]["mode"] = json!("observe");
+            let (status, body) = put_books(&f, &[], books.clone(), json!({})).await;
+            let amp = i == 0;
+            let expected = if amp {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, expected, "{order:?}: {body}");
+            if amp {
+                let (status, body) = put_books(&f, &[], books.clone(), confirm.clone()).await;
+                assert_eq!(status, StatusCode::OK, "{order:?}: {body}");
+            }
+        }
+        assert_eq!(f.state.playbooks.read().await.observing().count(), 2);
+
+        // A reload cannot refuse both. It reports each and says so.
+        std::fs::write(dir.path().join("playbooks.yaml"), FALLBACK).unwrap();
+        reload_ok(&f.app).await;
+        let mut edited = FALLBACK.to_string();
+        for name in ["amp", "flood"] {
+            edited = edited.replace(
+                &format!("name: {name}\n"),
+                &format!("name: {name}\n    mode: observe\n"),
+            );
+        }
+        std::fs::write(dir.path().join("playbooks.yaml"), edited).unwrap();
+        let report = reload_ok(&f.app).await;
+        assert_eq!(report["observe_switches"].as_array().unwrap().len(), 2);
+        assert_eq!(report["observe_switches_incomplete"], true);
+    }
 }

@@ -1916,7 +1916,11 @@ impl ReconciliationLoop {
         let mut failures = RepairFailures::default();
         let mut complete = true;
         let mut unknown = 0.0;
+        let mut orphan_read_timed_out = false;
         for route in &inventory.routes {
+            if orphan_read_timed_out {
+                continue;
+            }
             // Another owner's row is reported, never modified, even at a key we hold.
             let ours = route.owner().is_empty() || route.owner() == our_owner;
             if ours && owned.contains(&identity(&route.prefix())) {
@@ -1933,8 +1937,12 @@ impl ReconciliationLoop {
                 Ok(false) => {}
                 Err(error) => {
                     tracing::warn!(prefix = %route.prefix(), error = %error, "orphan check, deletion or audit failed");
+                    let timed_out = matches!(error, crate::error::PrefixdError::BgpReadTimeout(_));
                     failures.record(turn, false, error)?;
                     complete = false;
+                    if timed_out {
+                        orphan_read_timed_out = true;
+                    }
                     continue;
                 }
             }
@@ -2244,6 +2252,16 @@ impl ReconciliationLoop {
         }) else {
             return Ok(false);
         };
+        self.verified_speaker_binding()?;
+        turn.ensure()?;
+        match speaker.read_blackhole_bounded(route).await? {
+            crate::bgp::BlackholeRouteRead::Same => {}
+            crate::bgp::BlackholeRouteRead::Absent => return Ok(true),
+            crate::bgp::BlackholeRouteRead::Changed
+            | crate::bgp::BlackholeRouteRead::Foreign
+            | crate::bgp::BlackholeRouteRead::Expired
+            | crate::bgp::BlackholeRouteRead::Ambiguous => return Ok(false),
+        }
         self.verified_speaker_binding()?;
         turn.ensure()?;
         let deleted = speaker
@@ -4894,6 +4912,38 @@ mod tests {
             .status
     }
 
+    async fn seed_terminal_orphan(
+        repo: &MockRepository,
+        speaker: &FaultyBlackholes,
+        ip: &str,
+    ) -> Mitigation {
+        let mut orphan = blackhole_row(ip);
+        orphan.status = MitigationStatus::Withdrawn;
+        repo.insert_mitigation(&orphan).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&frozen(&orphan), crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        orphan
+    }
+
+    async fn audits_for(
+        repo: &MockRepository,
+        mitigation: &Mitigation,
+    ) -> Vec<crate::observability::AuditEntry> {
+        let id = mitigation.mitigation_id.to_string();
+        repo.list_audit(&crate::db::ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.target_id.as_deref() == Some(id.as_str()))
+        .collect()
+    }
+
     /// A TTL extended after the expired read, but before the lifecycle lock
     /// is free, is seen on the fresh row: nothing is withdrawn.
     #[tokio::test]
@@ -5647,6 +5697,12 @@ mod tests {
             }
             Ok(snapshot)
         }
+        async fn read_blackhole(
+            &self,
+            route: &crate::bgp::BlackholeRoute,
+        ) -> Result<crate::bgp::BlackholeRouteRead> {
+            self.inner.read_blackhole(route).await
+        }
     }
 
     #[async_trait::async_trait]
@@ -6322,6 +6378,7 @@ mod tests {
         speaker.fail_reads.store(true, SeqCst);
         let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
         assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(speaker.key_reads.load(SeqCst), 0);
         speaker.fail_reads.store(false, SeqCst);
         // Dry-run reports and sends nothing.
         blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), true)
@@ -6329,11 +6386,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert_eq!(speaker.key_reads.load(SeqCst), 0);
         assert_eq!(speaker.routes().await, all);
         assert_eq!(unknown.get(), 5.0);
 
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(
+            speaker.key_read_prefixes.lock().unwrap().as_slice(),
+            ["192.0.2.1/32"]
+        );
         let remaining = speaker.routes().await;
         assert!(!remaining.contains(&frozen(&orphan)));
         assert_eq!(remaining.len(), all.len() - 1);
@@ -6355,6 +6418,558 @@ mod tests {
         // Converged: a second pass sends nothing more.
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn operator_withdrawal_during_orphan_walk_deletes_and_audits_once() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let admitted = blackhole_row("192.0.2.5");
+        let mut older = admitted.clone();
+        older.mitigation_id = uuid::Uuid::new_v4();
+        older.status = MitigationStatus::Withdrawn;
+        older.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        older.updated_at = older.created_at;
+        repo.insert_mitigation(&older).await.unwrap();
+        let fence = crate::fence::fixture::fence();
+        let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let reconciler = Arc::new(
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence.clone())
+                .with_app_state(state.clone()),
+        );
+        speaker.block_blackhole_read.store(true, SeqCst);
+        let hook_repo = repo.clone();
+        let hook_speaker = speaker.clone();
+        let hook_admitted = admitted.clone();
+        speaker.before_blackhole_read.set(move || {
+            futures_util::FutureExt::now_or_never(hook_repo.insert_mitigation(&hook_admitted))
+                .expect("mock insert")
+                .unwrap();
+            futures_util::FutureExt::now_or_never(
+                hook_speaker
+                    .inner
+                    .announce_blackhole(&frozen(&hook_admitted), crate::fence::fixture::auth()),
+            )
+            .expect("mock announce")
+            .unwrap();
+        });
+        let pass = tokio::spawn({
+            let reconciler = reconciler.clone();
+            async move {
+                let turn = crate::fence::fixture::turn();
+                let mut readd = false;
+                let mut readd_failed = false;
+                let mut observe = None;
+                let mut failed = HashSet::new();
+                let mut pass_expiry = PassExpiry::new(turn, &mut failed);
+                reconciler
+                    .sync_blackholes_with(
+                        turn,
+                        &mut readd,
+                        &mut readd_failed,
+                        &mut observe,
+                        Some(&mut pass_expiry),
+                    )
+                    .await
+            }
+        });
+        speaker.blackhole_read_entered.notified().await;
+        let request = request_withdrawal(
+            repo.as_ref(),
+            &admitted,
+            false,
+            "operator",
+            "alice",
+            "operator note".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let turn = state.fence.begin_turn().unwrap();
+        execute_withdrawal(
+            repo.as_ref(),
+            speaker.as_ref(),
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            &turn,
+        )
+        .await
+        .unwrap();
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        speaker.release_blackhole_read.notify_one();
+        assert!(pass.await.unwrap().is_ok());
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(
+            speaker.blackhole_delete_prefixes.lock().unwrap().as_slice(),
+            ["192.0.2.5/32"]
+        );
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(
+            speaker.key_read_prefixes.lock().unwrap().as_slice(),
+            ["192.0.2.5/32"]
+        );
+        let audits = audits_for(&repo, &admitted).await;
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0].details["reason"], "operator note");
+        assert!(audits_for(&repo, &older).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_during_orphan_walk_deletes_and_audits_once() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let mut admitted = blackhole_row("192.0.2.5");
+        admitted.created_at = start - chrono::Duration::seconds(30);
+        admitted.updated_at = admitted.created_at;
+        admitted.expires_at = start - chrono::Duration::seconds(1);
+        let mut older = admitted.clone();
+        older.mitigation_id = uuid::Uuid::new_v4();
+        older.status = MitigationStatus::Withdrawn;
+        older.created_at = start - chrono::Duration::hours(2);
+        older.updated_at = older.created_at;
+        repo.insert_mitigation(&older).await.unwrap();
+        let fence = crate::fence::fixture::fence();
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let reconciler = Arc::new(
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence.clone())
+                .with_app_state(state.clone()),
+        );
+        speaker.block_blackhole_read.store(true, SeqCst);
+        let hook_repo = repo.clone();
+        let hook_speaker = speaker.clone();
+        let hook_admitted = admitted.clone();
+        speaker.before_blackhole_read.set(move || {
+            futures_util::FutureExt::now_or_never(hook_repo.insert_mitigation(&hook_admitted))
+                .expect("mock insert")
+                .unwrap();
+            futures_util::FutureExt::now_or_never(
+                hook_speaker
+                    .inner
+                    .announce_blackhole(&frozen(&hook_admitted), crate::fence::fixture::auth()),
+            )
+            .expect("mock announce")
+            .unwrap();
+        });
+        let pass = tokio::spawn({
+            let reconciler = reconciler.clone();
+            async move {
+                let turn = crate::fence::fixture::turn();
+                let mut readd = false;
+                let mut readd_failed = false;
+                let mut observe = None;
+                let mut failed = HashSet::new();
+                let mut pass_expiry = PassExpiry::new(turn, &mut failed);
+                reconciler
+                    .sync_blackholes_with(
+                        turn,
+                        &mut readd,
+                        &mut readd_failed,
+                        &mut observe,
+                        Some(&mut pass_expiry),
+                    )
+                    .await
+            }
+        });
+        speaker.blackhole_read_entered.notified().await;
+        let mut failed = HashSet::new();
+        reconciler
+            .clone()
+            .expire_due_now(&mut failed)
+            .await
+            .unwrap();
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        speaker.release_blackhole_read.notify_one();
+        assert!(pass.await.unwrap().is_ok());
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(
+            speaker.blackhole_delete_prefixes.lock().unwrap().as_slice(),
+            ["192.0.2.5/32"]
+        );
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(status(&repo, &admitted).await, MitigationStatus::Expired);
+        let audits = audits_for(&repo, &admitted).await;
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0].details["reason"], "TTL expired");
+        assert!(audits_for(&repo, &older).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_reads_each_eligible_key_once() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let live = blackhole_row("192.0.2.10");
+        repo.insert_mitigation(&live).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&frozen(&live), crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let first = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let second = seed_terminal_orphan(&repo, &speaker, "192.0.2.2").await;
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 2);
+        assert_eq!(
+            speaker.key_read_prefixes.lock().unwrap().as_slice(),
+            ["192.0.2.1/32", "192.0.2.2/32"]
+        );
+        assert_eq!(speaker.deletes.load(SeqCst), 2);
+        assert_eq!(audits_for(&repo, &first).await.len(), 1);
+        assert_eq!(audits_for(&repo, &second).await.len(), 1);
+        assert!(audits_for(&repo, &live).await.is_empty());
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 2);
+        assert_eq!(speaker.deletes.load(SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_leaves_a_changed_same_owner_path_alone() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let original = frozen(&orphan);
+        let changed = crate::bgp::BlackholeRoute::new(
+            original.prefix(),
+            "192.0.2.99".parse().unwrap(),
+            original.communities().to_vec(),
+            original.large_communities().to_vec(),
+        )
+        .unwrap();
+        // Change the RIB after the complete inventory snapshot, independently
+        // of the keyed read.
+        speaker.block_blackhole_read.store(true, SeqCst);
+        let reconciler = Arc::new(blackhole_reconciler(
+            repo.clone(),
+            speaker.clone(),
+            live_config(),
+            false,
+        ));
+        let task = tokio::spawn({
+            let reconciler = reconciler.clone();
+            async move { reconciler.reconcile().await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            speaker.blackhole_read_entered.notified(),
+        )
+        .await
+        .expect("the inventory snapshot is ready");
+        speaker
+            .inner
+            .announce_blackhole(&changed, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        speaker.release_blackhole_read.notify_one();
+        task.await.unwrap().unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert_eq!(speaker.routes().await, [changed]);
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_leaves_a_foreign_owner_path_alone() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let foreign = frozen(&orphan).with_owner("other-owner");
+        let hook_speaker = speaker.clone();
+        let hook_original = frozen(&orphan);
+        let hook_foreign = foreign.clone();
+        speaker.before_key_read.set(move || {
+            futures_util::FutureExt::now_or_never(hook_speaker.inner.withdraw_blackhole(
+                &hook_original.prefix(),
+                "",
+                crate::fence::fixture::turn(),
+            ))
+            .expect("mock withdraw")
+            .unwrap();
+            futures_util::FutureExt::now_or_never(hook_speaker.inner.announce_leased_blackhole(
+                &hook_foreign,
+                60,
+                crate::fence::fixture::auth(),
+            ))
+            .expect("mock leased announce")
+            .unwrap();
+        });
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert_eq!(speaker.routes().await, [foreign]);
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_leaves_a_missing_path_without_mutation() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let hook_speaker = speaker.clone();
+        let hook_original = frozen(&orphan);
+        speaker.before_key_read.set(move || {
+            futures_util::FutureExt::now_or_never(hook_speaker.inner.withdraw_blackhole(
+                &hook_original.prefix(),
+                "",
+                crate::fence::fixture::turn(),
+            ))
+            .expect("mock withdraw")
+            .unwrap();
+        });
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert!(speaker.routes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_leaves_expired_and_ambiguous_key_reads_alone() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for expired in [true, false] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+            if expired {
+                let hook_speaker = speaker.clone();
+                let hook_route = frozen(&orphan);
+                speaker.before_key_read.set(move || {
+                    hook_speaker
+                        .expired
+                        .lock()
+                        .unwrap()
+                        .push(hook_route.clone());
+                });
+            } else {
+                *speaker.key_read_result.lock().unwrap() =
+                    Some(crate::bgp::BlackholeRouteRead::Ambiguous);
+            }
+            let reconciler =
+                blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+            reconciler.reconcile().await.unwrap();
+            assert_eq!(speaker.key_reads.load(SeqCst), 1);
+            assert_eq!(speaker.deletes.load(SeqCst), 0);
+            assert!(audits_for(&repo, &orphan).await.is_empty());
+            assert_eq!(speaker.routes().await, [frozen(&orphan)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn orphan_key_read_failure_leaves_route_for_the_next_pass() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let first = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let second = seed_terminal_orphan(&repo, &speaker, "192.0.2.2").await;
+        speaker
+            .key_read_error_prefixes
+            .lock()
+            .unwrap()
+            .push("192.0.2.1/32".into());
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(speaker.key_reads.load(SeqCst), 2);
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert!(audits_for(&repo, &first).await.is_empty());
+        assert_eq!(audits_for(&repo, &second).await.len(), 1);
+        assert_eq!(speaker.routes().await, [frozen(&first)]);
+        speaker.key_read_error_prefixes.lock().unwrap().clear();
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 3);
+        assert_eq!(speaker.deletes.load(SeqCst), 2);
+        let audits = audits_for(&repo, &first).await;
+        assert_eq!(audits.len(), 1, "{audits:?}");
+        assert_eq!(audits[0].details["reason"], ORPHANED_AFTER_DOWNTIME);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orphan_key_read_timeout_leaves_route_for_the_next_pass() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        speaker
+            .key_read_page_delays
+            .lock()
+            .unwrap()
+            .extend([Duration::from_secs(2), Duration::from_secs(2)]);
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        let started = tokio::time::Instant::now();
+        assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert_eq!(speaker.routes().await, [frozen(&orphan)]);
+        speaker.key_read_page_delays.lock().unwrap().clear();
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 2);
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(audits_for(&repo, &orphan).await.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn orphan_key_read_timeout_skips_remaining_candidates_but_repairs_the_rest() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphans = [
+            seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await,
+            seed_terminal_orphan(&repo, &speaker, "192.0.2.2").await,
+            seed_terminal_orphan(&repo, &speaker, "192.0.2.3").await,
+        ];
+        let active = blackhole_row("192.0.2.50");
+        repo.insert_mitigation(&active).await.unwrap();
+        speaker
+            .key_read_page_delays
+            .lock()
+            .unwrap()
+            .extend([Duration::from_secs(2), Duration::from_secs(2)]);
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        let started = tokio::time::Instant::now();
+        assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert_eq!(speaker.all_adds(), 1);
+        for orphan in &orphans {
+            assert!(audits_for(&repo, orphan).await.is_empty());
+            assert!(speaker.routes().await.contains(&frozen(orphan)));
+        }
+        speaker.key_read_page_delays.lock().unwrap().clear();
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 4);
+        assert_eq!(speaker.deletes.load(SeqCst), 3);
+        for orphan in &orphans {
+            let audits = audits_for(&repo, orphan).await;
+            assert_eq!(audits.len(), 1, "{audits:?}");
+            assert_eq!(audits[0].details["reason"], ORPHANED_AFTER_DOWNTIME);
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_flap_during_orphan_key_read_does_not_delete() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let reconciler = Arc::new(
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence.clone())
+                .with_app_state(state),
+        );
+        let hook_fence = fence.clone();
+        speaker.before_key_read.set(move || {
+            hook_fence.set(false);
+            hook_fence.set(true);
+        });
+        assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(speaker.key_reads.load(SeqCst), 1);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert_eq!(speaker.delete_attempts.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert_eq!(speaker.routes().await, [frozen(&orphan)]);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 2);
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+        assert_eq!(audits_for(&repo, &orphan).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_withdrawal_blocks_orphan_cleanup_before_key_read() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
+        let request =
+            WithdrawalRequest::new(&orphan, false, "operator", "alice", "test".into(), true)
+                .unwrap();
+        assert_eq!(
+            repo.active_mitigation_inventory(Some("test"))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        // Record the pending request after the initial ledger read, with no
+        // active row, so only the fresh pending check can block the key read.
+        let hook_repo = repo.clone();
+        speaker.before_blackhole_read.set(move || {
+            hook_repo.insert_withdrawal_for_test(request);
+        });
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 0);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &orphan).await.is_empty());
+        assert_eq!(
+            repo.pending_withdrawals(Some("test")).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_skips_other_pop_and_keeps_a_live_replacement() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let mut other = blackhole_row("192.0.2.1");
+        other.status = MitigationStatus::Withdrawn;
+        other.pop = "other-pop".into();
+        repo.insert_mitigation(&other).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&frozen(&other), crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 0);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &other).await.is_empty());
+
+        let mut terminal = blackhole_row("192.0.2.2");
+        terminal.status = MitigationStatus::Withdrawn;
+        repo.insert_mitigation(&terminal).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&frozen(&terminal), crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let live = blackhole_row("192.0.2.2");
+        assert_eq!(frozen(&live), frozen(&terminal));
+        // Commit the live replacement after the initial ledger read, so only
+        // the fresh ownership check under the lifecycle mutex can see it.
+        let hook_repo = repo.clone();
+        speaker.before_blackhole_read.set(move || {
+            futures_util::FutureExt::now_or_never(hook_repo.insert_mitigation(&live))
+                .expect("mock insert")
+                .unwrap();
+        });
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.key_reads.load(SeqCst), 0);
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert!(audits_for(&repo, &terminal).await.is_empty());
+        assert_eq!(speaker.routes().await, [frozen(&other), frozen(&terminal)]);
     }
 
     #[tokio::test]

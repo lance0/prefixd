@@ -2938,7 +2938,7 @@ fn observe_switch_line(switch: &serde_json::Value) -> Option<String> {
         .as_u64()
         .map_or("unknown".into(), |count| count.to_string());
     if let Some(unread @ 1..) = switch["unattributed_rule_count"].as_u64() {
-        live += &format!(", and up to {unread} with an unreadable playbook record");
+        live += &format!(", and up to {unread} with no known playbook");
     }
     Some(format!(
         "Now observing: {}; its reports may go to: {}; live rules that stay: {live}",
@@ -2966,7 +2966,7 @@ async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             if resp.observe_switches_incomplete {
                 println!(
-                    "Other playbooks changed in the same edit, so a renamed or edited playbook that now observes may not be listed"
+                    "More than one playbook moved to observe or others changed in the same edit, so this list may be incomplete"
                 );
             }
             println!("Timestamp: {}", resp.timestamp);

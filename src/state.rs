@@ -749,7 +749,7 @@ impl AppState {
         let observe_switches_incomplete = playbooks_guard.mixes_a_switch(&playbooks);
         if observe_switches_incomplete {
             tracing::warn!(
-                "a playbook now observes and other playbooks changed in the same edit; the reload may not name every playbook that stopped enforcing"
+                "more than one playbook moved to observe or others changed in the same edit; the reload may not name every one that stopped enforcing or may take over"
             );
         }
         *playbooks_guard =
@@ -856,7 +856,7 @@ pub struct ReloadReport {
     pub mode_changes: Vec<(String, crate::config::PlaybookMode)>,
     /// Playbooks that enforced before and now only observe.
     pub observe_switches: Vec<crate::config::ObserveSwitch>,
-    /// Other playbooks changed in the same edit, so the list may lack a switch.
+    /// A `PUT` would refuse the same edit, so the list may lack something.
     pub observe_switches_incomplete: bool,
 }
 

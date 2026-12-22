@@ -493,9 +493,8 @@ async fn explain(
                 observed.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
                 observed.rules = check_rules(settings, &event, decision);
             }
-            // One evaluation has the same limit and answers it this way.
-            Ok(_) | Err(PrefixdError::InvalidRequest(_)) => observed.status = "too_large",
-            Err(e) => observed.code = Some(e.code()),
+            result if result.is_ok() || found.too_large => observed.status = "too_large",
+            result => observed.code = result.err().map(|error| error.code()),
         }
         policy.observed.push(observed);
     }

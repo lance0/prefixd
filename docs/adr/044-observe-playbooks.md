@@ -46,10 +46,12 @@ claim certainty. A test compares it with the real selector over many small files
   switch does not withdraw them. The list is a snapshot, not proof that nothing
   else remains.
 
-**A switch to observe is its own save.** A `PUT` that moves a playbook to
-observe, or adds or edits an observing one, must leave the name, policy and
-order of every enforced playbook alone. A rename or edit in the same save could
-otherwise hide the switch from the report, the confirmation and the audit.
+**A switch to observe is its own save.** A `PUT` can move one enforced playbook
+to observe. When it does, or when it adds or edits an observing one, it must
+leave the name, policy and order of every enforced playbook alone. A rename or
+edit in the same save could otherwise hide the switch from the report, the
+confirmation and the audit. Two switches could together hand reports to a
+playbook that only one of the two reports names.
 Moving a playbook to enforce has no such limit, because its original often has
 to go in the same save. A reload cannot refuse: it reports the switches it can
 name and warns that the list may be incomplete.

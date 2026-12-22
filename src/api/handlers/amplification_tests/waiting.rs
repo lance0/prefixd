@@ -37,7 +37,16 @@ fn waiting_in(
     tweak: impl FnOnce(&mut Settings),
 ) -> (Fixture, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(Utc::now()));
-    let mut f = fixture(mode, |settings, playbooks| {
+    let mut f = fixture(mode, configured(books, tweak));
+    f.state = f.state.with_clock(clock.clone()).unwrap();
+    (f, clock)
+}
+
+fn configured(
+    books: &str,
+    tweak: impl FnOnce(&mut Settings),
+) -> impl FnOnce(&mut Settings, &mut Playbooks) {
+    move |settings, playbooks| {
         correlated(9)(settings, playbooks);
         settings.http.auth.mode = crate::config::AuthMode::None;
         settings.blackhole.enabled = true;
@@ -45,9 +54,7 @@ fn waiting_in(
         settings.blackhole.detector_sources = vec!["a".into()];
         *playbooks = Playbooks::from_yaml(books).unwrap();
         tweak(settings);
-    });
-    f.state = f.state.with_clock(clock.clone()).unwrap();
-    (f, clock)
+    }
 }
 
 fn advance(clock: &ManualClock, seconds: i64) {
@@ -738,6 +745,16 @@ async fn post(f: &Fixture, path: &str, body: Value) -> Value {
 }
 
 async fn post_to(state: &Arc<AppState>, path: &str, body: Value) -> Value {
+    let (status, answer) = answer_of(state, path, body).await;
+    assert!(status.is_success(), "{path}: {status} {answer}");
+    answer
+}
+
+async fn answer_of(
+    state: &Arc<AppState>,
+    path: &str,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
     use tower::ServiceExt;
     let request = axum::http::Request::post(path)
         .header("content-type", "application/json")
@@ -747,11 +764,11 @@ async fn post_to(state: &Arc<AppState>, path: &str, body: Value) -> Value {
         .oneshot(request)
         .await
         .unwrap();
-    assert!(response.status().is_success(), "{path}: {response:?}");
+    let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    (status, serde_json::from_slice(&bytes).unwrap())
 }
 
 fn alert(id: &str, status: &str, bps: i64) -> Value {
@@ -766,20 +783,19 @@ fn vector_alert(id: &str, status: &str, vector: &str, bps: i64) -> Value {
             "annotations": {"bps": bps.to_string()}}]})
 }
 
-/// Every ingest route renews, and answers with the reason.
-#[tokio::test]
-async fn every_ingest_route_renews_and_says_why() {
-    let _metrics = METRICS_TEST_LOCK.lock().await;
+type Body = Box<dyn Fn(&str, i64) -> Value>;
+
+/// Every ingest route, with a ban of the given ID and size.
+fn ingest_routes() -> [(&'static str, Body); 5] {
     let single = |id: &str, bps: i64| {
         json!({"event_id": id, "timestamp": Utc::now(), "source": "a", "victim_ip": VICTIM,
             "vector": "udp_flood", "bps": bps, "confidence": 0.9})
     };
-    type Body<'a> = Box<dyn Fn(&str, i64) -> Value + 'a>;
-    let routes: [(&str, Body); 5] = [
+    [
         ("/v1/events", Box::new(single)),
         (
             "/v1/events/batch",
-            Box::new(|id, bps| json!({"events": [single(id, bps)]})),
+            Box::new(move |id, bps| json!({"events": [single(id, bps)]})),
         ),
         (
             "/v1/signals/fastnetmon",
@@ -798,17 +814,27 @@ async fn every_ingest_route_renews_and_says_why() {
                 |id, bps| json!({"id": id, "ip": VICTIM, "kind": "udp_flood", "bps": bps, "score": 0.9}),
             ),
         ),
+    ]
+}
+
+async fn map_webhook(f: &Fixture) {
+    f.state.correlation_config.write().await.webhook_adapters = vec![
+        serde_json::from_value(json!({
+            "name": "mapped", "enabled": true, "auth": {"type": "none"},
+            "fields": {"victim_ip": "$.ip", "vector": "$.kind", "source_id": "$.id",
+                "bps": "$.bps", "confidence": "$.score"}
+        }))
+        .unwrap(),
     ];
-    for (path, body) in routes {
+}
+
+/// Every ingest route renews, and answers with the reason.
+#[tokio::test]
+async fn every_ingest_route_renews_and_says_why() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (path, body) in ingest_routes() {
         let (f, _) = waiting(BOOKS, |_| {});
-        f.state.correlation_config.write().await.webhook_adapters = vec![
-            serde_json::from_value(json!({
-                "name": "mapped", "enabled": true, "auth": {"type": "none"},
-                "fields": {"victim_ip": "$.ip", "vector": "$.kind", "source_id": "$.id",
-                    "bps": "$.bps", "confidence": "$.score"}
-            }))
-            .unwrap(),
-        ];
+        map_webhook(&f).await;
         post(&f, path, body("s1", 5)).await;
         let earned = rows(&f).await;
         assert_eq!(earned.len(), 1, "{path}");
@@ -981,3 +1007,4 @@ async fn an_operator_extension_does_not_reopen_a_resolved_episode() {
 
 #[cfg(feature = "test-utils")]
 mod postgres;
+mod refused;

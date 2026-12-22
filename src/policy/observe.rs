@@ -5,6 +5,8 @@ use crate::config::Settings;
 pub(crate) struct ObservedPlaybook<'a> {
     pub playbook: &'a Playbook,
     pub result: Result<PolicyDecision>,
+    /// `result` is the refusal of a preview over its rule limit, not of policy.
+    pub too_large: bool,
 }
 
 /// Try each observing playbook alone: with only this one switched to enforce,
@@ -32,12 +34,18 @@ pub(crate) fn observe<'a>(
         if attempts.last().and_then(|attempt| attempt.selected) != Some(i + 1) {
             continue;
         }
+        // The only such error of an evaluation; scope errors come after it.
+        let too_large = matches!(result, Err(PrefixdError::InvalidRequest(_)));
         if let Ok(decision) = &mut result
             && let Err(error) = apply_default_scope(settings, event, Some(decision))
         {
             result = Err(error);
         }
-        observed.push(ObservedPlaybook { playbook, result });
+        observed.push(ObservedPlaybook {
+            playbook,
+            result,
+            too_large,
+        });
     }
     observed
 }
@@ -75,8 +83,8 @@ playbooks:
     }
 
     /// Every order of up to four playbooks, every event and every switch of the
-    /// playbook that answered it, alone or with a second one: whatever the
-    /// selector picks next, or nothing, is reported.
+    /// playbook that answered it: its report names whatever the selector picks
+    /// next, or nothing.
     #[test]
     fn a_switch_report_names_whatever_the_selector_picks_next() {
         let settings: Settings =
@@ -105,43 +113,29 @@ playbooks:
                 let Some(old) = answers(&running, &settings, event) else {
                     continue;
                 };
-                for also in 0..order.len() {
-                    let mut new = running.clone();
-                    for i in [old, also] {
-                        new.playbooks[i].mode = Some(crate::config::PlaybookMode::Observe);
-                    }
-                    let changes = running.mode_changes(&new);
-                    let switches = running.observe_switches(&new, &changes);
-                    let name = &running.playbooks[old].name;
-                    // Two switches can hand an event over together, so the
-                    // answer as a whole names it. One names it in its own entry.
-                    let next = answers(&new, &settings, event);
-                    let named = switches
-                        .iter()
-                        .filter(|switch| also != old || switch.playbook == *name)
-                        .any(|switch| match next {
-                            None => switch.may_match_nothing,
-                            Some(next) => {
-                                let next = &new.playbooks[next].name;
-                                switch.may_take_over.iter().any(|t| t.playbook == *next)
-                            }
-                        });
-                    let names: Vec<_> = running.playbooks.iter().map(|b| &b.name).collect();
-                    assert!(
-                        named,
-                        "{names:?}: {event:?} goes to {next:?}, not in {switches:?}"
-                    );
-                    checked += 1;
-                    fell_back += usize::from(
-                        name.starts_with("amp")
-                            && next.is_some_and(|i| new.playbooks[i].name.starts_with("flood")),
-                    );
-                }
+                let mut new = running.clone();
+                new.playbooks[old].mode = Some(crate::config::PlaybookMode::Observe);
+                let changes = running.mode_changes(&new);
+                let switches = running.observe_switches(&new, &changes);
+                let [switch] = &switches[..] else {
+                    panic!("{switches:?}");
+                };
+                let next = answers(&new, &settings, event).map(|i| &new.playbooks[i].name);
+                let named = next.map_or(switch.may_match_nothing, |next| {
+                    switch.may_take_over.iter().any(|t| t.playbook == *next)
+                });
+                let names: Vec<_> = running.playbooks.iter().map(|b| &b.name).collect();
+                assert!(
+                    named,
+                    "{names:?}: {event:?} goes to {next:?}, not in {switch:?}"
+                );
+                checked += 1;
+                fell_back += usize::from(
+                    switch.playbook.starts_with("amp")
+                        && next.is_some_and(|next| next.starts_with("flood")),
+                );
             }
         }
-        assert!(
-            checked > 10_000 && fell_back > 1_000,
-            "{checked} {fell_back}"
-        );
+        assert!(checked > 4_000 && fell_back > 500, "{checked} {fell_back}");
     }
 }

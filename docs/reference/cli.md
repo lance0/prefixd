@@ -1282,8 +1282,8 @@ prefixdctl reload
 When the reload switched a playbook to
 [observe](configuration.md#observe-a-playbook-before-enforcing-it), a
 `Now observing:` line names what may answer its reports instead and how many of
-its live rules stay in place. If other playbooks changed in the same edit, a
-line says that the list may be incomplete.
+its live rules stay in place. If more than one playbook moved, or others
+changed in the same edit, a line says that the list may be incomplete.
 
 When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 

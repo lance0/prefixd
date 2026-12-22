@@ -500,7 +500,7 @@ async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
-    use prefixd::bgp::BlackholeRoute;
+    use prefixd::bgp::{BlackholeRoute, BlackholeRouteRead};
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let capabilities = (&speaker as &dyn FlowSpecAnnouncer).capabilities();
@@ -508,6 +508,17 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
     let blackhole = speaker.blackhole().unwrap();
     let empty = prefixd::bgp::BlackholeInventory::default();
     assert_eq!(blackhole.list_blackholes().await.unwrap(), empty);
+    let missing = BlackholeRoute::new(
+        "192.0.2.241/32".parse().unwrap(),
+        "192.0.2.66".parse().unwrap(),
+        vec![(64512 << 16) | 1],
+        vec![[64512, 666, 1]],
+    )
+    .unwrap();
+    assert_eq!(
+        blackhole.read_blackhole(&missing).await.unwrap(),
+        BlackholeRouteRead::Absent
+    );
     let route = |prefix: &str, next_hop: &str, extra: u32| {
         BlackholeRoute::new(
             prefix.parse().unwrap(),
@@ -547,6 +558,10 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
                 .routes
                 .contains(expected)
         );
+        assert_eq!(
+            blackhole.read_blackhole(expected).await.unwrap(),
+            BlackholeRouteRead::Same
+        );
         let next_hop = if expected.prefix().addr().is_ipv4() {
             "192.0.2.67"
         } else {
@@ -569,11 +584,23 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
                 .collect::<Vec<_>>(),
             [&replaced]
         );
+        assert_eq!(
+            blackhole.read_blackhole(expected).await.unwrap(),
+            BlackholeRouteRead::Changed
+        );
+        assert_eq!(
+            blackhole.read_blackhole(&replaced).await.unwrap(),
+            BlackholeRouteRead::Same
+        );
         blackhole
             .withdraw_blackhole(&expected.prefix(), "", authority::turn())
             .await
             .unwrap();
         assert_eq!(blackhole.list_blackholes().await.unwrap(), empty);
+        assert_eq!(
+            blackhole.read_blackhole(&replaced).await.unwrap(),
+            BlackholeRouteRead::Absent
+        );
         // A double withdraw succeeds: allow_missing turns NOT_FOUND into NOT_PRESENT.
         blackhole
             .withdraw_blackhole(&expected.prefix(), "", authority::turn())
@@ -594,6 +621,14 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
     let listed = blackhole.list_blackholes().await.unwrap();
     assert_eq!(listed.routes.len(), many.len());
     assert!(many.iter().all(|route| listed.routes.contains(route)));
+    assert_eq!(
+        blackhole.read_blackhole(&many[0]).await.unwrap(),
+        BlackholeRouteRead::Same
+    );
+    assert_eq!(
+        blackhole.read_blackhole(&missing).await.unwrap(),
+        BlackholeRouteRead::Absent
+    );
     for route in &many {
         blackhole
             .withdraw_blackhole(&route.prefix(), "", authority::turn())

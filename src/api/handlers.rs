@@ -714,6 +714,9 @@ impl ErrorResponse {
         {
             body = body.with_retry_after_seconds(*retry_after_seconds);
         }
+        if let PrefixdError::RefusedAndRenewed { renewed, .. } = error {
+            body = body.with_details(serde_json::json!({ "renewed": renewed }));
+        }
         body
     }
 }
@@ -1052,7 +1055,7 @@ fn action_class(action: &str) -> &'static str {
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to the body `source`: an ingest token bound to another source, an Operator or a Viewer"),
         (status = 409, description = "Duplicate event"),
-        (status = 422, description = "Guardrail rejection"),
+        (status = 422, description = "Guardrail rejection. `details.renewed` names a smaller rule that was renewed instead of expiring", body = ErrorResponse),
         (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
         (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. Resend the same event ID"),
     )
@@ -1073,7 +1076,11 @@ pub async fn ingest_event(
     validate_string_len(&input.victim_ip, "victim_ip", 64).map_err(AppError)?;
 
     // Reject before branching so a corroborating source cannot use unban here either (ADR 021).
-    reject_corroborating_source(&state, grant.source(), &input.action).await?;
+    reject_corroborating_source(
+        &*state.correlation_config.read().await,
+        grant.source(),
+        &input.action,
+    )?;
 
     // Branch on action type
     match input.action.as_str() {
@@ -1432,7 +1439,11 @@ pub(crate) async fn handle_unban_with_selection(
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
     let input = input.validated().map_err(AppError)?;
-    reject_corroborating_source(&state, &input.source, &input.action).await?;
+    reject_corroborating_source(
+        &*state.correlation_config.read().await,
+        &input.source,
+        &input.action,
+    )?;
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
@@ -1983,14 +1994,12 @@ async fn complete_unban_targets(
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
-async fn reject_corroborating_source(
-    state: &AppState,
+fn reject_corroborating_source(
+    config: &crate::correlation::CorrelationConfig,
     source: &str,
     action: &str,
 ) -> Result<(), AppError> {
-    if state.correlation_config.read().await.source_mode(source)
-        != crate::correlation::SourceMode::Corroborating
-    {
+    if config.source_mode(source) != crate::correlation::SourceMode::Corroborating {
         return Ok(());
     }
     tracing::warn!(
@@ -2008,6 +2017,12 @@ async fn reject_corroborating_source(
 /// lifecycle mutex.
 const REFUSAL_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Playbooks and correlation settings that were in force together.
+type BanPolicy = (
+    crate::config::Playbooks,
+    crate::correlation::CorrelationConfig,
+);
+
 /// What a ban did, for recording its outcome after any return.
 #[derive(Default)]
 struct BanTrace {
@@ -2018,6 +2033,13 @@ struct BanTrace {
     /// The first rule whose new row was committed and then retired locally,
     /// because the speaker refused its add.
     retired: Option<String>,
+    /// Decides the whole ban, read once.
+    policy: Option<Arc<BanPolicy>>,
+    /// The pause state this ban was decided under.
+    automation_revision: i64,
+    /// A rule met a refusal that [`PrefixdError::spares_smaller_rule`] denies,
+    /// also when another rule's refusal is the answer.
+    renewal_denied: bool,
     /// The event was committed as `paused`; its answer stands like a committed
     /// mitigation's, and nothing writes another outcome.
     paused: bool,
@@ -2071,27 +2093,63 @@ async fn handle_ban_with_adapter(
     )
     .await
     .map_err(|AppError(error)| AppError(ban_storage_error(error)));
-    let Some(event) = &trace.event else {
+    let (Some(event), Some(policy)) = (&trace.event, &trace.policy) else {
         return result;
     };
     let error = result.as_ref().err().map(|AppError(error)| error);
+    // Still under the lifecycle lock and inside the ban's database budget. The
+    // refusal stands whatever happens here.
+    let mut renewed = None;
+    let mut unconfirmed = None;
+    if let Some(error) = error
+        && error.spares_smaller_rule()
+        && !trace.renewal_denied
+    {
+        let actor = grant.creation_actor(trace.automation_revision);
+        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
+            Ok(rule) => renewed = rule,
+            Err(PrefixdError::ExtensionCommitUnknown(id)) => {
+                tracing::warn!(event_id = %event.event_id, mitigation_id = %id,
+                    "the renewal of a rule after a refused ban is unconfirmed");
+                unconfirmed = Some(id);
+            }
+            Err(error) => {
+                log_database_error(&error, "renewal after a refused ban");
+                tracing::warn!(event_id = %event.event_id, error = %error.public_message(),
+                    "no rule was renewed after a refused ban");
+            }
+        }
+    }
     if trace.stored {
-        let record = match (trace.outcome.take(), error) {
+        let mut record = match (trace.outcome.take(), error) {
             (Some(record), _) => Some(record),
             (None, Some(error)) => Some(EventOutcomeRecord::from_error(error, Vec::new())),
             (None, None) => None,
         };
-        if let Some(record) = record {
-            record_event_outcome(repo.as_ref(), event.event_id, &record, &turn).await;
+        if let Some(record) = &mut record {
+            if let Some(reason) = &mut record.outcome_reason {
+                if let Some(rule) = &renewed {
+                    let id = rule["mitigation_id"].as_str().unwrap_or_default();
+                    reason.push_str(&format!("; renewed {id} instead"));
+                } else if let Some(id) = unconfirmed {
+                    reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
+                }
+            }
+            record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
         }
     }
     drop(mitigation_guard);
     // A refusal before storage leaves no event row, so the detector may retry
     // the same event ID (ADR 033); the audit entry is its only record.
     if let Some(error) = error
-        && let Some(entry) =
+        && let Some(mut entry) =
             build_refusal_audit(grant, event, error, trace.refusal.as_deref(), trace.stored)
     {
+        if let Some(rule) = &renewed {
+            entry.details["renewed"] = rule.clone();
+        } else if let Some(id) = unconfirmed {
+            entry.details["renewal_unconfirmed"] = serde_json::json!(id);
+        }
         trace.refusal_audits.push(entry);
     }
     write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
@@ -2109,7 +2167,15 @@ async fn handle_ban_with_adapter(
     if undecided {
         turn.ensure().map_err(AppError)?;
     }
-    result
+    result.map_err(|AppError(error)| {
+        AppError(match renewed {
+            Some(renewed) => PrefixdError::RefusedAndRenewed {
+                refusal: Box::new(error),
+                renewed,
+            },
+            None => error,
+        })
+    })
 }
 
 fn ban_storage_error(error: PrefixdError) -> PrefixdError {
@@ -2124,9 +2190,9 @@ pub(crate) fn storage_error(error: PrefixdError, context: &'static str) -> Prefi
         PrefixdError::Database(sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
             PrefixdError::Internal("a stored row could not be decoded; see controller logs".into())
         }
-        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded => {
-            PrefixdError::StorageUnavailable
-        }
+        PrefixdError::Database(_)
+        | PrefixdError::ExtensionCommitUnknown(_)
+        | PrefixdError::DatabaseBudgetExceeded => PrefixdError::StorageUnavailable,
         error => error,
     }
 }
@@ -2381,7 +2447,18 @@ async fn admit_ban(
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
     let input = input.validated().map_err(AppError)?;
-    reject_corroborating_source(&state, &input.source, &input.action).await?;
+    // Read once, so a save that lands during the ban applies to the next event.
+    // Both guards at once, in the order reload takes them.
+    let snapshot = {
+        let playbooks = state.playbooks.read().await;
+        let correlation = state.correlation_config.read().await;
+        // Observing playbooks do not exist for a ban: they never select, renew a
+        // rule, also after a refusal, name a signal group or pass one (ADR 044).
+        Arc::new((playbooks.value.clone().enforced(), correlation.clone()))
+    };
+    trace.policy = Some(snapshot.clone());
+    let (playbooks, correlation_config) = &*snapshot;
+    reject_corroborating_source(correlation_config, &input.source, &input.action)?;
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
@@ -2433,6 +2510,7 @@ async fn admit_ban(
         event
     };
     trace.event = Some(event.clone());
+    trace.automation_revision = automation.revision;
 
     let destination = validate_event_destination(&event.victim_ip).map_err(AppError)?;
     if automation.paused {
@@ -2470,15 +2548,6 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
-    // Both guards at once, in the order reload takes them, so one decision never
-    // mixes playbooks and correlation settings that were not in force together.
-    let (playbooks, correlation_config) = {
-        let playbooks = state.playbooks.read().await;
-        let correlation = state.correlation_config.read().await;
-        // Observing playbooks do not exist from here on: they never select,
-        // renew a rule, name a signal group or pass one (ADR 044).
-        (playbooks.value.clone().enforced(), correlation.clone())
-    };
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
     turn.ensure().map_err(AppError)?;
@@ -2556,14 +2625,18 @@ async fn admit_ban(
             let owner = rule_owner(&state, repo, &selected.intent).await;
             owners.push(owner.map_err(ban_storage_error));
         }
-        // With no admitted rule, a transient refusal must remain retryable.
-        if owners.iter().all(Result::is_err)
-            && let Some(error) = owners
+        if owners.iter().all(Result::is_err) {
+            // Every refusal has to qualify, not only the one that is answered.
+            let mut refused = owners.iter().filter_map(|owner| owner.as_ref().err());
+            trace.renewal_denied = refused.any(|error| !error.spares_smaller_rule());
+            // With no admitted rule, a transient refusal must remain retryable.
+            if let Some(error) = owners
                 .drain(..)
                 .filter_map(Result::err)
                 .min_by_key(ban_failure_rank)
-        {
-            return Err(AppError(error));
+            {
+                return Err(AppError(error));
+            }
         }
     }
 
@@ -2776,45 +2849,26 @@ async fn admit_ban(
         // Drain any cached corroborating signals whose dimensions match this
         // event's dimensions and vector. Attach them all to the group and
         // record the back-references in one transaction (ADR 038).
-        let event_dims = {
-            let mut d = crate::correlation::EventDimensions::default();
-            d.add_pop(&state.settings.pop);
-            if let Some(ctx) = context.as_ref() {
-                d.add_customer(ctx.customer_id.clone());
-                if let Some(sid) = ctx.service_id.as_ref() {
-                    d.add_service(sid.clone());
-                }
-                if let Some(interface) = ctx.interface.as_ref() {
-                    d.add_interface(interface.clone());
-                }
-            }
-            d
-        };
-        if !event_dims.is_empty() {
-            let mut matches = repo
-                .find_matching_corroborators(&vector_str, &event_dims, Utc::now())
+        let matches = unattached_corroborators(
+            &state,
+            repo,
+            &event,
+            context.as_ref(),
+            correlation_config,
+            Some(group.group_id),
+        )
+        .await
+        .map_err(AppError)?;
+        if !matches.is_empty() {
+            turn.ensure().map_err(AppError)?;
+            let attached = repo
+                .attach_corroborators_to_group(group.group_id, &matches, Some(turn.held()))
                 .await
                 .map_err(AppError)?;
-            matches.retain(|sig| {
-                !sig.attached_group_ids.contains(&group.group_id)
-                    && CorrelationEngine::corroborator_matches_declared(
-                        sig,
-                        &group.vector,
-                        &event_dims,
-                        correlation_config.match_dimensions(&sig.source),
-                    )
-            });
-            if !matches.is_empty() {
-                turn.ensure().map_err(AppError)?;
-                let attached = repo
-                    .attach_corroborators_to_group(group.group_id, &matches, Some(turn.held()))
-                    .await
-                    .map_err(AppError)?;
-                for source in attached {
-                    crate::observability::metrics::CORROBORATOR_ATTACHED_TOTAL
-                        .with_label_values(&[&source])
-                        .inc();
-                }
+            for source in attached {
+                crate::observability::metrics::CORROBORATOR_ATTACHED_TOTAL
+                    .with_label_values(&[&source])
+                    .inc();
             }
         }
 
@@ -2849,7 +2903,7 @@ async fn admit_ban(
         let corroboration_met = CorrelationEngine::check_corroboration(
             source_count,
             derived_confidence,
-            &correlation_config,
+            correlation_config,
             playbook_override,
         ) || (owns_group_pass && group.corroboration_met);
 
@@ -2915,39 +2969,33 @@ async fn admit_ban(
                 && let Some(waiting) = selected_name
                 && owners.iter().all(Result::is_ok)
             {
-                // Current policy for a copy of this event, when it is one rule.
                 let select = |copy: &AttackEvent| {
-                    let mut decision = policy.evaluate(copy, context.as_ref()).ok()?;
-                    let mut selected = decision.intents.pop()?;
-                    selected.intent.match_criteria.scope = default_scope.clone();
-                    let omitted = decision.omitted_dst_ports;
-                    decision.intents.is_empty().then_some((selected, omitted))
+                    select_one(&policy, copy, context.as_ref(), &default_scope)
                 };
-                // Fresh on the group's evidence: no sticky pass, nothing stored.
                 // The waiting playbook just failed and gets no second reading.
                 let passes = |playbook: &crate::config::Playbook| {
-                    let gate = playbook.correlation.as_ref();
-                    let confidence = CorrelationEngine::compute_derived_confidence_decayed(
-                        &confidence_triples,
-                        chrono::Utc::now(),
-                        correlation_config.effective_decay_half_life(gate),
-                    );
                     playbook.name != waiting
-                        && CorrelationEngine::check_corroboration(
+                        && passes_fresh(
+                            correlation_config,
+                            playbook,
                             source_count,
-                            confidence,
-                            &correlation_config,
-                            gate,
+                            &confidence_triples,
+                            Utc::now(),
                         )
                 };
                 let actor = grant.creation_actor(automation.revision);
-                match renew_while_waiting(
+                let candidates = live_rules(&state, repo, &event)
+                    .await
+                    .map_err(|error| AppError(turn.refuse(error)))?;
+                match renew_earned_rule(
                     &state,
                     repo,
                     &event,
-                    &playbooks,
+                    playbooks,
+                    candidates,
                     select,
-                    passes,
+                    Some(passes),
+                    Some(event.event_id),
                     &guardrails,
                     &actor,
                     turn,
@@ -3041,7 +3089,7 @@ async fn admit_ban(
         let explanation = CorrelationEngine::compute_explanation(
             &updated_group,
             contributions,
-            &correlation_config,
+            correlation_config,
             playbook_override,
         );
 
@@ -3288,6 +3336,7 @@ async fn admit_ban(
             }
             Err(error) => {
                 let error = ban_storage_error(turn.refuse(error));
+                trace.renewal_denied |= !error.spares_smaller_rule();
                 if let PrefixdError::RetiredAtAdmission(message) = &error {
                     trace.retired.get_or_insert_with(|| message.clone());
                 }
@@ -3560,36 +3609,223 @@ fn observe_extension(state: &AppState, extended: &Mitigation, turn: &Turn) {
     }
 }
 
-/// While the selected playbook waits for corroboration, renew at most one live
-/// police rule that this source created for the same attack, if current policy
-/// would extend it for the same report with only a smaller size. Never creates
-/// a rule. `None` wrote nothing; the name is the playbook that earned the rule,
-/// and the ports are the ones it omitted.
+/// Cached signals that a ban would add to its group: they match its dimensions
+/// and vector and are not in `group` yet.
+async fn unattached_corroborators(
+    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+    context: Option<&crate::config::IpContext>,
+    config: &crate::correlation::CorrelationConfig,
+    group: Option<Uuid>,
+) -> crate::error::Result<Vec<crate::correlation::CorroboratingSignal>> {
+    let mut dims = crate::correlation::EventDimensions::default();
+    dims.add_pop(&state.settings.pop);
+    if let Some(ctx) = context {
+        dims.add_customer(ctx.customer_id.clone());
+        if let Some(sid) = ctx.service_id.as_ref() {
+            dims.add_service(sid.clone());
+        }
+        if let Some(interface) = ctx.interface.as_ref() {
+            dims.add_interface(interface.clone());
+        }
+    }
+    if dims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matches = repo
+        .find_matching_corroborators(&event.vector, &dims, Utc::now())
+        .await?;
+    matches.retain(|sig| {
+        !group.is_some_and(|id| sig.attached_group_ids.contains(&id))
+            && crate::correlation::CorrelationEngine::corroborator_matches_declared(
+                sig,
+                &event.vector,
+                &dims,
+                config.match_dimensions(&sig.source),
+            )
+    });
+    Ok(matches)
+}
+
+/// Current policy for a copy of an event, when it is one rule.
+fn select_one(
+    policy: &PolicyEngine,
+    copy: &AttackEvent,
+    context: Option<&crate::config::IpContext>,
+    scope: &Option<crate::domain::VpnScopeSnapshot>,
+) -> Option<(crate::policy::SelectedIntent, Vec<u16>)> {
+    let mut decision = policy.evaluate(copy, context).ok()?;
+    let mut selected = decision.intents.pop()?;
+    selected.intent.match_criteria.scope = scope.clone();
+    let omitted = decision.omitted_dst_ports;
+    decision.intents.is_empty().then_some((selected, omitted))
+}
+
+/// A playbook's own gate on this evidence: no sticky pass, nothing stored.
+fn passes_fresh(
+    config: &crate::correlation::CorrelationConfig,
+    playbook: &crate::config::Playbook,
+    source_count: i32,
+    scores: &[crate::correlation::ConfidenceTriple],
+    at: DateTime<Utc>,
+) -> bool {
+    use crate::correlation::CorrelationEngine;
+    let gate = playbook.correlation.as_ref();
+    let half_life = config.effective_decay_half_life(gate);
+    let confidence = CorrelationEngine::compute_derived_confidence_decayed(scores, at, half_life);
+    CorrelationEngine::check_corroboration(source_count, confidence, config, gate)
+}
+
+/// After a refusal of the rule this event selected: renew the smaller rule that
+/// its source already has for the same attack, and describe it for the answer
+/// and the audit. Reads the evidence a ban would have gathered, but stores no
+/// event and touches no group. `None` wrote nothing.
+async fn renew_after_refusal(
+    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+    (playbooks, correlation): &BanPolicy,
+    actor: &crate::observability::CreationActor,
+    turn: &Turn,
+) -> crate::error::Result<Option<serde_json::Value>> {
+    let destination = validate_event_destination(&event.victim_ip)?;
+    if state.is_shutting_down() || EventScope::for_destination(&destination) == EventScope::Prefix {
+        return Ok(None);
+    }
+    let candidates = live_rules(state, repo, event).await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let (context, _) = crate::policy::resolve_inventory(
+        &*state.inventory.read().await,
+        &destination,
+        &event.victim_ip,
+    )?;
+    let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
+    let scope = crate::policy::apply_default_scope(&state.settings, event, None)?;
+    let mut sources = Vec::new();
+    let mut scores = Vec::new();
+    let mut cutoff = Utc::now();
+    if correlation.enabled {
+        // Signals first: one that joins the group meanwhile is then found twice,
+        // never missed, and all of the evidence is from before the cutoff.
+        let context = context.as_ref();
+        let mut cached =
+            unattached_corroborators(state, repo, event, context, correlation, None).await?;
+        let group = repo
+            .find_open_group(&event.victim_ip, &event.vector)
+            .await?;
+        let mut counted = std::collections::HashSet::new();
+        if let Some(group) = &group {
+            for found in repo.list_signal_group_events(group.group_id).await? {
+                counted.insert(found.event_id);
+                sources.extend(found.source);
+                scores.push((found.confidence, found.source_weight, found.ingested_at));
+            }
+            // Once it was resolved or its window ended, a late member can still
+            // join it, so the group has to be open after its members were read.
+            let open = repo
+                .find_open_group(&event.victim_ip, &event.vector)
+                .await?;
+            if open.is_none_or(|open| open.group_id != group.group_id) {
+                return Ok(None);
+            }
+        }
+        // By ID: a signal can lack the note that names its group, and a refusal
+        // after correlation finds its event in the group already.
+        cached.retain(|signal| !counted.contains(&signal.signal_id));
+        cutoff = Utc::now();
+        if cached.iter().any(|signal| signal.expires_at <= cutoff) {
+            return Ok(None);
+        }
+        if !counted.contains(&event.event_id) {
+            let weight = correlation.source_weight(&event.source);
+            sources.push(event.source.clone());
+            scores.push((event.confidence, weight, Some(event.ingested_at)));
+        }
+        for signal in cached {
+            sources.push(signal.source);
+            scores.push((signal.confidence, signal.weight, Some(signal.ingested_at)));
+        }
+    }
+    let source_count = crate::correlation::CorrelationEngine::count_distinct_sources(&sources);
+    let renewed = renew_earned_rule(
+        state,
+        repo,
+        event,
+        playbooks,
+        candidates,
+        |copy: &AttackEvent| select_one(&policy, copy, context.as_ref(), &scope),
+        correlation
+            .enabled
+            .then_some(|playbook: &crate::config::Playbook| {
+                passes_fresh(correlation, playbook, source_count, &scores, cutoff)
+            }),
+        None,
+        &Guardrails::with_timers(
+            state.settings.guardrails.clone(),
+            state.settings.quotas.clone(),
+            &state.settings.timers,
+        ),
+        actor,
+        turn,
+    )
+    .await?;
+    Ok(renewed.map(|(rule, playbook, _)| {
+        serde_json::json!({
+            "mitigation_id": rule.mitigation_id,
+            "action_type": rule.action_type,
+            "rate_bps": rule.action_params.rate_bps,
+            "expires_at": rule.expires_at.to_rfc3339(),
+            "playbook": playbook,
+        })
+    }))
+}
+
+/// The rules an event's source has for its victim, only while resolving the
+/// rule's last event would still end it. Otherwise no alert owns the rule, and
+/// renewals could outlive every alert. That is a matter of events and unbans, so
+/// it holds with correlation off too.
+async fn live_rules(
+    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+) -> crate::error::Result<Vec<Mitigation>> {
+    repo.list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
+        .await
+}
+
+/// While the selected playbook waits for corroboration or after its rule was
+/// refused, renew at most one live police rule that this source created for the
+/// same attack, if current policy would extend it for the same report with only
+/// a smaller size. Never creates a rule. `passes` is the earning playbook's own
+/// gate, `None` with correlation off: then no gate had to be passed either.
+/// `waiting` is the stored event to link to the rule. `None` wrote nothing; the
+/// name is the playbook that earned the rule, and the ports are the ones it
+/// omitted.
 #[allow(
     clippy::too_many_arguments,
     reason = "private helper sharing admit_ban's resolved inputs"
 )]
-async fn renew_while_waiting(
+async fn renew_earned_rule(
     state: &AppState,
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
     playbooks: &crate::config::Playbooks,
+    candidates: Vec<Mitigation>,
     select: impl Fn(&AttackEvent) -> Option<(crate::policy::SelectedIntent, Vec<u16>)>,
-    passes: impl Fn(&crate::config::Playbook) -> bool,
+    passes: Option<impl Fn(&crate::config::Playbook) -> bool>,
+    waiting: Option<Uuid>,
     guardrails: &Guardrails,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
 ) -> crate::error::Result<Option<(Mitigation, String, Vec<u16>)>> {
-    // Only while resolving the rule's last event would still end it. Otherwise
-    // no alert owns the rule, and renewals could outlive every alert.
-    let candidates = repo
-        .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
-        .await?;
     let now = state.clock.now();
     let renewable = |rule: &Mitigation| {
         let record = rule.policy_record()?;
         // A retry may arrive after its rule ended: never renew a successor.
-        if record.correlation.signal_group_id().is_none()
+        if (passes.is_some() && record.correlation.signal_group_id().is_none())
             || record.selection.original_vector != event.attack_vector()
             || rule.deferred_by.is_some()
             || rule.expires_at <= now
@@ -3622,7 +3858,7 @@ async fn renew_while_waiting(
             && rule.match_criteria == intent.match_criteria
             && rule.customer_id == intent.customer_id
             && rule.service_id == intent.service_id
-            && passes(earned))
+            && passes.as_ref().is_none_or(|passes| passes(earned)))
         .then(|| (intent, earned.name.clone(), omitted))
     };
     let Some((rule, (intent, earned, omitted))) = candidates
@@ -3663,14 +3899,19 @@ async fn renew_while_waiting(
         return Ok(None);
     }
     turn.ensure()?;
-    let waiting = Some(event.event_id);
-    repo.extend_mitigation_for_event(&rule, &renewed, waiting, actor, Some(turn.held()))
+    // Always an ID, so the write checks expiry, safelist and deferral again under
+    // the row lock. A refused event is not linked to the rule it did not get.
+    let linked = Some(waiting.unwrap_or(rule.last_event_id));
+    repo.extend_mitigation_for_event(&rule, &renewed, linked, actor, Some(turn.held()))
         .await?;
     observe_extension(state, &renewed, turn);
     tracing::info!(
         mitigation_id = %renewed.mitigation_id,
         playbook = %earned,
-        "renewed an earned rule while the selected playbook waits for corroboration"
+        event_id = %event.event_id,
+        expires_at = %renewed.expires_at,
+        refused = waiting.is_none(),
+        "renewed an earned rule while the selected playbook waits or was refused"
     );
     Ok(Some((renewed, earned, omitted)))
 }
@@ -4884,6 +5125,9 @@ pub struct BatchEventResult {
     code: Option<ApiErrorCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// `renewed`: the smaller rule renewed after this event's rule was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
     /// Partial destination coverage, ports omitted by policy, or an unconfirmed
     /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4902,6 +5146,7 @@ impl BatchEventResult {
             rules: Vec::new(),
             code: Some(code),
             error: Some(error),
+            details: None,
             reason: None,
             warning: None,
         }
@@ -5029,6 +5274,7 @@ pub async fn ingest_events_batch(
                     rules: resp.rules,
                     code: None,
                     error: None,
+                    details: None,
                     reason: resp.reason,
                     warning: resp.warning,
                 });
@@ -5036,11 +5282,11 @@ pub async fn ingest_events_batch(
             Err(AppError(err)) => {
                 rejected += 1;
                 log_database_error(&err, "batch event");
-                results.push(BatchEventResult::rejected(
-                    index,
-                    err.code(),
-                    err.public_message(),
-                ));
+                let body = ErrorResponse::from_error(&err);
+                results.push(BatchEventResult {
+                    details: body.details,
+                    ..BatchEventResult::rejected(index, body.code, body.error)
+                });
             }
         }
     }
