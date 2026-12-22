@@ -171,7 +171,7 @@ async fn live_rustbgpd_controller_roundtrip() {
     let speaker = fixture.connect().await;
     contract::run_readable_contract(&speaker).await.unwrap();
     let health = speaker.daemon_health().await.unwrap();
-    let expected = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
+    let expected = fixture::release_version();
     assert_eq!(health.version.as_deref(), Some(expected.as_str()));
     assert!(health.ready);
 }
@@ -342,7 +342,7 @@ async fn live_rustbgpd_inventory_refuses_unrepresented_attributes_without_mutati
 #[tokio::test]
 #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_observes_unbound_interface_neighbor_identity() {
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
+    let version = fixture::release_version();
     let fixture = fixture::Speaker::start_observation_neighbors().await;
     let speaker = fixture.connect().await;
     let interface_name = format!("interface:{}", fixture::UNBOUND_INTERFACE);
@@ -412,7 +412,7 @@ async fn live_rustbgpd_source_prefix_components_are_retained_in_both_families() 
 async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
+    let version = fixture::release_version();
     // The daemon's own rendering of the injected components (ADR 028 read-back column).
     let rules = contract::amplification_rules();
     for rule in &rules {
@@ -2229,8 +2229,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         }
     }
 
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
-    assert_eq!(version.as_str(), "0.88.0", "unqualified release {version}");
+    let version = fixture::release_version();
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     assert_eq!(
@@ -2460,8 +2459,7 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
         matching[0].lease_generation.unwrap()
     }
 
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
-    assert_eq!(version.as_str(), "0.88.0");
+    let version = fixture::release_version();
     let fixture = fixture::Speaker::start().await;
     for (family, prefix, global_family) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.232/32", 3),
@@ -2676,7 +2674,7 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert_eq!(version.as_str(), "0.88.0");
+    assert_eq!(version, fixture::release_version());
     for (family, prefix) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.231/32"),
         (VpnFlowSpecFamily::Ipv6, "2001:db8::231/128"),
@@ -2796,7 +2794,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert_eq!(version.as_str(), "0.88.0", "{version}");
+    assert_eq!(version, fixture::release_version());
     let repo = Arc::new(MockRepository::new());
     let mut settings: Settings = fixture_settings(&fixture, "vpn-prefix");
     settings.guardrails.allow_detector_prefix = true;

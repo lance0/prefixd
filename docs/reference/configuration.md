@@ -1552,10 +1552,13 @@ amplification:
 
 `reflector_ports` is the operator's statement of which UDP source ports are
 safe to match. A `src_ports: from_event` playbook rule matches only event ports
-in this library; other reported ports are dropped and logged. A port may appear
-once, and port 0 is refused. When no reported port is in the library, the event
-is handled exactly as `udp_flood`. `GET /v1/config/settings` reports the
-effective library and whether it is the built-in default.
+in this library; other reported ports are dropped and logged. Two rules in one
+step that resolve to the same match, even with different actions, admit one
+rule: the first in ranked admission order wins and the later copy is ignored.
+A port may appear once, and port 0 is refused. When no reported port
+is in the library, the event is handled exactly as `udp_flood`.
+`GET /v1/config/settings` reports the effective library and whether it is the
+built-in default.
 
 The built-in default, cited in ADR 028, is 17 (QOTD), 19 (CharGen), 53 (DNS),
 111 (portmap), 123 (NTP), 137 (NetBIOS name service), 161 (SNMP), 389 (CLDAP),

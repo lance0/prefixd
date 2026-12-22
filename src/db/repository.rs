@@ -2919,6 +2919,28 @@ impl RepositoryTrait for Repository {
         Ok(removed)
     }
 
+    async fn observed_totals(
+        &self,
+        pop: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        playbook: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+        observing: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::domain::ObservedTotals> {
+        let mut connection = self.bounded_read_connection().await?;
+        let totals: sqlx::types::Json<_> = sqlx::query_scalar(include_str!("observed_totals.sql"))
+            .bind(pop)
+            .bind(start)
+            .bind(end)
+            .bind(playbook)
+            .bind(now)
+            .bind(sqlx::types::Json(observing))
+            .fetch_one(&mut *connection)
+            .await?;
+        Ok(totals.0)
+    }
+
     async fn list_observed_rules(
         &self,
         filters: &super::ObservedListParams,

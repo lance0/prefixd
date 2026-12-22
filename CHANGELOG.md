@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the receiver, then switch clients and reload dashboard tabs. The new
   `prefixdctl speaker list-routes` needs `read_at` from the new controller.
   An older dashboard cannot save configuration.
+- **[Move rustbgpd to 0.89.1](docs/how-to/upgrading.md#move-rustbgpd-to-0891)
+  after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
+  the next plain `docker compose up -d` replaces the speaker. The minimum stays
+  0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
 - **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
@@ -316,6 +320,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and 30 days for each POP, up to about 400 MB. Each controller opens up to two
   more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
   `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
+- **[Compare observing playbooks with real decisions](docs/reference/api.md#observed-playbook-totals).**
+  `GET /v1/playbooks/observations` shows which events each policy would have
+  acted on by outcome, why it refused others, and how many new rules it would
+  have added and for how long. The default window is seven days.
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
@@ -572,6 +580,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Compose ships rustbgpd 0.89.1.** After a planned speaker restart with
+  Graceful Restart on, a removed FlowSpec rule or blackhole no longer stays at a
+  slow or reconnecting router until the restart wait ends. prefixd still starts
+  on 0.88.0, and CI tests both versions.
 - **A corroborated signal group admits only the playbook it passed under.** An
   event that selects another playbook must pass that playbook's own
   [thresholds](docs/reference/configuration.md#match-criteria).
@@ -782,6 +794,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two rules that match the same traffic no longer make a ban partially
+  fail.** When an amplification step had equal matches, a healthy database
+  still answered `202` with a partial-admission warning and rejected one rule
+  as `storage_unavailable`. prefixd now admits one rule, keeping the first in
+  ranked admission order, and drops the duplicate without a warning.
 - **The attack page explains what a signal group is actually waiting for.**
   It uses the group's playbook thresholds when known, says how many detectors
   or how much confidence is missing, and says the requirement is unknown

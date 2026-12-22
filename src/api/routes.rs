@@ -142,6 +142,7 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/config/playbooks",
             get(handlers::get_config_playbooks).put(handlers::update_playbooks),
         )
+        .route("/v1/playbooks/observations", get(handlers::observed_totals))
         .route(
             "/v1/playbooks/observations/rules",
             get(handlers::list_observed_rules),

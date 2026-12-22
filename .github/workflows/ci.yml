@@ -196,7 +196,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["0.88.0"]
+        version: ["0.88.0", "0.89.1"]
     env:
       PREFIXD_RUSTBGPD_TEST_VERSION: ${{ matrix.version }}
     steps:
@@ -204,10 +204,11 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@stable
-      # One rustbgpd version runs now, so the rustbgpd job saves the shared cache.
+      # Every version builds the same artifacts, so they restore one cache that
+      # only the minimum version saves.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.version == '0.88.0' }}
       - name: Released shared controller contract, TTL and restart recovery
         run: |
           set -o pipefail

@@ -78,7 +78,10 @@ pub(crate) mod event_preview;
 mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 pub(crate) use observe::Observer;
-pub use observe::{__path_list_observed_rules, list_observed_rules, run_observer};
+pub use observe::{
+    __path_list_observed_rules, __path_observed_totals, list_observed_rules, observed_totals,
+    run_observer,
+};
 use observe::{Evidence, Extension, ObservedBan, Observing};
 
 mod health;

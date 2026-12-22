@@ -127,6 +127,37 @@ pub struct ObservedRule {
     pub unban_reported_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct ObservedTotals {
+    pub oldest_kept: Option<DateTime<Utc>>,
+    pub playbooks: Vec<PlaybookTotals>,
+    pub has_more: bool,
+    pub observing_without_records: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct PlaybookTotals {
+    pub playbook: String,
+    pub playbook_hash: String,
+    pub observing: bool,
+    pub first_observed_at: DateTime<Utc>,
+    pub last_observed_at: DateTime<Utc>,
+    pub events: u64,
+    pub results: ObservedCounts,
+    pub refusals: std::collections::BTreeMap<String, u64>,
+    pub real_outcomes: std::collections::BTreeMap<String, u64>,
+    pub added_rules: u64,
+    pub added_rule_seconds: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct ObservedCounts {
+    pub would_apply: u64,
+    pub refused: u64,
+    pub awaiting_corroboration: u64,
+    pub not_evaluated: u64,
+}
+
 /// The unban that marks observed rules.
 #[derive(Clone, Debug)]
 pub struct ObservedUnban {
