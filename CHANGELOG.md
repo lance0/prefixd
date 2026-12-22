@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the receiver, then switch clients and reload dashboard tabs. The new
   `prefixdctl speaker list-routes` needs `read_at` from the new controller.
   An older dashboard cannot save configuration.
-- **Migrations 029–033 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -302,13 +302,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or that nothing may match, and lists the live rules that stay. A save needs a
   confirmation when a discard or blackhole playbook may take over, and moves
   one playbook at a time without other changes to enforced ones. The event
-  preview shows what an observing playbook would send. This version does not
-  record what it would have done with real events.
+  preview shows what an observing playbook would send.
+- **See what an observing playbook would have done with real attacks.**
+  [`GET /v1/playbooks/observations/rules`](docs/reference/api.md#list-observed-rules)
+  lists each rule it would have created or extended, or why it would have been
+  refused, next to what prefixd really did. A background worker records this, so
+  it cannot delay, change or refuse a real rule. prefixd keeps up to 200,000 rows
+  and 30 days for each POP, up to about 400 MB. Each controller opens up to two
+  more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
+  `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
-  counts observing playbooks and notes that live reports are not recorded yet.
+  counts observing playbooks and notes that their records are only in the API.
   The YAML editor requires an explicit mode on every edited entry and warns
   when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
   skips observing playbooks and says when only an observer matches, clears

@@ -315,18 +315,12 @@ impl Guardrails {
         if !crate::domain::is_prefix_destination(&intent.match_criteria.dst_prefix) {
             return Ok(());
         }
-        let current = repo.count_active_detector_prefix_by_customer(cid).await?;
+        self.check_prefix_count(repo.count_active_detector_prefix_by_customer(cid).await?)
+    }
+
+    pub(crate) fn check_prefix_count(&self, current: u32) -> Result<()> {
         let max = self.quotas.max_active_prefix_per_customer;
-        if current >= max {
-            return Err(PrefixdError::GuardrailViolation(
-                GuardrailError::QuotaExceeded {
-                    quota_type: "prefix_customer".to_string(),
-                    current,
-                    max,
-                },
-            ));
-        }
-        Ok(())
+        check_quota("prefix_customer", current, max)
     }
 
     async fn validate_quotas(
@@ -337,43 +331,39 @@ impl Guardrails {
         // Customer quota
         if let Some(ref cid) = intent.customer_id {
             let count = repo.count_active_flowspec_by_customer(cid).await?;
-            if count >= self.quotas.max_active_per_customer {
-                return Err(PrefixdError::GuardrailViolation(
-                    GuardrailError::QuotaExceeded {
-                        quota_type: "customer".to_string(),
-                        current: count,
-                        max: self.quotas.max_active_per_customer,
-                    },
-                ));
-            }
+            check_quota("customer", count, self.quotas.max_active_per_customer)?;
         }
 
         // POP quota
         let pop_count = repo.count_active_flowspec_by_pop(&intent.pop).await?;
-        if pop_count >= self.quotas.max_active_per_pop {
-            return Err(PrefixdError::GuardrailViolation(
-                GuardrailError::QuotaExceeded {
-                    quota_type: "pop".to_string(),
-                    current: pop_count,
-                    max: self.quotas.max_active_per_pop,
-                },
-            ));
-        }
+        check_quota("pop", pop_count, self.quotas.max_active_per_pop)?;
 
         // Global quota
         let global_count = repo.count_active_flowspec_global().await?;
-        if global_count >= self.quotas.max_active_global {
-            return Err(PrefixdError::GuardrailViolation(
-                GuardrailError::QuotaExceeded {
-                    quota_type: "global".to_string(),
-                    current: global_count,
-                    max: self.quotas.max_active_global,
-                },
-            ));
-        }
-
-        Ok(())
+        check_quota("global", global_count, self.quotas.max_active_global)
     }
+
+    /// The comparisons of [`Self::validate`] on counts read once for many rules.
+    pub(crate) fn check_counts(&self, customer: Option<u32>, pop: u32, global: u32) -> Result<()> {
+        if let Some(customer) = customer {
+            check_quota("customer", customer, self.quotas.max_active_per_customer)?;
+        }
+        check_quota("pop", pop, self.quotas.max_active_per_pop)?;
+        check_quota("global", global, self.quotas.max_active_global)
+    }
+}
+
+fn check_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
+    if current >= max {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::QuotaExceeded {
+                quota_type: quota_type.into(),
+                current,
+                max,
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn extract_prefix_length(prefix: &str, is_v6: bool) -> u8 {

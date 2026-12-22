@@ -16,7 +16,7 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
 import { useConfigDraft, useReloadBoundary, type SaveFailure } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
@@ -307,12 +307,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
     setOpen(null)
   }
 
-  // These dialogs have no Radix trigger, so return focus to the button that opened them.
-  const returnFocus = (event: Event) => {
-    event.preventDefault()
-
-    if (opener.current instanceof HTMLElement) opener.current.focus()
-  }
+  const returnFocus = () => opener.current instanceof HTMLElement ? opener.current : null
 
   if (!response.data) return null
 
@@ -518,7 +513,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
         <SourceDialog
           key={`${editing.name}:${doc.base?.revision}`}
           onClose={close}
-          onCloseAutoFocus={returnFocus}
+          finalFocus={returnFocus}
           onSave={(name, source) => persist(
             { config: base, revision: doc.base?.revision ?? "", loaded_at: doc.base?.loaded_at ?? "" },
             { ...base.sources, [name]: source },
@@ -544,7 +539,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
 
 function SourceDialog({
   onClose,
-  onCloseAutoFocus,
+  finalFocus,
   onSave,
   initialName,
   initialConfig,
@@ -557,7 +552,7 @@ function SourceDialog({
   alerts,
 }: {
   onClose: () => void
-  onCloseAutoFocus: (event: Event) => void
+  finalFocus: () => HTMLElement | null
   onSave: (name: string, config: SourceConfig) => Promise<boolean | void>
   initialName: string
   initialConfig?: SourceConfig
@@ -629,8 +624,8 @@ function SourceDialog({
   }
 
   return (
-    <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
-      <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="max-h-[85vh] overflow-y-auto sm:max-w-md">
+    <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) requestClose() }}>
+      <DialogContent finalFocus={finalFocus} className="max-h-[85vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="text-sm">
             {isNew ? "Add signal source" : `Edit source: ${initialName}`}
@@ -652,16 +647,16 @@ function SourceDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-type`}>Type</Label>
-            <Select value={type} onValueChange={(value) => { onEdit?.(); setType(value) }}>
-              <SelectTrigger id={`${id}-type`} className="h-8">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="detector">Detector</SelectItem>
-                <SelectItem value="telemetry">Telemetry</SelectItem>
-                <SelectItem value="manual">Manual</SelectItem>
-              </SelectContent>
-            </Select>
+            <NativeSelect
+              id={`${id}-type`}
+              size="sm"
+              value={type}
+              onChange={(event) => { onEdit?.(); setType(event.target.value) }}
+            >
+              <NativeSelectOption value="detector">Detector</NativeSelectOption>
+              <NativeSelectOption value="telemetry">Telemetry</NativeSelectOption>
+              <NativeSelectOption value="manual">Manual</NativeSelectOption>
+            </NativeSelect>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-weight`}>Weight</Label>
@@ -677,9 +672,14 @@ function SourceDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-mode`}>Mode</Label>
-            <Select
+            <NativeSelect
+              id={`${id}-mode`}
+              size="sm"
+              aria-describedby={formError && mode === "primary" ? `${id}-form-error` : undefined}
               value={mode}
-              onValueChange={(v) => {
+              onChange={(event) => {
+                const v = event.target.value
+
                 if (v !== "primary" && v !== "corroborating") return
                 onEdit?.()
                 setMode(v)
@@ -689,22 +689,13 @@ function SourceDialog({
                 }
               }}
             >
-              <SelectTrigger
-                id={`${id}-mode`}
-                aria-describedby={formError && mode === "primary" ? `${id}-form-error` : undefined}
-                className="h-8"
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="primary">
-                  Primary (can trigger mitigations)
-                </SelectItem>
-                <SelectItem value="corroborating">
-                  Corroborating (strengthens other sources only)
-                </SelectItem>
-              </SelectContent>
-            </Select>
+              <NativeSelectOption value="primary">
+                Primary (can trigger mitigations)
+              </NativeSelectOption>
+              <NativeSelectOption value="corroborating">
+                Corroborating (strengthens other sources only)
+              </NativeSelectOption>
+            </NativeSelect>
             <p className="text-xs text-muted-foreground">
               Corroborating sources post to /v1/signals/corroborator and never
               fire mitigations on their own (ADR 021).

@@ -51,7 +51,7 @@ export default function CorrelationPage() {
           <CacheTab />
         </TabsContent>
 
-        <TabsContent value="config" forceMount={configDirty || undefined} hidden={activeTab !== "config"} className="mt-4">
+        <TabsContent value="config" keepMounted={configDirty || undefined} hidden={activeTab !== "config"} className="mt-4">
           <ConfigTab onDirtyChange={setConfigDirty} />
         </TabsContent>
       </Tabs>

@@ -13,7 +13,7 @@ import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useEvents } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { apiErrorMessage, EVENT_OUTCOMES, getAllEvents } from "@/lib/api"
@@ -166,18 +166,21 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
               autoComplete="off"
             />
           ))}
-          <Select value={drafts.outcome || "all"} onValueChange={(value) => changeFilter("outcome", value === "all" ? "" : value)}>
-            <SelectTrigger className="h-9 w-full sm:w-56" aria-label="Outcome">
-              <SelectValue placeholder="Outcome" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All outcomes</SelectItem>
-              <SelectItem value={REFUSED_OUTCOMES}>Any refusal or failure</SelectItem>
-              {EVENT_OUTCOMES.map((outcome) => (
-                <SelectItem key={outcome} value={outcome}>{EVENT_OUTCOME_LABELS[outcome]}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <NativeSelect
+            className="w-full sm:w-56"
+            aria-label="Outcome"
+            value={drafts.outcome || "all"}
+            onChange={(event) => {
+              const value = event.target.value
+              changeFilter("outcome", value === "all" ? "" : value)
+            }}
+          >
+            <NativeSelectOption value="all">All outcomes</NativeSelectOption>
+            <NativeSelectOption value={REFUSED_OUTCOMES}>Any refusal or failure</NativeSelectOption>
+            {EVENT_OUTCOMES.map((outcome) => (
+              <NativeSelectOption key={outcome} value={outcome}>{EVENT_OUTCOME_LABELS[outcome]}</NativeSelectOption>
+            ))}
+          </NativeSelect>
           <p className="w-full text-xs text-muted-foreground">
             Events refused before they were stored have no row here; see the{" "}
             <Link href="/audit-log" className="rounded-sm underline hover:text-foreground">audit log</Link>

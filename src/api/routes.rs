@@ -142,6 +142,10 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/config/playbooks",
             get(handlers::get_config_playbooks).put(handlers::update_playbooks),
         )
+        .route(
+            "/v1/playbooks/observations/rules",
+            get(handlers::list_observed_rules),
+        )
         .route("/v1/stats", get(handlers::get_stats))
         .route("/v1/stats/timeseries", get(handlers::get_timeseries))
         .route("/v1/ip/{ip}/history", get(handlers::get_ip_history))

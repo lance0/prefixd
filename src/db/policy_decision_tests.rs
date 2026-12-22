@@ -415,6 +415,17 @@ async fn migration_032_upgrades_031_with_active_pending_and_legacy_rows() {
             .unwrap();
     assert_eq!(count, 1);
 
+    // The same run applied migration 034: an empty table and no other change.
+    let (_, name, sql) = crate::db::migrate::MIGRATIONS[33];
+    assert_eq!(name, "observed_rules");
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    assert_eq!(snapshot(&pool, true).await, before);
+    let observed: i64 = sqlx::query_scalar("SELECT count(*) FROM observed_rules")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(observed, 0);
+
     let repo = Repository::new(pool.clone());
     let active = repo
         .get_mitigation(Uuid::parse_str(ACTIVE_ID).unwrap())

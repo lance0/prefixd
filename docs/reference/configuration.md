@@ -1851,10 +1851,62 @@ To keep the original as an observer after the swap, first save the promoted copy
 without the original. Then add the original back above the copy with
 `mode: observe` in a second save.
 
-**This version does not record what an observing playbook would have done.** To
-see that for one sample event, use the [event preview](api.md#preview-an-attack-event),
-which lists observing playbooks separately. At most eight playbooks can observe
-at a time.
+For every ban that policy applies to, prefixd records what each observing
+playbook would have done, next to what really happened. Read it with
+[`GET /v1/playbooks/observations/rules`](api.md#list-observed-rules). Each
+playbook is judged alone, as if only that one were switched to enforce, and
+meets the same safelist, TTL, port, prefix and quota checks. For one sample
+event, use the [event preview](api.md#preview-an-attack-event). At most eight
+playbooks can observe at a time.
+
+`would_apply` means that the rule passed prefixd's checks. It does not prove
+that a router would install it or that it would stop an attack. These are not
+checked:
+
+- blackhole quotas, and quota that several observed events would use together;
+- diversions, the speaker and the routers;
+- a pass that a signal group earned earlier. In enforce mode it counts again
+  while the [policy that earned it](#correlation) is
+  unchanged. Here the group's evidence has to meet the thresholds at every
+  event, so repeats can look more refused than they would be;
+- for a ban refused before its signal group was read, the other events of that
+  group. The event is judged alone;
+- a signal group with more than 1,000 signals;
+- the smaller rule that enforce mode [keeps](api.md#rule-renewed-after-a-refusal)
+  while a larger playbook waits or is refused. The row shows only the larger one;
+- an automation pause that begins between two rules of one event;
+- whether a rule really ended when an unban was reported. A hold, or another
+  report of the same or another source, can keep it.
+
+Recording never changes, delays or refuses a real rule. A ban or unban only adds
+a job to a queue in memory. One worker handles the queue on two PostgreSQL
+connections of its own, which `storage.max_connections` does not include. It
+compares each playbook with the live rules, quotas and safelist of that moment,
+which `checked_at` names, not with those of the decision. The list reads the
+records on the same two connections; its login check uses the normal pool, like
+every request.
+
+Records can be missing. `prefixd_observations_dropped_total` counts the bans and
+unbans lost to a full queue, port lists over 16 KiB, a failed write or a lost
+controller fence. A restart
+loses what is still queued, usually nothing, and is not counted. An unban whose
+commit reply was lost is not marked.
+
+prefixd records nothing for a paused ban, a victim outside the inventory, a
+prefix event that [`guardrails`](#guardrails) refuses before any playbook is tried,
+or an error it already knows as `5xx`, which the detector sends again. A resend of
+a stored event adds nothing. An event that was refused is not stored, so each
+resend is a new attempt with its own rows, as is the retry of a stored event that
+failed without a rule. Observed rules raise no alert.
+
+prefixd keeps at most 200,000 rows for each POP, and none older than 30 days. The
+oldest go first, and `oldest_kept` in the list says how far back it reaches. A row
+takes about 1.1 kB with its indexes, up to 2 kB after an unban marked it, so
+the table stays below about 400 MB for each POP. There is one row for each rule: a
+detector that sends one ban per second to one observing playbook with one rule
+adds 86,400 rows, or 100 to 170 MB, per day, and fills the table in a little over
+two days. More playbooks and rules multiply that. Nothing else reads the table,
+so you can also delete rows yourself at any time.
 
 Before you switch an enforced playbook to observe, check what may answer its
 events instead. A playbook below it may discard traffic that this one only
@@ -1879,8 +1931,8 @@ each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
 and an existing one keeps its mode. Every save sends `mode` for every playbook.
 Admins see the choice; Operators and Viewers see the mode and the **Observe**
 badge but cannot change it. The page counts the playbooks that observe only
-and says that prefixd does not yet record what an observing playbook would have
-done with live reports. The Administration **Status** tab lists observing
+and says that prefixd records what an observing playbook would have done with
+live reports, for now only in the API. The Administration **Status** tab lists observing
 playbooks from health detail. The page and **Mitigate now** say that the first
 enforced match wins.
 

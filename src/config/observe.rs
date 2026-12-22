@@ -14,7 +14,7 @@ pub const MAX_OBSERVING: usize = 8;
 pub enum PlaybookMode {
     /// Its rules are installed. The default when `mode` is absent.
     Enforce,
-    /// Real selection skips it, and nothing records what it would have done.
+    /// Real selection skips it, and prefixd records what it would have done.
     Observe,
 }
 
@@ -82,6 +82,19 @@ impl ObserveSwitch {
 impl Playbook {
     pub fn is_observing(&self) -> bool {
         self.mode == Some(PlaybookMode::Observe)
+    }
+
+    /// Identifies the policy without its name and mode, so an edit starts new
+    /// observation totals and a switch or rename does not.
+    pub(crate) fn policy_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let policy = Self {
+            name: String::new(),
+            mode: None,
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&policy).expect("a playbook serializes");
+        hex::encode(Sha256::digest(bytes))
     }
 
     /// The same name and policy, whatever the modes.

@@ -1,49 +1,18 @@
+import { choose } from "./support/native-select"
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import AdminPage from "@/app/(dashboard)/admin/page"
+import { describe, expect, it, vi } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
-import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import ConfigPage from "@/app/(dashboard)/config/page"
-import type { AlertingDestination, ConfigPlaybook, CorrelationConfig } from "@/lib/api"
-import { confirmSaveReview, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import type { AlertingDestination, ConfigPlaybook } from "@/lib/api"
+import { confirmSaveReview, json, renderApp, useFakeController } from "./support/fake-controller"
+import { expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
 
 const controller = useFakeController()
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
 
-const correlation: CorrelationConfig = {
-  enabled: true, window_seconds: 60, min_sources: 1, confidence_threshold: 0.5,
-  default_weight: 1, sources: {}, webhook_adapters: [],
-}
-
-beforeEach(() => {
-  signIn(controller, "credentials", operatorResponse("admin"))
-  controller.route("GET", "/v1/config/correlation", () => json({ config: correlation, loaded_at: "2026-10-24T00:00:00Z", revision: "correlation-rev-1" }))
-
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
-})
-
-afterEach(() => {
-  cleanup()
-
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
-})
-
-async function choose(trigger: HTMLElement, option: string) {
-  fireEvent.keyDown(trigger, { key: "ArrowDown" })
-  fireEvent.click(await screen.findByRole("option", { name: option }))
-}
-
-function expectUniqueIds() {
-  const ids = Array.from(document.querySelectorAll("[id]"), (element) => element.id)
-  expect(new Set(ids).size).toBe(ids.length)
-}
+setupConfigurationLabels(controller)
 
 describe("operator configuration accessible names", () => {
   it("keeps webhook names, conditional controls and field descriptions associated as validation changes", async () => {
@@ -69,9 +38,9 @@ describe("operator configuration accessible names", () => {
     expect(dialog.getByRole("textbox", { name: "victim_ip *" })).toHaveAccessibleDescription('REQUIRED; e.g. "$.target.ip"')
     expect(dialog.getByRole("textbox", { name: /^vector_map/ })).toBeVisible()
     const authentication = dialog.getByRole("combobox", { name: "Authentication" })
-    expect(authentication).toHaveTextContent("HMAC-SHA256")
+    expect(within(authentication).getByRole("option", { selected: true })).toHaveTextContent("HMAC-SHA256")
     await choose(authentication, "Bearer token")
-    expect(dialog.getByRole("combobox", { name: "Authentication" })).toHaveTextContent("Bearer token")
+    expect(within(dialog.getByRole("combobox", { name: "Authentication" })).getByRole("option", { selected: true })).toHaveTextContent("Bearer token")
     expect(dialog.queryByRole("textbox", { name: "Secret env var" })).toBeNull()
     expectUniqueIds()
   })
@@ -82,9 +51,9 @@ describe("operator configuration accessible names", () => {
     const dialog = within(await screen.findByRole("dialog", { name: "Add signal source" }))
     expect(dialog.getByRole("textbox", { name: "Name" })).toBeVisible()
     expect(dialog.getByRole("spinbutton", { name: "Weight" })).toHaveValue(1)
-    expect(dialog.getByRole("combobox", { name: "Type" })).toHaveTextContent("Detector")
+    expect(within(dialog.getByRole("combobox", { name: "Type" })).getByRole("option", { selected: true })).toHaveTextContent("Detector")
     await choose(dialog.getByRole("combobox", { name: "Mode" }), "Corroborating (strengthens other sources only)")
-    expect(dialog.getByRole("combobox", { name: "Mode" })).toHaveTextContent("Corroborating")
+    expect(within(dialog.getByRole("combobox", { name: "Mode" })).getByRole("option", { selected: true })).toHaveTextContent("Corroborating")
     expect(dialog.getByRole("button", { name: "customer_id" })).toBeVisible()
   })
 
@@ -109,7 +78,7 @@ describe("operator configuration accessible names", () => {
     expect(masked).toHaveLength(1)
     expect(masked[0]).toHaveAttribute("type", "password")
 
-    if (destination.type === "opsgenie") expect(screen.getByRole("combobox", { name: "Region" })).toHaveTextContent("EU")
+    if (destination.type === "opsgenie") expect(within(screen.getByRole("combobox", { name: "Region" })).getByRole("option", { selected: true })).toHaveTextContent("EU")
     expect(screen.getByRole("button", { name: `Remove ${label} destination 1` })).toBeVisible()
     expectUniqueIds()
   })
@@ -144,31 +113,6 @@ describe("operator configuration accessible names", () => {
     expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
   })
 
-  it("keeps user and self-password controls associated with their visible labels", async () => {
-    controller.route("GET", "/v1/operators", () => json({ operators: [{ ...operatorResponse("admin"), created_at: "2026-10-24T00:00:00Z", created_by: null, last_login_at: null }], count: 1 }))
-    renderApp(<AdminPage />, { url: "/admin?tab=users" })
-    fireEvent.click(await screen.findByRole("button", { name: "Add user" }))
-    const create = within(await screen.findByRole("dialog", { name: "Create operator" }))
-    expect(create.getByLabelText("Username", { exact: true })).toBeVisible()
-    expect(create.getByLabelText("Password", { exact: true })).toHaveAttribute("type", "password")
-    expect(create.getByRole("combobox", { name: "Role" })).toHaveTextContent("Operator")
-    fireEvent.click(create.getByRole("button", { name: "Cancel" }))
-    fireEvent.click(screen.getByRole("button", { name: "Change password for alice" }))
-    const password = within(await screen.findByRole("dialog", { name: "Change password" }))
-    expect(password.getByLabelText("Current password", { exact: true })).toHaveAttribute("type", "password")
-    expect(password.getByLabelText("New password", { exact: true })).toHaveAttribute("type", "password")
-    expectUniqueIds()
-  })
-
-  it("keeps safelist inputs named after typing replaces their placeholders", async () => {
-    controller.route("GET", "/v1/safelist", () => json({ entries: [] }))
-    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
-    const prefix = await screen.findByRole("textbox", { name: "Safelist prefix" })
-    fireEvent.change(prefix, { target: { value: "192.0.2.0/24" } })
-    expect(screen.getByRole("textbox", { name: "Safelist prefix" })).toHaveValue("192.0.2.0/24")
-    expect(screen.getByRole("textbox", { name: "Safelist reason (optional)" })).toBeVisible()
-  })
-
   it("keeps unsaved matchers and inventory choices across form and YAML switches", async () => {
     const customers = [
       { customer_id: "east", services: [{ service_id: "dns" }] },
@@ -185,7 +129,7 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByLabelText("Service"))
     expect(screen.getByRole("option", { name: "dns" })).toBeVisible()
     expect(screen.queryByRole("option", { name: "web" })).toBeNull()
-    fireEvent.click(screen.getByRole("option", { name: "Any service" }))
+    await choose(screen.getByLabelText("Service"), "Any service")
     fireEvent.change(screen.getByLabelText("Source"), { target: { value: "custom" } })
     fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
     fireEvent.click(screen.getByRole("button", { name: "YAML" }))
@@ -213,7 +157,7 @@ describe("operator configuration accessible names", () => {
     renderApp(<PlaybookEditor playbooks={playbooks} onSave={vi.fn()} saving={false} />)
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("udp")
-    expect(screen.getByRole("combobox", { name: "Vector" })).toHaveTextContent("udp_flood")
+    expect(within(screen.getByRole("combobox", { name: "Vector" })).getByRole("option", { selected: true })).toHaveTextContent("udp_flood")
     expect(screen.getAllByRole("spinbutton", { name: "Rate (bps)" })).toHaveLength(2)
     expect(screen.getByRole("spinbutton", { name: "Min confidence" })).toHaveValue(0.8)
     expect(screen.getByRole("spinbutton", { name: "Min persist (s)" })).toHaveValue(30)
@@ -272,18 +216,5 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "" } })
     expect(screen.getByText('Playbook "#1": name is required').closest('[role="alert"]')).not.toBeNull()
-  })
-
-  it("keeps quiet-hour purposes named with Off and selected times", async () => {
-    controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
-    renderApp(<NotificationPreferencesPanel />)
-    const start = await screen.findByRole("combobox", { name: "Quiet hours start (UTC)" })
-    const startId = start.id
-    expect(start).toHaveTextContent("Off")
-    await choose(start, "22:00")
-    expect(screen.getByRole("combobox", { name: "Quiet hours start (UTC)" })).toHaveTextContent("22:00")
-    expect(screen.getByRole("combobox", { name: "Quiet hours start (UTC)" }).id).toBe(startId)
-    expect(screen.getByRole("combobox", { name: "Quiet hours end (UTC)" })).toHaveTextContent("08:00")
-    expectUniqueIds()
   })
 })

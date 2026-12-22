@@ -11,7 +11,7 @@ import { MISSING } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useAuditLog } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, type AuditEntry } from "@/lib/api"
@@ -265,30 +265,30 @@ export function AuditLogContentLive() {
       </div>
 
       <div className="flex flex-wrap gap-2 border-b p-3">
-        <Select value={actionFilter} onValueChange={setActionFilter}>
-          <SelectTrigger className="h-9 w-full sm:w-44" aria-label="Action">
-            <SelectValue placeholder="Action" />
-          </SelectTrigger>
-          <SelectContent>
-            {actions.map((a) => (
-              <SelectItem key={a} value={a}>
-                {a === "All" ? "All actions" : a}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <NativeSelect
+          className="w-full sm:w-44"
+          aria-label="Action"
+          value={actionFilter}
+          onChange={(event) => setActionFilter(event.target.value)}
+        >
+          {actions.map((a) => (
+            <NativeSelectOption key={a} value={a}>
+              {a === "All" ? "All actions" : a}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
 
-        <Select value={actorFilter} onValueChange={setActorFilter}>
-          <SelectTrigger className="h-9 w-full sm:w-40" aria-label="Actor">
-            <SelectValue placeholder="Actor" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="All">All actors</SelectItem>
-            <SelectItem value="system">System</SelectItem>
-            <SelectItem value="operator">Operator</SelectItem>
-            <SelectItem value="detector">Detector</SelectItem>
-          </SelectContent>
-        </Select>
+        <NativeSelect
+          className="w-full sm:w-40"
+          aria-label="Actor"
+          value={actorFilter}
+          onChange={(event) => setActorFilter(event.target.value)}
+        >
+          <NativeSelectOption value="All">All actors</NativeSelectOption>
+          <NativeSelectOption value="system">System</NativeSelectOption>
+          <NativeSelectOption value="operator">Operator</NativeSelectOption>
+          <NativeSelectOption value="detector">Detector</NativeSelectOption>
+        </NativeSelect>
       </div>
 
       {error ? (

@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useCorrelationConfig } from "@/hooks/use-api"
 import { useReloadBoundary } from "@/hooks/use-config-draft"
@@ -184,12 +184,15 @@ export function PlaybookTest({ draft, loaded, busy = false, ref }: {
             {field("victim_ip", "Victim IP or prefix", { required: true, placeholder: "203.0.113.10" })}
             <div className="min-w-0 space-y-1">
               <Label htmlFor={`${id}-vector`} className="text-muted-foreground">Vector</Label>
-              <Select value={text.vector} onValueChange={(vector) => edit({ vector })}>
-                <SelectTrigger id={`${id}-vector`} className="h-8 w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {VECTORS.map((vector) => <SelectItem key={vector} value={vector}>{vector}</SelectItem>)}
-                </SelectContent>
-              </Select>
+              <NativeSelect
+                id={`${id}-vector`}
+                size="sm"
+                className="w-full"
+                value={text.vector}
+                onChange={(event) => edit({ vector: event.target.value })}
+              >
+                {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vector}</NativeSelectOption>)}
+              </NativeSelect>
             </div>
             {field("confidence", "Confidence (0–1)", { type: "number", min: 0, max: 1, step: "any", placeholder: "Not reported" })}
             {field("bps", "Bits/s (bps)", amount)}

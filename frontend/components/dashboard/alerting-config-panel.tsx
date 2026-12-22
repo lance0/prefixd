@@ -7,7 +7,7 @@ import { StatusPill } from "@/components/dashboard/status-pill"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
@@ -321,15 +321,15 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
           </div>
           <div className="space-y-1">
             <Label htmlFor={`${id}-region`} className="text-muted-foreground">Region</Label>
-            <Select value={dest.region ?? "us"} onValueChange={(v) => update("region", v)}>
-              <SelectTrigger id={`${id}-region`} className="h-8">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="us">US</SelectItem>
-                <SelectItem value="eu">EU</SelectItem>
-              </SelectContent>
-            </Select>
+            <NativeSelect
+              id={`${id}-region`}
+              size="sm"
+              value={dest.region ?? "us"}
+              onChange={(event) => update("region", event.target.value)}
+            >
+              <NativeSelectOption value="us">US</NativeSelectOption>
+              <NativeSelectOption value="eu">EU</NativeSelectOption>
+            </NativeSelect>
           </div>
         </>
       )}
@@ -680,27 +680,27 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
               Edit
             </Button>
           ) : (
-            <>
-              {addingType === null ? (
-                <Select
-                  onValueChange={(v) => {
-                    const type = DEST_TYPES.find((t) => t === v)
+            addingType === null ? (
+              <div className="relative">
+                <Plus className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+                <NativeSelect
+                  aria-label="Add destination"
+                  className="w-44 [&_select]:pl-9 [&_select]:text-foreground"
+                  size="sm"
+                  value=""
+                  onChange={(event) => {
+                    const type = DEST_TYPES.find((t) => t === event.target.value)
 
                     if (type) addDest(type)
                   }}
                 >
-                  <SelectTrigger className="w-44 h-8">
-                    <Plus className="h-3.5 w-3.5 mr-1" />
-                    <span>Add destination</span>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {DEST_TYPES.map((t) => (
-                      <SelectItem key={t} value={t}>{DEST_LABELS[t]}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              ) : null}
-            </>
+                  <NativeSelectOption value="" disabled>Add destination</NativeSelectOption>
+                  {DEST_TYPES.map((t) => (
+                    <NativeSelectOption key={t} value={t}>{DEST_LABELS[t]}</NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
+            ) : null
           )}
           <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || busy}>
             {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}

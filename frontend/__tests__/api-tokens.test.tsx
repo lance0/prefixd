@@ -1,3 +1,4 @@
+import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
@@ -21,12 +22,7 @@ function token(name: string, overrides: Partial<ApiToken> = {}): ApiToken {
 
 let tokens: ApiToken[]
 
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
 beforeEach(() => {
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
   tokens = [
     token("old-fnm", { revoked_at: created, revoked_by: "alice" }),
     token("fnm-pop1", { last_used_at: created, pop: "pop1" }),
@@ -46,11 +42,6 @@ beforeEach(() => {
 
 afterEach(() => {
   localStorage.clear()
-
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
 })
 
 async function renderAdmin(mode: string, role: "admin" | "operator" | "viewer" | null, url = "/admin?tab=tokens") {
@@ -59,11 +50,6 @@ async function renderAdmin(mode: string, role: "admin" | "operator" | "viewer" |
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
   await settle()
   await settle()
-}
-
-async function choose(trigger: HTMLElement, option: string) {
-  fireEvent.keyDown(trigger, { key: "Enter" })
-  fireEvent.click(await screen.findByRole("option", { name: option }))
 }
 
 function secretVisible() {
@@ -182,6 +168,8 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     expect(dialog.getByRole("alert")).toHaveTextContent("has not been copied")
     expect(dialog.getByLabelText("Token")).toHaveValue(SECRET)
     fireEvent.keyDown(dialog.getByLabelText("Token"), { key: "Escape" })
+    expect(dialog.getByLabelText("Token")).toHaveValue(SECRET)
+    fireEvent.click(dialog.getByRole("button", { name: "Close without copying" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(secretVisible()).toBe(false)
   })
@@ -361,6 +349,8 @@ describe("token rotation", { timeout: 10_000 }, () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(SECRET))
     await settle()
     fireEvent.keyDown(copy, { key: "Escape" })
+    expect(screen.getByLabelText("Token")).toHaveValue(SECRET)
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
     await waitFor(() => expect(opener).toHaveFocus())
     expect(screen.getByText(/token list is stale/)).toBeInTheDocument()
     await openRotation()
@@ -369,13 +359,35 @@ describe("token rotation", { timeout: 10_000 }, () => {
     expect([...Object.values(localStorage), ...Object.values(sessionStorage), window.location.href].join(" ")).not.toContain(SECRET)
   })
 
+  it("keeps the one-time token open across repeated outside presses and Escape", async () => {
+    controller.route("POST", path, receipt)
+    await renderAdmin("credentials", "admin")
+    await openRotation()
+    fireEvent.click(issue())
+    const secret = await screen.findByLabelText("Token")
+
+    for (let i = 0; i < 2; i++) {
+      fireEvent.keyDown(secret, { key: "Escape" })
+      fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" })
+      fireEvent.mouseDown(document.body)
+      fireEvent.click(document.body)
+      await settle()
+      expect(screen.getByLabelText("Token")).toHaveValue(SECRET)
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+    fireEvent.click(screen.getByRole("button", { name: "Close without copying" }))
+    await waitFor(() => expect(secretVisible()).toBe(false))
+  })
+
   it("asks before discarding an uncopied replacement and restores focus", async () => {
     controller.route("POST", path, receipt)
     await renderAdmin("credentials", "admin")
     const opener = await openRotation()
 
     fireEvent.click(issue())
-    fireEvent.keyDown(await screen.findByLabelText("Token"), { key: "Escape" })
+    await screen.findByLabelText("Token")
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
     expect(screen.getByRole("alert")).toHaveTextContent(/not been copied/)
     fireEvent.click(screen.getByRole("button", { name: "Close without copying" }))
     await waitFor(() => expect(opener).toHaveFocus())

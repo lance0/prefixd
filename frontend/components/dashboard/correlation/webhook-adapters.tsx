@@ -18,13 +18,7 @@ import {
   DialogTitle,
   DialogFooter,
 } from "@/components/ui/dialog"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useCorrelationConfig } from "@/hooks/use-api"
 import { useConfigDraft, useReloadBoundary, type SaveFailure } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
@@ -88,12 +82,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
     setOpen(null)
   }
 
-  // These dialogs have no Radix trigger, so return focus to the button that opened them.
-  const returnFocus = (event: Event) => {
-    event.preventDefault()
-
-    if (opener.current instanceof HTMLElement) opener.current.focus()
-  }
+  const returnFocus = () => opener.current instanceof HTMLElement ? opener.current : null
 
   const adapters = data?.config.webhook_adapters ?? []
   const base = doc.base?.config
@@ -281,7 +270,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
         <AdapterDialog
           key={`${editing.name}:${doc.base?.revision}`}
           onClose={close}
-          onCloseAutoFocus={returnFocus}
+          finalFocus={returnFocus}
           initial={baseAdapters.find((adapter) => adapter.name === editing.name) ?? newAdapter()}
           existingNames={baseAdapters.map((adapter) => adapter.name)}
           isNew={editing.kind === "add"}
@@ -390,7 +379,7 @@ function AdapterRow({
 
 function AdapterDialog({
   onClose,
-  onCloseAutoFocus,
+  finalFocus,
   initial,
   existingNames,
   isNew,
@@ -402,7 +391,7 @@ function AdapterDialog({
   alerts,
 }: {
   onClose: () => void
-  onCloseAutoFocus: (event: Event) => void
+  finalFocus: () => HTMLElement | null
   initial: WebhookAdapter
   existingNames: string[]
   isNew: boolean
@@ -443,8 +432,8 @@ function AdapterDialog({
   }
 
   return (
-    <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
-      <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="max-w-2xl max-h-[85vh] overflow-y-auto">
+    <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) requestClose() }}>
+      <DialogContent finalFocus={finalFocus} className="max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="text-sm">
             {isNew ? "New webhook adapter" : `Edit ${initial.name}`}
@@ -487,27 +476,27 @@ function AdapterDialog({
 
           <div className="border-t pt-3">
             <div id={`${id}-auth-label`} className="text-xs font-medium mb-2">Authentication</div>
-            <Select
+            <NativeSelect
+              id={`${id}-auth`}
+              size="sm"
+              aria-labelledby={`${id}-auth-label`}
               value={form.auth.type}
-              onValueChange={(v) => {
+              onChange={(event) => {
+                const v = event.target.value
+
                 if (v === "hmac" || v === "bearer" || v === "none") editForm({ ...form, auth: defaultAuth(v) })
               }}
             >
-              <SelectTrigger id={`${id}-auth`} aria-labelledby={`${id}-auth-label`} className="h-8">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="hmac">
-                  HMAC-SHA256
-                </SelectItem>
-                <SelectItem value="bearer">
-                  Bearer token
-                </SelectItem>
-                <SelectItem value="none">
-                  None (only with http.auth.mode none)
-                </SelectItem>
-              </SelectContent>
-            </Select>
+              <NativeSelectOption value="hmac">
+                HMAC-SHA256
+              </NativeSelectOption>
+              <NativeSelectOption value="bearer">
+                Bearer token
+              </NativeSelectOption>
+              <NativeSelectOption value="none">
+                None (only with http.auth.mode none)
+              </NativeSelectOption>
+            </NativeSelect>
             <p className="mt-1 text-xs text-muted-foreground">
               {auth.type === "bearer"
                 ? "The sender presents an ingest API token bound to this adapter's name."

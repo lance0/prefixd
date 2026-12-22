@@ -38,12 +38,26 @@ describe("useTabParam", () => {
     expect(screen.getByRole("tab", { name: "settings" })).toHaveAttribute("aria-selected", "true")
   })
 
+  it("activates the next panel on ArrowRight without Enter", async () => {
+    renderApp(
+      <Tabs defaultValue="settings">
+        <TabsList>{TABS.map((tab) => <TabsTrigger key={tab} value={tab}>{tab}</TabsTrigger>)}</TabsList>
+        {TABS.map((tab) => <TabsContent key={tab} value={tab}>{tab} panel</TabsContent>)}
+      </Tabs>,
+      { withoutAuth: true },
+    )
+    const first = screen.getByRole("tab", { name: "settings" })
+    first.focus()
+    fireEvent.keyDown(first, { key: "ArrowRight" })
+    expect(await screen.findByRole("tabpanel", { name: "playbooks" })).toHaveTextContent("playbooks panel")
+    expect(screen.getByRole("tab", { name: "playbooks" })).toHaveFocus()
+  })
+
   it("writes the selection to the URL, keeps other params, and drops the default", () => {
     renderAt("/config?tab=playbooks&ip=203.0.113.10")
-    // Radix tabs activate on mousedown (and on arrow-key focus).
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "alerting" }), { button: 0 })
+    fireEvent.click(screen.getByRole("tab", { name: "alerting" }))
     expect(replaceState).toHaveBeenLastCalledWith(null, "", "/config?tab=alerting&ip=203.0.113.10")
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "settings" }), { button: 0 })
+    fireEvent.click(screen.getByRole("tab", { name: "settings" }))
     expect(replaceState).toHaveBeenLastCalledWith(null, "", "/config?ip=203.0.113.10")
   })
 })

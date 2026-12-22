@@ -5,7 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import { Button } from "@/components/ui/button"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Save } from "lucide-react"
 import { ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { useNotificationPreferences } from "@/hooks/use-api"
@@ -137,9 +137,14 @@ export function NotificationPreferencesPanel() {
         <CardContent>
           <div className="flex items-center gap-3">
             <Label htmlFor={`${id}-quiet-start`} className="sr-only">Quiet hours start (UTC)</Label>
-            <Select
+            <NativeSelect
+              id={`${id}-quiet-start`}
+              size="sm"
+              className="w-28"
               value={quietStart !== null ? String(quietStart) : "off"}
-              onValueChange={(v) => {
+              onChange={(event) => {
+                const v = event.target.value
+
                 if (v === "off") {
                   setQuietStart(null)
                   setQuietEnd(null)
@@ -152,36 +157,29 @@ export function NotificationPreferencesPanel() {
                 setDirty(true)
               }}
             >
-              <SelectTrigger id={`${id}-quiet-start`} className="w-28 h-8">
-                <SelectValue placeholder="Start" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="off">Off</SelectItem>
-                {HOURS.map((h) => (
-                  <SelectItem key={h} value={String(h)}>{String(h).padStart(2, "0")}:00</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              <NativeSelectOption value="off">Off</NativeSelectOption>
+              {HOURS.map((h) => (
+                <NativeSelectOption key={h} value={String(h)}>{String(h).padStart(2, "0")}:00</NativeSelectOption>
+              ))}
+            </NativeSelect>
             {quietStart !== null && (
               <>
                 <span className="text-xs text-muted-foreground">to</span>
                 <Label htmlFor={`${id}-quiet-end`} className="sr-only">Quiet hours end (UTC)</Label>
-                <Select
+                <NativeSelect
+                  id={`${id}-quiet-end`}
+                  size="sm"
+                  className="w-28"
                   value={quietEnd !== null ? String(quietEnd) : "8"}
-                  onValueChange={(v) => {
-                    setQuietEnd(Number(v))
+                  onChange={(event) => {
+                    setQuietEnd(Number(event.target.value))
                     setDirty(true)
                   }}
                 >
-                  <SelectTrigger id={`${id}-quiet-end`} className="w-28 h-8">
-                    <SelectValue placeholder="End" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {HOURS.map((h) => (
-                      <SelectItem key={h} value={String(h)}>{String(h).padStart(2, "0")}:00</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  {HOURS.map((h) => (
+                    <NativeSelectOption key={h} value={String(h)}>{String(h).padStart(2, "0")}:00</NativeSelectOption>
+                  ))}
+                </NativeSelect>
                 <span className="text-xs text-muted-foreground">UTC</span>
               </>
             )}

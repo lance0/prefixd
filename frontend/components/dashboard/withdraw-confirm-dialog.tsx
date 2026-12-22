@@ -56,10 +56,8 @@ export function WithdrawConfirmDialog({
   const reasonBytes = encoder.encode(reason.trim()).length
   const overLimit = reasonBytes > MAX_REASON_BYTES
 
-  const close = () => {
-    setReason("")
-    onClose()
-  }
+  // A parent can close a completed batch without calling the dialog's close handler.
+  if (!open && reason) setReason("")
 
   const confirm = async () => {
     const trimmed = reason.trim()
@@ -81,24 +79,24 @@ export function WithdrawConfirmDialog({
 
     if (done) {
       completed.current = true
-      close()
+      onClose()
     }
   }
 
   return (
-    <AlertDialog open={open} onOpenChange={(next) => { if (!next && !inFlight.current) close() }}>
+    <AlertDialog open={open} onOpenChange={(next, details) => {
+      if (inFlight.current) details.cancel()
+      else if (!next) onClose()
+    }}>
       <AlertDialogContent
         className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
-        onOpenAutoFocus={() => {
-          completed.current = false
-          setReason("")
-        }}
-        onCloseAutoFocus={(event) => {
-          event.preventDefault()
+        finalFocus={() => {
           const opener = trigger.current
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
           const target = usable ? opener : fallback.current
-          target?.focus()
+          completed.current = false
+
+          return target
         }}
       >
         <AlertDialogHeader className="shrink-0">

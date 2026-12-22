@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { DISPOSITION_LABEL } from "@/components/dashboard/export-evidence"
 import { Field, FieldList } from "@/components/dashboard/field"
@@ -236,10 +236,18 @@ export function ScrubbersContent() {
       }}>
         <div className="space-y-1.5">
           <Label htmlFor="scrub-profile">Profile</Label>
-          <Select value={form.profile} onValueChange={value => { update("profile", value); touch("profile") }}>
-            <SelectTrigger id="scrub-profile" className="w-full" aria-required="true" aria-invalid={Boolean(shown("profile"))} aria-describedby={describedBy("profile")}><SelectValue placeholder="Select profile" /></SelectTrigger>
-            <SelectContent>{profiles.data.configuration.map(config => <SelectItem key={config.id} value={config.id}>{config.id}</SelectItem>)}</SelectContent>
-          </Select>
+          <NativeSelect
+            id="scrub-profile"
+            className="w-full"
+            aria-required="true"
+            aria-invalid={Boolean(shown("profile"))}
+            aria-describedby={describedBy("profile")}
+            value={form.profile}
+            onChange={event => { update("profile", event.target.value); touch("profile") }}
+          >
+            <NativeSelectOption value="" disabled>Select profile</NativeSelectOption>
+            {profiles.data.configuration.map(config => <NativeSelectOption key={config.id} value={config.id}>{config.id}</NativeSelectOption>)}
+          </NativeSelect>
           {fieldError("profile")}
           {selectedProfile?.scope && selectedProfile.scope !== "global" ? <p className="text-xs text-muted-foreground">Requested routing scope: {selectedProfile.scope}</p> : null}
           {selectedProfile?.return_leg ? <p className="text-xs text-muted-foreground">A TCP diversion through this profile adds a return leg. Any-protocol and source-selected TCP requests are refused.</p> : null}
@@ -248,10 +256,18 @@ export function ScrubbersContent() {
         <TextField id="source" label="Source prefix (optional)" form={form} update={update} touch={touch} shown={shown} describedBy={describedBy} fieldError={fieldError} />
         <div className="space-y-1.5">
           <Label htmlFor="scrub-protocol">Protocol</Label>
-          <Select value={form.protocol} onValueChange={value => { update("protocol", value); touch("protocol") }}>
-            <SelectTrigger id="scrub-protocol" className="w-full" aria-invalid={Boolean(shown("protocol"))} aria-describedby={describedBy("protocol")}><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem value="6">TCP</SelectItem><SelectItem value="17">UDP</SelectItem><SelectItem value="any">Any</SelectItem></SelectContent>
-          </Select>
+          <NativeSelect
+            id="scrub-protocol"
+            className="w-full"
+            aria-invalid={Boolean(shown("protocol"))}
+            aria-describedby={describedBy("protocol")}
+            value={form.protocol}
+            onChange={event => { update("protocol", event.target.value); touch("protocol") }}
+          >
+            <NativeSelectOption value="6">TCP</NativeSelectOption>
+            <NativeSelectOption value="17">UDP</NativeSelectOption>
+            <NativeSelectOption value="any">Any</NativeSelectOption>
+          </NativeSelect>
           {fieldError("protocol")}
         </div>
         <TextField id="ports" label="Destination ports (optional)" placeholder="80, 443" form={form} update={update} touch={touch} shown={shown} describedBy={describedBy} fieldError={fieldError} />

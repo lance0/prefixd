@@ -1,7 +1,8 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react"
+import { choose } from "./support/native-select"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { SWRConfig } from "swr"
 import { useEffect, type ReactNode } from "react"
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { getAllMitigations, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
@@ -20,8 +21,6 @@ const rows: Mitigation[] = Array.from({ length: 121 }, (_, index) => ({
 
 let served = rows
 let failCursor: string | null = null
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
 
 beforeEach(() => {
   served = rows
@@ -45,15 +44,6 @@ beforeEach(() => {
 
     return json({ mitigations: page, count: page.length, next_cursor: hasMore ? String(start + limit) : null, has_more: hasMore })
   })
-
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
-})
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
 })
 
 async function nextPage(page: number) {
@@ -120,8 +110,7 @@ describe("complete mitigation navigation", () => {
     expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("q")).toBe("older-customer")
     fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "" } })
     await screen.findByRole("link", { name: "203.0.113.1" })
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Customer" }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "older-customer" }))
+    await choose(screen.getByRole("combobox", { name: "Customer" }), "older-customer")
     expect(await screen.findByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()
     expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("customer_id")).toBe("older-customer")
   })
@@ -272,7 +261,6 @@ describe("complete CSV input", () => {
   })
 })
 
-
 const productionDedup = (children: ReactNode) => <SWRConfig value={{ dedupingInterval: 2000 }}>{children}</SWRConfig>
 
 function ReplayProbe({ events }: { events: string[] }) {
@@ -338,13 +326,13 @@ describe("review regressions", () => {
     await screen.findByRole("link", { name: "203.0.113.1" })
   })
 
-  it("excludes empty configured customer IDs before rendering Radix choices", async () => {
+  it("excludes empty configured customer IDs before rendering customer choices", async () => {
     controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "" }, { customer_id: "acme" }] }))
     renderApp(<MitigationsContentLive />)
     await screen.findByText("Page 1")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Customer" }), { key: "Enter" })
-    expect(await screen.findByRole("option", { name: "acme" })).toBeInTheDocument()
-    expect(screen.getAllByRole("option")).toHaveLength(2)
+    const options = within(screen.getByRole("combobox", { name: "Customer" }))
+    expect(await options.findByRole("option", { name: "acme" })).toBeInTheDocument()
+    expect(options.getAllByRole("option")).toHaveLength(2)
   })
 
   it("retains the last valid results when a multibyte draft exceeds the API byte limit", async () => {
@@ -393,13 +381,13 @@ describe("review regressions", () => {
     controller.route("GET", "/v1/pops", () => json([{ pop: "" }, { pop: "all" }, { pop: "All" }, { pop: "iad1" }]))
     renderApp(<MitigationsContentLive />)
     await screen.findByText("Page 1")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "POP" }), { key: "Enter" })
-    expect(await screen.findByRole("option", { name: "All POPs" })).toBeInTheDocument()
-    expect(screen.getByRole("option", { name: "All" })).toBeInTheDocument()
-    expect(screen.getByRole("option", { name: "iad1" })).toBeInTheDocument()
-    expect(screen.queryByRole("option", { name: "" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("option", { name: "all" })).not.toBeInTheDocument()
-    expect(screen.getAllByRole("option")).toHaveLength(3)
+    const options = within(screen.getByRole("combobox", { name: "POP" }))
+    expect(await options.findByRole("option", { name: "All POPs" })).toBeInTheDocument()
+    expect(options.getByRole("option", { name: "All" })).toBeInTheDocument()
+    expect(options.getByRole("option", { name: "iad1" })).toBeInTheDocument()
+    expect(options.queryByRole("option", { name: "" })).not.toBeInTheDocument()
+    expect(options.queryByRole("option", { name: "all" })).not.toBeInTheDocument()
+    expect(options.getAllByRole("option")).toHaveLength(3)
   })
 
   it.each(["Customer", "POP"])("can select an actual All %s identifier without selecting the all-items sentinel", async (filter) => {
@@ -408,8 +396,7 @@ describe("review regressions", () => {
     controller.route("GET", "/v1/pops", () => json([{ pop: "All" }, { pop: "iad1" }]))
     renderApp(<MitigationsContentLive />)
     await screen.findByText("Page 1")
-    fireEvent.keyDown(screen.getByRole("combobox", { name: filter }), { key: "Enter" })
-    fireEvent.click(await screen.findByRole("option", { name: "All" }))
+    await choose(screen.getByRole("combobox", { name: filter }), "All")
     await settle()
     expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get(filter === "Customer" ? "customer_id" : "pop")).toBe("All")
     expect(screen.getByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()

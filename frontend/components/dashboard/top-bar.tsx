@@ -38,7 +38,7 @@ export function TopBar({ onSearchClick }: TopBarProps) {
     <header className="sticky top-0 z-30 min-w-0 border-b bg-background">
       <div className="flex h-14 items-center justify-between gap-2 px-4 sm:px-6">
         <div className="flex min-w-0 items-center gap-2 sm:gap-4">
-          <DialogTrigger asChild><Button variant="ghost" className="size-11 shrink-0 p-0 lg:hidden" aria-label="Open navigation"><Menu className="size-4" /></Button></DialogTrigger>
+          <DialogTrigger render={<Button variant="ghost" className="size-11 shrink-0 p-0 lg:hidden" aria-label="Open navigation"><Menu className="size-4" /></Button>} />
           <span className="whitespace-nowrap text-xs text-muted-foreground">POP <span className="font-mono font-medium text-foreground">{currentPop ?? "unknown"}</span></span>
           <Button variant="outline" size="sm" onClick={onSearchClick} aria-label="Search workspace" className="hidden gap-2 text-muted-foreground sm:inline-flex">
             <Search className="size-3.5" aria-hidden="true" />Search<kbd className="kbd ml-3">⌘K</kbd>
