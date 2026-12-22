@@ -4,15 +4,15 @@
       <instance-name>master</instance-name>
       <instance-rib>
         <irib-name>inetflow.0</irib-name>
-        <irib-route-count>6</irib-route-count>
-        <irib-active-count>6</irib-active-count>
+        <irib-route-count>7</irib-route-count>
+        <irib-active-count>7</irib-active-count>
         <irib-holddown-count>0</irib-holddown-count>
         <irib-hidden-count>0</irib-hidden-count>
       </instance-rib>
       <instance-rib>
         <irib-name>inet6flow.0</irib-name>
-        <irib-route-count>6</irib-route-count>
-        <irib-active-count>6</irib-active-count>
+        <irib-route-count>7</irib-route-count>
+        <irib-active-count>7</irib-active-count>
         <irib-holddown-count>0</irib-holddown-count>
         <irib-hidden-count>0</irib-hidden-count>
       </instance-rib>

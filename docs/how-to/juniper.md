@@ -354,8 +354,9 @@ the reader could not verify coverage, including a down peer, incomplete
 reply, changed session or another build. The reader checks both negotiated
 families and expects only this peer's qualified paths in each checked table.
 Other host rules can share a table, including the shipped 1, 5 and 10 Mbit/s
-police rules. A different UDP destination port does not overlap. A portless
-UDP rule on the same host does. See [mixed tables and skip counts](../reference/cli.md#prefixd-router-check).
+police rules and the shipped ICMP discard. A different UDP destination
+port does not overlap. A portless UDP rule on the same host does.
+See [mixed tables and skip counts](../reference/cli.md#prefixd-router-check).
 It allows 10 seconds to connect and 20 seconds to read, with at most 4 MiB
 and 4,096 inventory rows per reply.
 

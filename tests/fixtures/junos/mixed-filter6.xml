@@ -9,6 +9,9 @@
         <counter-name>2001:db8:113::31/128,*,proto=17,dstport=9002</counter-name>
       </counter>
       <counter>
+        <counter-name>2001:db8:113::31/128,*,proto=58</counter-name>
+      </counter>
+      <counter>
         <counter-name>2001:db8:113::32/128,*,proto=17</counter-name>
       </counter>
       <counter>

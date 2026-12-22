@@ -51,6 +51,9 @@ action a packet encounters first.
 
 On the same direct peer and virtual build, allow the observed TCP and UDP
 host selectors with one destination port or none, and host-only selectors.
+The shipped `icmp_flood_discard` also produced disjoint host discards:
+`proto=1` for IPv4 and `proto=58` for IPv6, without a port, type or code.
+These are neighboring rules only, not new request types.
 For the shipped 1, 5 and 10 Mbit/s police actions, require the matching
 rate community, settled `dfwd` action, counter and named policer before
 treating a settled rule as unrelated. A queued change can retain an older

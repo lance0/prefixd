@@ -11,8 +11,10 @@ checks UDP host discards with one destination port on vJunos-router
 Each table must come from one direct peer. The reader checks all paths and
 filter entries twice, including other hosts, before reporting results.
 Other rules can match a host alone, TCP or UDP on that host, or one TCP or
-UDP destination port. It recognizes discard and the shipped 1, 5 and
-10 Mbit/s police actions. Asking for a police verdict returns `unsupported`.
+UDP destination port. The reader recognizes discard and the shipped 1, 5
+and 10 Mbit/s police actions for those selectors. It also recognizes the
+shipped ICMP host discard (IPv4 protocol 1, IPv6 protocol 58, no port, type
+or code). Asking for an ICMP or police verdict returns `unsupported`.
 
 A police action on the requested key or an overlapping active rule gives
 `unknown`, regardless of filter order. A portless rule covers all ports of

@@ -3,6 +3,9 @@
     <filter-information>
       <filter-name>__flowspec_default_inet__</filter-name>
       <counter>
+        <counter-name>203.0.113.31,*,proto=1</counter-name>
+      </counter>
+      <counter>
         <counter-name>203.0.113.31,*,proto=17,dstport=9001</counter-name>
       </counter>
       <counter>

@@ -2,9 +2,9 @@
   <route-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
     <route-table>
       <table-name>inet6flow.0</table-name>
-      <destination-count>6</destination-count>
-      <total-route-count>6</total-route-count>
-      <active-route-count>6</active-route-count>
+      <destination-count>7</destination-count>
+      <total-route-count>7</total-route-count>
+      <active-route-count>7</active-route-count>
       <holddown-route-count>0</holddown-route-count>
       <hidden-route-count>0</hidden-route-count>
       <rt>
@@ -46,8 +46,27 @@ Action(s): rate-limit 5000kbps,count</tsi>
         </rt-entry>
       </rt>
       <rt>
-        <rt-destination>2001:db8:113::32/128,*,proto=17</rt-destination>
+        <rt-destination>2001:db8:113::31/128,*,proto=58</rt-destination>
         <rt-prefix-length>term:4</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): discard,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:0</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>2001:db8:113::32/128,*,proto=17</rt-destination>
+        <rt-prefix-length>term:5</rt-prefix-length>
         <rt-entry-count>1</rt-entry-count>
         <tsi>KRT in dfwd;
 Action(s): rate-limit 5000kbps,count</tsi>
@@ -66,7 +85,7 @@ Action(s): rate-limit 5000kbps,count</tsi>
       </rt>
       <rt>
         <rt-destination>2001:db8:113::33/128,*</rt-destination>
-        <rt-prefix-length>term:5</rt-prefix-length>
+        <rt-prefix-length>term:6</rt-prefix-length>
         <rt-entry-count>1</rt-entry-count>
         <tsi>KRT in dfwd;
 Action(s): rate-limit 1000kbps,count</tsi>
@@ -85,7 +104,7 @@ Action(s): rate-limit 1000kbps,count</tsi>
       </rt>
       <rt>
         <rt-destination>2001:db8:113::34/128,*,proto=6,dstport=443</rt-destination>
-        <rt-prefix-length>term:6</rt-prefix-length>
+        <rt-prefix-length>term:7</rt-prefix-length>
         <rt-entry-count>1</rt-entry-count>
         <tsi>KRT in dfwd;
 Action(s): rate-limit 10000kbps,count</tsi>
@@ -104,7 +123,7 @@ Action(s): rate-limit 10000kbps,count</tsi>
       </rt>
       <rt>
         <rt-destination>2001:db8:113::35/128,*,proto=6</rt-destination>
-        <rt-prefix-length>term:7</rt-prefix-length>
+        <rt-prefix-length>term:8</rt-prefix-length>
         <rt-entry-count>1</rt-entry-count>
         <tsi>KRT in dfwd;
 Action(s): rate-limit 10000kbps,count</tsi>

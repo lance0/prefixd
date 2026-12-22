@@ -2,9 +2,9 @@
   <route-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
     <route-table>
       <table-name>inet6flow.0</table-name>
-      <destination-count>6</destination-count>
-      <total-route-count>6</total-route-count>
-      <active-route-count>6</active-route-count>
+      <destination-count>7</destination-count>
+      <total-route-count>7</total-route-count>
+      <active-route-count>7</active-route-count>
       <holddown-route-count>0</holddown-route-count>
       <hidden-route-count>0</hidden-route-count>
     </route-table>

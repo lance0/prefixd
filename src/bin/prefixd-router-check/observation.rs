@@ -205,6 +205,8 @@ fn selector(s: &str, family: usize) -> Check<Selector> {
     };
     let protocol = match proto {
         "" if port.is_none() => None,
+        ",proto=1" if family == 0 && port.is_none() => Some(1),
+        ",proto=58" if family == 1 && port.is_none() => Some(58),
         ",proto=6" => Some(6),
         ",proto=17" => Some(17),
         _ => return Err(BAD),
@@ -416,6 +418,10 @@ pub(super) fn sample(data: &[Reply], guard: &Epoch, cfg: &Config) -> Snapshot {
         for (key, route) in &paths {
             let present = entries.as_ref().is_some_and(|f| f.counters.contains(key));
             let policer = entries.as_ref().and_then(|f| f.policers.get(key)).copied();
+            // The shipped ICMP playbook only qualified protocol-only discard.
+            if matches!(key.protocol, Some(1 | 58)) {
+                require(route.police_mbps.is_none() && policer.is_none())?;
+            }
             match route.state {
                 Programming::Settled => require(present && policer == route.police_mbps)?,
                 Programming::Refused => require(!present)?,

@@ -136,11 +136,11 @@ fn mixed_disjoint_rules_and_skip_counts() {
         assert_eq!(snapshot.lookup(udp(host, 9100)).0, State::Missing);
         assert_eq!(
             snapshot.skipped(key.family(), &[Some(key), Some(key)]),
-            Ok([0, 5])
+            Ok([1, 5])
         );
         assert_eq!(
             snapshot.skipped(key.family(), &[Some(key), Some(other)]),
-            Ok([0, 4])
+            Ok([1, 4])
         );
     }
     // A TCP-only rule does not cover UDP. A portless UDP or host rule does.
@@ -167,26 +167,67 @@ fn mixed_overlap_blocks_even_an_exact_hit_in_either_order() {
                 &mut ordered,
                 &[2],
                 if from.contains(".32") {
-                    "term:4"
-                } else {
                     "term:5"
+                } else {
+                    "term:6"
                 },
                 order,
             );
             let s = get("mixed-peer", &ordered);
             assert_eq!(s.lookup(hit()), (State::Unknown, "possibly_shadowed"));
-            assert_eq!(s.skipped(0, &[Some(hit())]), Ok([0, 4]));
+            assert_eq!(s.skipped(0, &[Some(hit())]), Ok([1, 4]));
             assert_eq!(s.lookup(udp("203.0.113.99", 9001)).0, State::Missing);
         }
     }
 }
 
 #[test]
+fn unqualified_icmp_neighbors_make_udp_unknown() {
+    for (host, proto, wrong, routes, filter) in [
+        ("203.0.113.31", 1, 58, 2, 4),
+        ("2001:db8:113::31", 58, 1, 5, 7),
+    ] {
+        let request = udp(host, 9001);
+        let from = format!(",proto={proto}<");
+        // Change every view together: disagreement between RPCs must not
+        // be the reason these unqualified selectors are rejected.
+        for replacement in [
+            format!("proto={wrong}"),
+            format!("proto={proto},dstport=9001"),
+            format!("proto={proto},type=8"),
+            format!("proto={proto},code=0"),
+        ] {
+            let mut data = mixed();
+            for index in [1, routes, filter] {
+                assert!(data[index].bytes.contains(&from));
+                data[index].bytes = data[index]
+                    .bytes
+                    .replace(&from, &format!(",{replacement}<"));
+            }
+            assert_eq!(
+                get("mixed-peer", &data).lookup(request).0,
+                State::Unknown,
+                "{replacement}"
+            );
+        }
+        // A matching counter and policer for another host still don't
+        // qualify ICMP policing. Start with the portless TCP police path.
+        let mut data = mixed();
+        for index in [1, routes, filter] {
+            data[index].bytes = data[index]
+                .bytes
+                .replace(",proto=6<", &format!(",proto={proto}<"));
+        }
+        assert_eq!(get("mixed-peer", &data).lookup(request).0, State::Unknown);
+    }
+}
+
+#[test]
 fn mixed_inventory_must_reconcile_before_skipping() {
     for (indices, from, to) in [
-        (&[0][..], "irib-route-count>6", "irib-route-count>5"),
-        (&[2], "total-route-count>6", "total-route-count>5"),
-        (&[3], "active-route-count>6", "active-route-count>5"),
+        (&[0][..], "irib-route-count>7", "irib-route-count>6"),
+        (&[2], "total-route-count>7", "total-route-count>6"),
+        (&[3], "active-route-count>7", "active-route-count>6"),
         (&[2], "9002", "9001"),
         (&[1, 2, 4], "203.0.113.32,*", "203.0.113.0/24,*"),
         (&[1, 2, 4], "dstport=9002", "srcport=9002"),
