@@ -240,6 +240,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `possible late add` warning names the matching withdrawal when an
+  unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
+  expiry. The rule stays in the unknown count. See
+  [how to check it before manual removal](docs/how-to/troubleshooting.md#possible-late-flowspec-add).
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
