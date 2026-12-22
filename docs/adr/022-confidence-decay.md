@@ -177,6 +177,9 @@ is still the one the writer read. A unique suffix distinguishes successive
 writes even when a policy changes back. Two POPs can share a group but only
 one stamp: a concurrent loser keeps its fresh decision, not a stored pass.
 The other policy must qualify again. Refreshes never write a pass.
+If an adapter's confidence mapping changes while a report waits for admission,
+the report keeps its original score but cannot earn a reusable pass under
+the new mapping.
 
 `corroboration_met` still means the group passed at least once. A missing
 stamp proves nothing about today's policy. The first new report after an

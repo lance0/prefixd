@@ -2055,14 +2055,48 @@ pub(crate) async fn handle_ban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    handle_ban_with_adapter(state, grant, input, None).await
+    handle_ban_with_adapter(state, grant, input, BanMapping::Direct).await
+}
+
+/// Scoring inputs captured before waiting for the lifecycle lock.
+enum BanMapping<'a> {
+    Direct,
+    // The original action, before partial_block and alert become ban.
+    FastNetMon(&'a str),
+    Webhook(
+        &'a crate::correlation::WebhookAdapter,
+        &'a crate::correlation::CompiledAdapter,
+    ),
+}
+
+impl BanMapping<'_> {
+    fn matches(
+        &self,
+        config: &crate::correlation::CorrelationConfig,
+        event: &AttackEvent,
+        retry: bool,
+    ) -> bool {
+        match self {
+            Self::Direct => true,
+            // A retry uses the stored score, not the resend's mapping. The
+            // original adapter settings are not persisted with the event.
+            _ if retry => false,
+            Self::FastNetMon(action) => {
+                event.confidence == Some(config.source_action_confidence(&event.source, action))
+            }
+            Self::Webhook(original, _) => config.webhook_adapters.iter().any(|current| {
+                current.name == original.name
+                    && current.confidence_inputs() == original.confidence_inputs()
+            }),
+        }
+    }
 }
 
 async fn handle_ban_with_adapter(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
-    adapter: Option<&crate::correlation::CompiledAdapter>,
+    adapter: BanMapping<'_>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
@@ -2441,7 +2475,7 @@ async fn admit_ban(
     repo: &dyn crate::db::RepositoryTrait,
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
-    adapter: Option<&crate::correlation::CompiledAdapter>,
+    adapter: BanMapping<'_>,
     trace: &mut BanTrace,
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
@@ -2470,6 +2504,7 @@ async fn admit_ban(
         )
         .await
         .map_err(AppError)?;
+    let retry = previous.is_some();
     let event = if let Some(event) = previous {
         if event
             .ban_admission_pop
@@ -2914,7 +2949,9 @@ async fn admit_ban(
         updated_group.derived_confidence = derived_confidence;
         updated_group.source_count = source_count;
         turn.ensure().map_err(AppError)?;
-        if let Some(key) = fingerprint.filter(|_| corroboration_met && !sticky) {
+        if let Some(key) = fingerprint.filter(|_| {
+            corroboration_met && !sticky && adapter.matches(correlation_config, &event, retry)
+        }) {
             // A pause that committed since the first read keeps the group open.
             let gate = crate::domain::AutomationGate {
                 pop: &state.settings.pop,
@@ -2944,9 +2981,12 @@ async fn admit_ban(
             // Retries must describe the stored event, even if the resend changed.
             let score = if event.confidence.is_some() {
                 ConfidenceInput::Present
-            } else if adapter
-                .and_then(|mapping| mapping.confidence_value(event.raw_details.as_ref()?))
-                .is_some_and(|value| !value.is_null())
+            } else if let BanMapping::Webhook(_, mapping) = adapter
+                && event
+                    .raw_details
+                    .as_ref()
+                    .and_then(|node| mapping.confidence_value(node))
+                    .is_some_and(|value| !value.is_null())
             {
                 ConfidenceInput::Unusable
             } else {

@@ -3,6 +3,8 @@ use crate::config::PlaybookMode;
 use crate::correlation::{CorrelationEngine, MatchDimension, SourceConfig, SourceMode};
 use crate::observability::metrics::METRICS_TEST_LOCK;
 
+mod queued;
+
 fn webhook_event(c: &crate::correlation::CorrelationConfig, id: &str) -> AttackEventInput {
     let adapter = &c.webhook_adapters[0];
     let compiled = crate::correlation::CompiledAdapter::compile(adapter).unwrap();

@@ -1016,7 +1016,15 @@ async fn ingest_fastnetmon_inner(
     // Delegate to the existing event ingestion pipeline
     match input.action.as_str() {
         "unban" => handle_unban(state.clone(), &grant, input).await,
-        _ => handle_ban(state.clone(), &grant, input).await,
+        _ => {
+            super::handle_ban_with_adapter(
+                state,
+                &grant,
+                input,
+                super::BanMapping::FastNetMon(&payload.action),
+            )
+            .await
+        }
     }
 }
 
@@ -1130,7 +1138,13 @@ async fn ingest_fastnetmon_hostgroup(
             input.victim_ip = fastnetmon_hostgroup_network(payload.hostgroup_networks.as_deref())
                 .map_err(AppError)?;
             input.vector = classify_fastnetmon_hostgroup(details).map_err(AppError)?;
-            handle_ban(state, grant, input).await
+            super::handle_ban_with_adapter(
+                state,
+                grant,
+                input,
+                super::BanMapping::FastNetMon(&payload.action),
+            )
+            .await
         }
         "unban" => {
             // The ban lookup below reads the ID before the shared unban path does.
@@ -1479,7 +1493,7 @@ async fn ingest_webhook_inner(
                     state.clone(),
                     &grant,
                     input,
-                    Some(&compiled),
+                    super::BanMapping::Webhook(&adapter, &compiled),
                 )
                 .await
                 {

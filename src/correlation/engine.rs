@@ -66,20 +66,10 @@ pub(crate) fn pass_fingerprint(
         })
         .collect();
     sources.sort_unstable_by_key(|(name, ..)| *name);
-    // The root selects the node used by both extraction and computed transforms.
-    // Project only scoring inputs, never the adapter's auth configuration.
     let mut adapters: Vec<_> = config
         .webhook_adapters
         .iter()
-        .map(|a| {
-            (
-                &a.name,
-                &a.root_path,
-                &a.fields.confidence,
-                a.transforms.get("confidence"),
-                a.confidence_scale,
-            )
-        })
+        .map(|a| (&a.name, a.confidence_inputs()))
         .collect();
     adapters.sort_unstable_by_key(|(name, ..)| *name);
     let gate = (
