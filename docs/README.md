@@ -28,6 +28,7 @@ covers the daemon.
 | Try prefixd with FastNetMon Community, with no router | [FastNetMon starter kit](tutorials/fastnetmon-starter.md) |
 | Connect FastNetMon | [FastNetMon](how-to/detectors/fastnetmon.md) |
 | Connect a detector without a native adapter | [Generic webhooks](how-to/detectors/generic-webhook.md) · [Wanguard 9](how-to/detectors/wanguard.md) |
+| Connect Kentik with a Custom Webhook | [Kentik](how-to/detectors/kentik.md) |
 | Add supporting telemetry to correlation | [Corroborating signals](how-to/detectors/corroborating-signals.md) |
 | Post mitigations to Slack, Discord, Teams, Telegram, PagerDuty or Opsgenie | [Alerting](how-to/alerting.md) |
 | Deploy beyond the local stack | [Deployment](how-to/deployment.md) |
@@ -78,6 +79,7 @@ Follow a procedure for a specific task.
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the detector notify script. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
+| [Kentik](how-to/detectors/kentik.md) | Connect one incoming host alarm through a custom webhook, starting in dry-run. |
 | [Wanguard 9](how-to/detectors/wanguard.md) | Connect one incoming host anomaly through a signed webhook, starting in dry-run. |
 | [Corroborating signals](how-to/detectors/corroborating-signals.md) | Add supporting telemetry to signal correlation. |
 

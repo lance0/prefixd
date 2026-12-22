@@ -244,6 +244,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Connect Kentik with a Custom Webhook](docs/how-to/detectors/kentik.md).**
+  The recipe maps one incoming destination-IP host alarm through the generic
+  webhook adapter with a bearer header, filters active alarms only so a cleared
+  alarm cannot become a ban, and starts in dry-run.
 - [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
   with the standalone `prefixd-router-check` binary. It compares exact UDP
   host discard rules with read-only route and filter observations on

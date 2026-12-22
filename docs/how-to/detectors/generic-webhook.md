@@ -2,7 +2,7 @@
 
 The generic webhook adapter lets you integrate any detector or telemetry system that can POST JSON, without writing Rust code. You declare one or more named adapters in `correlation.yaml`, and each becomes a fully-authenticated endpoint at `POST /v1/signals/webhook/{name}` that feeds events into the standard correlation and mitigation pipeline.
 
-> For integrations that prefixd ships natively — Alertmanager, FastNetMon — use the dedicated endpoints (`/v1/signals/alertmanager`, `/v1/signals/fastnetmon`). For a worked signed generic-adapter recipe, see [Wanguard 9](wanguard.md).
+> For integrations that prefixd ships natively — Alertmanager, FastNetMon — use the dedicated endpoints (`/v1/signals/alertmanager`, `/v1/signals/fastnetmon`). For worked generic-adapter recipes, see [Kentik](kentik.md) (bearer) and [Wanguard 9](wanguard.md) (signed).
 
 ## When to use it
 
@@ -33,6 +33,20 @@ adapter on a detector allowlist also needs `fields.source_id` to resolve for
 every ban, or prefixd refuses the payload.
 [Preview](../../reference/api.md#preview-an-attack-event) doesn't save or
 announce anything. **Policy and current checks only. Ingest checks again.**
+
+## Start in dry-run
+
+Set `mode: dry-run` in `prefixd.yaml` and restart the controller; reloading
+`correlation.yaml` does not change the mode. Confirm with:
+
+```bash
+prefixdctl status | grep '^Mode:'
+```
+
+It must say `Mode: dry-run`. Stop if it says `enforced` or `unavailable`, and follow the
+[dry-run rollout](../../cookbook/dry-run-rollout.md), including its warning that an
+existing enforced deployment with active rules must clear them first. In dry-run, ingest
+still stores events and creates audited mitigations, but sends nothing to the speaker.
 
 ## End-to-end example: Radware DefensePro
 
