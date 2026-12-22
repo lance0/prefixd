@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -91,45 +92,46 @@ export function UserMenu() {
   return (
     <>
       {namedOperator ? <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button ref={preferencesTrigger} variant="ghost" size="sm" className="h-11 gap-2 sm:h-8" aria-label={`Operator menu for ${namedOperator.displayName ?? namedOperator.username}`}>
-            <User className="h-4 w-4" />
-            <span className="hidden max-w-32 truncate sm:inline"><bdi>{namedOperator.displayName ?? namedOperator.username}</bdi></span>
-          </Button>
+        <DropdownMenuTrigger
+          render={
+            <Button ref={preferencesTrigger} variant="ghost" size="sm" className="h-11 gap-2 sm:h-8" aria-label={`Operator menu for ${namedOperator.displayName ?? namedOperator.username}`} />
+          }
+        >
+          <User className="h-4 w-4" />
+          <span className="hidden max-w-32 truncate sm:inline"><bdi>{namedOperator.displayName ?? namedOperator.username}</bdi></span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
-          <DropdownMenuLabel className="font-normal">
-            <div className="flex flex-col space-y-1">
-              {namedOperator.displayName && <p className="text-sm font-medium"><bdi>{namedOperator.displayName}</bdi></p>}
-              <p className={namedOperator.displayName ? "break-all font-mono text-xs text-muted-foreground" : "text-sm font-medium"}>{namedOperator.username}</p>
-              <p className="text-xs text-muted-foreground flex items-center gap-1">
-                <Shield className="h-3 w-3" />
-                {namedOperator.role}
-              </p>
-            </div>
-          </DropdownMenuLabel>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={() => setShowPrefs(true)}>
-            <Settings className="mr-2 h-4 w-4" />
-            Preferences
-          </DropdownMenuItem>
-          <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut}>
-            {isLoggingOut ? (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            ) : (
-              <LogOut className="mr-2 h-4 w-4" />
-            )}
-            Sign out
-          </DropdownMenuItem>
+          <DropdownMenuGroup>
+            <DropdownMenuLabel className="font-normal">
+              <div className="flex flex-col space-y-1">
+                {namedOperator.displayName && <p className="text-sm font-medium"><bdi>{namedOperator.displayName}</bdi></p>}
+                <p className={namedOperator.displayName ? "break-all font-mono text-xs text-muted-foreground" : "text-sm font-medium"}>{namedOperator.username}</p>
+                <p className="text-xs text-muted-foreground flex items-center gap-1">
+                  <Shield className="h-3 w-3" />
+                  {namedOperator.role}
+                </p>
+              </div>
+            </DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => setShowPrefs(true)}>
+              <Settings className="mr-2 h-4 w-4" />
+              Preferences
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut}>
+              {isLoggingOut ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <LogOut className="mr-2 h-4 w-4" />
+              )}
+              Sign out
+            </DropdownMenuItem>
+          </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu> : <Button ref={preferencesTrigger} variant="ghost" className="size-11 p-0 sm:size-9" aria-label="Preferences" onClick={() => setShowPrefs(true)}>
         <Settings className="size-4" aria-hidden="true" />
       </Button>}
       <Dialog open={showPrefs} onOpenChange={setShowPrefs}>
-        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={(event) => {
-          event.preventDefault()
-          preferencesTrigger.current?.focus()
-        }}>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-lg" finalFocus={preferencesTrigger}>
           <DialogHeader>
             <DialogTitle className="text-sm">Preferences</DialogTitle>
             <DialogDescription>

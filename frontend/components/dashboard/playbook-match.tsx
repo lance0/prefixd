@@ -1,7 +1,7 @@
 import { useId } from "react"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { ConfigCustomer, ConfigPlaybook } from "@/lib/api"
 import { formatFloor } from "@/lib/format"
 
@@ -60,14 +60,22 @@ function InventoryField({ label, value, options, disabled, loading, saving, onCh
   return (
     <div className="min-w-0 space-y-1">
       <Label htmlFor={id} className="text-muted-foreground">{label}</Label>
-      <Select disabled={saving || disabled} value={value === undefined ? "any" : `id:${value}`} onValueChange={(v) => onChange(v === "any" ? "" : v.slice(3))}>
-        <SelectTrigger id={id} className="w-full min-w-0 h-8" aria-describedby={`${id}-hint`}><SelectValue /></SelectTrigger>
-        <SelectContent>
-          <SelectItem value="any">Any {label.toLowerCase()}</SelectItem>
-          {missing && <SelectItem value={`id:${value}`}>{value}</SelectItem>}
-          {options?.map((item) => <SelectItem key={item} value={`id:${item}`}>{item}</SelectItem>)}
-        </SelectContent>
-      </Select>
+      <NativeSelect
+        id={id}
+        size="sm"
+        className="w-full min-w-0"
+        disabled={saving || disabled}
+        value={value === undefined ? "any" : `id:${value}`}
+        aria-describedby={`${id}-hint`}
+        onChange={(event) => {
+          const v = event.target.value
+          onChange(v === "any" ? "" : v.slice(3))
+        }}
+      >
+        <NativeSelectOption value="any">Any {label.toLowerCase()}</NativeSelectOption>
+        {missing && <NativeSelectOption value={`id:${value}`}>{value}</NativeSelectOption>}
+        {options?.map((item) => <NativeSelectOption key={item} value={`id:${item}`}>{item}</NativeSelectOption>)}
+      </NativeSelect>
       <p id={`${id}-hint`} className={`min-h-4 text-xs ${warning ? "text-warning" : "text-muted-foreground"}`}>
         {disabled ? "Prefixes have no service." : warning ? "No inventory match. This playbook matches nothing until inventory changes." : !options ? (loading ? "Loading inventory…" : "Inventory unavailable") : null}
       </p>

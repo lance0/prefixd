@@ -2,17 +2,7 @@
 
 import { useState } from "react"
 import { AlertCircle, Trash2 } from "lucide-react"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
+import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -108,8 +98,8 @@ export function SsoAccountsPanel() {
                     </td>
                     <td className="px-2 py-2">
                       {!account.deleted_at && operator?.id !== account.account_id && (
-                        <AlertDialog>
-                          <AlertDialogTrigger asChild>
+                        <ConfirmRemoval
+                          trigger={
                             <Button
                               variant="ghost"
                               size="sm"
@@ -118,29 +108,17 @@ export function SsoAccountsPanel() {
                             >
                               <Trash2 className="size-4" />
                             </Button>
-                          </AlertDialogTrigger>
-                          <AlertDialogContent>
-                            <AlertDialogHeader>
-                              <AlertDialogTitle>Delete directory account?</AlertDialogTitle>
-                              <AlertDialogDescription className="text-pretty">
-                                This ends every SSO session for <bdi className="font-medium">{account.display_name ?? account.subject}</bdi>{" "}
-                                (<span className="break-all font-mono">{account.actor}</span>). It is not a ban: while they still have
-                                a mapped group, they can sign in again. Remove their access at the identity provider first. A live
-                                event feed that is already open stays open until its session would have ended. API tokens and local
-                                accounts they created are not affected.
-                              </AlertDialogDescription>
-                            </AlertDialogHeader>
-                            <AlertDialogFooter>
-                              <AlertDialogCancel>Cancel</AlertDialogCancel>
-                              <AlertDialogAction
-                                onClick={() => { void handleDelete(account) }}
-                                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                              >
-                                Delete
-                              </AlertDialogAction>
-                            </AlertDialogFooter>
-                          </AlertDialogContent>
-                        </AlertDialog>
+                          }
+                          title="Delete directory account?"
+                          action="Delete"
+                          onConfirm={() => handleDelete(account)}
+                        >
+                          This ends every SSO session for <bdi className="font-medium">{account.display_name ?? account.subject}</bdi>{" "}
+                          (<span className="break-all font-mono">{account.actor}</span>). It is not a ban: while they still have
+                          a mapped group, they can sign in again. Remove their access at the identity provider first. A live
+                          event feed that is already open stays open until its session would have ended. API tokens and local
+                          accounts they created are not affected.
+                        </ConfirmRemoval>
                       )}
                     </td>
                   </tr>

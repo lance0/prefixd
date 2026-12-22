@@ -628,23 +628,25 @@ export function EvidenceLadder({
     return (
       <div className="text-xs">
         <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label={name}
-              onClick={(event) => event.stopPropagation()}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") event.stopPropagation()
-              }}
-              className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
-            >
-              {rungs.map((rung) => (
-                <span key={rung.id} data-rung={rung.id} data-state={rung.state} className="inline-flex items-center gap-1">
-                  <span className="text-muted-foreground">{rung.shortLabel}:</span>
-                  <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
-                </span>
-              ))}
-            </button>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={name}
+                onClick={(event) => event.stopPropagation()}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") event.stopPropagation()
+                }}
+                className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
+              />
+            }
+          >
+            {rungs.map((rung) => (
+              <span key={rung.id} data-rung={rung.id} data-state={rung.state} className="inline-flex items-center gap-1">
+                <span className="text-muted-foreground">{rung.shortLabel}:</span>
+                <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
+              </span>
+            ))}
           </TooltipTrigger>
           <TooltipContent className="max-w-sm text-left">
             <ul className="space-y-1">

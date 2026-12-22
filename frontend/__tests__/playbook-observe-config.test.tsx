@@ -1,68 +1,24 @@
 import { useEffect } from "react"
 import { useSWRConfig } from "swr"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import AdminPage from "@/app/(dashboard)/admin/page"
+import { describe, expect, it, vi } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { OBSERVING_LIVE_REPORTS_NOTE } from "@/components/dashboard/playbook-observe-summary"
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { REQUEST_OUTCOME_UNKNOWN_MESSAGE, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type EventPreview, type ObserveSwitchReport, type PreviewRule } from "@/lib/api"
+import { REQUEST_OUTCOME_UNKNOWN_MESSAGE, type ConfigPlaybook, type ConfigPlaybooksResponse } from "@/lib/api"
 import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import {
+  file, MIXED_SWITCH_MESSAGE, parsePut, PLAYBOOKS, playbook, playbookObserveTools, PREVIEW, previewReport, type PutBody,
+  setupPlaybookObserve, switchReport,
+} from "./support/playbook-observe"
 
 const controller = useFakeController()
-const PLAYBOOKS = "/v1/config/playbooks"
-const PREVIEW = "/v1/events/preview"
-const MIXED_SWITCH_MESSAGE = "Move one enforced playbook to observe at a time, and save policy, name or order changes separately."
 
-function playbook(name: string, mode: "enforce" | "observe" = "enforce"): ConfigPlaybook {
-  return {
-    name,
-    mode,
-    match: { vector: "udp_flood" },
-    correlation: null,
-    steps: [{ action: "police", rate_bps: 8_000_000, ttl_seconds: 120, require_confidence_at_least: null }],
-  }
-}
+setupPlaybookObserve(controller)
 
-function file(playbooks: ConfigPlaybook[], revision = "rev-1"): ConfigPlaybooksResponse {
-  return { playbooks, total_playbooks: playbooks.length, loaded_at: "2026-12-22T08:00:00Z", revision }
-}
-
-function switchReport(changes: Partial<ObserveSwitchReport> = {}): ObserveSwitchReport {
-  return {
-    playbook: "edge",
-    may_take_over: [
-      { playbook: "soft", action: "police" },
-      { playbook: "catch-all", action: "discard" },
-    ],
-    may_match_nothing: true,
-    needs_confirmation: true,
-    live_rules: [{
-      mitigation_id: "00000000-0000-4000-8000-000000000001",
-      victim_ip: "203.0.113.10",
-      action_type: "police",
-      rate_bps: 8_000_000,
-      expires_at: "2026-12-22T12:00:00Z",
-    }],
-    live_rule_count: 1,
-    unattributed_rule_count: 0,
-    ...changes,
-  }
-}
-
-function setupConfig(loaded: ConfigPlaybooksResponse) {
-  controller.route("GET", PLAYBOOKS, () => json(loaded))
-  controller.route("GET", "/v1/config/settings", () => json({ settings: {}, loaded_at: loaded.loaded_at }))
-  controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
-  controller.route("GET", "/v1/config/correlation", () => json({ config: { webhook_adapters: [] }, loaded_at: loaded.loaded_at, revision: "correlation-1" }))
-}
-
-async function openConfig() {
-  renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-  await screen.findByText(/First enforced match wins/)
-}
+const { setupConfig, openConfig, startSwitch } = playbookObserveTools(controller)
 
 let deliverPlaybooks: ((next: ConfigPlaybooksResponse) => Promise<void>) | undefined
 
@@ -84,114 +40,6 @@ async function openConfigWithRefreshProbe() {
   renderApp(<><ConfigPage /><PlaybookRefreshProbe /></>, { url: "/config?tab=playbooks" })
   await screen.findByText(/First enforced match wins/)
 }
-
-interface PutBody {
-  playbooks: ConfigPlaybook[]
-  revision?: string
-  check_only?: boolean
-  confirm_takeover?: ConfirmedTakeover[]
-}
-
-function parsePut(body: string | null): PutBody {
-  // SAFETY: only the dashboard writes this body; the test routes inspect its typed fields.
-  return JSON.parse(body ?? "") as PutBody
-}
-
-async function startSwitch(loaded: ConfigPlaybooksResponse, put: (body: PutBody) => Response | Promise<Response>) {
-  setupConfig(loaded)
-  const sent: PutBody[] = []
-  controller.route("PUT", PLAYBOOKS, (request) => {
-    const body = parsePut(request.body)
-
-    sent.push(body)
-
-    return put(body)
-  })
-  await openConfig()
-  fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
-  fireEvent.click(screen.getByRole("radio", { name: /Observe/ }))
-  fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-
-  return sent
-}
-
-function previewReport(): EventPreview {
-  const rule = (action: "police" | "discard"): PreviewRule => ({
-    match_criteria: { dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53] },
-    action_type: action,
-    rate_bps: action === "police" ? 2_000_000 : null,
-    ttl_seconds: 120,
-    unban_hold_seconds: 0,
-    check: "passed",
-    code: null,
-  })
-
-  return {
-    notice: "Policy and current checks only. Ingest checks again.",
-    pop: "pop1",
-    mode: "enforced",
-    read_at: "2026-12-22T08:00:00Z",
-    playbooks_version: "hash",
-    inventory: { status: "owned", customer_id: "acme", service_id: null },
-    policy: {
-      kind: "loaded",
-      status: "selected",
-      attempts: [{
-        vector: "udp_flood",
-        fallback_reason: null,
-        selected: 2,
-        entries: [
-          { playbook: "tuned", result: "observing", failure: null, shadowed_by: null },
-          { playbook: "edge", result: "selected", failure: null, shadowed_by: null },
-        ],
-      }],
-      rules: [rule("police")],
-      omitted_dst_ports: [],
-      disallowed_dst_ports: [],
-      disallowed_protocol: null,
-      correlation_enabled: false,
-      corroborating_only: false,
-      thresholds: null,
-      code: null,
-      observed: [
-        {
-          playbook: "tuned",
-          status: "selected",
-          code: null,
-          thresholds: { min_sources: null, confidence_threshold: null, confidence_decay_half_life_seconds: null },
-          rules: [rule("discard")],
-          omitted_dst_ports: [],
-        },
-        {
-          playbook: "huge",
-          status: "too_large",
-          code: null,
-          thresholds: { min_sources: null, confidence_threshold: null, confidence_decay_half_life_seconds: null },
-          rules: [],
-          omitted_dst_ports: [],
-        },
-        {
-          playbook: "scoped",
-          status: "refused",
-          code: "validation_failed",
-          thresholds: { min_sources: null, confidence_threshold: null, confidence_decay_half_life_seconds: null },
-          rules: [],
-          omitted_dst_ports: [],
-        },
-      ],
-    },
-    not_checked: ["quotas"],
-  }
-}
-
-beforeEach(() => {
-  signIn(controller, "credentials", operatorResponse("admin"))
-  controller.route("GET", "/v1/config/settings", () => json({ settings: {}, loaded_at: "2026-12-22T08:00:00Z" }))
-  controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
-  controller.route("GET", "/v1/config/correlation", () => json({ config: { webhook_adapters: [] }, loaded_at: "2026-12-22T08:00:00Z", revision: "correlation-1" }))
-})
-
-afterEach(cleanup)
 
 describe("playbook mode in the editor", () => {
   it("starts a new dashboard playbook at observe and explains both modes", async () => {
@@ -1024,28 +872,5 @@ describe("observing playbooks in the test panel and status page", () => {
     expect(screen.getAllByText(/Too large to list: its rules would take this answer over the 256-rule preview limit/)).toHaveLength(1)
     expect(screen.getByText("Refused: validation failed.")).toBeVisible()
     expect(screen.getByText("Observing; skipped for real decisions")).toBeVisible()
-  })
-
-  it("lists observing playbooks from health detail on the status page", async () => {
-    signIn(controller, "credentials", operatorResponse("viewer"))
-    controller.route("GET", "/v1/health/detail", () => json({
-      status: "healthy",
-      version: "0.30.0",
-      pop: "edge-1",
-      uptime_seconds: 3600,
-      bgp_sessions: {},
-      active_mitigations: 0,
-      database: "connected",
-      gobgp: { status: "connected" },
-      auth_mode: "credentials",
-      observing_playbooks: ["tuned", "copy"],
-    }))
-    controller.route("GET", "/v1/stats", () => json({ total_active: 0, total_mitigations: 0, total_events: 0, pops: [] }))
-    controller.route("GET", "/v1/safelist", () => json([]))
-    controller.route("GET", "/v1/pops", () => json([]))
-    renderApp(<AdminPage />, { url: "/admin" })
-    const list = await screen.findByRole("list", { name: "Observing playbooks" })
-    expect(list).toHaveTextContent("tuned")
-    expect(list).toHaveTextContent("copy")
   })
 })

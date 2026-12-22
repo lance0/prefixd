@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted 2026-12-22. The setting and its safety checks are built. Recording is
-planned.
+Accepted 2026-12-22. The setting, its safety checks and recording are built.
+Totals per playbook are planned.
 
 ## Context
 
@@ -25,8 +25,8 @@ playbook then counts as removed. The coverage check that refuses unreachable
 playbooks ignores observing ones, so a tuned copy can sit above its original.
 
 **Evaluation is separate.** One function tries each observing playbook alone, as
-if only that one were switched to enforce. The preview uses it now. Recording
-will use the same function, so the two cannot disagree.
+if only that one were switched to enforce. The preview and recording both use
+it, so they cannot disagree.
 
 **A switch to observe names what may take over.** Removing a small police rule
 from real selection can hand its reports to a catch-all discard below. The
@@ -62,19 +62,85 @@ the observing policy the name of an enforced one.
 
 Observed decisions raise no alerts. At most eight playbooks can observe.
 
+**Observations have their own table.** `observed_rules` holds one row per event,
+observing playbook and rule. A row is never a mitigation: one marked as observed
+would take a rule's place in ownership, quotas and startup checks. Only
+`unban_reported_at` changes later.
+
+**A queue and one worker record.** A ban or unban whose local decision is final
+adds a job to a queue in memory, without waiting, while it still holds the
+lifecycle lock. So the queue has the order of the decisions, also when the clock
+steps back. The queue holds 256 jobs; a full one drops the job and counts it.
+A ban takes its place before it copies anything for the job, and a job with very
+long port lists is dropped too, because the detector sets their length.
+Nothing else about recording runs in the path of a real decision. An earlier
+draft recorded inside the ban: one slow table then held up the later events of
+a batch, and an unban could overtake the ban before it.
+
+One read of the configuration gives the ban its enforced playbooks and the job
+its observing ones. The job also carries what the ban read for its own decision:
+the inventory entry, the correlation thresholds, the raw scores of its signal
+group with the instant of the gate, and the times of the rules it extended before and after. A trial counts
+its TTL and lifetime from when the ban began to admit rules, so a slow real rule
+does not shorten it.
+
+**The live state is a later estimate.** The worker reads live rules, quotas and
+the safelist in one snapshot, and stores its time as `checked_at`. It takes out
+what this ban itself created or extended, because that would not have happened.
+An extension stays when something else wrote the rule since, also when that
+write moved neither deadline.
+A job that waited more than 10 seconds, with the wait for this read, is stored
+as `not_evaluated`.
+
+**A row shows what would really have been installed.** A rule that matches a live
+one extends it and keeps its action and rate, in observe as in enforce. The
+`effective` fields hold that result next to what the playbook asks for.
+
+**A record shows both sides.** It has the code that enforce mode would give, and
+the event's real outcome with the rules it created or kept. An event refused
+before storage is recorded too: a working police playbook beside a refused
+discard is a main reason to observe. The row records the local decision. A
+controller that loses its fence just after it can still answer `503`.
+
+**An unban report marks the rules it matches.** `unban_reported_at` is when it
+arrived, not when a rule would have ended. A hold, or another report of the same
+source that extended the rule, can have kept it. The task that commits the unban
+queues the mark, so a client that disconnects cannot lose it. A replay
+marks nothing. When the reply to the commit is lost, prefixd does not know the
+result, and no mark is made.
+
+**Identity is one decision.** The worker judges a job once and keeps the row IDs
+for its three retries, so a lost `COMMIT` reply adds nothing twice. Each write
+holds a PostgreSQL advisory lock for the POP through its commit, so a mark never
+overtakes an insert that is still committing. The event ID is not unique: a
+refused event sent again, and a stored one that failed without a rule, are new
+decisions with their own rows. Every write checks the fence turn of the
+original decision.
+
+**Observation work has its own two connections.** The worker, the list and
+removal share them, so a stuck table never takes one from a real ban. Only the
+queries on observations are apart: a list request still checks its token on the
+main pool, like every request.
+
+**The table is bounded.** Each POP keeps at most 200,000 rows and 30 days. An
+insert first removes the oldest rows it needs the room of, in the order of the
+decisions. Removal by age goes by the time in the row, so rows from a clock that
+was ahead do not hold it up.
+
 ## Not built yet
 
-prefixd does not record what an observing playbook would have done. Recording
-will store observations in their own table, after the real ban has its answer
-and outside the lifecycle lock. Observations will never be mitigation rows: a
-row marked as observed would take a rule's place in ownership, quotas and
-startup checks.
+Nothing adds up the records into totals per playbook, such as how many rules
+there would have been and for how long. The queue is lost when the process ends.
 
 ## Alternatives
 
 - **Stop at an observing match.** Rejected: adding an observing playbook above a
   working one would silently remove protection.
 - **Store observations as dry-run mitigations.** Rejected for the reason above.
+- **Record inside the ban, with a time limit.** Rejected: it can delay the next
+  real decision, and it cannot order a ban and an unban.
+- **Write the record with the event.** Rejected: a fault in observing could then
+  refuse a real ban.
 - **Match renamed playbooks by their policy.** Rejected: a rename with any other
   edit escapes it.
 - **Warn about a takeover without confirmation.** Rejected for saves: the

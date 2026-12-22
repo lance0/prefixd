@@ -312,7 +312,10 @@ async fn main() -> anyhow::Result<()> {
         startup_config_sources,
     )?
     .with_speaker_binding(binding)?
-    .with_fence(controller_fence)?;
+    .with_fence(controller_fence)?
+    .with_observation_repo(Arc::new(db::Repository::new(db::observation_pool(
+        &connection_string,
+    )?)))?;
     let state = match lease {
         Some(lease) => state.with_lease(lease)?,
         None => state,
@@ -336,6 +339,7 @@ async fn main() -> anyhow::Result<()> {
     .await;
 
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
+    tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
 
     // Start reconciliation loop

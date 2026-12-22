@@ -4,7 +4,7 @@ import { useState, useCallback } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { useSignalGroupsPaginated } from "@/hooks/use-api"
@@ -88,31 +88,31 @@ export function GroupsTab() {
   return (
     <section aria-label="Signal groups" className="overflow-hidden rounded-md border bg-card">
       <div className="flex flex-wrap items-center gap-2 border-b p-3">
-        <Select value={status} onValueChange={handleStatusChange}>
-          <SelectTrigger className="h-9 w-full sm:w-40" aria-label="Status">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {STATUS_OPTIONS.map((opt) => (
-              <SelectItem key={opt.value} value={opt.value}>
-                {opt.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <NativeSelect
+          className="w-full sm:w-40"
+          aria-label="Status"
+          value={status}
+          onChange={(event) => handleStatusChange(event.target.value)}
+        >
+          {STATUS_OPTIONS.map((opt) => (
+            <NativeSelectOption key={opt.value} value={opt.value}>
+              {opt.label}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
 
-        <Select value={vector} onValueChange={handleVectorChange}>
-          <SelectTrigger className="h-9 w-full sm:w-52" aria-label="Vector">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {VECTOR_OPTIONS.map((opt) => (
-              <SelectItem key={opt.value} value={opt.value}>
-                {opt.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <NativeSelect
+          className="w-full sm:w-52"
+          aria-label="Vector"
+          value={vector}
+          onChange={(event) => handleVectorChange(event.target.value)}
+        >
+          {VECTOR_OPTIONS.map((opt) => (
+            <NativeSelectOption key={opt.value} value={opt.value}>
+              {opt.label}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
 
         {hasActiveFilters && (
           <Button variant="ghost" size="sm" onClick={clearFilters} className="text-muted-foreground">

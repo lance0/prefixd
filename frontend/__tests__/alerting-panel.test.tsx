@@ -1,28 +1,18 @@
+import { choose } from "./support/native-select"
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import type { AlertingDestination } from "@/lib/api"
 import { confirmSaveReview, deferred, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
 })
 
 afterEach(() => {
   cleanup()
-
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
 })
 
 const destinations: AlertingDestination[] = [
@@ -32,7 +22,7 @@ const destinations: AlertingDestination[] = [
 
 /** The row that holds a destination's name, summary and test result. */
 function destinationRow(label: string) {
-  return screen.getByText(label).parentElement!.parentElement!
+  return screen.getByText(label, { selector: ":not(option)" }).parentElement!.parentElement!
 }
 
 describe("alerting panel test results", () => {
@@ -68,8 +58,7 @@ it("matches edit-mode results to the saved destination each card came from", asy
   renderApp(<AlertingConfigPanel />)
   fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove PagerDuty destination 1" }))
-  fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" })
-  fireEvent.click(await screen.findByRole("option", { name: "Discord" }))
+  await choose(screen.getByRole("combobox"), "Discord")
   fireEvent.click(screen.getByRole("button", { name: "Done" }))
 
   fireEvent.click(screen.getByRole("button", { name: "Test" }))

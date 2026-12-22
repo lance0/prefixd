@@ -84,8 +84,8 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => {
-        if (isSubmitting) return
+      onOpenChange={(next, details) => {
+        if (isSubmitting) return details.cancel()
         onOpenChange(next)
 
         if (!next) reset()

@@ -15,7 +15,7 @@ import { EvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import {
   Tooltip,
   TooltipContent,
@@ -889,36 +889,38 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
             showFilters ? "flex" : "hidden lg:flex"
           )}
         >
-          <Select
+          <NativeSelect
             disabled={!inventory}
+            className="w-full sm:w-40"
+            aria-label="Customer"
             value={customerFilter === null ? "all" : `customer:${customerFilter}`}
-            onValueChange={(v) => { setCustomerFilter(v === "all" ? null : v.slice("customer:".length)); resetPage() }}
+            onChange={(event) => {
+              const v = event.target.value
+              setCustomerFilter(v === "all" ? null : v.slice("customer:".length))
+              resetPage()
+            }}
           >
-            <SelectTrigger className="h-9 w-full sm:w-40" aria-label="Customer">
-              <SelectValue placeholder="Customer" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All customers</SelectItem>
-              {customers.map((c) => (
-                <SelectItem key={c} value={`customer:${c}`}>{c}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select
+            <NativeSelectOption value="all">All customers</NativeSelectOption>
+            {customers.map((c) => (
+              <NativeSelectOption key={c} value={`customer:${c}`}>{c}</NativeSelectOption>
+            ))}
+          </NativeSelect>
+          <NativeSelect
             disabled={!popInventory}
+            className="w-full sm:w-32"
+            aria-label="POP"
             value={popFilter === null ? "all" : `pop:${popFilter}`}
-            onValueChange={(v) => { setPopFilter(v === "all" ? null : v.slice("pop:".length)); resetPage() }}
+            onChange={(event) => {
+              const v = event.target.value
+              setPopFilter(v === "all" ? null : v.slice("pop:".length))
+              resetPage()
+            }}
           >
-            <SelectTrigger className="h-9 w-full sm:w-32" aria-label="POP">
-              <SelectValue placeholder="POP" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All POPs</SelectItem>
-              {pops.map((p) => (
-                <SelectItem key={p} value={`pop:${p}`}>{p}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+            <NativeSelectOption value="all">All POPs</NativeSelectOption>
+            {pops.map((p) => (
+              <NativeSelectOption key={p} value={`pop:${p}`}>{p}</NativeSelectOption>
+            ))}
+          </NativeSelect>
           <div role="group" aria-label="Status" className="flex flex-wrap items-center gap-1.5">
             {STATUS_FILTERS.map((status) => {
               const pressed = statusFilters.includes(status)
@@ -1075,19 +1077,21 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                       <TableCell className="order-6 col-start-2 justify-self-end p-0 md:px-3 md:py-1">
                         <div className="flex items-center justify-end gap-1">
                           <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                className="size-9 md:size-8"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  router.push(`/mitigations/${mitigation.mitigation_id}`)
-                                }}
-                                aria-label="View mitigation details"
-                              >
-                                <Eye className="size-4" aria-hidden="true" />
-                              </Button>
+                            <TooltipTrigger
+                              render={
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="size-9 md:size-8"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    router.push(`/mitigations/${mitigation.mitigation_id}`)
+                                  }}
+                                  aria-label="View mitigation details"
+                                />
+                              }
+                            >
+                              <Eye className="size-4" aria-hidden="true" />
                             </TooltipTrigger>
                             <TooltipContent className="max-w-xs whitespace-normal [overflow-wrap:anywhere]">
                               {decisionReason(mitigation)}
@@ -1097,21 +1101,23 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                           </Tooltip>
                           {permissions.canWithdraw && isSelectable && (
                             <Tooltip>
-                              <TooltipTrigger asChild>
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  className="size-9 text-destructive hover:bg-destructive/10 hover:text-destructive md:size-8"
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    withdrawTrigger.current = e.currentTarget
-                                    withdrawal.reset()
-                                    setWithdrawTarget(mitigation)
-                                  }}
-                                  aria-label="Withdraw mitigation"
-                                >
-                                  <XCircle className="size-4" aria-hidden="true" />
-                                </Button>
+                              <TooltipTrigger
+                                render={
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="size-9 text-destructive hover:bg-destructive/10 hover:text-destructive md:size-8"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      withdrawTrigger.current = e.currentTarget
+                                      withdrawal.reset()
+                                      setWithdrawTarget(mitigation)
+                                    }}
+                                    aria-label="Withdraw mitigation"
+                                  />
+                                }
+                              >
+                                <XCircle className="size-4" aria-hidden="true" />
                               </TooltipTrigger>
                               <TooltipContent>Withdraw</TooltipContent>
                             </Tooltip>

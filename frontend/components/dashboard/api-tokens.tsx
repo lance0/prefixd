@@ -7,10 +7,9 @@ import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import {
   AlertDialog,
-  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -257,7 +256,7 @@ export function ApiTokensPanel() {
   const [isRevoking, setIsRevoking] = useState(false)
   const [creator, setCreator] = useState(ANY_CREATOR)
   const createButton = useRef<HTMLButtonElement | null>(null)
-  const creatorFilter = useRef<HTMLButtonElement | null>(null)
+  const creatorFilter = useRef<HTMLSelectElement | null>(null)
   const revoked = useRef(false)
 
   const { bearerAdapters, sourceSuggestions } = detectorSources(correlation?.config)
@@ -353,13 +352,17 @@ export function ApiTokensPanel() {
         {creators.length > 1 && (
           <div className="flex items-center gap-2 text-sm">
             <Label htmlFor="token-creator">Created by</Label>
-            <Select value={creator} onValueChange={setCreator}>
-              <SelectTrigger ref={creatorFilter} id="token-creator" className="h-8 w-48"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ANY_CREATOR}>Anyone</SelectItem>
-                {creators.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <NativeSelect
+              ref={creatorFilter}
+              id="token-creator"
+              size="sm"
+              className="w-48"
+              value={creator}
+              onChange={(event) => setCreator(event.target.value)}
+            >
+              <NativeSelectOption value={ANY_CREATOR}>Anyone</NativeSelectOption>
+              {creators.map((name) => <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>)}
+            </NativeSelect>
           </div>
         )}
         {isLoading ? (
@@ -462,43 +465,41 @@ export function ApiTokensPanel() {
           tokens={tokens ?? []}
           now={now}
           onClose={() => setIssue(null)}
-          restoreFocus={() => (opener.current?.isConnected ? opener.current : createButton.current)?.focus()}
+          restoreFocus={() => opener.current?.isConnected ? opener.current : createButton.current}
           sources={sourceSuggestions}
           bearerAdapters={bearerAdapters}
           refresh={() => { void mutate().catch(() => { /* The panel reports stale metadata. */ }) }}
         />
       )}
 
-      <AlertDialog open={revokeTarget !== null} onOpenChange={(open) => { if (!open && !isRevoking) setRevokeTarget(null) }}>
-        <AlertDialogContent onCloseAutoFocus={(event) => {
-          if (!revoked.current) return
+      <AlertDialog open={revokeTarget !== null} onOpenChange={(open, details) => { if (isRevoking) details.cancel(); else if (!open) setRevokeTarget(null) }}>
+        <AlertDialogContent finalFocus={() => {
+          if (!revoked.current) return true
           revoked.current = false
-          event.preventDefault()
-          createButton.current?.focus()
+
+          return createButton.current
         }}>
           <AlertDialogHeader>
             <AlertDialogTitle>Revoke {revokeTarget?.name}?</AlertDialogTitle>
-            <AlertDialogDescription asChild>
-              <div className="space-y-2 text-pretty">
-                <p>
-                  {revokeTarget?.scope === "ingest" ? <>Bound to source <span className="font-mono">{revokeTarget.source}</span>. </> : <>Scope {revokeTarget?.scope}. </>}
-                  Last used {revokeTarget?.last_used_at ? <time dateTime={revokeTarget.last_used_at}>{formatTime(revokeTarget.last_used_at)}</time> : "not recorded"}.
-                </p>
-                <p>Every request with this token gets 401 from its next request on. Revoking cannot be undone, and the name is never reused.</p>
-              </div>
+            <AlertDialogDescription render={<div />} className="space-y-2 text-pretty">
+              <p>
+                {revokeTarget?.scope === "ingest" ? <>Bound to source <span className="font-mono">{revokeTarget.source}</span>. </> : <>Scope {revokeTarget?.scope}. </>}
+                Last used {revokeTarget?.last_used_at ? <time dateTime={revokeTarget.last_used_at}>{formatTime(revokeTarget.last_used_at)}</time> : "not recorded"}.
+              </p>
+              <p>Every request with this token gets 401 from its next request on. Revoking cannot be undone, and the name is never reused.</p>
             </AlertDialogDescription>
           </AlertDialogHeader>
           {revokeError && <p role="alert" className="break-words text-sm text-destructive">{revokeError}</p>}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isRevoking}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => { event.preventDefault(); void handleRevoke() }}
+            <Button
+              onClick={handleRevoke}
               disabled={isRevoking}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
               {isRevoking ? <RefreshCw className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
               Revoke
-            </AlertDialogAction>
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -555,7 +556,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
   tokens: ApiToken[]
   now: number
   onClose: () => void
-  restoreFocus: () => void
+  restoreFocus: () => HTMLElement | null
   sources: string[]
   bearerAdapters: string[]
   refresh: () => void
@@ -708,11 +709,12 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
   ) : null
 
   return (
-    <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl" onCloseAutoFocus={(event) => {
-        event.preventDefault()
-        restoreFocus()
-      }}>
+    <Dialog open onOpenChange={(next, details) => {
+      if (pending.current || created) return details.cancel()
+
+      if (!next) requestClose()
+    }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl" showCloseButton={!created} finalFocus={restoreFocus}>
         {created ? (
           // min-w-0 lets the snippets scroll inside the dialog instead of widening it.
           <div className="grid min-w-0 gap-4 [&>*]:min-w-0">
@@ -821,14 +823,19 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
             {!original && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor={`${id}-scope`}>Scope</Label>
-                <Select value={scope} onValueChange={(value) => { if (value === "ingest" || value === "operator" || value === "admin") setScope(value) }}>
-                  <SelectTrigger id={`${id}-scope`} className="h-9"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ingest">ingest (a detector)</SelectItem>
-                    <SelectItem value="operator">operator</SelectItem>
-                    <SelectItem value="admin">admin</SelectItem>
-                  </SelectContent>
-                </Select>
+                <NativeSelect
+                  id={`${id}-scope`}
+                  value={scope}
+                  onChange={(event) => {
+                    const value = event.target.value
+
+                    if (value === "ingest" || value === "operator" || value === "admin") setScope(value)
+                  }}
+                >
+                  <NativeSelectOption value="ingest">ingest (a detector)</NativeSelectOption>
+                  <NativeSelectOption value="operator">operator</NativeSelectOption>
+                  <NativeSelectOption value="admin">admin</NativeSelectOption>
+                </NativeSelect>
               </div>
               {scope === "ingest" && (
                 <div className="space-y-1.5">
@@ -860,20 +867,24 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
               </div>}
               <div className="space-y-1.5">
                 <Label htmlFor={`${id}-expiry`}>{original ? "Replacement expiry" : "Expiry"}</Label>
-                <Select disabled={isCreating || !!uncertain} value={expiry} onValueChange={(value) => {
-                  const match = EXPIRY_DAYS.find((days) => days === value)
+                <NativeSelect
+                  id={`${id}-expiry`}
+                  disabled={isCreating || !!uncertain}
+                  value={expiry}
+                  aria-describedby={`${id}-expiry-help`}
+                  onChange={(event) => {
+                    const match = EXPIRY_DAYS.find((days) => days === event.target.value)
 
-                  if (match) setExpiry(match)
-                  setConfirmedNever(false)
-                }}>
-                  <SelectTrigger id={`${id}-expiry`} className="h-9" aria-describedby={`${id}-expiry-help`}><SelectValue placeholder="Choose an expiry" /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="never">Never</SelectItem>
-                    <SelectItem value="30">30 days</SelectItem>
-                    <SelectItem value="90">90 days</SelectItem>
-                    <SelectItem value="365">365 days</SelectItem>
-                  </SelectContent>
-                </Select>
+                    if (match) setExpiry(match)
+                    setConfirmedNever(false)
+                  }}
+                >
+                  <NativeSelectOption value="" disabled>Choose an expiry</NativeSelectOption>
+                  <NativeSelectOption value="never">Never</NativeSelectOption>
+                  <NativeSelectOption value="30">30 days</NativeSelectOption>
+                  <NativeSelectOption value="90">90 days</NativeSelectOption>
+                  <NativeSelectOption value="365">365 days</NativeSelectOption>
+                </NativeSelect>
                 <p id={`${id}-expiry-help`} className="text-xs text-muted-foreground">
                   {(original?.scope ?? scope) === "ingest" ? "After expiry, the detector cannot deliver events with this token." : "After expiry, clients must use a different token."}
                 </p>

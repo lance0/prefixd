@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
@@ -795,8 +795,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => {
-        if (isSubmitting) return
+      onOpenChange={(next, details) => {
+        if (isSubmitting) return details.cancel()
         onOpenChange(next)
 
         if (!next) reset()
@@ -804,23 +804,22 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     >
       <DialogContent
         className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-lg"
-        // Radix's modal dialog focuses the trigger on close, but these dialogs open
-        // without one. Capture what opened it before the focus scope moves inside.
-        onOpenAutoFocus={() => {
+        initialFocus={() => {
           const active = document.activeElement
           navigating.current = false
 
           returnFocus.current = active instanceof HTMLElement && active.tabIndex >= 0 &&
             !active.closest('[role="dialog"], [role="alertdialog"]') ? active : null
-        }}
-        onCloseAutoFocus={(event) => {
-          event.preventDefault()
 
-          if (navigating.current || (event.currentTarget instanceof Element && event.currentTarget.isConnected)) return
+          return true
+        }}
+        finalFocus={() => {
+          if (navigating.current) return false
 
           const opener = returnFocus.current
           const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.current
-          target?.focus()
+
+          return target ?? null
         }}
       >
         <form onSubmit={handleSubmit} noValidate className="grid gap-4">
@@ -838,14 +837,18 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
 
           {fromPlaybook ? <div className="space-y-1.5">
             <Label htmlFor="fs-vector">Attack vector</Label>
-            <Select value={vector} onValueChange={chooseVector} disabled={!playbooks}>
-              <SelectTrigger id="fs-vector" className="h-9" aria-describedby="fs-vector-help">
-                <SelectValue placeholder={playbooks ? "Select vector…" : playbooksError ? "Playbooks unavailable" : "Loading playbooks…"} />
-              </SelectTrigger>
-              <SelectContent>
-                {MITIGATE_NOW_VECTORS.map((entry) => <SelectItem key={entry.value} value={entry.value}>{entry.label}</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <NativeSelect
+              id="fs-vector"
+              disabled={!playbooks}
+              value={vector}
+              aria-describedby="fs-vector-help"
+              onChange={(event) => chooseVector(event.target.value)}
+            >
+              <NativeSelectOption value="" disabled>
+                {playbooks ? "Select vector…" : playbooksError ? "Playbooks unavailable" : "Loading playbooks…"}
+              </NativeSelectOption>
+              {MITIGATE_NOW_VECTORS.map((entry) => <NativeSelectOption key={entry.value} value={entry.value}>{entry.label}</NativeSelectOption>)}
+            </NativeSelect>
             <p id="fs-vector-help" className="text-xs text-muted-foreground" aria-live="polite">
               {playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
                 : appliedPrefill && !appliedCurrent
@@ -858,16 +861,20 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
 
           {Object.keys(scopes).length > 0 || scopeName !== "global" ? <div className="space-y-1.5">
             <Label htmlFor="fs-scope">Routing scope</Label>
-            <Select value={scopeName} onValueChange={(value) => {
-              invalidateAdmission()
-              setForm((prev) => ({ ...prev, routingScope: value, action: value === "global" && prev.action === "mark" ? "discard" : prev.action, sourceOnly: false, confirmDestinationAny: false }))
-            }}>
-              <SelectTrigger id="fs-scope" className="h-9" aria-invalid={Boolean(shown("routingScope"))} aria-describedby={describedBy("routingScope", "fs-scope")}><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="global">Global</SelectItem>
-                {Object.entries(scopes).map(([name, policy]) => <SelectItem key={name} value={name}>{name} (VPN{policy.family === "ipv4" ? "v4" : "v6"})</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <NativeSelect
+              id="fs-scope"
+              value={scopeName}
+              aria-invalid={Boolean(shown("routingScope"))}
+              aria-describedby={describedBy("routingScope", "fs-scope")}
+              onChange={(event) => {
+                const value = event.target.value
+                invalidateAdmission()
+                setForm((prev) => ({ ...prev, routingScope: value, action: value === "global" && prev.action === "mark" ? "discard" : prev.action, sourceOnly: false, confirmDestinationAny: false }))
+              }}
+            >
+              <NativeSelectOption value="global">Global</NativeSelectOption>
+              {Object.entries(scopes).map(([name, policy]) => <NativeSelectOption key={name} value={name}>{name} (VPN{policy.family === "ipv4" ? "v4" : "v6"})</NativeSelectOption>)}
+            </NativeSelect>
             {selectedSnapshot ? <p className="break-words font-mono text-xs">{formatRoutingScope(selectedSnapshot)}</p> : null}
             {fieldError("routingScope", "fs-scope")}
             {scopePolicy && canSourceOnly ? <div className="flex items-center gap-2">
@@ -929,29 +936,35 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div className="space-y-1.5">
               <Label htmlFor="fs-protocol">Protocol</Label>
-              <Select value={form.protocol} onValueChange={(value) => update("protocol", value)}>
-                <SelectTrigger id="fs-protocol" className="h-9" aria-describedby={describedBy("protocol", "fs-protocol")}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {PROTOCOLS.map((protocol) => (
-                    <SelectItem key={protocol} value={protocol}>{protocol}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <NativeSelect
+                id="fs-protocol"
+                value={form.protocol}
+                aria-describedby={describedBy("protocol", "fs-protocol")}
+                onChange={(event) => update("protocol", event.target.value)}
+              >
+                {PROTOCOLS.map((protocol) => (
+                  <NativeSelectOption key={protocol} value={protocol}>{protocol}</NativeSelectOption>
+                ))}
+              </NativeSelect>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="fs-action">Action</Label>
-            <Select value={form.action} onValueChange={(value) => { if (value === "discard" || value === "police" || value === "mark") update("action", value) }}>
-              <SelectTrigger id="fs-action" className="h-9" aria-invalid={Boolean(shown("action"))} aria-describedby={describedBy("action", "fs-action")}>
-                <SelectValue placeholder="Choose action…" />
-              </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="discard">discard</SelectItem>
-                  <SelectItem value="police">police</SelectItem>
-                  {scopePolicy && !form.sourceOnly && <SelectItem value="mark">mark DSCP</SelectItem>}
-                </SelectContent>
-              </Select>
+            <NativeSelect
+              id="fs-action"
+              value={form.action}
+              aria-invalid={Boolean(shown("action"))}
+              aria-describedby={describedBy("action", "fs-action")}
+              onChange={(event) => {
+                const value = event.target.value
+
+                if (value === "discard" || value === "police" || value === "mark") update("action", value)
+              }}
+            >
+              <NativeSelectOption value="" disabled>Choose action…</NativeSelectOption>
+              <NativeSelectOption value="discard">discard</NativeSelectOption>
+              <NativeSelectOption value="police">police</NativeSelectOption>
+              {scopePolicy && !form.sourceOnly && <NativeSelectOption value="mark">mark DSCP</NativeSelectOption>}
+            </NativeSelect>
             </div>
             {form.action === "mark" && <div className="space-y-1.5">
               <Label htmlFor="fs-dscp">DSCP (0–63)</Label>

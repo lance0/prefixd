@@ -9,29 +9,13 @@ import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/d
 import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-session-list"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
+import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
 import { useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
 import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
 import { useTabParam } from "@/hooks/use-tab-param"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import {
   Dialog,
   DialogContent,
@@ -567,8 +551,8 @@ export default function AdminPage() {
                             <time dateTime={entry.added_at}>{formatTime(entry.added_at)}</time>
                           </td>
                           <td className="py-2 px-2">
-                            <AlertDialog>
-                              <AlertDialogTrigger asChild>
+                            <ConfirmRemoval
+                              trigger={
                                 <Button
                                   variant="ghost"
                                   size="sm"
@@ -577,26 +561,14 @@ export default function AdminPage() {
                                 >
                                   <Trash2 className="size-4" />
                                 </Button>
-                              </AlertDialogTrigger>
-                              <AlertDialogContent>
-                                <AlertDialogHeader>
-                                  <AlertDialogTitle>Remove from safelist?</AlertDialogTitle>
-                                  <AlertDialogDescription className="text-pretty">
-                                    This will allow <span className="font-mono">{entry.prefix}</span> to be mitigated
-                                    if an attack is detected. This action cannot be undone.
-                                  </AlertDialogDescription>
-                                </AlertDialogHeader>
-                                <AlertDialogFooter>
-                                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                                  <AlertDialogAction
-                                    onClick={() => handleRemoveSafelist(entry.prefix)}
-                                    className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                                  >
-                                    Remove
-                                  </AlertDialogAction>
-                                </AlertDialogFooter>
-                              </AlertDialogContent>
-                            </AlertDialog>
+                              }
+                              title="Remove from safelist?"
+                              action="Remove"
+                              onConfirm={() => handleRemoveSafelist(entry.prefix)}
+                            >
+                              This will allow <span className="font-mono">{entry.prefix}</span> to be mitigated
+                              if an attack is detected. This action cannot be undone.
+                            </ConfirmRemoval>
                           </td>
                         </tr>
                       ))}
@@ -626,13 +598,13 @@ export default function AdminPage() {
                       ? "Manage operator accounts and permissions."
                       : "Operator accounts. Creating or deleting an account and setting a password need a signed-in Admin session; without one, use prefixdctl operators on the controller host."}
                   </CardDescription>
-                  {permissions.canManageIdentity && <Dialog open={showCreateUser} onOpenChange={setShowCreateUser}>
-                    <DialogTrigger asChild>
+                  {permissions.canManageIdentity && <Dialog open={showCreateUser} onOpenChange={(open, details) => isCreatingUser ? details.cancel() : setShowCreateUser(open)}>
+                    <DialogTrigger render={
                       <Button size="sm">
                         <Plus className="size-4 mr-1" />
                         Add user
                       </Button>
-                    </DialogTrigger>
+                    } />
                     <DialogContent>
                       <DialogHeader>
                         <DialogTitle>Create operator</DialogTitle>
@@ -662,16 +634,19 @@ export default function AdminPage() {
                         </div>
                         <div className="space-y-2">
                           <label htmlFor={`${id}-role`} className="text-sm font-medium">Role</label>
-                          <Select value={newRole} onValueChange={(v: "admin" | "operator" | "viewer") => setNewRole(v)}>
-                            <SelectTrigger id={`${id}-role`}>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="viewer">Viewer (read-only)</SelectItem>
-                              <SelectItem value="operator">Operator (can withdraw)</SelectItem>
-                              <SelectItem value="admin">Admin (full access)</SelectItem>
-                            </SelectContent>
-                          </Select>
+                          <NativeSelect
+                            id={`${id}-role`}
+                            value={newRole}
+                            onChange={(event) => {
+                              const value = event.target.value
+
+                              if (value === "viewer" || value === "operator" || value === "admin") setNewRole(value)
+                            }}
+                          >
+                            <NativeSelectOption value="viewer">Viewer (read-only)</NativeSelectOption>
+                            <NativeSelectOption value="operator">Operator (can withdraw)</NativeSelectOption>
+                            <NativeSelectOption value="admin">Admin (full access)</NativeSelectOption>
+                          </NativeSelect>
                         </div>
                         {userError && (
                           <div className="flex items-center gap-2 text-destructive text-sm">
@@ -681,7 +656,7 @@ export default function AdminPage() {
                         )}
                       </div>
                       <DialogFooter>
-                        <Button variant="outline" onClick={() => setShowCreateUser(false)}>
+                        <Button variant="outline" disabled={isCreatingUser} onClick={() => setShowCreateUser(false)}>
                           Cancel
                         </Button>
                         <Button
@@ -759,8 +734,8 @@ export default function AdminPage() {
                                     <Key className="size-4" />
                                   </Button>
                                   {operator?.id !== op.operator_id && (
-                                    <AlertDialog>
-                                      <AlertDialogTrigger asChild>
+                                    <ConfirmRemoval
+                                      trigger={
                                         <Button
                                           variant="ghost"
                                           size="sm"
@@ -769,26 +744,14 @@ export default function AdminPage() {
                                         >
                                           <Trash2 className="size-4" />
                                         </Button>
-                                      </AlertDialogTrigger>
-                                      <AlertDialogContent>
-                                        <AlertDialogHeader>
-                                          <AlertDialogTitle>Delete operator?</AlertDialogTitle>
-                                          <AlertDialogDescription className="text-pretty">
-                                            This will permanently delete the operator <span className="font-medium">{op.username}</span>.
-                                            This action cannot be undone.
-                                          </AlertDialogDescription>
-                                        </AlertDialogHeader>
-                                        <AlertDialogFooter>
-                                          <AlertDialogCancel>Cancel</AlertDialogCancel>
-                                          <AlertDialogAction
-                                            onClick={() => handleDeleteUser(op)}
-                                            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                                          >
-                                            Delete
-                                          </AlertDialogAction>
-                                        </AlertDialogFooter>
-                                      </AlertDialogContent>
-                                    </AlertDialog>
+                                      }
+                                      title="Delete operator?"
+                                      action="Delete"
+                                      onConfirm={() => handleDeleteUser(op)}
+                                    >
+                                      This will permanently delete the operator <span className="font-medium">{op.username}</span>.
+                                      This action cannot be undone.
+                                    </ConfirmRemoval>
                                   )}
                                 </>}
                               </div>
@@ -820,7 +783,7 @@ export default function AdminPage() {
       </Tabs>
 
       {/* Change Password Dialog (outside tabs - floating dialog) */}
-      <Dialog open={!!passwordTarget} onOpenChange={(open) => !open && setPasswordTarget(null)}>
+      <Dialog open={!!passwordTarget} onOpenChange={(open, details) => { if (isChangingPassword) details.cancel(); else if (!open) setPasswordTarget(null) }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Change password</DialogTitle>
@@ -859,7 +822,7 @@ export default function AdminPage() {
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setPasswordTarget(null)}>
+            <Button variant="outline" disabled={isChangingPassword} onClick={() => setPasswordTarget(null)}>
               Cancel
             </Button>
             <Button

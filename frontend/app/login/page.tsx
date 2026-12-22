@@ -102,9 +102,7 @@ function LoginForm() {
           ) : showSignedInError ? (
             <>
               <p className="text-sm text-muted-foreground">You are still signed in.</p>
-              <Button asChild className="w-full">
-                <Link href="/">Continue to the dashboard</Link>
-              </Button>
+              <Button className="w-full" nativeButton={false} role="link" render={<Link href="/" />}>Continue to the dashboard</Button>
             </>
           ) : !settled || authDisabled || isAuthenticated ? (
             <p role="status" className="text-sm text-muted-foreground">
@@ -117,9 +115,7 @@ function LoginForm() {
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {health?.oidc_enabled && (
-                <Button asChild variant="outline" className="w-full">
-                  <a href="/api/prefixd/v1/auth/oidc/login">Sign in with SSO</a>
-                </Button>
+                <Button variant="outline" className="w-full" nativeButton={false} role="link" render={<a href="/api/prefixd/v1/auth/oidc/login" />}>Sign in with SSO</Button>
               )}
               {/* Mounted empty so screen readers announce the text when it arrives. */}
               <div
