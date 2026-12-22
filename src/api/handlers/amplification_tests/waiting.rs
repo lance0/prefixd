@@ -27,7 +27,10 @@ fn blackhole_books() -> String {
     BOOKS.replace("police, rate_bps: 1000000", "blackhole")
 }
 
-fn waiting(books: &str, tweak: impl FnOnce(&mut Settings)) -> (Fixture, Arc<ManualClock>) {
+pub(super) fn waiting(
+    books: &str,
+    tweak: impl FnOnce(&mut Settings),
+) -> (Fixture, Arc<ManualClock>) {
     waiting_in(OperationMode::Enforced, books, tweak)
 }
 
@@ -57,7 +60,7 @@ fn configured(
     }
 }
 
-fn advance(clock: &ManualClock, seconds: i64) {
+pub(super) fn advance(clock: &ManualClock, seconds: i64) {
     clock.advance(Duration::seconds(seconds));
 }
 
@@ -740,7 +743,7 @@ async fn a_later_correlation_edit_does_not_change_the_gate() {
     assert_waits(&f, "l2", "the next decision").await;
 }
 
-async fn post(f: &Fixture, path: &str, body: Value) -> Value {
+pub(super) async fn post(f: &Fixture, path: &str, body: Value) -> Value {
     post_to(&f.state, path, body).await
 }
 
@@ -750,7 +753,7 @@ async fn post_to(state: &Arc<AppState>, path: &str, body: Value) -> Value {
     answer
 }
 
-async fn answer_of(
+pub(super) async fn answer_of(
     state: &Arc<AppState>,
     path: &str,
     body: Value,
@@ -771,7 +774,7 @@ async fn answer_of(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-fn alert(id: &str, status: &str, bps: i64) -> Value {
+pub(super) fn alert(id: &str, status: &str, bps: i64) -> Value {
     vector_alert(id, status, "udp_flood", bps)
 }
 
@@ -1007,4 +1010,4 @@ async fn an_operator_extension_does_not_reopen_a_resolved_episode() {
 
 #[cfg(feature = "test-utils")]
 mod postgres;
-mod refused;
+pub(super) mod refused;

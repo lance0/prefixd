@@ -11,7 +11,7 @@ pub(super) fn books(action: &str) -> String {
 }
 
 /// A detector `discard` without ports is refused before correlation.
-pub(super) fn discard_books() -> String {
+pub(in super::super) fn discard_books() -> String {
     books("discard")
 }
 
@@ -33,7 +33,7 @@ fn restart(
 }
 
 /// The refusal of a grown event, and what it renewed.
-pub(super) fn split(error: PrefixdError) -> (PrefixdError, Option<Value>) {
+pub(in super::super) fn split(error: PrefixdError) -> (PrefixdError, Option<Value>) {
     match error {
         PrefixdError::RefusedAndRenewed { refusal, renewed } => (*refusal, Some(renewed)),
         error => (error, None),

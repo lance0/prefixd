@@ -711,6 +711,10 @@ storage:
   max_connections: 10
 ```
 
+Each controller opens up to three connections besides this pool: one for its
+[fence](#controller-fence-connection) and two for
+[what observing playbooks would have done](../reference/configuration.md#observe-a-playbook-before-enforcing-it).
+
 ### High Availability
 
 For production:
@@ -1368,6 +1372,8 @@ scrape_configs:
 | `prefixd_correlation_confidence` | Derived confidence distribution |
 | `prefixd_alerts_sent_total` | Webhook alert delivery outcomes by destination type and status |
 | `prefixd_alerts_dropped_total` | Webhook alert deliveries dropped because a destination queue was full |
+| `prefixd_observations_dropped_total` | Bans and unbans not recorded for observing playbooks, by reason |
+| `prefixd_observation_queue_length` | Bans and unbans waiting to be recorded |
 | `prefixd_build_info` | Running package version (`version` label, value `1`) on active and standby scrapes |
 | `prefixd_quota_usage` | Active FlowSpec and blackhole quota usage by `quota_type` and `pop` from the last successful read |
 | `prefixd_quota_limit` | Configured active quota limit for the same labels |

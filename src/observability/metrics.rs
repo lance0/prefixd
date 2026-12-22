@@ -269,6 +269,29 @@ pub static PLAYBOOKS_OBSERVING: Lazy<Gauge> = Lazy::new(|| {
     )
     .unwrap()
 });
+pub static OBSERVED_RULES: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "prefixd_observed_rules_total",
+        "Rules recorded for observing playbooks, by result; none was installed",
+        &["result"]
+    )
+    .unwrap()
+});
+pub static OBSERVATIONS_DROPPED: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "prefixd_observations_dropped_total",
+        "Bans and unbans not recorded for observing playbooks; real rules are unaffected",
+        &["reason"]
+    )
+    .unwrap()
+});
+pub static OBSERVATION_QUEUE: Lazy<Gauge> = Lazy::new(|| {
+    register_gauge!(
+        "prefixd_observation_queue_length",
+        "Bans and unbans waiting to be recorded for observing playbooks"
+    )
+    .unwrap()
+});
 
 // Controller fence metrics (ADR 027)
 pub static CONTROLLER_FENCE_ACTIVE: Lazy<Gauge> = Lazy::new(|| {
@@ -1005,6 +1028,13 @@ pub fn init_metrics(pop: &str) {
         }
     }
     Lazy::force(&PLAYBOOKS_OBSERVING);
+    for result in crate::domain::ObservedResult::ALL {
+        OBSERVED_RULES.with_label_values(&[result.as_str()]);
+    }
+    for reason in ["queue_full", "too_large", "failed", "stale_turn"] {
+        OBSERVATIONS_DROPPED.with_label_values(&[reason]);
+    }
+    Lazy::force(&OBSERVATION_QUEUE);
     Lazy::force(&CONTROLLER_FENCE_ACTIVE);
     Lazy::force(&BLACKHOLE_DETECTOR_UNLEASED);
     BLACKHOLE_REPLACED.with_label_values(&[pop]);
