@@ -594,7 +594,7 @@ export default function AdminPage() {
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Reason</th>
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added by</th>
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added ({timeZone})</th>
-                        <th className="w-10"></th>
+                        <th className="w-10"><span className="sr-only">Actions</span></th>
                       </tr>
                     </thead>
                     <tbody>

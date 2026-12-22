@@ -222,7 +222,7 @@ describe("WebSocketProvider server frames", () => {
       health.resolve(json({ status: "ok" }))
       await vi.advanceTimersByTimeAsync(0)
     })
-    fireEvent.click(screen.getByRole("button", { name: "Live" }))
+    fireEvent.click(screen.getByRole("button", { name: "Connected" }))
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(screen.getByRole("dialog", { name: "Connection to the controller" })).toHaveTextContent(/The page also asks every 5 seconds/)
   })

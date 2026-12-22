@@ -206,7 +206,7 @@ export function BgpSessionStatus() {
             aria-expanded={peersOpen}
             aria-controls={peersOpen ? peersId : undefined}
             onClick={() => setPeersOpen(open => !open)}
-            className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-h-6 items-center gap-1 rounded-sm border px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <ChevronDown className={cn("size-3.5 motion-safe:transition-transform", peersOpen && "rotate-180")} aria-hidden="true" />
             {peersOpen ? "Hide peers" : "Show peers"}{peerCount > 0 ? ` (${peerCount})` : ""}

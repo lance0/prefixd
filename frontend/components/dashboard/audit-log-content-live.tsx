@@ -78,7 +78,7 @@ function AuditRow({ entry, isExpanded, onToggle }: {
                 type="button"
                 aria-expanded={isExpanded}
                 aria-label={isExpanded ? "Hide details" : "Show details"}
-                className="shrink-0 rounded-sm p-1 hover:bg-muted hover:text-foreground"
+                className="shrink-0 rounded-sm p-1.5 hover:bg-muted hover:text-foreground"
                 onClick={(e) => { e.stopPropagation(); onToggle() }}
               >
                 {isExpanded ? <ChevronUp className="size-3.5" aria-hidden="true" /> : <ChevronDown className="size-3.5" aria-hidden="true" />}
@@ -200,7 +200,7 @@ export function AuditLogContentLive() {
 
   const sortHeader = (field: SortField, label: string) => (
     <TableHead aria-sort={sortField === field ? (sortDirection === "asc" ? "ascending" : "descending") : undefined}>
-      <button type="button" onClick={() => handleSort(field)} className="inline-flex items-center gap-1 rounded-sm hover:text-foreground">
+      <button type="button" onClick={() => handleSort(field)} className="inline-flex h-8 items-center gap-1 rounded-sm hover:text-foreground">
         {label}
         <SortIcon field={field} />
       </button>

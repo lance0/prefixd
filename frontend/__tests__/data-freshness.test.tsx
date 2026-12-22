@@ -58,7 +58,7 @@ class FakeSocket {
   close() {}
 }
 
-const indicator = () => screen.getByRole("button", { name: /^(Live|Connecting|Polling|Stale|No answer)$/ })
+const indicator = () => screen.getByRole("button", { name: /^(Connected|Connecting|Polling|Stale|No answer)$/ })
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 const HEALTH = { status: "healthy", mode: "enforced", version: "test", pop: "iad1", bgp_sessions: {}, gobgp: { status: "connected" }, database: "connected", auth_mode: "credentials" }
 
@@ -105,17 +105,17 @@ async function facts() {
   return { panel, values: Object.fromEntries(panel.getAllByRole("term").map((name, index) => [name.textContent, values[index]])) }
 }
 
-describe("Live panel", () => {
-  it("shows Live while the feed is connected and polls succeed", async () => {
+describe("connection panel", () => {
+  it("shows Connected while the feed is connected and polls succeed", async () => {
     await renderPage("connected")
-    expect(indicator()).toHaveTextContent("Live")
+    expect(indicator()).toHaveTextContent("Connected")
     const { panel, values } = await facts()
     expect(values.Updated).toMatch(/^0s ago, \d\d:\d\d:\d\d UTC$/)
     expect(panel.getByText(/^Data is current; last successful API response 0s ago\./)).toBeInTheDocument()
     expect(panel.getByText("A connected router is not proof that it applies a rule.")).toBeInTheDocument()
     expect(panel.getByRole("link", { name: "System details" })).toHaveAttribute("href", "/admin")
     await advance(30_000)
-    expect(indicator()).toHaveTextContent("Live")
+    expect(indicator()).toHaveTextContent("Connected")
   })
 
   it("shows Polling with the receipt age when the feed is down", async () => {
@@ -127,9 +127,9 @@ describe("Live panel", () => {
     expect(panel.getByText(/Realtime feed unavailable/)).toBeInTheDocument()
   })
 
-  it("shows No answer, not Live, within 15 seconds of the API failing under a connected feed", async () => {
+  it("shows No answer, not Connected, within 15 seconds of the API failing under a connected feed", async () => {
     await renderPage("connected")
-    expect(indicator()).toHaveTextContent("Live")
+    expect(indicator()).toHaveTextContent("Connected")
     answer(() => failure(502))
     await advance(STALE_AFTER_MS + 1_000)
     expect(indicator()).toHaveTextContent(/^No answer$/)
@@ -141,7 +141,7 @@ describe("Live panel", () => {
     answer(() => json(HEALTH))
     act(() => { window.dispatchEvent(new Event("focus")) })
     await advance(0)
-    expect(indicator()).toHaveTextContent("Live")
+    expect(indicator()).toHaveTextContent("Connected")
   })
 
   it("shows Stale when requests hang without any response", async () => {
@@ -164,7 +164,7 @@ describe("Live panel", () => {
   it("keeps the spoken word in step with the shown one", async () => {
     await renderPage("connected")
     // The strip has no warning yet, so this is the only live region.
-    expect(screen.getByRole("status")).toHaveTextContent(/^Live$/)
+    expect(screen.getByRole("status")).toHaveTextContent(/^Connected$/)
     answer(() => failure(502))
     await advance(STALE_AFTER_MS + 1_000)
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(/^No answer\./)
