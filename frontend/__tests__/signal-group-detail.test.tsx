@@ -401,6 +401,24 @@ describe("SignalGroupDetailPage", () => {
     expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("2")
   })
 
+  it("shows enough precision to tell a near miss from the threshold", async () => {
+    servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: 2, confidence_threshold: 0.6 } }])
+    serveGroup("grp-near-miss", {
+      ...openGroup,
+      group_id: "grp-near-miss",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.598,
+    })
+
+    await renderPage("grp-near-miss")
+
+    expect(screen.queryByText("Confidence 0.60 is below the 0.60 this playbook needs")).not.toBeInTheDocument()
+    expect(
+      screen.getByText("Confidence 0.598 is below the 0.600 this playbook needs"),
+    ).toBeInTheDocument()
+  })
+
   it("names plural missing detectors and only the unmet requirement", async () => {
     servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: 3, confidence_threshold: 0.6 } }])
     serveGroup("grp-plural", {

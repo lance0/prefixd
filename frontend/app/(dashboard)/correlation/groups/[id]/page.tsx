@@ -120,9 +120,17 @@ export default function SignalGroupDetailPage({
     }
 
     if (group.derived_confidence < requirement.confidenceThreshold) {
-      waitingFor.push(
-        `Confidence ${group.derived_confidence.toFixed(2)} is below the ${requirement.confidenceThreshold.toFixed(2)} this playbook needs`,
-      )
+      let precision = 2
+      let confidence = group.derived_confidence.toFixed(precision)
+      let threshold = requirement.confidenceThreshold.toFixed(precision)
+
+      while (confidence === threshold && precision < 6) {
+        precision += 1
+        confidence = group.derived_confidence.toFixed(precision)
+        threshold = requirement.confidenceThreshold.toFixed(precision)
+      }
+
+      waitingFor.push(`Confidence ${confidence} is below the ${threshold} this playbook needs`)
     }
   }
 
