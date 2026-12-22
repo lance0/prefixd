@@ -1553,9 +1553,9 @@ amplification:
 `reflector_ports` is the operator's statement of which UDP source ports are
 safe to match. A `src_ports: from_event` playbook rule matches only event ports
 in this library; other reported ports are dropped and logged. Two rules in one
-step that resolve to the same match identity, even with different actions,
-admit one rule: the first in ranked admission order wins and the later copy is
-ignored. A port may appear once, and port 0 is refused. When no reported port
+step that resolve to the same match, even with different actions, admit one
+rule: the first in ranked admission order wins and the later copy is ignored.
+A port may appear once, and port 0 is refused. When no reported port
 is in the library, the event is handled exactly as `udp_flood`.
 `GET /v1/config/settings` reports the effective library and whether it is the
 built-in default.
