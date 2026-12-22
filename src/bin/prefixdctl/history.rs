@@ -173,6 +173,9 @@ page_parser!(parse_audit, entries, Value);
 page_parser!(parse_signal_groups, groups, Value);
 page_parser!(parse_mitigations, mitigations, MitigationResponse);
 
+#[path = "router_check.rs"]
+pub(super) mod router_check;
+
 /// A plain listing can warn about truncation without requiring a usable cursor.
 /// Older controllers omit the flag; a zero limit can leave no row to resume from.
 pub(super) fn parse_unpaged_mitigations(

@@ -119,6 +119,9 @@ fn id(number: usize) -> String {
     row(number)["event_id"].as_str().unwrap().to_owned()
 }
 
+#[path = "cli_history/router_check.rs"]
+mod router_check;
+
 #[tokio::test]
 async fn all_reads_zero_one_and_several_pages_of_every_listing() {
     const OK: StatusCode = StatusCode::OK;
