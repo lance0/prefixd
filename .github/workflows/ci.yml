@@ -516,6 +516,14 @@ jobs:
         if: matrix.image == 'prefixd'
         run: scripts/test-nginx-logs.sh
 
+      - name: Exercise PostgreSQL upgrades and the documented move
+        if: matrix.image == 'prefixd' && matrix.arch == 'amd64'
+        env:
+          PREFIXD_IMAGE: prefixd:ci
+        run: |
+          git fetch --depth=1 origin tag v0.30.0
+          python3 scripts/test-postgres-compose.py
+
       - name: Check Compose profiles, inventory mounts and configuration persistence
         if: matrix.image == 'prefixd'
         env:

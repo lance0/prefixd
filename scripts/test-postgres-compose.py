@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Exercise the upgrade guide against private Compose projects. Requires tag v0.30.0."""
+
+import http.client
+import json
+import os
+import re
+import runpy
+import shutil
+import subprocess
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+checkout = runpy.run_path(str(ROOT / "scripts/test-compose.py"))["disposable_checkout"]
+GUIDE = (ROOT / "docs/how-to/upgrading.md").read_text().split("## PostgreSQL 16 to 18\n")[1]
+BEFORE, RESTORE, START, RETIRE, BACK = re.findall(
+    r"```bash\n(.*?)```", GUIDE.split("\n## ")[0], re.S
+)
+
+
+def guide(root, env, profile, *steps):
+    # Reproduce the two manual .env edits between the guide's Bash blocks.
+    script = "\n".join(steps).replace(
+        "controller=prefixd-rustbgpd", f"controller=prefixd-{profile}"
+    )
+    subprocess.run(
+        ["bash", "-ec", script], cwd=root, env={**env, "HOME": str(root)}, timeout=300, check=True
+    )
+
+
+SELECT = "echo PREFIXD_POSTGRES_MAJOR=18 >> .env"
+
+
+class PostgresCompose(unittest.TestCase):
+    def project(self, profile="rustbgpd", *, bootstrap=False):
+        self.root, self.env = checkout(self)
+        for key in (
+            "PREFIXD_POSTGRES_MAJOR",
+            "POSTGRES_PASSWORD",
+            "PREFIXD_IMAGE",
+            "PREFIXD_DASHBOARD_IMAGE",
+        ):
+            self.env.pop(key, None)
+        self.override = self.root / "docker-compose.override.yml"
+        with self.override.open("a") as file:
+            file.write("  prefixd-gobgp:\n    container_name: !reset null\n")
+            file.write("  gobgp:\n    container_name: !reset null\n    ports: !reset []\n")
+        if cpus := self.env.get("PREFIXD_TEST_CPUSET"):
+            text = re.sub(
+                r"^  ([\w-]+):$",
+                rf'  \1:\n    cpuset: "{cpus}"',
+                self.override.read_text(),
+                flags=re.M,
+            )
+            self.override.write_text(text)
+        self.dotenv = self.root / ".env"
+        if bootstrap:
+            subprocess.run(
+                ["scripts/compose-bootstrap.sh", "env", profile],
+                cwd=self.root,
+                env=self.env,
+                check=True,
+                timeout=60,
+            )
+        else:
+            self.dotenv.write_text(
+                f"POSTGRES_PASSWORD={uuid.uuid4().hex}\nCOMPOSE_PROFILES={profile}\n"
+            )
+        self.addCleanup(
+            self.compose, "down", "-t", "2", "-v", "--remove-orphans", root=self.root, env=self.env
+        )
+
+    def compose(self, *args, root=None, env=None, check=True):
+        result = subprocess.run(
+            ["docker", "compose", *args],
+            cwd=root or self.root,
+            env=env or self.env,
+            text=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=180,
+            check=False,
+        )
+        if check and result.returncode:
+            self.fail(f"docker compose {args}: {result.stderr}")
+        return result
+
+    def sql(self, query):
+        return self.compose(
+            "exec",
+            "-T",
+            "postgres",
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "prefixd",
+            "-c",
+            query,
+        ).stdout.strip()
+
+    def healthy(self, service):
+        deadline = time.monotonic() + 90
+        while self.compose("ps", "--format", "{{.Health}}", service).stdout.strip() != "healthy":
+            if time.monotonic() >= deadline:
+                self.fail(f"{service} did not become healthy")
+            time.sleep(0.5)
+
+    def identity(self, major):
+        self.assertEqual(self.sql("show server_version_num")[:2], str(major))
+        return self.sql("select system_identifier, value from pg_control_system(), proof")
+
+    def seed(self, major):
+        marker = uuid.uuid4().hex
+        self.sql(f"create table proof(value text); insert into proof values ('{marker}')")
+        identity = self.identity(major)
+        self.assertTrue(identity.endswith(marker))
+        return identity
+
+    def refused(self, reason):
+        refused = self.compose("run", "--rm", "--no-deps", "-T", "postgres", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(reason, refused.stderr)
+        self.assertIn("PostgreSQL 16 to 18", refused.stderr)
+
+    def test_legacy_plain_up(self):
+        release = subprocess.check_output(
+            ["git", "show", "v0.30.0:docker-compose.yml"], cwd=ROOT, timeout=10
+        )
+        for profile in ("rustbgpd", "gobgp"):
+            with self.subTest(profile=profile):
+                self.project(profile)
+                base = self.root / "docker-compose.yml"
+                base.write_bytes(release)
+                self.compose("up", "-d", "--wait", "--no-build")
+                old = self.seed(16)
+                previous = self.compose("ps", "-q", "postgres").stdout
+                shutil.copy(ROOT / base.name, base)
+                self.compose("up", "-d")
+                self.healthy(f"prefixd-{profile}")
+                self.assertNotEqual(self.compose("ps", "-q", "postgres").stdout, previous)
+                self.assertEqual(self.identity(16), old)
+                self.compose("down", "-t", "2")
+
+    def test_fresh_restart_and_lost_selector(self):
+        self.project(bootstrap=True)
+        self.compose("up", "-d", "--wait", "postgres")
+        old = self.seed(18)
+        self.compose("down")
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.identity(18), old)
+        self.compose("down")
+        self.dotenv.write_text(self.dotenv.read_text().replace("PREFIXD_POSTGRES_MAJOR=18", ""))
+        self.refused("Restore PREFIXD_POSTGRES_MAJOR=18")
+
+    def test_leased_controller_move(self):
+        self.controller_move(leased=True)
+
+    def test_unleased_controller_move(self):
+        self.controller_move(leased=False)
+
+    def controller_move(self, *, leased):
+        self.project()
+        controller = "prefixd-rustbgpd"
+        if image := os.environ.get("PREFIXD_IMAGE"):
+            self.env["PREFIXD_IMAGE"] = image
+        # Keep the lease alive through the drill without changing shipped defaults.
+        config = self.root / "test.yaml"
+        settings = (
+            (ROOT / "configs/prefixd.yaml")
+            .read_text()
+            .replace("log_format: pretty", "log_format: json")
+        )
+        if not leased:
+            settings = settings.replace("leased_flowspec: true", "leased_flowspec: false")
+        config.write_text(settings + "\nblackhole:\n  lease_seconds: 900\n")
+        config.chmod(0o644)
+        self.override.write_text(
+            self.override.read_text().replace(
+                "  prefixd-rustbgpd:\n",
+                '  prefixd-rustbgpd:\n    ports: ["127.0.0.1::8080"]\n'
+                '    volumes: ["./test.yaml:/etc/prefixd/prefixd.yaml:ro"]\n',
+            )
+        )
+        self.compose("up", "-d", "--wait", "--no-build", controller)
+        self.assertEqual(self.sql("show server_version_num")[:2], "16")
+        port = self.compose("port", controller, "8080").stdout.strip()
+        token = self.compose(
+            "exec",
+            "-T",
+            controller,
+            "prefixdctl",
+            "tokens",
+            "create",
+            "--name",
+            "migration",
+            "--scope",
+            "operator",
+        ).stdout.strip()
+
+        def api(path, body=None, *, expected=(200,)):
+            conn = http.client.HTTPConnection(port, timeout=30)
+            try:
+                conn.request(
+                    "POST" if body else "GET",
+                    "/metrics" if path == "metrics" else "/v1/" + path,
+                    json.dumps(body) if body else None,
+                    {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                self.assertIn(response.status, expected, path)
+                if path == "metrics":
+                    return response.read().decode().splitlines()
+                return json.loads(response.read()) if response.status < 400 else None
+            finally:
+                conn.close()
+
+        def mutations():
+            logs = self.compose("logs", "--no-log-prefix", "rustbgpd").stdout
+            return re.findall(r'"method":\s*"((?:Add(?:Leased)?|Delete)FlowSpec)"', logs)
+
+        def create(victim):
+            return api(
+                "mitigations",
+                {
+                    "victim_ip": victim,
+                    "protocol": "udp",
+                    "dst_ports": [53],
+                    "ttl_seconds": 1800,
+                    "reason": "migration drill",
+                    "action": "discard",
+                },
+                expected=(201,),
+            )["mitigation_id"]
+
+        active = create("203.0.113.10")
+        other = create("203.0.113.20")
+        baseline = mutations()
+        self.assertEqual(baseline, ["AddLeasedFlowSpec" if leased else "AddFlowSpec"] * 2)
+        audit = f"select audit_id from audit_log where target_id='{active}' order by audit_id"
+        original = self.sql(audit)
+        self.assertTrue(original)
+        pending = f"select row_to_json(w) from withdrawal_requests w where mitigation_id='{other}' and completed_at is null"
+        self.compose("pause", "rustbgpd")
+        try:
+            # The released controller reports a failed delete; newer ones return pending.
+            api(
+                f"mitigations/{other}/withdraw",
+                {"reason": "migration drill"},
+                expected=(202, 500, 503, 504),
+            )
+            saved = self.sql(pending)
+            self.assertTrue(saved)
+            guide(self.root, self.env, "rustbgpd", BEFORE, SELECT, RESTORE)
+            self.assertEqual(self.sql("show server_version_num")[:2], "18")
+            self.assertEqual(self.sql(pending), saved)
+            self.assertEqual(self.sql(audit), original)
+            self.refused_legacy_after_move()
+        finally:
+            self.compose("unpause", "rustbgpd")
+        self.healthy("rustbgpd")
+        # A paused RPC may already have reached the speaker on unpause.
+        before_start = mutations()
+        self.assertEqual([m for m in before_start if m.startswith("Add")], baseline)
+        guide(self.root, self.env, "rustbgpd", "controller=prefixd-rustbgpd", START)
+        self.healthy(controller)
+        port = self.compose("port", controller, "8080").stdout.strip()
+        deadline = time.monotonic() + 120
+        while True:
+            metrics = api("metrics")
+            if any(
+                re.fullmatch(
+                    r'prefixd_reconciliation_runs_total\{status="success"\} [1-9]\d*', line
+                )
+                for line in metrics
+            ) and not self.sql(pending):
+                break
+            if time.monotonic() >= deadline:
+                self.fail("pending withdrawal did not reconcile")
+            time.sleep(0.5)
+        for status in ("success", "error"):
+            self.assertIn(f'prefixd_reconciliation_repairs_total{{status="{status}"}} 0', metrics)
+        self.assertIn(f'prefixd_lease_readds_total{{status="success"}} {int(leased)}', metrics)
+        self.assertIn('prefixd_lease_readds_total{status="error"} 0', metrics)
+        operation = json.loads(saved)["operation_id"]
+        self.assertEqual(
+            self.sql(
+                f"select operation_id from withdrawal_requests where mitigation_id='{other}' and completed_at is not null"
+            ),
+            operation,
+        )
+        self.assertEqual(api(f"mitigations/{active}")["status"], "active")
+        self.assertEqual(api(f"mitigations/{other}")["status"], "withdrawn")
+        routes = api("speaker/routes")["routes"]
+        self.assertEqual([r["nlri"]["dst_prefix"] for r in routes], ["203.0.113.10/32"])
+        # Account for every speaker mutation, then attribute the sole allowed
+        # re-add to the survivor. The pending ID must only be withdrawn.
+        events = mutations()
+        self.assertEqual(events[: len(before_start)], before_start)
+        expected = ["DeleteFlowSpec"]
+        if leased:
+            expected.append("AddLeasedFlowSpec")
+        self.assertCountEqual(events[len(before_start) :], expected)
+        logs = self.compose("logs", "--no-log-prefix", controller).stdout
+        readds = [
+            json.loads(line)["fields"]["mitigation_id"]
+            for line in logs.splitlines()
+            if "re-adding leased FlowSpec rule" in line
+        ]
+        self.assertNotIn(other, readds)
+        self.assertEqual(readds, [active] if leased else [])
+
+    def refused_legacy_after_move(self):
+        # A lost selector must not reactivate the now stale, nonempty 16 cluster.
+        selected = self.dotenv.read_text()
+        self.dotenv.write_text(selected.replace("PREFIXD_POSTGRES_MAJOR=18", ""))
+        try:
+            self.refused("Restore PREFIXD_POSTGRES_MAJOR=18")
+        finally:
+            self.dotenv.write_text(selected)
+
+    def test_move_then_go_back(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
+        old = self.seed(16)
+        guide(
+            self.root,
+            self.env,
+            "rustbgpd",
+            BEFORE,
+            SELECT,
+            RESTORE,
+            RETIRE,
+            "sed -i 's/PREFIXD_POSTGRES_MAJOR=18/PREFIXD_POSTGRES_MAJOR=16/' .env",
+            BACK,
+        )
+        self.assertEqual(self.identity(16), old)
+        self.compose("down")
+        self.dotenv.write_text(self.dotenv.read_text().replace("MAJOR=16", "MAJOR=18"))
+        self.refused("restore incomplete")
+
+    def test_interrupted_restore(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        old = self.seed(16)
+        self.compose("stop", "postgres")
+        with self.dotenv.open("a") as file:
+            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
+        self.refused("restore incomplete")
+        # No archive on stdin: initdb succeeds, pg_restore must fail, normal up must not adopt it.
+        failed = self.compose(
+            "run", "--rm", "--no-deps", "-T", "-e", "PREFIXD_PG_RESTORE=1", "postgres", check=False
+        )
+        self.assertIn("pg_restore: error", failed.stderr)
+        self.assertNotEqual(failed.returncode, 0)
+        self.refused("restore incomplete")
+        self.dotenv.write_text(self.dotenv.read_text().replace("MAJOR=18", "MAJOR=16"))
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.identity(16), old)
+
+    def test_wrong_storage(self):
+        self.project(bootstrap=True)
+        base = self.override.read_text()
+        for override, reason in [
+            ("environment: {PGDATA: /data}", "PGDATA"),
+            ("volumes: [postgres-data:/var/lib/postgresql]", "named PostgreSQL volume"),
+            ("tmpfs: [/var/lib/postgresql/18]", "nested mounts"),
+        ]:
+            with self.subTest(override=override):
+                self.override.write_text(
+                    base.replace("  postgres:\n", f"  postgres:\n    {override}\n")
+                )
+                self.refused(reason)
+
+
+if __name__ == "__main__":
+    unittest.main()
