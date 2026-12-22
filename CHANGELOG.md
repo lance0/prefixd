@@ -726,6 +726,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`prefixdctl` errors never repeat your credential.** If a server's error
   message echoes the API token or session cookie, stderr shows `[redacted]`.
   An unwritable stderr no longer replaces the exit code with a panic.
+- **[`prefixdctl mitigations list`](docs/reference/cli.md#read-more-than-one-page)
+  warns when more matches exist.** A plain listing now suggests `--all` on
+  stderr when the controller reports another page. Table and JSON output
+  and the exit code stay the same.
 - **`prefixdctl mitigations list` escapes filters and table text.** A `&`, `#`
   or space in `--customer` or `--status` now reaches the controller as part of
   the value, so do not percent-encode it yourself. Control characters in
