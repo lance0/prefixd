@@ -1412,7 +1412,7 @@ Not checked, in any row:
 | `blackhole_quotas` | A blackhole that `would_apply` may still exceed its quotas |
 | `quotas_across_observed_events` | Observed rules use no quota, so many events together may exceed one |
 | `scrubber_diversions` | Whether a diversion of the victim is active |
-| `group_corroboration_already_met` | An earlier event of the group may have met the thresholds |
+| `group_corroboration_already_met` | In enforce mode, a pass that the group earned earlier counts again while the policy that earned it is unchanged. A row uses no stored pass: the group's evidence has to meet the thresholds at every event |
 | `group_evidence_of_refused_events` | A ban refused before its group was read is judged alone. A second source already in the group can change that answer |
 | `signal_groups_over_1000_signals` | The rows are `not_evaluated` |
 | `smaller_rule_renewals` | While a larger playbook waits or is refused, enforce mode can [renew the smaller rule](#rule-renewed-after-a-refusal). The row does not show that |
@@ -2308,7 +2308,8 @@ is overridden and both come from the global settings.
 `contributing_sources` and the explanation name at most eight sources, first
 seen first; `source_count` counts them all. A group can remain corroborated
 after confidence falls below the threshold, but only for the playbook it
-passed under.
+passed under and only while its policy and effective correlation settings
+remain unchanged.
 
 The separate top-level `correlation` object includes these fields when
 available. Older mitigations have no recorded explanation:
@@ -2691,7 +2692,10 @@ GET /v1/signal-groups/{id}
 Authorization: Bearer <token>
 ```
 
-Returns group metadata and all contributing events with source, confidence, and source weight. When `correlation.confidence_decay_half_life_seconds` (or the playbook override) is non-zero, `derived_confidence` is computed with exponential time decay applied — older events contribute proportionally less weight. See [ADR 022](../adr/022-confidence-decay.md). The `corroboration_met` flag is sticky: once set to `true` it never reverts to `false`, even if decay drives `derived_confidence` back under the threshold.
+Returns group metadata and all contributing events with source, confidence, and source weight. When `correlation.confidence_decay_half_life_seconds` (or the playbook override) is non-zero, `derived_confidence` is computed with exponential time decay applied — older events contribute proportionally less weight. See [ADR 022](../adr/022-confidence-decay.md).
+
+`corroboration_met: true` means the group passed at least once. It stays true
+after decay or a policy change. It does not mean the next event will be admitted.
 
 **Response:**
 

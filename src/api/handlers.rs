@@ -2075,14 +2075,48 @@ pub(crate) async fn handle_ban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    handle_ban_with_adapter(state, grant, input, None).await
+    handle_ban_with_adapter(state, grant, input, BanMapping::Direct).await
+}
+
+/// Scoring inputs captured before waiting for the lifecycle lock.
+enum BanMapping<'a> {
+    Direct,
+    // The original action, before partial_block and alert become ban.
+    FastNetMon(&'a str),
+    Webhook(
+        &'a crate::correlation::WebhookAdapter,
+        &'a crate::correlation::CompiledAdapter,
+    ),
+}
+
+impl BanMapping<'_> {
+    fn matches(
+        &self,
+        config: &crate::correlation::CorrelationConfig,
+        event: &AttackEvent,
+        retry: bool,
+    ) -> bool {
+        match self {
+            Self::Direct => true,
+            // A retry uses the stored score, not the resend's mapping. The
+            // original adapter settings are not persisted with the event.
+            _ if retry => false,
+            Self::FastNetMon(action) => {
+                event.confidence == Some(config.source_action_confidence(&event.source, action))
+            }
+            Self::Webhook(original, _) => config.webhook_adapters.iter().any(|current| {
+                current.name == original.name
+                    && current.confidence_inputs() == original.confidence_inputs()
+            }),
+        }
+    }
 }
 
 async fn handle_ban_with_adapter(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
-    adapter: Option<&crate::correlation::CompiledAdapter>,
+    adapter: BanMapping<'_>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
@@ -2493,7 +2527,7 @@ async fn admit_ban(
     repo: &dyn crate::db::RepositoryTrait,
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
-    adapter: Option<&crate::correlation::CompiledAdapter>,
+    adapter: BanMapping<'_>,
     trace: &mut BanTrace,
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
@@ -2526,6 +2560,7 @@ async fn admit_ban(
         )
         .await
         .map_err(AppError)?;
+    let retry = previous.is_some();
     let event = if let Some(event) = previous {
         if event
             .ban_admission_pop
@@ -2961,33 +2996,35 @@ async fn admit_ban(
             observing.evidence = Some(Evidence::new(&confidence_triples, source_count, gate_at));
         }
 
-        // ADR 022: once corroboration is met, it stays met for the group and
-        // its playbook; decay can lower derived_confidence below the threshold
-        // later. Another playbook must pass its own gate on every event, and
-        // its pass is never stored on the group.
-        let owns_group_pass = group.playbook_name.as_deref() == selected_name;
-        let corroboration_met = CorrelationEngine::check_corroboration(
-            source_count,
-            derived_confidence,
-            correlation_config,
-            playbook_override,
-        ) || (owns_group_pass && group.corroboration_met);
+        // Only the group's own policy can reuse or replace its pass (ADR 022).
+        let fingerprint = (group.playbook_name.as_deref() == selected_name)
+            .then(|| crate::correlation::pass_fingerprint(correlation_config, matching_playbook));
+        let sticky = fingerprint
+            .as_ref()
+            .is_some_and(|key| group.passed_under(key));
+        let corroboration_met = sticky
+            || CorrelationEngine::check_corroboration(
+                source_count,
+                derived_confidence,
+                correlation_config,
+                playbook_override,
+            );
 
         // Update group in DB
         let mut updated_group = group.clone();
         updated_group.derived_confidence = derived_confidence;
         updated_group.source_count = source_count;
-        updated_group.corroboration_met =
-            group.corroboration_met || (owns_group_pass && corroboration_met);
         turn.ensure().map_err(AppError)?;
-        if updated_group.corroboration_met && !group.corroboration_met {
+        if let Some(key) = fingerprint.filter(|_| {
+            corroboration_met && !sticky && adapter.matches(correlation_config, &event, retry)
+        }) {
             // A pause that committed since the first read keeps the group open.
             let gate = crate::domain::AutomationGate {
                 pop: &state.settings.pop,
                 revision: Some(automation.revision),
             };
             match repo
-                .corroborate_signal_group(&updated_group, &[gate], false, Some(turn.held()))
+                .corroborate_signal_group(&updated_group, &key, &[gate], false, Some(turn.held()))
                 .await
             {
                 Err(PrefixdError::AutomationPaused) => {
@@ -3010,9 +3047,12 @@ async fn admit_ban(
             // Retries must describe the stored event, even if the resend changed.
             let score = if event.confidence.is_some() {
                 ConfidenceInput::Present
-            } else if adapter
-                .and_then(|mapping| mapping.confidence_value(event.raw_details.as_ref()?))
-                .is_some_and(|value| !value.is_null())
+            } else if let BanMapping::Webhook(_, mapping) = adapter
+                && event
+                    .raw_details
+                    .as_ref()
+                    .and_then(|node| mapping.confidence_value(node))
+                    .is_some_and(|value| !value.is_null())
             {
                 ConfidenceInput::Unusable
             } else {
@@ -10076,6 +10116,33 @@ playbooks:
         input
     }
 
+    mod pass;
+
+    #[tokio::test]
+    async fn stricter_gate_after_refusal_requires_new_evidence() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let f = sized(2, 1);
+        let prefix = format!("{VICTIM}/32");
+        f.repo.insert_safelist(&prefix, "test", None).await.unwrap();
+        ban(&f, sized_event("first", "a", Some(5)))
+            .await
+            .unwrap_err();
+        assert!(open_group(&f, "udp_flood").await.corroboration_met);
+        f.repo.remove_safelist(&prefix).await.unwrap();
+        f.state.playbooks.write().await.value.playbooks[1]
+            .correlation
+            .as_mut()
+            .unwrap()
+            .min_sources = Some(2);
+        let next = ban(&f, sized_event("second", "a", Some(5))).await.unwrap();
+        assert_eq!(next.status, "awaiting_corroboration");
+        assert!(rows(&f).await.is_empty());
+        let other = ban(&f, sized_event("third", "b", Some(5))).await.unwrap();
+        assert_eq!(other.status, "accepted");
+    }
+
     /// A pass belongs to the playbook that earned it, in both directions: a
     /// group passed under `small` does not admit `large`, and `small` passing
     /// on a group named after `large` leaves that group without a pass.
@@ -10097,7 +10164,7 @@ playbooks:
         assert_eq!(group.playbook_name.as_deref(), Some("small"));
         let refused = ban(&f, sized_event("l1", "a", Some(5000))).await.unwrap();
         assert_eq!(refused.status, "awaiting_corroboration");
-        // `small` keeps its own pass, even once the evidence is too weak.
+        // Raising the threshold invalidates even `small`'s own pass.
         let threshold = async |value| {
             f.state
                 .correlation_config
@@ -10106,7 +10173,8 @@ playbooks:
                 .confidence_threshold = value;
         };
         threshold(0.95).await;
-        ban(&f, sized_event("s2", "a", Some(5))).await.unwrap_err();
+        let next = ban(&f, sized_event("s2", "a", Some(5))).await.unwrap();
+        assert_eq!(next.status, "awaiting_corroboration");
         // Control: a second source passes `large` on its own thresholds.
         threshold(0.5).await;
         ban(&f, sized_event("l2", "b", Some(5000)))

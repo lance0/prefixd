@@ -415,8 +415,8 @@ async fn migration_032_upgrades_031_with_active_pending_and_legacy_rows() {
             .unwrap();
     assert_eq!(count, 1);
 
-    // The same run applied migration 033: an empty table and no other change.
-    let (_, name, sql) = crate::db::migrate::MIGRATIONS[32];
+    // The same run applied migration 034: an empty table and no other change.
+    let (_, name, sql) = crate::db::migrate::MIGRATIONS[33];
     assert_eq!(name, "observed_rules");
     sqlx::raw_sql(sql).execute(&pool).await.unwrap();
     assert_eq!(snapshot(&pool, true).await, before);

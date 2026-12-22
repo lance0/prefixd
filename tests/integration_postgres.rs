@@ -2638,7 +2638,9 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
                 .primary_dimensions
                 .customer_ids
                 .push("customer".into());
-            repo.update_signal_group(&refreshed, None).await.unwrap();
+            repo.corroborate_signal_group(&refreshed, &[1; 32], &[], false, None)
+                .await
+                .unwrap();
 
             let next = CorrelationEngine::create_group(&stale.victim_ip, &stale.vector, 300);
             if replace {
@@ -2674,6 +2676,91 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
                 assert!(!live.corroboration_met);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies() {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use prefixd::domain::AutomationGate;
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        let mut group = CorrelationEngine::create_group("203.0.113.51", "udp_flood", 300);
+        group.playbook_name = Some("shared".into());
+        group.primary_dimensions.pops = vec!["east".into(), "west".into()];
+        let group = repo.insert_signal_group(&group, None).await.unwrap();
+        let read = async || {
+            repo.get_signal_group(group.group_id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let east = AutomationGate {
+            pop: "east",
+            revision: None,
+        };
+        let west = AutomationGate {
+            pop: "west",
+            revision: None,
+        };
+        let both = [east, west];
+        repo.set_automation("west", true, "admin", Some("pause"), None)
+            .await
+            .unwrap();
+        assert!(
+            repo.corroborate_signal_group(&group, &[2; 32], &both, true, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.corroborate_signal_group(&group, &[2; 32], &[east], true, None)
+                .await
+                .is_err()
+        );
+        let empty = read().await;
+        assert!(!empty.corroboration_met && empty.pass_stamp.is_none());
+
+        repo.corroborate_signal_group(&group, &[1; 32], &[east], false, None)
+            .await
+            .unwrap();
+        let first = read().await;
+        assert!(
+            first.corroboration_met && first.pass_stamp.as_ref().unwrap().starts_with(&[1; 32])
+        );
+        assert!(
+            repo.corroborate_signal_group(&first, &[2; 32], &both, true, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(read().await.pass_stamp, first.pass_stamp);
+        repo.set_automation("west", false, "admin", Some("resume"), None)
+            .await
+            .unwrap();
+        repo.corroborate_signal_group(&first, &[2; 32], &both, true, None)
+            .await
+            .unwrap();
+        let second = read().await;
+        assert!(second.pass_stamp.as_ref().unwrap().starts_with(&[2; 32]));
+        repo.update_signal_group(&first, None).await.unwrap();
+        assert_eq!(read().await.pass_stamp, second.pass_stamp);
+        repo.corroborate_signal_group(&second, &[1; 32], &[east], false, None)
+            .await
+            .unwrap();
+        let current = read().await;
+        assert!(current.pass_stamp.as_ref().unwrap().starts_with(&[1; 32]));
+        // Another west writer saw the first A, before A → B → A.
+        repo.corroborate_signal_group(&first, &[2; 32], &[west], false, None)
+            .await
+            .unwrap();
+        repo.update_signal_group(&group, None).await.unwrap();
+        let stored = read().await;
+        assert!(stored.corroboration_met);
+        assert_eq!(stored.pass_stamp, current.pass_stamp);
     }
 }
 
@@ -2713,8 +2800,13 @@ async fn a_group_pass_belongs_to_the_first_playbook_named() {
             for (name, met) in &writes {
                 let mut write = group.clone();
                 write.playbook_name = name.map(String::from);
-                write.corroboration_met = *met;
-                repo.update_signal_group(&write, None).await.unwrap();
+                if *met {
+                    repo.corroborate_signal_group(&write, &[1; 32], &[], false, None)
+                        .await
+                        .unwrap();
+                } else {
+                    repo.update_signal_group(&write, None).await.unwrap();
+                }
             }
             let stored = repo
                 .get_signal_group(group.group_id)
@@ -2744,7 +2836,10 @@ async fn test_signal_group_update_and_get() {
     updated.derived_confidence = 0.85;
     updated.source_count = 3;
     updated.corroboration_met = true;
-    ctx.repo.update_signal_group(&updated, None).await.unwrap();
+    ctx.repo
+        .corroborate_signal_group(&updated, &[1; 32], &[], false, None)
+        .await
+        .unwrap();
 
     let mut resolution = group.clone();
     resolution.status = SignalGroupStatus::Resolved;

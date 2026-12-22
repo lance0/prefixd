@@ -149,7 +149,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–033 once, schema **33/33**, healthy status, no pending
+Expect migrations 029–034 once, schema **34/34**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -160,7 +160,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 33. A restore can
+to a fresh database.** The old binary refuses schema 34. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
@@ -461,6 +461,23 @@ A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
 server error during admission.
 
+### Corroboration and migration 033
+
+Stop inputs, back up PostgreSQL and upgrade all controllers sharing it
+together. Migration 033 briefly takes an exclusive lock on `signal_groups`
+to add a nullable column without rewriting rows. Older binaries refuse
+the newer schema. Downgrading requires [restoring the backup](#database-schema-version-and-downgrade).
+
+Check the expiry of live rules. Existing groups keep their evidence and
+pass history, but the next new report must meet the current gate because
+older passes do not identify their policy. An extension can therefore stop
+even if `corroboration_met` is true.
+
+Use the same correlation settings and playbooks on POPs that share a
+database. A group stores one pass. POPs with different policies can
+replace each other's pass. The POP that lost its pass must qualify again.
+If confidence has decayed, its rule may stop getting extensions and expire.
+
 ### Policy decisions and migration 032
 
 Back up PostgreSQL and stop all controllers sharing the database. Upgrade
@@ -609,12 +626,12 @@ or omit the field to inherit the global value. Startup, reload and
 A failed reload or update keeps the running configuration. The PUT returns
 `400` and leaves the file unchanged.
 
-### Observed rules and migration 033
+### Observed rules and migration 034
 
 Back up PostgreSQL and stop all controllers sharing the database. Upgrade
-them together. Migration 033 creates the empty `observed_rules` table and its
+them together. Migration 034 creates the empty `observed_rules` table and its
 indexes. It changes and locks no existing table. The migration is one-way:
-older binaries refuse schema 33. To downgrade, restore the backup using the
+older binaries refuse schema 34. To downgrade, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
 
 The table stays empty until a playbook observes. Then prefixd
@@ -674,28 +691,10 @@ A `udp_amplification` event that falls back to a `udp_flood` playbook now uses
 that playbook's correlation thresholds, not those of the `udp_amplification`
 playbook. If you relied on a stricter `udp_amplification` override to hold such
 events, set the same `correlation` on the `udp_flood` playbook. A signal group
-that passed under one playbook no longer admits an event that selects another,
-except for groups left open by the earlier release.
-
-Those groups keep the playbook name and pass that release stored. It could store
-a pass one playbook earned under the name of another, so until its window ends
-such a group can still admit an event for the playbook it names, even if that
-playbook's thresholds were never met. [Stop every controller that shares the
-database](#policy-decisions-and-migration-032) before starting the new release:
-an earlier controller left running keeps writing such passes. For a clean
-boundary, pause the detectors, stop every earlier controller and run this query
-until it returns `0`, before you start the new release and resume ingestion:
-
-```sql
-SELECT count(*) FROM signal_groups WHERE status = 'open' AND window_expires_at > clock_timestamp();
-```
-
-Do not wait a fixed time instead. A group keeps the deadline it was created
-with, so an earlier `correlation.window_seconds` or another POP's longer window
-can leave it open past the current setting. If you start while the count is above
-zero, you accept that those groups can admit an event on an earlier pass. A group
-that passed with no playbook recorded stays without one and admits no event that
-selects a playbook.
+that passed under one playbook no longer admits an event that selects another.
+After [migration 033](#corroboration-and-migration-033), even groups left
+open by the earlier release must pass again. A group that passed without a
+playbook stays unnamed. Each playbook must qualify on the current evidence.
 
 An event that waits at the selected playbook's gate never creates a rule. It
 renews one only if that is the police rule the same source earned at a smaller

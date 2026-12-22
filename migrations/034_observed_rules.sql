@@ -1,4 +1,4 @@
--- Migration 033: what observing playbooks would have done (ADR 044).
+-- Migration 034: what observing playbooks would have done (ADR 044).
 --
 -- One row per ban, playbook and rule. A row is a record, never intent: no
 -- quota, reconciliation, expiry or startup check reads this table. Only

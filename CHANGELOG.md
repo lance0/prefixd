@@ -9,12 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check expiry before migration 033](docs/how-to/upgrading.md#corroboration-and-migration-033).**
+  The next new report must meet the current corroboration gate. Older
+  passes do not identify the policy that earned them.
 - **[Stage the Compose upgrade](docs/how-to/upgrading.md#docker-compose-upgrade).**
   Keep the speaker running. Replace the controller alone, verify the rules
   at the receiver, then switch clients and reload dashboard tabs. The new
   `prefixdctl speaker list-routes` needs `read_at` from the new controller.
   An older dashboard cannot save configuration.
-- **Migrations 029–033 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -196,8 +199,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies every check the playbook editor applies. The shipped ICMP discard
   warns about a missing size floor but still passes. A `udp_amplification` event
   that falls back to `udp_flood` uses the `udp_flood` playbook's correlation
-  thresholds. Open signal groups keep their old pass until
-  their window ends. Before a downgrade, restore the earlier file or remove the
+  thresholds. Before a downgrade, restore the earlier file or remove the
   playbooks that use the new `match` fields. Deleting only the fields makes a
   narrow playbook match every event of its vector.
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
@@ -775,6 +777,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Changing a playbook no longer carries over its old corroboration pass.**
+  Saving withdraws nothing. The next new report uses the new rules; repeated
+  event IDs do not count again. After tightening the gate, a live rule may
+  stop being extended and expire at its TTL.
 - **A working rule no longer expires because a larger rule was refused.** When
   an attack grew into a playbook whose rule was refused, such as a portless
   `discard` or a blackhole over its quota, the smaller police rule ran out while

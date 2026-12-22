@@ -1001,13 +1001,13 @@ pub trait RepositoryTrait: Send + Sync {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<SignalGroup>;
-    /// Refresh open groups only. Resolution changes only status and wins over expiry.
+    /// Refresh open groups without writing a pass. Resolution changes only status and wins over expiry.
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
-    /// `update_signal_group` for a group that reaches corroboration. Holds every
+    /// Publish a fresh pass only if the name and the stamp read still match. Holds every
     /// gate to COMMIT, so no group becomes corroborated while a POP is paused
     /// (ADR 039 section 3). `gates` are in POP order. With `whole_group`, they
     /// must name every POP stored on the open group: one that joined since the
@@ -1015,6 +1015,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,

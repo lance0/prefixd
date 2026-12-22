@@ -80,6 +80,19 @@ pub struct WebhookAdapter {
     pub transforms: HashMap<String, WebhookTransform>,
 }
 
+impl WebhookAdapter {
+    /// The root selects the node for both extraction and computed transforms.
+    /// Keep admission's comparison and the pass fingerprint on the same inputs.
+    pub(crate) fn confidence_inputs(&self) -> impl Serialize + PartialEq + '_ {
+        (
+            &self.root_path,
+            &self.fields.confidence,
+            self.transforms.get("confidence"),
+            self.confidence_scale,
+        )
+    }
+}
+
 /// Operator-defined transform applied to an extracted field value.
 ///
 /// Three variants cover the common shapes that map cleanly to detector
@@ -97,7 +110,7 @@ pub struct WebhookAdapter {
 /// post-JSONPath but pre-validation. For `computed`, the field's primary
 /// JSONPath is bypassed in favor of the transform's `paths`. Numeric
 /// transforms on null/missing values are a no-op (the field stays `None`).
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WebhookTransform {
     /// Multiply the extracted numeric value by `multiplier`. Useful for unit

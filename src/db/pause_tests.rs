@@ -1170,7 +1170,8 @@ async fn paused_fallback_keeps_a_pop_that_joined_after_the_read() {
     .await;
     let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
     // Refused at budget-pop, the signal writes the group it read without pop-c.
-    until_blocked(&ban, &mut call, pid, "%primary_dimensions%").await;
+    // Match the fallback UPDATE itself: pg_stat_activity truncates long queries.
+    until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups SET%").await;
     joined.commit().await.unwrap();
     let (status, answer) = finish(&mut call).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1336,7 +1337,7 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
     };
     let both = [gate(POP), gate("other-pop")];
     let refused = repo
-        .corroborate_signal_group(&group, &both, false, None)
+        .corroborate_signal_group(&group, &[1; 32], &both, false, None)
         .await;
     assert!(
         matches!(refused, Err(PrefixdError::AutomationPaused)),
@@ -1348,7 +1349,7 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
         .unwrap()
         .unwrap();
     assert!(!stored.corroboration_met);
-    repo.corroborate_signal_group(&group, &[gate(POP)], false, None)
+    repo.corroborate_signal_group(&group, &[1; 32], &[gate(POP)], false, None)
         .await
         .unwrap();
     let stored = repo

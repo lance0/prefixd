@@ -8,6 +8,97 @@ use super::config::{CorrelationConfig, MatchDimension, PlaybookCorrelationOverri
 /// (confidence, source_weight, ingested_at)
 pub type ConfidenceTriple = (Option<f32>, f32, Option<DateTime<Utc>>);
 
+/// Step and rule order matter, but policy treats static source ports as a set.
+fn canonical_steps(
+    steps: &[crate::config::PlaybookStep],
+) -> std::borrow::Cow<'_, [crate::config::PlaybookStep]> {
+    use crate::config::SrcPortsSpec::Static;
+    use std::borrow::Cow;
+
+    let mut result = Cow::Borrowed(steps);
+    for (i, step) in steps.iter().enumerate() {
+        for (j, rule) in step.rules.iter().enumerate() {
+            if let Some(Static(ports)) = &rule.match_criteria.src_ports
+                && !ports.is_sorted_by(|a, b| a < b)
+            {
+                result.to_mut()[i].rules[j].match_criteria.src_ports =
+                    Some(Static(crate::domain::canonical_ports(ports)));
+            }
+        }
+    }
+    result
+}
+
+/// ADR 022: compare the resolved settings, not the spelling of overrides or
+/// a process-local file revision. Sort nested source and confidence maps too.
+pub(crate) fn pass_fingerprint(
+    config: &CorrelationConfig,
+    book: Option<&crate::config::Playbook>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let gate = book.and_then(|b| b.correlation.as_ref());
+    let policy = book.map(|b| {
+        (
+            &b.name,
+            &b.match_criteria,
+            canonical_steps(&b.steps),
+            b.unban_hold_seconds,
+        )
+    });
+    let mut sources: Vec<_> = config
+        .sources
+        .iter()
+        .map(|(name, source)| {
+            let mut dimensions: Vec<_> =
+                source.match_dimensions.iter().map(|d| d.as_str()).collect();
+            dimensions.sort_unstable();
+            dimensions.dedup();
+            let mut mapping: Vec<_> = source.confidence_mapping.iter().collect();
+            mapping.sort_unstable_by_key(|(action, _)| *action);
+            (
+                name,
+                &source.r#type,
+                source.mode,
+                source.weight,
+                mapping,
+                dimensions,
+            )
+        })
+        .collect();
+    sources.sort_unstable_by_key(|(name, ..)| *name);
+    let mut adapters: Vec<_> = config
+        .webhook_adapters
+        .iter()
+        .map(|a| (&a.name, a.confidence_inputs()))
+        .collect();
+    adapters.sort_unstable_by_key(|(name, ..)| *name);
+    let gate = (
+        policy,
+        config.effective_min_sources(gate),
+        config.effective_confidence_threshold(gate),
+        config.effective_decay_half_life(gate),
+        config.default_weight,
+        sources,
+        adapters,
+    );
+    Sha256::digest(serde_json::to_vec(&gate).expect("serializable gate")).into()
+}
+
+impl SignalGroup {
+    pub(crate) fn passed_under(&self, fingerprint: &[u8; 32]) -> bool {
+        self.corroboration_met
+            && self
+                .pass_stamp
+                .as_ref()
+                .is_some_and(|stamp| stamp.len() == 48 && stamp.starts_with(fingerprint))
+    }
+
+    /// Compare the entire stamp on write, even after A → B → A.
+    pub(crate) fn stamp(fingerprint: &[u8; 32]) -> Vec<u8> {
+        [fingerprint.as_slice(), Uuid::new_v4().as_bytes()].concat()
+    }
+}
+
 /// Represents a signal group — a collection of related attack events grouped
 /// by (victim_ip, vector) within a time window.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -21,6 +112,10 @@ pub struct SignalGroup {
     pub source_count: i32,
     pub status: SignalGroupStatus,
     pub corroboration_met: bool,
+    /// Policy fingerprint followed by a write nonce. Not part of the public history.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub pass_stamp: Option<Vec<u8>>,
     /// Aggregated dimensions contributed by primary events in this group.
     /// Used by the corroborator matching flow (ADR 021).
     #[serde(default)]
@@ -283,6 +378,7 @@ impl CorrelationEngine {
             source_count: 0,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         }
@@ -860,6 +956,7 @@ mod tests {
             source_count: 2,
             status: SignalGroupStatus::Open,
             corroboration_met: true,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         };
@@ -902,6 +999,7 @@ mod tests {
             source_count: 1,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         };
@@ -965,6 +1063,7 @@ mod tests {
             source_count: 0,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         }
