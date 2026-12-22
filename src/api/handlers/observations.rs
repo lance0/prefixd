@@ -80,7 +80,7 @@ pub struct ListAuditQuery {
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Operator role required"),
         (status = 500, description = "Audit read failed"),
-        (status = 503, description = "Search busy or timed out; retry with a narrower time range", body = ErrorResponse)
+        (status = 503, description = "Audit read timed out, including any wait for a search slot; retry with a narrower time range", body = ErrorResponse)
     )
 )]
 pub async fn list_audit(
@@ -184,8 +184,8 @@ pub async fn list_audit(
         && query.action.is_none()
         && query.actor_type.is_none()
         && query.actor_id.is_none()
-        && query.target_type.is_none()
-        && query.target_id.is_none()
+        // No target filter, or an exact pair covered by idx_audit_target.
+        && query.target_type.is_some() == query.target_id.is_some()
         && operation_id.is_none()
         && victim_ip.is_none()
         && search.is_none();
@@ -194,24 +194,22 @@ pub async fn list_audit(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorResponse::new(
                 ApiErrorCode::StorageUnavailable,
-                "Audit search busy or timed out. Narrow the time range and retry.",
+                "Audit read timed out. Narrow the time range and retry.",
             )),
         )
             .into_response()
     };
-    let _slot = if plain {
-        None
-    } else {
-        let Ok(slot) = state.audit_slots.try_acquire() else {
-            return Ok(busy());
-        };
-        Some(slot)
-    };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let read = async {
+        let _slot;
         let repo = if plain {
             &state.repo
         } else {
+            _slot = state
+                .audit_slots
+                .acquire()
+                .await
+                .expect("audit slots are never closed");
             &state.audit_search
         };
         let repo = repo.clone().for_bounded_reads(deadline)?;

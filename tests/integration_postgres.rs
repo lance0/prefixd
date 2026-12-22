@@ -6058,11 +6058,16 @@ async fn audit_filters_follow_mitigation_history_without_changing_details() {
     }
 }
 
-#[tokio::test]
-async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
+async fn blocked_audit_searches(
+    ctx: &TestContext,
+    count: usize,
+) -> (
+    axum::Router,
+    sqlx::Transaction<'static, sqlx::Postgres>,
+    tokio::task::JoinSet<axum::response::Response>,
+) {
     use std::sync::Arc;
-    use tokio::time::{Duration, Instant, timeout};
-    let ctx = TestContext::new().await;
+    use tokio::time::{Duration, timeout};
     let state = prefixd::AppState::with_pool(
         common::test_settings(),
         common::test_inventory(),
@@ -6078,8 +6083,9 @@ async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
     sqlx::raw_sql(
         r#"
         ALTER TABLE audit_log RENAME TO audit_rows;
-        INSERT INTO audit_rows (audit_id,timestamp,actor_type,action,details_json)
-        VALUES (gen_random_uuid(), now(), 'system', 'hold', '{}');
+        INSERT INTO audit_rows (audit_id,timestamp,actor_type,action,target_type,target_id,details_json)
+        VALUES (gen_random_uuid(), now(), 'system', 'hold', 'mitigation', 'rule', '{}'),
+               (gen_random_uuid(), now() - interval '1 second', 'system', 'extend', 'mitigation', 'rule', '{}');
         CREATE FUNCTION hold_search() RETURNS boolean LANGUAGE plpgsql AS $$
         BEGIN
           IF current_setting('application_name') = 'prefixd-audit' THEN
@@ -6099,33 +6105,19 @@ async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
         .await
         .unwrap();
     let mut searches = tokio::task::JoinSet::new();
-    let start = Instant::now();
-    for _ in 0..20 {
+    for _ in 0..count {
         let app = app.clone();
         searches.spawn(async move {
-            let response = app
-                .oneshot(
-                    Request::get("/v1/audit?q=hold")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            assert!(
-                std::str::from_utf8(&bytes)
-                    .unwrap()
-                    .contains("Narrow the time range")
-            );
+            app.oneshot(
+                Request::get("/v1/audit?q=hold")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
         });
     }
     timeout(Duration::from_secs(2), async {
-        for _ in 0..18 {
-            searches.join_next().await.unwrap().unwrap();
-        }
         loop {
             let blocked: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
@@ -6142,7 +6134,51 @@ async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
         }
     })
     .await
-    .expect("18 immediate refusals and two database waiters");
+    .expect("two searches reached the database lock");
+    (app, lock, searches)
+}
+
+#[tokio::test]
+async fn audit_filters_target_trail_bypasses_both_busy_slots() {
+    let ctx = TestContext::new().await;
+    let (app, lock, mut searches) = blocked_audit_searches(&ctx, 2).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let path = "/v1/audit?target_type=mitigation&target_id=rule&limit=1";
+        let first = public_list_page(&app, path).await;
+        assert_eq!(first["entries"][0]["action"], "hold");
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let last = public_list_page(&app, &format!("{path}&cursor={cursor}")).await;
+        assert_eq!(last["entries"][0]["action"], "extend");
+        assert_eq!(last["has_more"], false);
+    })
+    .await
+    .expect("an indexed trail must not wait behind searches");
+    assert!(searches.try_join_next().is_none());
+    lock.rollback().await.unwrap();
+    searches.shutdown().await;
+}
+
+#[tokio::test]
+async fn audit_filters_third_search_waits_for_a_slot() {
+    let ctx = TestContext::new().await;
+    let (app, lock, mut searches) = blocked_audit_searches(&ctx, 2).await;
+    let mut third = Box::pin(public_list_page(&app, "/v1/audit?target_type=mitigation"));
+    assert!(futures_util::poll!(&mut third).is_pending());
+    lock.rollback().await.unwrap();
+    let page = tokio::time::timeout(std::time::Duration::from_secs(2), third)
+        .await
+        .unwrap();
+    assert_eq!(page["count"], 2);
+    while let Some(response) = searches.join_next().await {
+        assert_eq!(response.unwrap().status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn audit_filters_twenty_slow_searches_share_deadline_without_delaying_bans() {
+    use tokio::time::{Duration, Instant, timeout, timeout_at};
+    let ctx = TestContext::new().await;
+    let (app, lock, mut searches) = blocked_audit_searches(&ctx, 20).await;
     let intake = Instant::now();
     timeout(Duration::from_secs(2), async {
         for host in [10, 11] {
@@ -6158,14 +6194,24 @@ async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
     }).await.expect("both bans and the plain first page finish while searches wait");
     println!("two accepted bans and first page: {:?}", intake.elapsed());
     assert!(searches.try_join_next().is_none());
-    timeout(Duration::from_secs(6), async {
+    assert_eq!(searches.len(), 20);
+    timeout_at(intake + Duration::from_secs(6), async {
         while let Some(result) = searches.join_next().await {
-            result.unwrap();
+            let response = result.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .contains("Narrow the time range")
+            );
         }
     })
     .await
-    .unwrap();
-    println!("searches finished after {:?}", start.elapsed());
+    .expect("queueing must not restart the five-second deadline");
+    println!("searches finished after {:?}", intake.elapsed());
     lock.rollback().await.unwrap();
     assert_eq!(public_list_page(&app, "/v1/audit?q=hold").await["count"], 1);
 }

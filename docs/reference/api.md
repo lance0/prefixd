@@ -5774,10 +5774,11 @@ listing. Malformed, oversized, wrong-endpoint and superseded timestamp-only
 cursors return `400` with a JSON `error`. Restart from the first page to obtain a
 current audit cursor. Filters apply before pagination. Undecodable eligible stored rows
 cause `500`, including the lookahead row used for
-`has_more`. Filtered pages and action lookups share two search slots.
-A busy search or a read that exceeds the five-second budget returns `503`
-with `code: "storage_unavailable"`. Narrow the time range and retry.
-Unfiltered pages without action discovery don't need a search slot.
+`has_more`. Unfiltered pages and lookups by `target_type` and `target_id`
+together, with only `limit` or `cursor` for paging, bypass the search queue.
+Other filters and action discovery share two search slots. The five-second
+read budget includes time waiting for a slot. A timeout returns `503` with
+`code: "storage_unavailable"`. Narrow the time range and retry.
 
 For export, keep requesting pages until `has_more` is false and
 `next_cursor` is null. This is **not a snapshot**. Entries added ahead of

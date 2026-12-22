@@ -479,7 +479,8 @@ lock. See [controller fence connection](../how-to/deployment.md#controller-fence
 
 Allow up to two additional PostgreSQL connections for [audit searches](api.md#list-audit-entries).
 The controller opens them on demand, separately from event intake and
-observing playbooks. Unfiltered pages and authentication use the normal pool.
+observing playbooks. Authentication, unfiltered pages and exact target
+trails without other filters or action discovery use the normal pool.
 
 ### Guardrails
 

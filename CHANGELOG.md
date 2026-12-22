@@ -301,7 +301,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded operation ID and victim address, and accept literal searches.
   Address searches include actions linked through the mitigation, such as
   withdrawal and expiry. Request `include_actions=true` for recorded actions.
-  Busy or timed-out searches return `503`.
+  Searches wait up to the five-second read deadline, then return `503`.
+  A rule's own audit trail doesn't wait for a search slot.
 - **Review configuration changes before saving.** Playbook, alerting and
   correlation editors in the dashboard open one review dialog before sending a
   save. It names playbook mode, action, addition, removal and order changes;
