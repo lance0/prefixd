@@ -2,8 +2,9 @@ import type { ConfigPlaybook, CorrelationConfig } from "./api"
 import { playbookMode } from "./playbook-mode"
 
 export type CorroborationRequirement =
-  | { known: true; minSources: number; confidenceThreshold: number }
-  | { known: false }
+  | { kind: "known"; minSources: number; confidenceThreshold: number }
+  | { kind: "correlation_off" }
+  | { kind: "unknown" }
 
 /**
  * Resolve the corroboration gate for a signal group the way the controller does:
@@ -20,14 +21,18 @@ export function resolveCorroborationRequirement({
   playbooks?: ConfigPlaybook[]
   correlationConfig?: CorrelationConfig
 }): CorroborationRequirement {
-  if (!playbookName || !playbooks || !correlationConfig) return { known: false }
+  if (!correlationConfig) return { kind: "unknown" }
+
+  if (!correlationConfig.enabled) return { kind: "correlation_off" }
+
+  if (!playbookName || !playbooks) return { kind: "unknown" }
 
   const playbook = playbooks.find((candidate) => candidate.name === playbookName)
 
-  if (!playbook || playbookMode(playbook) === "observe") return { known: false }
+  if (!playbook || playbookMode(playbook) === "observe") return { kind: "unknown" }
 
   return {
-    known: true,
+    kind: "known",
     minSources: playbook.correlation?.min_sources ?? correlationConfig.min_sources,
     confidenceThreshold: playbook.correlation?.confidence_threshold ?? correlationConfig.confidence_threshold,
   }

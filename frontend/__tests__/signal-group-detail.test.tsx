@@ -455,6 +455,61 @@ describe("SignalGroupDetailPage", () => {
     expectUnknownRequirement()
   })
 
+  it("describes a closed group without promising a recheck", async () => {
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-closed-met", {
+      ...expiredGroup,
+      group_id: "grp-closed-met",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.8,
+      corroboration_met: false,
+    })
+
+    await renderPage("grp-closed-met")
+
+    expect(screen.queryByText(/judged again/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText("It closed with 2 sources and confidence 0.80, meeting what this playbook needs now"),
+    ).toBeInTheDocument()
+  })
+
+  it("describes what a closed group ended with instead of waiting", async () => {
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-closed-short", {
+      ...expiredGroup,
+      group_id: "grp-closed-short",
+      playbook_name: "udp_guard",
+      source_count: 1,
+      derived_confidence: 0.45,
+    })
+
+    await renderPage("grp-closed-short")
+
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText("It closed with 1 of the 2 detectors and confidence 0.45 below the 0.60 this playbook needs now"),
+    ).toBeInTheDocument()
+  })
+
+  it("says correlation is off instead of showing a requirement or wait", async () => {
+    serveConfig({ ...sampleConfig, enabled: false })
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-off", {
+      ...openGroup,
+      group_id: "grp-off",
+      playbook_name: "udp_guard",
+    })
+
+    await renderPage("grp-off")
+
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
+    expect(screen.getByText("Correlation is off, so reports are not held for a second detector.")).toBeInTheDocument()
+    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("Not applied")
+    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("Not applied")
+  })
+
   it("says the group is judged again with the next report when requirements look met", async () => {
     servePlaybooks([guardPlaybook])
     serveGroup("grp-changed", {

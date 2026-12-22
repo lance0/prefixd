@@ -110,27 +110,49 @@ export default function SignalGroupDetailPage({
     correlationConfig,
   })
 
+  const isOpen = group.status === "open" && Date.parse(group.window_expires_at) > Date.now()
   const waitingFor: string[] = []
 
-  if (requirement.known && !group.corroboration_met) {
-    if (group.source_count < requirement.minSources) {
-      const needed = requirement.minSources - group.source_count
+  if (requirement.kind === "known" && !group.corroboration_met) {
+    const sourcesShort = group.source_count < requirement.minSources
+    const confidenceShort = group.derived_confidence < requirement.confidenceThreshold
+    let confidence = group.derived_confidence.toFixed(2)
+    let threshold = requirement.confidenceThreshold.toFixed(2)
 
-      waitingFor.push(`Waiting for ${needed} more detector${needed === 1 ? "" : "s"}`)
-    }
-
-    if (group.derived_confidence < requirement.confidenceThreshold) {
+    if (confidenceShort) {
       let precision = 2
-      let confidence = group.derived_confidence.toFixed(precision)
-      let threshold = requirement.confidenceThreshold.toFixed(precision)
 
       while (confidence === threshold && precision < 6) {
         precision += 1
         confidence = group.derived_confidence.toFixed(precision)
         threshold = requirement.confidenceThreshold.toFixed(precision)
       }
+    }
 
-      waitingFor.push(`Confidence ${confidence} is below the ${threshold} this playbook needs`)
+    if (isOpen) {
+      if (sourcesShort) {
+        const needed = requirement.minSources - group.source_count
+
+        waitingFor.push(`Waiting for ${needed} more detector${needed === 1 ? "" : "s"}`)
+      }
+
+      if (confidenceShort) {
+        waitingFor.push(`Confidence ${confidence} is below the ${threshold} this playbook needs`)
+      }
+    } else if (sourcesShort && confidenceShort) {
+      waitingFor.push(
+        `It closed with ${group.source_count} of the ${requirement.minSources} detector${requirement.minSources !== 1 ? "s" : ""} and confidence ${confidence} below the ${threshold} this playbook needs now`,
+      )
+    } else if (sourcesShort) {
+      waitingFor.push(
+        `It closed with ${group.source_count} of the ${requirement.minSources} detector${requirement.minSources !== 1 ? "s" : ""} this playbook needs now`,
+      )
+    } else if (confidenceShort) {
+      waitingFor.push(`It closed with confidence ${confidence} below the ${threshold} this playbook needs now`)
+    } else {
+      waitingFor.push(
+        `It closed with ${group.source_count} source${group.source_count !== 1 ? "s" : ""} and confidence ${confidence}, meeting what this playbook needs now`,
+      )
     }
   }
 
@@ -263,17 +285,21 @@ export default function SignalGroupDetailPage({
                 <div className="space-y-1">
                   <StatusPill tone="success" icon={<CheckCircle2 aria-hidden="true" />}>Corroborated</StatusPill>
                   <p className="text-xs text-muted-foreground tabular-nums">
-                    {requirement.known
+                    {requirement.kind === "known"
                       ? `${group.source_count} of ${requirement.minSources} required source${requirement.minSources !== 1 ? "s" : ""} confirmed`
                       : `${group.source_count} source${group.source_count !== 1 ? "s" : ""} confirmed`}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-1">
-                  <StatusPill tone="warning" icon={<AlertTriangle aria-hidden="true" />}>
-                    Pending corroboration
+                  <StatusPill tone={requirement.kind === "correlation_off" ? "info" : "warning"} icon={<AlertTriangle aria-hidden="true" />}>
+                    {requirement.kind === "correlation_off" ? "Not gated" : "Pending corroboration"}
                   </StatusPill>
-                  {requirement.known ? (
+                  {requirement.kind === "correlation_off" ? (
+                    <p className="text-xs text-muted-foreground text-pretty">
+                      Correlation is off, so reports are not held for a second detector.
+                    </p>
+                  ) : requirement.kind === "known" ? (
                     waitingFor.length > 0 ? (
                       waitingFor.map((line) => (
                         <p key={line} className="text-xs text-muted-foreground text-pretty">{line}</p>
@@ -346,10 +372,14 @@ export default function SignalGroupDetailPage({
                 </Field>
                 <Field label="Distinct sources"><span className="tabular-nums">{group.source_count}</span></Field>
                 <Field label="Confidence threshold">
-                  <span className="tabular-nums">{requirement.known ? formatConfidence(requirement.confidenceThreshold) : "Unknown"}</span>
+                  <span className="tabular-nums">
+                    {requirement.kind === "known" ? formatConfidence(requirement.confidenceThreshold) : requirement.kind === "correlation_off" ? "Not applied" : "Unknown"}
+                  </span>
                 </Field>
                 <Field label="Min sources required">
-                  <span className="tabular-nums">{requirement.known ? requirement.minSources : "Unknown"}</span>
+                  <span className="tabular-nums">
+                    {requirement.kind === "known" ? requirement.minSources : requirement.kind === "correlation_off" ? "Not applied" : "Unknown"}
+                  </span>
                 </Field>
                 <Field label="Group ID"><span className="break-all font-mono text-xs">{group.group_id}</span></Field>
               </FieldList>
