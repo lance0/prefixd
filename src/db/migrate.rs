@@ -182,6 +182,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "policy_decision",
         include_str!("../../migrations/032_policy_decision.sql"),
     ),
+    (
+        33,
+        "corroboration_pass",
+        include_str!("../../migrations/033_corroboration_pass.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher

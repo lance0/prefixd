@@ -566,6 +566,7 @@ impl Repository {
     async fn save_signal_group(
         &self,
         group: &SignalGroup,
+        fingerprint: Option<&[u8; 32]>,
         gates: &[AutomationGate<'_>],
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
@@ -614,12 +615,16 @@ impl Repository {
                                 derived_confidence = $2,
                                 source_count = $3,
                                 status = $4,
-                                -- Sticky (ADR 022): a stale write never clears it.
-                                -- The pass belongs to the group's playbook, so a
-                                -- write naming another one never sets it.
+                                -- Only a gated write can earn a pass. A stale
+                                -- reader may merge dimensions but cannot replace it.
                                 corroboration_met = corroboration_met OR (
-                                    $5 AND COALESCE(playbook_name, $7) IS NOT DISTINCT FROM $7
+                                    $5::bytea IS NOT NULL AND COALESCE(playbook_name, $7) IS NOT DISTINCT FROM $7
                                 ),
+                                pass_stamp = CASE WHEN $5 IS NOT NULL
+                                    AND pass_stamp IS NOT DISTINCT FROM $8::bytea
+                                    AND (CASE WHEN corroboration_met THEN playbook_name
+                                              ELSE COALESCE(playbook_name, $7) END) IS NOT DISTINCT FROM $7
+                                    THEN $5 ELSE pass_stamp END,
                                 -- Dimensions only join a group. A stale write
                                 -- never drops one, or a later signal could miss
                                 -- its group; POPs also gate a pause (ADR 039).
@@ -714,12 +719,13 @@ impl Repository {
                         .bind(group.derived_confidence)
                         .bind(group.source_count)
                         .bind(group.status.as_str())
-                        .bind(group.corroboration_met)
+                        .bind(fingerprint.map(SignalGroup::stamp))
                         .bind(
                             serde_json::to_value(&group.primary_dimensions)
                                 .unwrap_or(serde_json::json!({})),
                         )
                         .bind(group.playbook_name.as_deref())
+                        .bind(group.pass_stamp.as_deref())
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -5058,17 +5064,18 @@ impl RepositoryTrait for Repository {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, &[], false, fence).await
+        self.save_signal_group(group, None, &[], false, fence).await
     }
 
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, gates, whole_group, fence)
+        self.save_signal_group(group, Some(fingerprint), gates, whole_group, fence)
             .await
     }
 
@@ -5079,7 +5086,7 @@ impl RepositoryTrait for Repository {
                 r#"
                 SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                        derived_confidence, source_count, status, corroboration_met,
-                       primary_dimensions, playbook_name
+                       primary_dimensions, playbook_name, pass_stamp
                 FROM signal_groups WHERE group_id = $1
                 "#,
             )
@@ -5098,7 +5105,7 @@ impl RepositoryTrait for Repository {
                 r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
+                   primary_dimensions, playbook_name, pass_stamp
             FROM signal_groups
             WHERE victim_ip = $1 AND vector = $2 AND status = 'open'
               AND window_expires_at > NOW()
@@ -5203,7 +5210,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
+                   primary_dimensions, playbook_name, pass_stamp
             FROM signal_groups
             WHERE ($1::text IS NULL OR status = $1)
               AND ($2::text IS NULL OR vector = $2)
@@ -5258,7 +5265,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
+                   primary_dimensions, playbook_name, pass_stamp
             FROM signal_groups
             WHERE status = 'open'
             "#,
@@ -5277,7 +5284,7 @@ impl RepositoryTrait for Repository {
             r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
+                   primary_dimensions, playbook_name, pass_stamp
             FROM signal_groups
             WHERE status = 'open'
               AND window_expires_at > statement_timestamp()
@@ -5702,6 +5709,7 @@ struct SignalGroupRow {
     source_count: i32,
     status: String,
     corroboration_met: bool,
+    pass_stamp: Option<Vec<u8>>,
     primary_dimensions: serde_json::Value,
     playbook_name: Option<String>,
 }
@@ -5730,6 +5738,7 @@ impl TryFrom<SignalGroupRow> for SignalGroup {
                 .parse()
                 .map_err(|_| PrefixdError::Internal("invalid stored signal-group status".into()))?,
             corroboration_met: row.corroboration_met,
+            pass_stamp: row.pass_stamp,
             primary_dimensions: serde_json::from_value(row.primary_dimensions)?,
             playbook_name: row.playbook_name,
         })
@@ -6080,7 +6089,7 @@ mod checked_timestamp_rows {
         );
         check_row!(
             SignalGroupRow,
-            "gen_random_uuid() AS group_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 0.5::real AS derived_confidence, 1::integer AS source_count, 'open'::text AS status, false AS corroboration_met, '{}'::jsonb AS primary_dimensions, NULL::text AS playbook_name",
+            "gen_random_uuid() AS group_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, 0.5::real AS derived_confidence, 1::integer AS source_count, 'open'::text AS status, false AS corroboration_met, '{}'::jsonb AS primary_dimensions, NULL::text AS playbook_name, NULL::bytea AS pass_stamp",
             [created_at, window_expires_at],
             []
         );

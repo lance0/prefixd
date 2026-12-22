@@ -2895,33 +2895,33 @@ async fn admit_ban(
             .collect();
         let source_count = CorrelationEngine::count_distinct_sources(&source_names);
 
-        // ADR 022: once corroboration is met, it stays met for the group and
-        // its playbook; decay can lower derived_confidence below the threshold
-        // later. Another playbook must pass its own gate on every event, and
-        // its pass is never stored on the group.
-        let owns_group_pass = group.playbook_name.as_deref() == selected_name;
-        let corroboration_met = CorrelationEngine::check_corroboration(
-            source_count,
-            derived_confidence,
-            correlation_config,
-            playbook_override,
-        ) || (owns_group_pass && group.corroboration_met);
+        // Only the group's own policy can reuse or replace its pass (ADR 022).
+        let fingerprint = (group.playbook_name.as_deref() == selected_name)
+            .then(|| crate::correlation::pass_fingerprint(correlation_config, matching_playbook));
+        let sticky = fingerprint
+            .as_ref()
+            .is_some_and(|key| group.passed_under(key));
+        let corroboration_met = sticky
+            || CorrelationEngine::check_corroboration(
+                source_count,
+                derived_confidence,
+                correlation_config,
+                playbook_override,
+            );
 
         // Update group in DB
         let mut updated_group = group.clone();
         updated_group.derived_confidence = derived_confidence;
         updated_group.source_count = source_count;
-        updated_group.corroboration_met =
-            group.corroboration_met || (owns_group_pass && corroboration_met);
         turn.ensure().map_err(AppError)?;
-        if updated_group.corroboration_met && !group.corroboration_met {
+        if let Some(key) = fingerprint.filter(|_| corroboration_met && !sticky) {
             // A pause that committed since the first read keeps the group open.
             let gate = crate::domain::AutomationGate {
                 pop: &state.settings.pop,
                 revision: Some(automation.revision),
             };
             match repo
-                .corroborate_signal_group(&updated_group, &[gate], false, Some(turn.held()))
+                .corroborate_signal_group(&updated_group, &key, &[gate], false, Some(turn.held()))
                 .await
             {
                 Err(PrefixdError::AutomationPaused) => {
@@ -9994,6 +9994,33 @@ playbooks:
         input
     }
 
+    mod pass;
+
+    #[tokio::test]
+    async fn stricter_gate_after_refusal_requires_new_evidence() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let f = sized(2, 1);
+        let prefix = format!("{VICTIM}/32");
+        f.repo.insert_safelist(&prefix, "test", None).await.unwrap();
+        ban(&f, sized_event("first", "a", Some(5)))
+            .await
+            .unwrap_err();
+        assert!(open_group(&f, "udp_flood").await.corroboration_met);
+        f.repo.remove_safelist(&prefix).await.unwrap();
+        f.state.playbooks.write().await.value.playbooks[1]
+            .correlation
+            .as_mut()
+            .unwrap()
+            .min_sources = Some(2);
+        let next = ban(&f, sized_event("second", "a", Some(5))).await.unwrap();
+        assert_eq!(next.status, "awaiting_corroboration");
+        assert!(rows(&f).await.is_empty());
+        let other = ban(&f, sized_event("third", "b", Some(5))).await.unwrap();
+        assert_eq!(other.status, "accepted");
+    }
+
     /// A pass belongs to the playbook that earned it, in both directions: a
     /// group passed under `small` does not admit `large`, and `small` passing
     /// on a group named after `large` leaves that group without a pass.
@@ -10015,7 +10042,7 @@ playbooks:
         assert_eq!(group.playbook_name.as_deref(), Some("small"));
         let refused = ban(&f, sized_event("l1", "a", Some(5000))).await.unwrap();
         assert_eq!(refused.status, "awaiting_corroboration");
-        // `small` keeps its own pass, even once the evidence is too weak.
+        // Raising the threshold invalidates even `small`'s own pass.
         let threshold = async |value| {
             f.state
                 .correlation_config
@@ -10024,7 +10051,8 @@ playbooks:
                 .confidence_threshold = value;
         };
         threshold(0.95).await;
-        ban(&f, sized_event("s2", "a", Some(5))).await.unwrap_err();
+        let next = ban(&f, sized_event("s2", "a", Some(5))).await.unwrap();
+        assert_eq!(next.status, "awaiting_corroboration");
         // Control: a second source passes `large` on its own thresholds.
         threshold(0.5).await;
         ban(&f, sized_event("l2", "b", Some(5000)))

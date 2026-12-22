@@ -162,6 +162,30 @@ therefore belongs to the playbook the group names, not to the whole group:
 
 No column was added.
 
+*Amendment, 2026-12-22: a pass belongs to the policy that earned it.*
+
+A host ban can pass the gate and then hit the safelist. Its group stays
+open. If the operator raises the source minimum before removing the entry,
+the name alone must not admit the next ban. Waiting for successful admission
+to store the pass would break both this retry under unchanged policy and
+late corroboration before the next primary report.
+
+Migration 033 adds one nullable stamp to `signal_groups`. Its fingerprint
+covers the named playbook without its mode, the effective gate and the
+source settings. A fresh pass replaces the stamp only if the stored stamp
+is still the one the writer read. A unique suffix distinguishes successive
+writes even when a policy changes back. Two POPs can share a group but only
+one stamp: a concurrent loser keeps its fresh decision, not a stored pass.
+The other policy must qualify again. Refreshes never write a pass.
+
+`corroboration_met` still means the group passed at least once. A missing
+stamp proves nothing about today's policy. The first new report after an
+edit checks the new gate unless the matching policy still holds the pass.
+Returning to the same enforced policy can reuse that pass. Existing members
+keep their original weights. A save withdraws nothing, but a stricter gate
+can stop extensions and let a live rule expire. A duplicate event is not
+a new report.
+
 *Amendment, 2026-12-21: an earned rule outlives a larger playbook's wait.* An
 attack that grows past a floor selects another playbook. While that playbook
 waits for corroboration, its events used to renew nothing, so the rule the

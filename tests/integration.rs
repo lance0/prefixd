@@ -12058,6 +12058,7 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
             source_count: 1,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: {
                 let mut d = PrimaryDimensions::default();
                 d.add_pop("test1".to_string());
@@ -12212,6 +12213,7 @@ async fn test_decay_refresh_lowers_derived_confidence() {
             source_count: 2,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         },
@@ -12347,6 +12349,7 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
             source_count: 2,
             status: SignalGroupStatus::Open,
             corroboration_met: true, // already triggered earlier
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         },
@@ -12446,6 +12449,7 @@ async fn test_decay_disabled_does_not_touch_groups() {
             source_count: 1,
             status: SignalGroupStatus::Open,
             corroboration_met: false,
+            pass_stamp: None,
             primary_dimensions: PrimaryDimensions::default(),
             playbook_name: None,
         },

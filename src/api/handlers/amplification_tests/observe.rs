@@ -143,6 +143,39 @@ async fn a_corroborating_signal_never_passes_a_group_for_an_observing_playbook()
         let group = group(&f).await;
         assert_eq!(group.source_count, 2);
         assert_eq!(group.corroboration_met, mode == PlaybookMode::Enforce);
+        if mode == PlaybookMode::Enforce {
+            let book = f.state.playbooks.read().await.value.playbooks[1].clone();
+            let key = crate::correlation::pass_fingerprint(
+                &f.state.correlation_config.read().await.value,
+                Some(&book),
+            );
+            assert!(group.passed_under(&key));
+            f.state
+                .correlation_config
+                .write()
+                .await
+                .confidence_threshold = 0.7;
+            let new_key = crate::correlation::pass_fingerprint(
+                &f.state.correlation_config.read().await.value,
+                Some(&book),
+            );
+            let pop = &f.state.settings.pop;
+            for paused in [true, false] {
+                f.repo
+                    .set_automation(pop, paused, "admin", Some("maintenance"), None)
+                    .await
+                    .unwrap();
+                corroborate(&f).await;
+                let stored = f
+                    .repo
+                    .get_signal_group(group.group_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(stored.passed_under(if paused { &key } else { &new_key }));
+                assert!(rows(&f).await.is_empty());
+            }
+        }
     }
 }
 
