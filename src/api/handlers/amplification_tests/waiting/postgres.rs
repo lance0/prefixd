@@ -294,7 +294,7 @@ async fn a_lost_commit_is_never_a_decision() {
     let before = row(&state, earned).await;
     sqlx::raw_sql(
         "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_advisory_xact_lock(77282, 4308); RETURN NEW; END $$;
+         BEGIN PERFORM pg_advisory_xact_lock(77282, 4401); RETURN NEW; END $$;
          CREATE CONSTRAINT TRIGGER hold_commit AFTER UPDATE ON mitigations
          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit();",
     )
@@ -302,7 +302,7 @@ async fn a_lost_commit_is_never_a_decision() {
     .await
     .unwrap();
     let mut barrier = pool.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(77282, 4308)")
+    sqlx::query("SELECT pg_advisory_xact_lock(77282, 4401)")
         .execute(&mut *barrier)
         .await
         .unwrap();
