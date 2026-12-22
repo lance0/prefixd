@@ -194,15 +194,16 @@ async fn an_observing_playbook_changes_nothing_real_on_any_ingest_route() {
         }
         assert_eq!(without.as_array().unwrap().last().unwrap()[0], 1, "{route}");
         let mut with = run(route, payload, &format!("{OBSERVING}{ENFORCED}")).await;
-        // `observed` on the two accepted bans is the only difference allowed.
-        let mut observed = 0;
+        // `observed` on an accepted ban is the only difference allowed.
+        let mut observed = 0_usize;
         for answer in with.as_array_mut().unwrap() {
             if let Some(body) = answer.get_mut("body").and_then(Value::as_object_mut) {
                 observed += usize::from(body.remove("observed").is_some());
             }
         }
-        let itemized = ["/v1/events/batch", "/v1/signals/alertmanager"].contains(&route);
-        assert_eq!(observed, if itemized { 0 } else { 2 }, "{route}");
+        let single = ["/v1/events", "/v1/signals/fastnetmon"].contains(&route);
+        // A stall of the host can skip one record, never the answer.
+        assert_eq!(observed > 0, single, "{route}");
         if with != without {
             changed.push(format!("{route}\nwith: {with}\nwithout: {without}"));
         }

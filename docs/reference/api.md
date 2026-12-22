@@ -451,9 +451,9 @@ the answer to a ban can contain `observed`: what each matching one would have
 done, in the format of [observed rules](#list-observed-rules). None of these rules
 exists. `status`, `mitigation_ids` and `rules` still describe only what prefixd
 really did. The field is absent when no observing playbook matched or nothing was
-recorded. `POST /v1/events`, the FastNetMon adapter and generic webhooks return
-it. Refusals, batch items and Alertmanager results do not; list their observed
-rules instead.
+recorded. `POST /v1/events` and the FastNetMon adapter return it. Refusals, and
+the results of batches, Alertmanager and generic webhooks, do not; list their
+observed rules instead.
 
 ### Interrupted ban retries
 
