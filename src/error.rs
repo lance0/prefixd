@@ -688,6 +688,11 @@ pub enum PrefixdError {
     #[error("withdrawal commit outcome unknown")]
     WithdrawalCommitUnknown(#[source] sqlx::Error),
 
+    /// The COMMIT reply of this mitigation's extension was lost, so its expiry may
+    /// have moved.
+    #[error("extension commit outcome unknown for mitigation {0}")]
+    ExtensionCommitUnknown(Uuid),
+
     /// Automatic mitigations are paused at this POP (ADR 039), so this detector
     /// rule was not created or extended. Not a failure: the ban path records the
     /// event as `paused`, or as partial when an earlier rule was admitted.
@@ -946,6 +951,7 @@ impl PrefixdError {
             Self::Database(_)
             | Self::ReadStatementLimit(_)
             | Self::WithdrawalCommitUnknown(_)
+            | Self::ExtensionCommitUnknown(_)
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
@@ -989,9 +995,6 @@ impl PrefixdError {
                 | PrefixBlackholeNotAllowed
                 | BlackholeSourceNotAllowed { .. } => false,
             },
-            // A ban meets this only when the speaker or the lease cannot carry
-            // the selected blackhole.
-            Self::Config(_) => true,
             _ => false,
         }
     }
@@ -1022,7 +1025,9 @@ impl PrefixdError {
                 ApiErrorCode::LookupUnavailable
             }
             Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
-            Self::StorageUnavailable => ApiErrorCode::StorageUnavailable,
+            Self::StorageUnavailable | Self::ExtensionCommitUnknown(_) => {
+                ApiErrorCode::StorageUnavailable
+            }
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,
@@ -1236,6 +1241,8 @@ mod tests {
             PrefixdError::PendingWithdrawal { route: "blackhole" },
             PrefixdError::conflict(ConflictCause::DryRunOwner, "simulation"),
             PrefixdError::Internal("bug".into()),
+            PrefixdError::Config("the speaker cannot carry it".into()),
+            PrefixdError::ExtensionCommitUnknown(uuid::Uuid::nil()),
         ] {
             assert!(!error.spares_smaller_rule(), "{error}");
         }

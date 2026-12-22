@@ -4,7 +4,7 @@ use super::*;
 use crate::error::ApiErrorCode;
 
 /// `large` passes its gate at once, so its own rule decides.
-fn books(action: &str) -> String {
+pub(super) fn books(action: &str) -> String {
     BOOKS
         .replace("min_sources: 3", "min_sources: 1")
         .replace("police, rate_bps: 1000000", action)
@@ -33,7 +33,7 @@ fn restart(
 }
 
 /// The refusal of a grown event, and what it renewed.
-fn split(error: PrefixdError) -> (PrefixdError, Option<Value>) {
+pub(super) fn split(error: PrefixdError) -> (PrefixdError, Option<Value>) {
     match error {
         PrefixdError::RefusedAndRenewed { refusal, renewed } => (*refusal, Some(renewed)),
         error => (error, None),
@@ -53,12 +53,14 @@ async fn assert_lapses(f: &Fixture, id: &str, code: ApiErrorCode, case: &str) {
     assert_eq!(rows(f).await, before, "{case}");
 }
 
-async fn reject_audit(f: &Fixture) -> Vec<crate::observability::AuditEntry> {
+pub(super) async fn reject_audit(
+    repo: &dyn RepositoryTrait,
+) -> Vec<crate::observability::AuditEntry> {
     let params = crate::db::ListParams {
         limit: 100,
         ..Default::default()
     };
-    let mut entries = f.repo.list_audit(&params).await.unwrap();
+    let mut entries = repo.list_audit(&params).await.unwrap();
     entries.retain(|entry| entry.action == "reject");
     entries
 }
@@ -70,7 +72,7 @@ type Tweak = fn(&mut Settings);
 #[tokio::test]
 async fn a_refused_larger_rule_keeps_the_working_one() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let refusals: [(&str, &str, Tweak, ApiErrorCode, bool); 4] = [
+    let refusals: [(&str, &str, Tweak, ApiErrorCode, bool); 3] = [
         (
             "portless discard",
             "discard",
@@ -90,13 +92,6 @@ async fn a_refused_larger_rule_keeps_the_working_one() {
             "blackhole",
             |s| s.blackhole.enabled = false,
             ApiErrorCode::BlackholeDisabled,
-            true,
-        ),
-        (
-            "blackhole lease",
-            "blackhole",
-            |s| s.blackhole.leased = true,
-            ApiErrorCode::InternalError,
             true,
         ),
     ];
@@ -143,15 +138,12 @@ async fn a_refused_larger_rule_keeps_the_working_one() {
                     let note = format!("; renewed {} instead", earned.mitigation_id);
                     assert!(outcome.outcome_reason.unwrap().ends_with(&note), "{case}");
                 }
-                // A server error is not audited as a refusal, with or without a renewal.
-                if code != ApiErrorCode::InternalError {
-                    let audit = reject_audit(&f).await;
-                    let entry = audit.iter().find(|e| e.details["external_event_id"] == id);
-                    let details = &entry.unwrap().details;
-                    assert_eq!(details["renewed"], renewed, "{case}");
-                    assert_eq!(details["reason"], error.public_message(), "{case}");
-                    assert_eq!(details["stored"], stored_event, "{case}");
-                }
+                let audit = reject_audit(&*f.repo).await;
+                let entry = audit.iter().find(|e| e.details["external_event_id"] == id);
+                let details = &entry.unwrap().details;
+                assert_eq!(details["renewed"], renewed, "{case}");
+                assert_eq!(details["reason"], error.public_message(), "{case}");
+                assert_eq!(details["stored"], stored_event, "{case}");
             }
             assert_eq!(f.speaker.mutation_calls(), mutations, "{case}");
             crate::scheduler::ReconciliationLoop::new(
@@ -491,12 +483,149 @@ async fn a_mixed_refusal_renews_nothing() {
     }
 }
 
+/// `source` only corroborates at this POP.
+pub(super) fn corroborating(
+    source: &str,
+) -> std::collections::HashMap<String, crate::correlation::SourceConfig> {
+    serde_json::from_value(json!({source: {
+        "mode": "corroborating", "match_dimensions": ["pop"]}}))
+    .unwrap()
+}
+
+pub(super) fn router_signal(
+    state: &AppState,
+    confidence: f32,
+) -> crate::correlation::CorroboratingSignal {
+    crate::correlation::CorroboratingSignal {
+        signal_id: Uuid::new_v4(),
+        source: "router".into(),
+        vector: None,
+        customer_id: None,
+        pop: Some(state.settings.pop.clone()),
+        service_id: None,
+        interface: None,
+        confidence: Some(confidence),
+        weight: 1.0,
+        ingested_at: Utc::now(),
+        expires_at: Utc::now() + Duration::seconds(600),
+        raw_details: None,
+        attached_group_ids: Vec::new(),
+    }
+}
+
+/// A real `PUT` that commits while the ban holds its quota read applies to the
+/// next event. Under the old settings `small` lacks its second source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn settings_saved_during_a_ban_apply_to_the_next_event() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let books = amplified("          - {match: {fragment: non_first}, action: discard}\n");
+    // `small` has no gate of its own, so the global one decides.
+    let cut = books.rfind("    correlation: {min_sources: 1}\n").unwrap();
+    let books = [&books[..cut], books[cut..].split_once('\n').unwrap().1].concat();
+    let sized = |id: &str, source: &str, bps| {
+        let mut input = event(id, "udp_amplification", Some(&[53]));
+        input.source = source.into();
+        input.bps = Some(bps);
+        input
+    };
+    for off in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut f, clock) = waiting(&books, |settings| {
+            settings.correlation.min_sources = 2;
+            settings.quotas.max_active_per_pop = 1;
+        });
+        Arc::get_mut(&mut f.state).unwrap().config_dir = dir.path().into();
+        let waits = ban(&f, sized("s0", "b", 5)).await.unwrap();
+        assert_eq!(waits.status, "awaiting_corroboration");
+        let earned = ban(&f, sized("s1", "a", 5)).await.unwrap();
+        assert_eq!(earned.status, "accepted");
+        advance(&clock, 30);
+        let before = rows(&f).await;
+
+        let running = f.state.correlation_config.read().await;
+        let mut config = running.value.clone();
+        let revision = running.revision.clone();
+        drop(running);
+        if off {
+            config.enabled = false;
+        } else {
+            config.min_sources = 1;
+            config.sources = corroborating("a");
+        }
+        let request = axum::http::Request::put("/v1/config/correlation")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"config": config, "revision": revision}).to_string(),
+            ))
+            .unwrap();
+        let router = crate::api::create_test_router(f.state.clone());
+        *f.repo.on_quota_read.lock().unwrap() = Some(Box::new(move || {
+            use tower::ServiceExt;
+            let saved = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(router.oneshot(request))
+            });
+            assert_eq!(saved.unwrap().status(), 200);
+        }));
+        let (error, renewed) = refuse(&f, sized("l1", "a", 5000)).await;
+        assert!(f.repo.on_quota_read.lock().unwrap().is_none());
+        assert_eq!(f.state.correlation_config.read().await.enabled, !off);
+        assert_eq!(error.code(), ApiErrorCode::QuotaExceeded, "off {off}");
+        assert_eq!(renewed, None, "off {off}");
+        assert_eq!(rows(&f).await, before, "off {off}");
+
+        let (error, renewed) = refuse(&f, sized("l2", "a", 5000)).await;
+        let next = if off {
+            ApiErrorCode::QuotaExceeded
+        } else {
+            ApiErrorCode::ValidationFailed
+        };
+        assert_eq!((error.code(), renewed.is_some()), (next, off));
+    }
+}
+
+/// Every owner is refused before storage. The first refusal alone would renew,
+/// but the other one is a conflict.
+#[tokio::test]
+async fn a_conflict_behind_the_answered_owner_refusal_renews_nothing() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let books = AMPLIFIED.replace("min_sources: 3", "min_sources: 1");
+    let sized = |id: &str, bps| {
+        let mut input = event(id, "udp_amplification", Some(&[53]));
+        input.source = "a".into();
+        input.bps = Some(bps);
+        input
+    };
+    for conflict in [false, true] {
+        let (f, clock) = waiting(&books, |_| {});
+        ban(&f, sized("s1", 5)).await.unwrap();
+        advance(&clock, 30);
+        // Saved owners of both rules of `large`, with an action that no
+        // speaker can encode.
+        let (other, _) = waiting(&books, |_| {});
+        ban(&other, sized("l1", 5000)).await.unwrap();
+        for mut owner in rows(&other).await {
+            owner.action_type = ActionType::Police;
+            owner.action_params.rate_bps = Some(0);
+            if conflict && owner.match_criteria.fragment.is_some() {
+                owner.origin_mode = Some(OperationMode::DryRun);
+            }
+            f.repo.insert_mitigation(&owner).await.unwrap();
+        }
+        let before = rows(&f).await;
+        assert_eq!(before.len(), 3);
+        let (error, renewed) = refuse(&f, sized("l1", 5000)).await;
+        assert_eq!(error.code(), ApiErrorCode::InvalidAction, "{conflict}");
+        assert_eq!(renewed.is_none(), conflict);
+        assert_eq!(rows(&f).await == before, conflict);
+    }
+}
+
 /// `small` passes its own gate on the group, the cached signals and this event.
 /// The refused event is not stored, and neither group nor signal changes.
 pub(super) async fn assert_evidence_is_read_and_not_changed(
     controller: impl Fn(&str) -> Arc<AppState>,
 ) {
-    use crate::correlation::{CorroboratingSignal, SignalGroupFilter};
+    use crate::correlation::SignalGroupFilter;
     let two = discard_books().replacen("min_sources: 1}", "min_sources: 2}", 2);
     let state = controller(&two);
     let send = async |id: &str, source: &str, bps: i64, confidence: f32| {
@@ -516,31 +645,10 @@ pub(super) async fn assert_evidence_is_read_and_not_changed(
     // The passed group is closed: this event alone is one source of two.
     assert_eq!(send("l1", "a", 5000, 0.9).await, Err(false));
 
-    let sources: std::collections::HashMap<String, crate::correlation::SourceConfig> =
-        serde_json::from_value(json!({"router": {
-            "mode": "corroborating", "match_dimensions": ["pop"]}}))
-        .unwrap();
-    state.correlation_config.write().await.sources = sources;
-    let signal = CorroboratingSignal {
-        signal_id: Uuid::new_v4(),
-        source: "router".into(),
-        vector: None,
-        customer_id: None,
-        pop: Some(state.settings.pop.clone()),
-        service_id: None,
-        interface: None,
-        confidence: Some(0.9),
-        weight: 1.0,
-        ingested_at: Utc::now(),
-        expires_at: Utc::now() + Duration::seconds(600),
-        raw_details: None,
-        attached_group_ids: Vec::new(),
-    };
-    state
-        .repo
-        .insert_corroborating_signal(&signal)
-        .await
-        .unwrap();
+    state.correlation_config.write().await.sources = corroborating("router");
+    let signal = router_signal(&state, 0.9);
+    let inserted = state.repo.insert_corroborating_signal(&signal).await;
+    inserted.unwrap();
     let groups = async || {
         let page = crate::db::ListParams {
             limit: 100,
@@ -620,27 +728,67 @@ async fn a_refused_alert_leaves_the_episode_alone() {
     assert_eq!(rows(&f).await[0].status, MitigationStatus::Withdrawn);
 }
 
-/// Every ingest route keeps the refusal and adds the renewed rule.
+/// A host unban does not name an alert, so the end of the larger one withdraws
+/// the renewed rule, also inside one batch.
+#[tokio::test]
+async fn a_host_unban_withdraws_the_renewed_rule() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let books = discard_books()
+        .replace("unban_hold_seconds: 60", "unban_hold_seconds: 0")
+        .replace("unban_hold_seconds: 30", "unban_hold_seconds: 0");
+    let (f, _) = waiting(&books, |s| s.correlation.enabled = false);
+    let item = |id: &str, action: &str, bps: i64| {
+        json!({"event_id": id, "timestamp": Utc::now(), "source": "a", "action": action,
+            "victim_ip": VICTIM, "vector": "udp_flood", "bps": bps, "confidence": 0.9})
+    };
+    let events = [
+        item("small", "ban", 5),
+        item("large", "ban", 5000),
+        item("large", "unban", 5000),
+    ];
+    let answer = post(&f, "/v1/events/batch", json!({"events": events})).await;
+    let results = &answer["results"];
+    assert_eq!(results[0]["status"], "accepted", "{answer}");
+    assert_eq!(results[1]["code"], "destination_ports_required", "{answer}");
+    let id = &results[0]["mitigation_id"];
+    let renewed = &results[1]["details"]["renewed"]["mitigation_id"];
+    assert_eq!(renewed, id, "{answer}");
+    assert_eq!(results[2]["status"], "withdrawn", "{answer}");
+    assert_eq!(&results[2]["mitigation_id"], id, "{answer}");
+    assert_eq!(rows(&f).await[0].status, MitigationStatus::Withdrawn);
+}
+
+/// Every ingest route keeps the refusal, adds the renewed rule and stores its
+/// later expiry.
 #[tokio::test]
 async fn every_ingest_route_names_the_renewed_rule() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     for (path, body) in ingest_routes() {
         let mut answers = Vec::new();
         for earned in [false, true] {
-            let (f, _) = waiting(&discard_books(), |_| {});
+            let (f, clock) = waiting(&discard_books(), |_| {});
             map_webhook(&f).await;
             if earned {
                 post(&f, path, body("s1", 5)).await;
             }
+            let before = rows(&f).await;
+            advance(&clock, 50);
             let (status, answer) = answer_of(&f.state, path, body("l1", 5000)).await;
             let mut result = answer.get("results").map_or(&answer, |all| &all[0]).clone();
             assert_eq!(result["code"], "destination_ports_required", "{path}");
             let details = result.as_object_mut().unwrap().remove("details");
             assert_eq!(details.is_some(), earned, "{path}: {answer}");
             if let Some(details) = details {
-                let row = rows(&f).await.remove(0);
-                let id = row.mitigation_id.to_string();
-                assert_eq!(details["renewed"]["mitigation_id"], id, "{path}");
+                let now = clock.now();
+                let mut row = before[0].clone();
+                row.updated_at = now;
+                row.expires_at = now + Duration::seconds(120);
+                row.unban_hold_until = Some(now + Duration::seconds(30));
+                // The whole row, so also its last event.
+                assert_eq!(rows(&f).await, [row.clone()], "{path}");
+                let renewed = &details["renewed"];
+                assert_eq!(renewed["mitigation_id"], row.mitigation_id.to_string());
+                assert_eq!(renewed["expires_at"], row.expires_at.to_rfc3339());
             }
             answers.push((status, result));
         }

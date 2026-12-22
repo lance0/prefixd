@@ -3395,6 +3395,13 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
+        .map_err(|error| match error {
+            // The fence was checked before COMMIT was sent.
+            PrefixdError::Database(_) => {
+                PrefixdError::ExtensionCommitUnknown(expected.mitigation_id)
+            }
+            error => error,
+        })
     }
 
     async fn extend_flowspec_lifetime(

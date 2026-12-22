@@ -695,7 +695,7 @@ destination ports is refused. A FastNetMon alert carries none, so a playbook for
 larger attacks can't use `discard`. If such a rule is refused while a smaller
 police rule is live, prefixd
 [renews the smaller rule](../../reference/configuration.md#keep-a-working-rule-after-a-refusal)
-and names it in the `422` body. Explicit reflector source-port rules below retain
+and names it in the `422` body. A host unban still withdraws it. Explicit reflector source-port rules below retain
 their own matching behavior.
 
 ### UDP amplification

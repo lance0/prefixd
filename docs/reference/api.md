@@ -426,12 +426,14 @@ names the rule:
 `expires_at` is the rule's expiry after the renewal, and `playbook` is the one
 that created it. Batch, Alertmanager and generic webhook results carry the same
 `details` on the refused item, which still counts as rejected or failed. Without
-a renewal the field is absent. The answer is usually `422`; a blackhole that the
-speaker or lease can't carry answers `500`.
+a confirmed renewal the field is absent. If the database's reply to the renewal's
+commit is lost, the rule's expiry may have moved: the audit entry and the stored
+reason say that the renewal is unconfirmed.
 
 An event that was stored before the refusal keeps the outcome
-`guardrail_rejected`, or `failed` after a `500`. Its `outcome_reason` ends with
-`renewed <mitigation_id> instead`, and `outcome_mitigation_ids` stays empty. If
+`guardrail_rejected`. Its `outcome_reason` ends with
+`renewed <mitigation_id> instead` or `the renewal of <mitigation_id> is
+unconfirmed`, and `outcome_mitigation_ids` stays empty. If
 the refusal came before storage, the same event ID can be sent again and can
 renew the rule again.
 
@@ -5588,7 +5590,9 @@ with `actor_type: "detector"`, `actor_id` set to the event `source`,
 `QuotaExceeded` or `DetectorPrefixNotAllowed`, or `Conflict`), `reason` (the error the
 detector received) and `stored`. When `stored` is `false` the refusal came
 before storage and `target_id` names no event row. `renewed` is present when a
-[smaller rule was renewed](#rule-renewed-after-a-refusal). This entry is written in
+[smaller rule was renewed](#rule-renewed-after-a-refusal), and
+`renewal_unconfirmed` holds a mitigation ID when the database didn't confirm the
+renewal. This entry is written in
 addition to any `reject_rule` entries for the same event.
 
 Every blackhole add the speaker accepts, at admission and on repair or leased

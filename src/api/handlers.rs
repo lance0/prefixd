@@ -1075,7 +1075,11 @@ pub async fn ingest_event(
     validate_string_len(&input.victim_ip, "victim_ip", 64).map_err(AppError)?;
 
     // Reject before branching so a corroborating source cannot use unban here either (ADR 021).
-    reject_corroborating_source(&state, grant.source(), &input.action).await?;
+    reject_corroborating_source(
+        &*state.correlation_config.read().await,
+        grant.source(),
+        &input.action,
+    )?;
 
     // Branch on action type
     match input.action.as_str() {
@@ -1434,7 +1438,11 @@ pub(crate) async fn handle_unban_with_selection(
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
     let input = input.validated().map_err(AppError)?;
-    reject_corroborating_source(&state, &input.source, &input.action).await?;
+    reject_corroborating_source(
+        &*state.correlation_config.read().await,
+        &input.source,
+        &input.action,
+    )?;
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
@@ -1985,14 +1993,12 @@ async fn complete_unban_targets(
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
-async fn reject_corroborating_source(
-    state: &AppState,
+fn reject_corroborating_source(
+    config: &crate::correlation::CorrelationConfig,
     source: &str,
     action: &str,
 ) -> Result<(), AppError> {
-    if state.correlation_config.read().await.source_mode(source)
-        != crate::correlation::SourceMode::Corroborating
-    {
+    if config.source_mode(source) != crate::correlation::SourceMode::Corroborating {
         return Ok(());
     }
     tracing::warn!(
@@ -2010,6 +2016,12 @@ async fn reject_corroborating_source(
 /// lifecycle mutex.
 const REFUSAL_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Playbooks and correlation settings that were in force together.
+type BanPolicy = (
+    crate::config::Playbooks,
+    crate::correlation::CorrelationConfig,
+);
+
 /// What a ban did, for recording its outcome after any return.
 #[derive(Default)]
 struct BanTrace {
@@ -2020,6 +2032,8 @@ struct BanTrace {
     /// The first rule whose new row was committed and then retired locally,
     /// because the speaker refused its add.
     retired: Option<String>,
+    /// Decides the whole ban, read once.
+    policy: Option<Arc<BanPolicy>>,
     /// The pause state this ban was decided under.
     automation_revision: i64,
     /// A rule met a refusal that [`PrefixdError::spares_smaller_rule`] denies,
@@ -2078,26 +2092,33 @@ async fn handle_ban_with_adapter(
     )
     .await
     .map_err(|AppError(error)| AppError(ban_storage_error(error)));
-    let Some(event) = &trace.event else {
+    let (Some(event), Some(policy)) = (&trace.event, &trace.policy) else {
         return result;
     };
     let error = result.as_ref().err().map(|AppError(error)| error);
     // Still under the lifecycle lock and inside the ban's database budget. The
     // refusal stands whatever happens here.
-    let renewed = match error {
-        Some(error) if error.spares_smaller_rule() && !trace.renewal_denied => {
-            let actor = grant.creation_actor(trace.automation_revision);
-            renew_after_refusal(&state, repo.as_ref(), event, &actor, &turn)
-                .await
-                .unwrap_or_else(|error| {
-                    log_database_error(&error, "renewal after a refused ban");
-                    tracing::warn!(event_id = %event.event_id, error = %error.public_message(),
-                        "no rule was renewed after a refused ban");
-                    None
-                })
+    let mut renewed = None;
+    let mut unconfirmed = None;
+    if let Some(error) = error
+        && error.spares_smaller_rule()
+        && !trace.renewal_denied
+    {
+        let actor = grant.creation_actor(trace.automation_revision);
+        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
+            Ok(rule) => renewed = rule,
+            Err(PrefixdError::ExtensionCommitUnknown(id)) => {
+                tracing::warn!(event_id = %event.event_id, mitigation_id = %id,
+                    "the renewal of a rule after a refused ban is unconfirmed");
+                unconfirmed = Some(id);
+            }
+            Err(error) => {
+                log_database_error(&error, "renewal after a refused ban");
+                tracing::warn!(event_id = %event.event_id, error = %error.public_message(),
+                    "no rule was renewed after a refused ban");
+            }
         }
-        _ => None,
-    };
+    }
     if trace.stored {
         let mut record = match (trace.outcome.take(), error) {
             (Some(record), _) => Some(record),
@@ -2105,9 +2126,13 @@ async fn handle_ban_with_adapter(
             (None, None) => None,
         };
         if let Some(record) = &mut record {
-            if let (Some(rule), Some(reason)) = (&renewed, &mut record.outcome_reason) {
-                let id = rule["mitigation_id"].as_str().unwrap_or_default();
-                reason.push_str(&format!("; renewed {id} instead"));
+            if let Some(reason) = &mut record.outcome_reason {
+                if let Some(rule) = &renewed {
+                    let id = rule["mitigation_id"].as_str().unwrap_or_default();
+                    reason.push_str(&format!("; renewed {id} instead"));
+                } else if let Some(id) = unconfirmed {
+                    reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
+                }
             }
             record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
         }
@@ -2121,6 +2146,8 @@ async fn handle_ban_with_adapter(
     {
         if let Some(rule) = &renewed {
             entry.details["renewed"] = rule.clone();
+        } else if let Some(id) = unconfirmed {
+            entry.details["renewal_unconfirmed"] = serde_json::json!(id);
         }
         trace.refusal_audits.push(entry);
     }
@@ -2162,9 +2189,9 @@ pub(crate) fn storage_error(error: PrefixdError, context: &'static str) -> Prefi
         PrefixdError::Database(sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
             PrefixdError::Internal("a stored row could not be decoded; see controller logs".into())
         }
-        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded => {
-            PrefixdError::StorageUnavailable
-        }
+        PrefixdError::Database(_)
+        | PrefixdError::ExtensionCommitUnknown(_)
+        | PrefixdError::DatabaseBudgetExceeded => PrefixdError::StorageUnavailable,
         error => error,
     }
 }
@@ -2419,7 +2446,16 @@ async fn admit_ban(
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
     let input = input.validated().map_err(AppError)?;
-    reject_corroborating_source(&state, &input.source, &input.action).await?;
+    // Read once, so a save that lands during the ban applies to the next event.
+    // Both guards at once, in the order reload takes them.
+    let snapshot = {
+        let playbooks = state.playbooks.read().await;
+        let correlation = state.correlation_config.read().await;
+        Arc::new((playbooks.clone(), correlation.clone()))
+    };
+    trace.policy = Some(snapshot.clone());
+    let (playbooks, correlation_config) = &*snapshot;
+    reject_corroborating_source(correlation_config, &input.source, &input.action)?;
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
@@ -2509,13 +2545,6 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
-    // Both guards at once, in the order reload takes them, so one decision never
-    // mixes playbooks and correlation settings that were not in force together.
-    let (playbooks, correlation_config) = {
-        let playbooks = state.playbooks.read().await;
-        let correlation = state.correlation_config.read().await;
-        (playbooks.clone(), correlation.clone())
-    };
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
     turn.ensure().map_err(AppError)?;
@@ -2593,14 +2622,18 @@ async fn admit_ban(
             let owner = rule_owner(&state, repo, &selected.intent).await;
             owners.push(owner.map_err(ban_storage_error));
         }
-        // With no admitted rule, a transient refusal must remain retryable.
-        if owners.iter().all(Result::is_err)
-            && let Some(error) = owners
+        if owners.iter().all(Result::is_err) {
+            // Every refusal has to qualify, not only the one that is answered.
+            let mut refused = owners.iter().filter_map(|owner| owner.as_ref().err());
+            trace.renewal_denied = refused.any(|error| !error.spares_smaller_rule());
+            // With no admitted rule, a transient refusal must remain retryable.
+            if let Some(error) = owners
                 .drain(..)
                 .filter_map(Result::err)
                 .min_by_key(ban_failure_rank)
-        {
-            return Err(AppError(error));
+            {
+                return Err(AppError(error));
+            }
         }
     }
 
@@ -2818,7 +2851,7 @@ async fn admit_ban(
             repo,
             &event,
             context.as_ref(),
-            &correlation_config,
+            correlation_config,
             Some(group.group_id),
         )
         .await
@@ -2867,7 +2900,7 @@ async fn admit_ban(
         let corroboration_met = CorrelationEngine::check_corroboration(
             source_count,
             derived_confidence,
-            &correlation_config,
+            correlation_config,
             playbook_override,
         ) || (owns_group_pass && group.corroboration_met);
 
@@ -2940,18 +2973,23 @@ async fn admit_ban(
                 let passes = |playbook: &crate::config::Playbook| {
                     playbook.name != waiting
                         && passes_fresh(
-                            &correlation_config,
+                            correlation_config,
                             playbook,
                             source_count,
                             &confidence_triples,
+                            Utc::now(),
                         )
                 };
                 let actor = grant.creation_actor(automation.revision);
+                let candidates = live_rules(&state, repo, &event)
+                    .await
+                    .map_err(|error| AppError(turn.refuse(error)))?;
                 match renew_earned_rule(
                     &state,
                     repo,
                     &event,
-                    &playbooks,
+                    playbooks,
+                    candidates,
                     select,
                     Some(passes),
                     Some(event.event_id),
@@ -3048,7 +3086,7 @@ async fn admit_ban(
         let explanation = CorrelationEngine::compute_explanation(
             &updated_group,
             contributions,
-            &correlation_config,
+            correlation_config,
             playbook_override,
         );
 
@@ -3627,12 +3665,12 @@ fn passes_fresh(
     playbook: &crate::config::Playbook,
     source_count: i32,
     scores: &[crate::correlation::ConfidenceTriple],
+    at: DateTime<Utc>,
 ) -> bool {
     use crate::correlation::CorrelationEngine;
     let gate = playbook.correlation.as_ref();
     let half_life = config.effective_decay_half_life(gate);
-    let confidence =
-        CorrelationEngine::compute_derived_confidence_decayed(scores, Utc::now(), half_life);
+    let confidence = CorrelationEngine::compute_derived_confidence_decayed(scores, at, half_life);
     CorrelationEngine::check_corroboration(source_count, confidence, config, gate)
 }
 
@@ -3644,6 +3682,7 @@ async fn renew_after_refusal(
     state: &AppState,
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
+    (playbooks, correlation): &BanPolicy,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
 ) -> crate::error::Result<Option<serde_json::Value>> {
@@ -3651,43 +3690,52 @@ async fn renew_after_refusal(
     if state.is_shutting_down() || EventScope::for_destination(&destination) == EventScope::Prefix {
         return Ok(None);
     }
+    let candidates = live_rules(state, repo, event).await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
     let (context, _) = crate::policy::resolve_inventory(
         &*state.inventory.read().await,
         &destination,
         &event.victim_ip,
     )?;
-    let (playbooks, correlation) = {
-        let playbooks = state.playbooks.read().await;
-        let correlation = state.correlation_config.read().await;
-        (playbooks.clone(), correlation.clone())
-    };
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     let scope = crate::policy::apply_default_scope(&state.settings, event, None)?;
     let mut sources = Vec::new();
     let mut scores = Vec::new();
+    let mut cutoff = Utc::now();
     if correlation.enabled {
+        // Signals first: one that joins the group meanwhile is then found twice,
+        // never missed, and all of the evidence is from before the cutoff.
+        let context = context.as_ref();
+        let mut cached =
+            unattached_corroborators(state, repo, event, context, correlation, None).await?;
         let group = repo
             .find_open_group(&event.victim_ip, &event.vector)
             .await?;
-        let group = group.map(|group| group.group_id);
-        let mut stored = false;
-        if let Some(id) = group {
-            for found in repo.list_signal_group_events(id).await? {
-                stored |= found.event_id == event.event_id;
+        let mut counted = std::collections::HashSet::new();
+        if let Some(group) = &group {
+            for found in repo.list_signal_group_events(group.group_id).await? {
+                counted.insert(found.event_id);
                 sources.extend(found.source);
                 scores.push((found.confidence, found.source_weight, found.ingested_at));
             }
         }
-        // A refusal after correlation finds its event in the group already.
-        if !stored {
+        // By ID: a signal can lack the note that names its group, and a refusal
+        // after correlation finds its event in the group already.
+        cached.retain(|signal| !counted.contains(&signal.signal_id));
+        cutoff = Utc::now();
+        if group.is_some_and(|group| group.window_expires_at <= cutoff)
+            || cached.iter().any(|signal| signal.expires_at <= cutoff)
+        {
+            return Ok(None);
+        }
+        if !counted.contains(&event.event_id) {
             let weight = correlation.source_weight(&event.source);
             sources.push(event.source.clone());
             scores.push((event.confidence, weight, Some(event.ingested_at)));
         }
-        let context = context.as_ref();
-        for signal in
-            unattached_corroborators(state, repo, event, context, &correlation, group).await?
-        {
+        for signal in cached {
             sources.push(signal.source);
             scores.push((signal.confidence, signal.weight, Some(signal.ingested_at)));
         }
@@ -3697,12 +3745,13 @@ async fn renew_after_refusal(
         state,
         repo,
         event,
-        &playbooks,
+        playbooks,
+        candidates,
         |copy: &AttackEvent| select_one(&policy, copy, context.as_ref(), &scope),
         correlation
             .enabled
             .then_some(|playbook: &crate::config::Playbook| {
-                passes_fresh(&correlation, playbook, source_count, &scores)
+                passes_fresh(correlation, playbook, source_count, &scores, cutoff)
             }),
         None,
         &Guardrails::with_timers(
@@ -3725,6 +3774,19 @@ async fn renew_after_refusal(
     }))
 }
 
+/// The rules an event's source has for its victim, only while resolving the
+/// rule's last event would still end it. Otherwise no alert owns the rule, and
+/// renewals could outlive every alert. That is a matter of events and unbans, so
+/// it holds with correlation off too.
+async fn live_rules(
+    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+) -> crate::error::Result<Vec<Mitigation>> {
+    repo.list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
+        .await
+}
+
 /// While the selected playbook waits for corroboration or after its rule was
 /// refused, renew at most one live police rule that this source created for the
 /// same attack, if current policy would extend it for the same report with only
@@ -3742,6 +3804,7 @@ async fn renew_earned_rule(
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
     playbooks: &crate::config::Playbooks,
+    candidates: Vec<Mitigation>,
     select: impl Fn(&AttackEvent) -> Option<(crate::policy::SelectedIntent, Vec<u16>)>,
     passes: Option<impl Fn(&crate::config::Playbook) -> bool>,
     waiting: Option<Uuid>,
@@ -3749,12 +3812,6 @@ async fn renew_earned_rule(
     actor: &crate::observability::CreationActor,
     turn: &Turn,
 ) -> crate::error::Result<Option<(Mitigation, String, Vec<u16>)>> {
-    // Only while resolving the rule's last event would still end it. Otherwise
-    // no alert owns the rule, and renewals could outlive every alert. That is a
-    // matter of events and unbans, so it holds with correlation off too.
-    let candidates = repo
-        .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
-        .await?;
     let now = state.clock.now();
     let renewable = |rule: &Mitigation| {
         let record = rule.policy_record()?;

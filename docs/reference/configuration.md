@@ -1830,14 +1830,15 @@ playbook](#match-criteria) all apply, with these
 differences:
 
 - The refusal must be about the larger rule itself: its action, TTL, lifetime,
-  ports, match, quota or creation rate, or a blackhole that is disabled, invalid
-  or that the speaker or lease can't carry. A safelisted or unowned destination,
-  a denied source or prefix, a pause, a conflict with another rule, a shutdown,
-  a lost fence and a database error renew nothing. In an event with several
-  rules, every refusal must qualify.
+  ports, match, quota or creation rate, or a blackhole that is disabled or
+  invalid. A safelisted or unowned destination, a denied source or prefix, a
+  pause, a conflict with another rule, a shutdown, a lost fence and any server
+  error renew nothing. In an event with several rules, every refusal must
+  qualify.
 - With correlation on, the smaller playbook's gate counts the open signal group,
-  the cached corroborating signals and this event. An event refused before
-  correlation isn't stored and joins no group.
+  the cached corroborating signals and this event, each once. If the group's
+  window or a cached signal ends while prefixd reads them, nothing is renewed.
+  An event refused before correlation isn't stored and joins no group.
 - With correlation off there is no gate, and the rule may have been created
   without one. The other conditions hold. The rule's last event must still be
   from the same source and not resolved, because that event's unban is what ends
@@ -1846,12 +1847,21 @@ differences:
   or the smaller playbook would now produce a rule for other ports, nothing is
   renewed.
 
-The rule keeps its last event, so the end of the larger alert does not withdraw
-it. If the renewal would pass `max_lifetime_seconds`, or fails for any reason,
-the rule keeps its expiry and the event gets the plain refusal. The answer and
-the `reject` audit entry name the renewed rule in
-[`details.renewed`](api.md#rule-renewed-after-a-refusal). A blackhole that the
-speaker or lease can't carry answers `500` and, as before, writes no audit entry.
+The playbooks and correlation settings that decided the ban also decide the
+renewal. A change you save meanwhile applies to the next event.
+
+The rule keeps its last event, so an unban that names the larger alert, as
+Alertmanager's does, leaves the rule alone. An unban for the host doesn't name an
+alert: single and batch events, FastNetMon host unbans and generic webhooks still
+withdraw the rule when the larger attack ends.
+
+The answer and the `reject` audit entry name the renewed rule in
+[`details.renewed`](api.md#rule-renewed-after-a-refusal). If the renewal would
+pass `max_lifetime_seconds`, or fails before the database commits it, the rule
+keeps its expiry and the event gets the plain refusal. If the database's reply
+to the commit is lost, the answer is also the plain refusal, but the expiry may
+have moved. The audit entry then has `renewal_unconfirmed` with the mitigation
+ID; check the rule's `expires_at`.
 
 #### Test playbooks before you save them
 
