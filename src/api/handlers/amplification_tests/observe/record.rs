@@ -1,5 +1,5 @@
 //! What an observing playbook would have done is recorded, and changes nothing.
-use super::super::waiting::{advance, alert, answer_of, post, refused, waiting};
+use super::super::waiting::{advance, alert, post, refused, waiting};
 use super::*;
 use crate::clock::Clock as _;
 use crate::domain::{ObservedEffect, ObservedResult, ObservedRule, RefusalScope};

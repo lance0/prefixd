@@ -1,4 +1,5 @@
 //! Records on PostgreSQL: order, bounds, the list, and no part in real work.
+use super::super::super::waiting::answer_of;
 use super::*;
 use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter, postgres, wait_sync_rep};
 use crate::db::{ObservedListParams, Repository, RepositoryTrait};
