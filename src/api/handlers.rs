@@ -779,7 +779,7 @@ fn clamp_limit(limit: u32) -> u32 {
     limit.min(MAX_PAGE_LIMIT)
 }
 
-use crate::domain::{MAX_STRING_LEN, MAX_USERNAME_LEN, validate_string_len};
+use crate::domain::{MAX_STRING_LEN, MAX_USERNAME_LEN, refuse_nul, validate_string_len};
 
 /// A withdrawal records why the operator acted, so its reason must contain
 /// text and fit the shared text limits before the lifecycle lock is taken.
@@ -1030,6 +1030,15 @@ pub struct WithdrawRequest {
 }
 // Handlers
 
+/// The fixed log classification of a submitted event action; never the value.
+fn action_class(action: &str) -> &'static str {
+    match action {
+        "ban" => "ban",
+        "unban" => "unban",
+        _ => "unknown",
+    }
+}
+
 /// Ingest an attack event from a detector
 #[utoipa::path(
     post,
@@ -1070,7 +1079,7 @@ pub async fn ingest_event(
         "unban" => handle_unban(state, &grant, input).await,
         "ban" => handle_ban(state, &grant, input).await,
         unknown => {
-            tracing::warn!(action = %unknown, "unknown action type");
+            tracing::warn!(action = %action_class(unknown), "unknown action type");
             Err(AppError(PrefixdError::InvalidRequest(
                 "unknown action; expected 'ban' or 'unban'".into(),
             )))
@@ -1955,7 +1964,7 @@ async fn reject_corroborating_source(
     }
     tracing::warn!(
         source = %source,
-        action = %action,
+        action = %action_class(action),
         "rejected /v1/events from corroborating-only source"
     );
     Err(AppError(PrefixdError::InvalidRequest(format!(
@@ -3943,9 +3952,9 @@ pub async fn list_events(
     tag = "mitigations",
     params(
         ("status" = Option<String>, Query, description = "Comma-separated exact statuses: active, expired or withdrawn, the statuses this version stores. Legacy pending, escalated and rejected are accepted and match stored rows, but this version produces none of them; rejected is no longer produced since 0.20.0, and rows stored by 0.19 and earlier remain. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses: `withdrawing` alone selects only pending rows, and `active,withdrawing` selects active rows or pending rows. Every token must be valid and nonempty"),
-        ("customer_id" = Option<String>, Query, description = "Filter by customer ID"),
+        ("customer_id" = Option<String>, Query, description = "Exact case-sensitive customer ID without NUL"),
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
-        ("victim_ip" = Option<String>, Query, description = "Filter by host IP or exact CIDR, compared in canonical form (any IPv6 spelling, IPv4-mapped hosts as IPv4); no containment matching. A value that is not an address is compared as sent"),
+        ("victim_ip" = Option<String>, Query, description = "Filter by host IP or exact CIDR without NUL, compared in canonical form (any IPv6 spelling, IPv4-mapped hosts as IPv4); no containment matching. A value that is not an address is compared as sent"),
         ("pop" = Option<String>, Query, description = "Exact case-sensitive POP; omitted or literal 'all' lists every POP. Empty/NUL identifiers are invalid."),
         ("acknowledged" = Option<bool>, Query, description = "Filter by acknowledged status"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100)"),
@@ -3955,7 +3964,7 @@ pub async fn list_events(
     ),
     responses(
         (status = 200, description = "List of mitigations", body = MitigationsListResponse),
-        (status = 400, description = "Invalid date/status/POP/search filter or invalid/superseded mitigation cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid customer/victim/date/status/POP/search filter or invalid/superseded mitigation cursor", body = ErrorResponse)
     )
 )]
 pub async fn list_mitigations(
@@ -3964,6 +3973,15 @@ pub async fn list_mitigations(
     Query(query): Query<ListMitigationsQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
     require_auth(&principal)?;
+
+    for (field, value) in [
+        ("customer_id", query.customer_id.as_deref()),
+        ("victim_ip", query.victim_ip.as_deref()),
+    ] {
+        if let Err(error) = refuse_nul(field, value) {
+            return Ok(AppError(error).into_response());
+        }
+    }
 
     let mut withdrawing = false;
     let status_filter = match query

@@ -80,7 +80,7 @@ pub struct ListSignalGroupsQuery {
     tag = "signal-groups",
     params(
         ("status" = Option<String>, Query, description = "Exact status: open, resolved or expired; empty or unknown values are invalid"),
-        ("vector" = Option<String>, Query, description = "Filter by attack vector"),
+        ("vector" = Option<String>, Query, description = "Exact case-sensitive attack vector without NUL"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque s1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
@@ -88,7 +88,7 @@ pub struct ListSignalGroupsQuery {
     ),
     responses(
         (status = 200, description = "List of signal groups", body = SignalGroupsListResponse),
-        (status = 400, description = "Invalid date/status filter or invalid/superseded signal-group cursor", body = ErrorResponse),
+        (status = 400, description = "Invalid vector/date/status filter or invalid/superseded signal-group cursor", body = ErrorResponse),
         (status = 401, description = "Authentication required"),
     )
 )]
@@ -98,6 +98,9 @@ pub async fn list_signal_groups(
     Query(query): Query<ListSignalGroupsQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
     require_auth(&principal)?;
+    if let Err(error) = refuse_nul("vector", query.vector.as_deref()) {
+        return Ok(AppError(error).into_response());
+    }
 
     let status_filter = match query.status.as_deref().map(str::parse).transpose() {
         Ok(status) => status,
@@ -1597,6 +1600,7 @@ pub async fn ingest_corroborator(
     crate::api::error::UniqueJson(input): crate::api::error::UniqueJson<CorroboratorInput>,
 ) -> impl IntoResponse {
     require_ingest(&principal).map_err(AppError)?;
+    refuse_nul("source", Some(&input.source)).map_err(AppError)?;
     if input.source.len() > super::MAX_STRING_LEN {
         return Err(AppError(PrefixdError::InvalidRequest(
             "source exceeds maximum length".into(),
@@ -1882,10 +1886,11 @@ pub struct CachedCorroboratorBySource {
     tag = "signals",
     params(
         ("limit"  = Option<u32>,    Query, description = "Page size, default 100, max 1000"),
-        ("source" = Option<String>, Query, description = "Filter by signal source"),
+        ("source" = Option<String>, Query, description = "Exact case-sensitive signal source without NUL"),
     ),
     responses(
         (status = 200, description = "Cached corroborator listing", body = CachedCorroboratorsResponse),
+        (status = 400, description = "Invalid source filter", body = ErrorResponse),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Admin role required"),
     )
@@ -1894,9 +1899,12 @@ pub async fn list_cached_corroborators_handler(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Query(query): Query<CachedCorroboratorsQuery>,
-) -> Result<Json<CachedCorroboratorsResponse>, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     use crate::domain::OperatorRole;
     require_role(&principal, OperatorRole::Admin)?;
+    if let Err(error) = refuse_nul("source", query.source.as_deref()) {
+        return Ok(AppError(error).into_response());
+    }
 
     let limit = query.limit.unwrap_or(100).clamp(1, 1000) as i64;
     let now = chrono::Utc::now();
@@ -1931,7 +1939,8 @@ pub async fn list_cached_corroborators_handler(
         total,
         by_source,
         signals,
-    }))
+    })
+    .into_response())
 }
 
 /// Recompute a signal group's derived_confidence, source_count and

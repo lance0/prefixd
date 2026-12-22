@@ -829,6 +829,7 @@ impl ScrubberController {
             .parse()
             .map_err(|_| PrefixdError::InvalidRequest("diversion needs a host CIDR".into()))?;
         nlri.dst_prefix = prefix.to_string();
+        crate::domain::refuse_nul("reason", Some(&req.reason))?;
         if prefix.prefix_len() != prefix.max_prefix_len()
             || !profile
                 .destinations
@@ -1086,6 +1087,8 @@ impl ScrubberController {
         actor: &str,
         reason: String,
     ) -> std::result::Result<Diversion, DiversionWithdrawalFailure> {
+        crate::domain::refuse_nul("reason", Some(&reason))
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
         if reason.trim().is_empty() || reason.len() > 1024 {
             return Err(DiversionWithdrawalFailure::not_saved(
                 PrefixdError::InvalidReason(

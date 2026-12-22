@@ -121,14 +121,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A ban with a blank source, a negative `bps` or `pps`, a NUL character or an
   adapter event ID over 1024 bytes is now refused, with `400` or as a failed
   item. Detectors don't resend it, so fix the sender first.
-- **Send operator text without NUL, and use certificates in mTLS mode.** A NUL
-  in a mitigation reason, withdrawal or extension reason, safelist prefix or
-  reason, automation reason or diversion reason now gets
-  `400 validation_failed` naming the field, and nothing is stored or sent to the
-  speaker. `POST /v1/auth/login` now returns `403 login_disabled_mtls` in mTLS
-  mode without creating a session. See
+- **Send operator and configuration text without NUL, and use certificates in
+  mTLS mode.** A NUL in a mitigation reason, withdrawal or extension reason,
+  safelist prefix or reason, VPN scope, automation reason or diversion reason
+  now gets `400 validation_failed` naming the field, and nothing is stored or
+  sent to the speaker. NUL in the mitigation `customer_id`/`victim_ip` filters,
+  signal-group `vector` or corroborator cache `source` returns `400` instead of
+  `500`. Unknown action logs record a fixed classification, never submitted
+  text. Stored configuration text that reaches PostgreSQL or a mitigation
+  reason refuses NUL at load, reload, `--check`, saves and preview drafts. See
+  [configuration text](docs/how-to/upgrading.md#check-configuration-text-for-nul),
   [operator text](docs/reference/api.md#operator-text) and
   [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
+  `POST /v1/auth/login` now returns `403 login_disabled_mtls` in mTLS mode
+  without creating a session.
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.

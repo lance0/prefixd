@@ -100,6 +100,7 @@ pub async fn extend_flowspec_lifetime(
     actor: String,
     reason: String,
 ) -> Result<LifetimeExtensionOutcome> {
+    super::refuse_nul("reason", Some(&reason))?;
     if reason.trim().is_empty() || reason.len() > 1024 {
         return Err(PrefixdError::InvalidRequest(
             "reason must contain text and be at most 1024 UTF-8 bytes".into(),

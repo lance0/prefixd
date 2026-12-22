@@ -2,6 +2,8 @@
 
 mod common;
 
+use common::log_capture::{CapturedLogs, capture};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use argon2::{Argon2, PasswordHasher};
@@ -80,11 +82,12 @@ fn state_settings(ctx: &common::TestContext, mode: OperationMode) -> Settings {
     settings
 }
 
-async fn build_app(
+async fn build_app_in(
     ctx: &common::TestContext,
     settings: Settings,
     speaker: Arc<MockAnnouncer>,
-) -> Router {
+    config_dir: PathBuf,
+) -> (Router, Arc<AppState>) {
     let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
     let binding = ctx
         .repo
@@ -97,12 +100,23 @@ async fn build_app(
         common::test_playbooks(),
         ctx.repo.clone(),
         speaker,
-        ".".into(),
+        config_dir,
     )
     .unwrap()
     .with_speaker_binding(binding)
     .unwrap();
-    prefixd::api::create_test_router(state)
+    let app = prefixd::api::create_test_router(state.clone());
+    (app, state)
+}
+
+async fn build_app(
+    ctx: &common::TestContext,
+    settings: Settings,
+    speaker: Arc<MockAnnouncer>,
+) -> Router {
+    build_app_in(ctx, settings, speaker, PathBuf::from("."))
+        .await
+        .0
 }
 
 async fn send(
@@ -134,16 +148,17 @@ async fn send(
     (status, headers, value, text)
 }
 
-async fn counts(ctx: &common::TestContext) -> (i64, i64, i64, i64, i64, i64, i64) {
-    sqlx::query_as(
-        "SELECT
-            (SELECT COUNT(*) FROM mitigations),
-            (SELECT COUNT(*) FROM events),
-            (SELECT COUNT(*) FROM audit_log),
-            (SELECT COUNT(*) FROM safelist),
-            (SELECT COUNT(*) FROM scrubber_diversions),
-            (SELECT COUNT(*) FROM withdrawal_requests),
-            (SELECT COUNT(*) FROM automation_controls)",
+async fn stored_snapshot(ctx: &common::TestContext) -> String {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'mitigations', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.mitigation_id) FROM mitigations t), '[]'::jsonb),
+            'events', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.event_id) FROM events t), '[]'::jsonb),
+            'audit_log', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.audit_id) FROM audit_log t), '[]'::jsonb),
+            'safelist', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.prefix) FROM safelist t), '[]'::jsonb),
+            'scrubber_diversions', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM scrubber_diversions t), '[]'::jsonb),
+            'withdrawal_requests', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.operation_id) FROM withdrawal_requests t), '[]'::jsonb),
+            'automation_controls', COALESCE((SELECT jsonb_agg(to_jsonb(t) ORDER BY t.pop) FROM automation_controls t), '[]'::jsonb)
+        )::text",
     )
     .fetch_one(&ctx.pool)
     .await
@@ -165,10 +180,13 @@ async fn expect_nul(
     field: &str,
     withdrawal: bool,
 ) {
-    let before = counts(ctx).await;
-    let rules_before = speaker.list_active().await.unwrap().len();
+    let before = stored_snapshot(ctx).await;
+    let rules_before = serde_json::to_value(speaker.list_active().await.unwrap()).unwrap();
+    let calls_before = speaker.mutation_calls();
     let (status, _, value, text) = send(app, method, path, Some(body)).await;
-    let after = counts(ctx).await;
+    let after = stored_snapshot(ctx).await;
+    let rules_after = serde_json::to_value(speaker.list_active().await.unwrap()).unwrap();
+    let calls_after = speaker.mutation_calls();
     let expected_error = format!("invalid request: {field} {NUL_FIELD}");
     let mut wrong = Vec::new();
     if status != StatusCode::BAD_REQUEST {
@@ -187,14 +205,48 @@ async fn expect_nul(
         wrong.push("echoed the value".into());
     }
     if after != before {
-        wrong.push(format!("stored rows {before:?} -> {after:?}"));
+        wrong.push(format!("stored rows changed: {before} -> {after}"));
     }
-    if speaker.list_active().await.unwrap().len() != rules_before {
-        wrong.push("sent a speaker change".into());
+    if rules_after != rules_before {
+        wrong.push("speaker rules changed".into());
+    }
+    if calls_after != calls_before {
+        wrong.push(format!(
+            "speaker mutation calls {calls_before} -> {calls_after}"
+        ));
     }
     if !wrong.is_empty() {
         failures.push(format!("{method} {path}: {}: {text}", wrong.join(", ")));
     }
+}
+
+async fn seed_any_mitigation(ctx: &common::TestContext) -> Uuid {
+    let mut mitigation = Mitigation::from_intent(
+        MitigationIntent {
+            event_id: Uuid::new_v4(),
+            customer_id: Some("cust_integration".into()),
+            service_id: None,
+            pop: "test-pop".into(),
+            match_criteria: MatchCriteria {
+                dst_prefix: String::new(),
+                src_prefix: Some("198.51.100.0/24".into()),
+                protocol: Some(17),
+                dst_ports: vec![53],
+                ..Default::default()
+            },
+            action_type: ActionType::Discard,
+            action_params: ActionParams::default(),
+            ttl_seconds: 120,
+            reason: "source-only detector event".into(),
+            unban_hold_seconds: 0,
+        },
+        "any".into(),
+        AttackVector::UdpFlood,
+    );
+    mitigation.activate();
+    mitigation.origin_mode = Some(OperationMode::Enforced);
+    ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+    mitigation.mitigation_id
 }
 
 async fn seed_live_mitigation(ctx: &common::TestContext) -> Uuid {
@@ -277,6 +329,24 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
         "POST",
         "/v1/vpn/mitigations",
         &json!({
+            "scope": format!("V4\0{SENTINEL}"),
+            "rule": {
+                "victim_ip": "203.0.113.10", "protocol": "udp", "dst_ports": [53],
+                "action": "discard", "ttl_seconds": 60, "reason": "scope check"
+            }
+        }),
+        "scope",
+        false,
+    )
+    .await;
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        "/v1/vpn/mitigations",
+        &json!({
             "scope": "V4",
             "rule": {
                 "victim_ip": "203.0.113.10", "protocol": "udp", "dst_ports": [53],
@@ -325,6 +395,19 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
         false,
     )
     .await;
+    let long_nul = format!("{}\0{SENTINEL}", "a".repeat(1024));
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &enforced,
+        &enforced_speaker,
+        "POST",
+        &format!("/v1/mitigations/{mitigation_id}/extend"),
+        &json!({ "ttl_seconds": 600, "reason": long_nul }),
+        "reason",
+        false,
+    )
+    .await;
     expect_nul(
         &mut failures,
         &ctx,
@@ -360,6 +443,18 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
         "/v1/safelist",
         &json!({ "prefix": "198.51.100.0/24", "reason": reason }),
         "reason",
+        false,
+    )
+    .await;
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        "/v1/safelist",
+        &json!({ "prefix": format!("198.51.100.0/24\0{SENTINEL}") }),
+        "prefix",
         false,
     )
     .await;
@@ -427,6 +522,24 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
     )
     .await;
 
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        "/v1/vpn/diversions",
+        &json!({
+            "scope": format!("V4\0{SENTINEL}"),
+            "diversion": {
+                "profile": "vpn", "scope": scope, "ttl_seconds": 180,
+                "reason": "scope check"
+            }
+        }),
+        "scope",
+        false,
+    )
+    .await;
     let vpn_preview = json!({
         "scope": "V4",
         "diversion": {
@@ -461,6 +574,22 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
     )
     .await;
 
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        "/v1/diversions",
+        &json!({
+            "profile": "d", "scope": scope, "ttl_seconds": 180,
+            "reason": format!("{}\0{SENTINEL}", "a".repeat(1024)),
+            "confirmation": confirmation
+        }),
+        "reason",
+        false,
+    )
+    .await;
     let valid = json!({
         "profile": "d", "scope": scope, "ttl_seconds": 180,
         "reason": "rehearsal", "confirmation": confirmation
@@ -478,6 +607,36 @@ async fn operator_text_nul_is_refused_before_storage_on_every_write_route() {
         &json!({ "reason": reason }),
         "reason",
         true,
+    )
+    .await;
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        &format!("/v1/diversions/{diversion_id}/withdraw"),
+        &json!({
+            "reason": format!("{}\0{SENTINEL}", "a".repeat(1024))
+        }),
+        "reason",
+        true,
+    )
+    .await;
+    expect_nul(
+        &mut failures,
+        &ctx,
+        &app,
+        &speaker,
+        "POST",
+        "/v1/signals/corroborator",
+        &json!({
+            "source": format!("{}\0{SENTINEL}", "a".repeat(1024)),
+            "vector": "udp_flood",
+            "confidence": 0.5
+        }),
+        "source",
+        false,
     )
     .await;
     let row: (String, Option<String>) = sqlx::query_as(
@@ -601,4 +760,302 @@ async fn mtls_password_login_is_refused_without_a_session_and_credentials_still_
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refused_nul_playbook_save_and_reload_keep_previous_playbooks_active() {
+    let ctx = common::TestContext::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        include_str!("../configs/prefixd.yaml"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("inventory.yaml"),
+        include_str!("../configs/inventory.yaml"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        include_str!("../configs/playbooks.yaml"),
+    )
+    .unwrap();
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, state) = build_app_in(
+        &ctx,
+        state_settings(&ctx, OperationMode::Enforced),
+        speaker.clone(),
+        dir.path().to_path_buf(),
+    )
+    .await;
+    let marker = "seed-nul-playbook-save";
+    let (status, _, current, text) = send(&app, "GET", "/v1/config/playbooks", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let revision = current["revision"].as_str().unwrap().to_owned();
+    let mut bad_playbooks = current["playbooks"].clone();
+    bad_playbooks[0]["name"] = json!(format!("bad\0{marker}"));
+    let bad_body = json!({"playbooks": bad_playbooks.clone(), "revision": revision});
+    let (status, _, answer, text) =
+        send(&app, "PUT", "/v1/config/playbooks", Some(&bad_body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert_eq!(answer["code"], "validation_failed", "{text}");
+    let errors = answer["details"]["errors"].as_array().unwrap();
+    assert!(
+        errors.iter().any(|error| {
+            error.as_str() == Some("playbook[0]: name must not contain a NUL character")
+        }),
+        "{text}"
+    );
+    assert!(!text.contains(marker), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap(),
+        include_str!("../configs/playbooks.yaml")
+    );
+    let (_, _, after, _) = send(&app, "GET", "/v1/config/playbooks", None).await;
+    assert_eq!(after["playbooks"][0]["name"], "udp_flood");
+
+    let event = |id: &str, n: &str| {
+        json!({
+            "event_id": id, "timestamp": "2026-12-22T00:00:00Z", "source": "sample",
+            "victim_ip": format!("203.0.113.{n}"), "vector": "udp_flood", "confidence": 0.9
+        })
+    };
+    let mut preview_event = event("nul-playbook-preview", "10");
+    let fields = preview_event.as_object_mut().unwrap();
+    fields.remove("event_id");
+    fields.remove("timestamp");
+    let preview = json!({
+        "event": preview_event,
+        "policy": {"kind": "draft", "playbooks": bad_playbooks.clone()}
+    });
+    let (status, _, answer, text) = send(&app, "POST", "/v1/events/preview", Some(&preview)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert_eq!(answer["code"], "validation_failed", "{text}");
+    assert!(
+        answer["details"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error.as_str()
+                == Some("playbook[0]: name must not contain a NUL character")),
+        "{text}"
+    );
+    assert!(!text.contains(marker), "{text}");
+
+    let (status, _, first, text) = send(
+        &app,
+        "POST",
+        "/v1/events",
+        Some(&event("nul-playbook-ban-1", "10")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    assert!(first["mitigation_id"].is_string(), "{text}");
+    assert_eq!(speaker.announced_count().await, 1);
+
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        json!({"playbooks": bad_playbooks}).to_string(),
+    )
+    .unwrap();
+    let error = state.reload_config().await.unwrap_err().to_string();
+    assert!(
+        error.contains("playbook[0]: name must not contain a NUL character"),
+        "{error}"
+    );
+    assert!(!error.contains(marker), "{error}");
+    let (_, _, reloaded, _) = send(&app, "GET", "/v1/config/playbooks", None).await;
+    assert_eq!(reloaded["playbooks"][0]["name"], "udp_flood");
+
+    let (status, _, second, text) = send(
+        &app,
+        "POST",
+        "/v1/events",
+        Some(&event("nul-playbook-ban-2", "11")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+    assert!(second["mitigation_id"].is_string(), "{text}");
+    assert_eq!(speaker.announced_count().await, 2);
+}
+
+#[tokio::test]
+async fn list_filters_refuse_nul_and_keep_ordinary_matches() {
+    let ctx = common::TestContext::new().await;
+    let speaker = Arc::new(MockAnnouncer::new());
+    let app = build_app(&ctx, state_settings(&ctx, OperationMode::DryRun), speaker).await;
+    let live = seed_live_mitigation(&ctx).await;
+    let any = seed_any_mitigation(&ctx).await;
+    let marker = "seed-nul-list-filter";
+    let bad_customer_value = format!("cust\0{marker}");
+    let bad_victim_value = format!("any\0{marker}");
+    let bad_customer = urlencoding::encode(&bad_customer_value);
+    let bad_victim = urlencoding::encode(&bad_victim_value);
+    let mut failures = Vec::new();
+    for (path, field) in [
+        (
+            format!("/v1/mitigations?customer_id={bad_customer}"),
+            "customer_id",
+        ),
+        (
+            format!("/v1/mitigations?victim_ip={bad_victim}"),
+            "victim_ip",
+        ),
+        (
+            "/v1/signal-groups?vector=udp_flood%00".to_string(),
+            "vector",
+        ),
+        (
+            "/v1/signals/corroborator/cache?source=sample%00".to_string(),
+            "source",
+        ),
+    ] {
+        let (status, _, answer, text) = send(&app, "GET", &path, None).await;
+        if status != StatusCode::BAD_REQUEST
+            || answer["code"] != "validation_failed"
+            || answer["error"] != format!("invalid request: {field} {NUL_FIELD}")
+            || text.contains(marker)
+        {
+            failures.push(format!("{path}: {status} {text}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+
+    let (status, _, rows, text) = send(
+        &app,
+        "GET",
+        "/v1/mitigations?customer_id=cust_integration",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        rows["mitigations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["mitigation_id"] == live.to_string())
+    );
+    let (status, _, rows, text) =
+        send(&app, "GET", "/v1/mitigations?victim_ip=203.0.113.10", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        rows["mitigations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["mitigation_id"] == live.to_string())
+    );
+    let (status, _, rows, text) = send(&app, "GET", "/v1/mitigations?victim_ip=any", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        rows["mitigations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["mitigation_id"] == any.to_string())
+    );
+    let (status, _, _, text) = send(&app, "GET", "/v1/signal-groups?vector=udp_flood", None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _, _, text) = send(
+        &app,
+        "GET",
+        "/v1/signals/corroborator/cache?source=sample",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+#[tokio::test]
+async fn unknown_action_logs_fixed_classification_without_submitted_text() {
+    let ctx = common::TestContext::new().await;
+    let mut settings = state_settings(&ctx, OperationMode::DryRun);
+    settings.correlation = serde_json::from_value(json!({
+        "enabled": true,
+        "sources": {"witness": {"mode": "corroborating", "match_dimensions": ["pop"]}}
+    }))
+    .unwrap();
+    let speaker = Arc::new(MockAnnouncer::new());
+    let app = build_app(&ctx, settings, speaker).await;
+    let logs = CapturedLogs::default();
+    let _capture = capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let marker = "seed-unknown-action";
+    let event = |source: &str, id: &str| {
+        json!({
+            "event_id": id, "timestamp": "2026-12-22T00:00:00Z", "source": source,
+            "victim_ip": "203.0.113.10", "vector": "udp_flood",
+            "action": format!("review\0{marker}")
+        })
+    };
+    let mut failures = Vec::new();
+    let (status, _, answer, text) = send(
+        &app,
+        "POST",
+        "/v1/events",
+        Some(&event("sample", "unknown-action-1")),
+    )
+    .await;
+    if status != StatusCode::BAD_REQUEST
+        || answer["code"] != "validation_failed"
+        || text.contains(marker)
+    {
+        failures.push(format!("unknown action response: {status} {text}"));
+    }
+    let captured = logs.text();
+    if !captured.contains("unknown action type") {
+        failures.push(format!("unknown action warning missing: {captured}"));
+    }
+    if !captured.contains("action=unknown") {
+        failures.push(format!("unknown action classification missing: {captured}"));
+    }
+    if captured.contains(marker) {
+        failures.push(format!("unknown action log leaked marker: {captured}"));
+    }
+
+    logs.clear();
+    let (status, _, answer, text) = send(
+        &app,
+        "POST",
+        "/v1/events",
+        Some(&event("witness", "unknown-action-2")),
+    )
+    .await;
+    if status != StatusCode::BAD_REQUEST
+        || answer["code"] != "validation_failed"
+        || text.contains(marker)
+    {
+        failures.push(format!("corroborating refusal response: {status} {text}"));
+    }
+    let captured = logs.text();
+    if !captured.contains("rejected /v1/events from corroborating-only source") {
+        failures.push(format!("corroborating refusal warning missing: {captured}"));
+    }
+    if !captured.contains("action=unknown") {
+        failures.push(format!(
+            "corroborating refusal classification missing: {captured}"
+        ));
+    }
+    if captured.contains(marker) {
+        failures.push(format!(
+            "corroborating refusal log leaked marker: {captured}"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

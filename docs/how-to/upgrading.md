@@ -133,21 +133,44 @@ A NUL character in operator-supplied text now returns `400 validation_failed`
 naming the field and stores nothing; the message never repeats the value. This
 covers the `reason` of manual and VPN mitigation creation, lifetime extension,
 single and bulk withdrawal, safelist additions, automation pause and resume,
-and diversion creation and withdrawal, plus the safelist `prefix` path.
+and diversion creation and withdrawal, plus the safelist `prefix` and VPN
+`scope` paths.
 Withdrawal routes keep `"withdrawal": "not_saved"`. Earlier releases answered
 `500` for manual, VPN and safelist writes, accepted some escaped NUL values in
 audit or diversion snapshots and lifetime extensions, and gave a generic
-`invalid_reason` or reason-text error on withdrawals and automation. Check
+`invalid_reason` or reason-text error on withdrawals and automation. The list
+filters `GET /v1/mitigations` (`customer_id`, `victim_ip`),
+`GET /v1/signal-groups` (`vector`) and `GET /v1/signals/corroborator/cache`
+(`source`) now return `400 validation_failed` for NUL instead of `500`;
+ordinary exact matches, including `victim_ip=any`, are unchanged. Check
 operator tooling and scripts that pass free text, and treat the field-named
 `400` as permanent rather than retrying it.
+
+### Check configuration text for NUL
+
+`prefixd` refuses to start or reload when a playbook name or another stored
+configuration field contains a NUL character. This covers `pop`, the OIDC
+issuer, inventory `customer_id`, service `service_id` and `name`, asset
+`interface`, playbook match `source`, `customer_id` and `service_id`, webhook
+adapter `source_id_prefix`, and scrubber profile `id`, `revision`, `scope`,
+`policy_binding`, `qualification_receipt` and `return_leg.policy_binding`. Run
+`prefixd --check` with the new binary before upgrading, then remove or replace
+any refused value. `PUT /v1/config/playbooks`, event preview drafts and the
+other configuration saves refuse the same values with `400 validation_failed`;
+playbook-name errors name the playbook position, never the value. PostgreSQL
+cannot store NUL in text or JSONB; earlier releases accepted some of these
+values and failed on a later attack, mitigation, diversion or sign-in. See
+[configuration validation](../reference/configuration.md#validation).
 
 ### Password login is refused in mTLS mode
 
 `POST /v1/auth/login` now returns `403 login_disabled_mtls` in
 `http.auth.mode: mtls`. mTLS clients authenticate by certificate, and a
-password session is never used in that mode; no session row, cookie or
-`last_login_at` update is written. Use a client certificate for API access and
-switch to `http.auth.mode: credentials` for the dashboard. `none` mode keeps
+password session does not authorize API requests in that mode; no session row,
+cookie or `last_login_at` update is written. A leftover cookie can still be
+read by `/v1/auth/me`, but it does not authorize operational requests in `mtls`
+mode. Use a client certificate for API access and switch to
+`http.auth.mode: credentials` for the dashboard. `none` mode keeps
 `login_disabled`, and credentials-mode password login is unchanged. See
 [login](../reference/api.md#login) and
 [authentication modes](../reference/api.md#authentication).

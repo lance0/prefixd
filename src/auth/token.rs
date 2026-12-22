@@ -274,7 +274,7 @@ pub async fn revoke(
     now: DateTime<Utc>,
 ) -> Result<ApiToken> {
     if !is_valid_token_name(name) {
-        return Err(PrefixdError::NotFound("token not found".into()));
+        return Err(PrefixdError::NotFound(format!("token {name:?} not found")));
     }
     // The audit row names the token; scope and binding come from the stored row.
     let stored = repo
@@ -282,11 +282,11 @@ pub async fn revoke(
         .await?
         .into_iter()
         .find(|token| token.name == name)
-        .ok_or_else(|| PrefixdError::NotFound("token not found".into()))?;
+        .ok_or_else(|| PrefixdError::NotFound(format!("token {name:?} not found")))?;
     let token = repo
         .revoke_api_token(name, actor, now, &audit(actor, "api_token.revoke", &stored))
         .await?
-        .ok_or_else(|| PrefixdError::NotFound("token not found".into()))?;
+        .ok_or_else(|| PrefixdError::NotFound(format!("token {name:?} not found")))?;
     tracing::info!(token = %token.name, revoked_by = %actor, "API token revoked");
     Ok(token)
 }

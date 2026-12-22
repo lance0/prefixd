@@ -377,11 +377,14 @@ Every write route refuses a NUL character in operator-supplied text before it
 stores a row or sends a speaker change. This covers `reason` on manual and VPN
 mitigation creation, lifetime extension, single and bulk withdrawal, safelist
 additions, automation pause and resume, and diversion creation and withdrawal,
-plus the safelist `prefix` path. The answer is `400 validation_failed` with
+plus the safelist `prefix` and VPN `scope` paths. The answer is
+`400 validation_failed` with
 `invalid request: <field> must not contain a NUL character`; withdrawal routes
 keep their `"withdrawal": "not_saved"` body. The message names the field and
-never the value. Usernames, token names, token sources and POPs already use
-restricted character sets that exclude NUL.
+never the value. NUL is checked before length limits. Usernames, token names,
+token sources and POPs already use restricted character sets that exclude NUL.
+Configuration files and saves refuse NUL in stored configuration text as
+described under [configuration validation](configuration.md#validation).
 
 Confidence validation includes adapter-mapped events, after their existing
 confidence normalization. Generic webhook adapters
@@ -1227,9 +1230,9 @@ Authorization: Bearer <token>
 | Param | Type | Description |
 |-------|------|-------------|
 | `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses, like any other multi-value status filter: `status=withdrawing` alone selects only rows with a pending request, and `status=active,withdrawing` selects rows whose stored status is `active` or that have a pending request |
-| `customer_id` | string | Filter by customer |
+| `customer_id` | string | Exact case-sensitive customer ID without NUL |
 | `q` | string | Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; at most 256 UTF-8 bytes and no NUL. Empty matches every row; `%`, `_` and backslash have no wildcard meaning |
-| `victim_ip` | string | Filter by target: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
+| `victim_ip` | string | Filter by target without NUL: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
@@ -1239,7 +1242,9 @@ Authorization: Bearer <token>
 
 `q` combines with the other filters before ordering, cursor continuation and page limits.
 It searches persisted rows, including customer IDs no longer in the current inventory.
-Oversized searches and searches containing NUL return `400`.
+Oversized searches and searches containing NUL return `400`. `customer_id` and
+`victim_ip` containing NUL return `400`; ordinary exact matches, including
+`victim_ip=any`, are unchanged.
 
 A concrete `pop` filters rows before ordering, cursor continuation and page limits.
 Identifiers match stored values exactly, including case, spaces and Unicode;
@@ -2426,7 +2431,7 @@ Authorization: Bearer <token>
 | Param | Type | Description |
 |-------|------|-------------|
 | `status` | string | Filter by status: `open`, `resolved`, `expired` |
-| `vector` | string | Filter by attack vector |
+| `vector` | string | Exact case-sensitive attack vector without NUL; a value containing NUL returns `400` |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `s1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -3092,7 +3097,8 @@ that ingests heavily but never seems to attach.
 **Query parameters:**
 
 - `limit` *(optional, default 100, range 1–1000)* — Page size.
-- `source` *(optional)* — Filter by signal source name.
+- `source` *(optional)* — Exact case-sensitive signal source name without NUL;
+  a value containing NUL returns `400`.
 
 **Response:**
 
@@ -4908,7 +4914,11 @@ before the atomic rename, leave a new file at `0600`, and replace a `.yaml.bak`
 copy through a private temporary file whose mode is never wider than the file.
 The temporary file is removed on failure. A save makes the controller's user
 the file owner and its primary group the group owner unless the directory is
-setgid. See
+setgid. Configuration text that can reach PostgreSQL or a mitigation reason
+refuses NUL on startup, reload, `prefixd --check`, saves and event preview
+drafts, with `400 validation_failed` and `details.errors` naming the position
+or field and never the value; see
+[configuration validation](configuration.md#validation). See
 [keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
 
 ### Config Playbooks

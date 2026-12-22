@@ -581,7 +581,11 @@ impl Playbooks {
                 ("customer_id", &pb.match_criteria.customer_id),
                 ("service_id", &pb.match_criteria.service_id),
             ] {
-                if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
+                if value.as_deref().is_some_and(|value| value.contains('\0')) {
+                    errors.push(format!(
+                        "playbook[{i}]: match.{key} must not contain a NUL character"
+                    ));
+                } else if value.as_ref().is_some_and(|value| value.trim().is_empty()) {
                     errors.push(format!(
                         "playbook[{i}] ({:?}): match.{key} must not be empty",
                         pb.name
@@ -822,6 +826,17 @@ impl Playbooks {
         if self.playbooks.is_empty() {
             errors.push("at least one playbook is required".to_string());
             return errors;
+        }
+
+        let nul_names: Vec<String> = self
+            .playbooks
+            .iter()
+            .enumerate()
+            .filter(|(_, pb)| pb.name.contains('\0'))
+            .map(|(i, _)| format!("playbook[{i}]: name must not contain a NUL character"))
+            .collect();
+        if !nul_names.is_empty() {
+            return nul_names;
         }
 
         errors.extend(self.playbook_errors());
@@ -2468,6 +2483,63 @@ mod matcher_tests {
             include_str!("../../tests/fixtures/playbooks/shipped-0.27.0.yaml"),
         ] {
             Playbooks::from_yaml(yaml).unwrap();
+        }
+    }
+
+    #[test]
+    fn nul_in_playbook_name_or_matchers_is_refused_without_echoing_it() {
+        fn valid_playbook() -> Playbook {
+            crate::config::parse_yaml::<Playbooks>(
+                "playbooks:\n  - name: test\n    match: {vector: udp_flood}\n    steps:\n      - {action: police, rate_bps: 5000000, ttl_seconds: 120}\n",
+            )
+            .unwrap()
+            .playbooks
+            .remove(0)
+        }
+        let marker = "seed-nul-playbook";
+        let bad = format!("name\0{marker}");
+        let mut book = valid_playbook();
+        book.name = format!("{}\0{}", "a".repeat(200), marker);
+        let errors = Playbooks {
+            playbooks: vec![book.clone()],
+        }
+        .validate();
+        assert_eq!(
+            errors,
+            vec!["playbook[0]: name must not contain a NUL character"]
+        );
+        assert!(!errors.join("\n").contains(marker));
+        let yaml = serde_json::to_string(&Playbooks {
+            playbooks: vec![book],
+        })
+        .unwrap();
+        let error = Playbooks::from_yaml(&yaml).unwrap_err().to_string();
+        assert!(
+            error.contains("playbook[0]: name must not contain a NUL character"),
+            "{error}"
+        );
+        assert!(!error.contains(marker), "{error}");
+
+        for key in ["source", "customer_id", "service_id"] {
+            let mut book = valid_playbook();
+            let value = Some(bad.clone());
+            match key {
+                "source" => book.match_criteria.source = value,
+                "customer_id" => book.match_criteria.customer_id = value,
+                "service_id" => book.match_criteria.service_id = value,
+                _ => unreachable!(),
+            }
+            let errors = Playbooks {
+                playbooks: vec![book],
+            }
+            .validate();
+            assert_eq!(
+                errors,
+                vec![format!(
+                    "playbook[0]: match.{key} must not contain a NUL character"
+                )]
+            );
+            assert!(!errors.join("\n").contains(marker));
         }
     }
 

@@ -2442,6 +2442,17 @@ startup also runs at that point:
   enablement and TTL cap, and VPN default scope. They assume a speaker that
   supports every FlowSpec match component and the injection lease.
 
+Configuration text that can reach PostgreSQL or a mitigation reason refuses
+NUL at load, reload, `prefixd --check`, configuration saves and event preview
+drafts. This includes `pop`, the OIDC issuer, inventory `customer_id`, service
+`service_id` and `name`, asset `interface`, playbook `name`, match `source`,
+`customer_id` and `service_id`, webhook adapter `source_id_prefix`, and
+scrubber profile `id`, `revision`, `scope`, `policy_binding`,
+`qualification_receipt` and `return_leg.policy_binding`. Playbook-name errors
+name the playbook position, never the value. Alerting destination text and
+other correlation fields stay only in their YAML files and outbound requests,
+so they are not refused for NUL.
+
 Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and
 exits 0. The playbook warnings startup logs are printed to stderr too: for
@@ -2547,10 +2558,10 @@ warning: the keys directly under `bgp` (not those inside `bgp.rustbgpd` or a
 `scrubber`, each `scrubber.profiles` entry and its `return_leg`, and
 `playbooks.yaml`. Only key paths are reported, never values.
 
-Configuration API edits count UTF-8 bytes: playbook names allow up to 128 bytes;
-Slack, Discord and Teams `webhook_url`, PagerDuty `events_url` and generic `url`
-allow up to 1,024 bytes; Telegram `chat_id` allows up to 64 bytes. Playbook edit
-TTLs must be 1–86,400 seconds.
+Configuration API edits count UTF-8 bytes: playbook names allow up to 128 bytes
+and contain no NUL; Slack, Discord and Teams `webhook_url`, PagerDuty
+`events_url` and generic `url` allow up to 1,024 bytes; Telegram `chat_id`
+allows up to 64 bytes. Playbook edit TTLs must be 1–86,400 seconds.
 
 A startup failure names the file, such as `failed to load
 /etc/prefixd/inventory.yaml`, followed by the reason, one line per error. YAML
