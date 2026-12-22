@@ -245,9 +245,8 @@ Use a host or a canonical prefix. Don't send an event ID, action, timestamp,
 raw payload, scope or inventory overrides. Draft policy isn't supported.
 
 A `200` response is a report, even when the sample fails a check. It names
-the POP, mode and read start. `playbooks_version` and `inventory_match_version`
-are content hashes of the loaded playbooks and the matched inventory inputs,
-not a revision of all controller settings.
+the POP, mode and read start. `playbooks_version` is a content hash of the
+loaded playbooks, not a revision of all controller settings.
 
 - `inventory` reports `owned` with customer and optional service, `unowned`
   for a host or `prefix_conflict` when one owner can't be established.
@@ -259,17 +258,26 @@ not a revision of all controller settings.
   fallback. `rules` gives the first step's matches and actions in admission
   order, rates, TTLs and unban holds. Selection indices start at zero.
   Check `omitted_dst_ports` for incomplete coverage.
-- `policy.static_checks` reports whether configuration checks passed or
-  refused the sample. Read `code` for the reason. A selected rule can still
-  fail a check. `correlation_enabled` and the selected playbook's effective
-  `thresholds` describe configuration, not corroboration. If `corroborating_only`
-  is true, that source can't submit a ban, even with correlation disabled.
+- Each rule has a `check` of `passed` or `refused`, with the reason in its
+  `code`. These configuration checks are for new rules. If the rule already
+  exists, ingest may still extend it even when the check is `refused`. Ingest
+  admits host rules one by one, so some can pass while others are refused. One
+  refused rule of a prefix event refuses them all.
+- `policy.code` says why the whole sample was refused or matched nothing
+  before its rules were checked. Rules listed with it have a `check` of
+  `not_run`. It is null when the rules have their own checks.
+- `correlation_enabled` and the selected playbook's effective `thresholds`
+  describe configuration, not corroboration. If `corroborating_only` is true,
+  that source can't submit a ban, even with correlation disabled.
 - `not_checked` lists quotas, safelist, pause, existing and pending rules,
-  diversions, correlation group, detector credentials, duplicates, speaker
-  and router. The sample source doesn't grant permission to ingest.
+  diversions, correlation group, detector credentials, adapter mapping,
+  duplicates, speaker and router. The sample source doesn't grant permission to
+  ingest.
 
 Invalid input, more than 256 loaded playbooks or generated rules, or a report
-over 1 MiB returns `400`. A request over 1 MiB returns `413`. Authentication
+over 1 MiB returns `400`. `details.errors` names the field and problem, not the
+value; malformed JSON gives a position in `details.reason`. A body that isn't
+`application/json` returns `415`. A request over 1 MiB returns `413`. Authentication
 and permission failures return `401` and `403`. Two previews can run at once;
 a third or a rate-limited request gets `429` with `Retry-After` in seconds.
 Standby, lost ownership, an unavailable snapshot or a five-second timeout

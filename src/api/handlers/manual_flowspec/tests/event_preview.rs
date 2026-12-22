@@ -226,6 +226,19 @@ async fn detects_failed_write() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "repository write")]
+async fn detects_failed_paused_ban() {
+    let mut w = Watch::new().await;
+    let mut input = sample()["event"].clone();
+    input["timestamp"] = json!(chrono::Utc::now());
+    let mut event = crate::domain::AttackEvent::from_input(serde_json::from_value(input).unwrap());
+    event.ban_admission_pop = Some(w.fixture.state.settings.pop.clone());
+    let repo = &w.fixture.repo;
+    assert!(repo.store_paused_ban(&event, false, None).await.is_err());
+    w.clean().await;
+}
+
+#[tokio::test]
 #[should_panic(expected = "speaker RPC")]
 async fn detects_rpc() {
     let mut w = Watch::new().await;

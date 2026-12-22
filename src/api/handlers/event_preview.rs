@@ -1,6 +1,6 @@
 //! A single ban against loaded policy. No admission, repository or speaker calls.
 use super::*;
-use crate::api::error::UniqueJson;
+use crate::api::error::decode_unique;
 use crate::config::present;
 use crate::correlation::PlaybookCorrelationOverride;
 use crate::domain::{AttackVector, OperatorRole};
@@ -49,23 +49,36 @@ struct SampleBan {
 }
 
 impl SampleBan {
+    /// Ingest's checks and messages, without the network a destination error names.
     fn normalize(self) -> crate::error::Result<AttackEvent> {
+        use crate::domain::{DestinationError, parse_flowspec_destination};
+        let refuse = |message: String| Err(PrefixdError::InvalidRequest(message));
         validate_string_len(&self.source, "source", MAX_STRING_LEN)?;
+        // PostgreSQL text can't hold NUL, so ingest never admits such a source.
+        if self.source.contains('\0') {
+            return refuse("source must not contain a NUL character".into());
+        }
+        match parse_flowspec_destination(&self.victim_ip) {
+            Err(DestinationError::HostBits { .. }) => {
+                return refuse("victim_ip: destination has nonzero host bits".into());
+            }
+            Err(error @ DestinationError::Invalid) => {
+                return refuse(format!("victim_ip: {error}"));
+            }
+            Ok(_) if validate_event_destination(&self.victim_ip).is_err() => {
+                return refuse(
+                    "victim_ip: destination is an IPv4-mapped IPv6 prefix; use the IPv4 prefix"
+                        .into(),
+                );
+            }
+            Ok(_) => {}
+        }
         validate_string_len(&self.victim_ip, "victim_ip", 64)?;
-        validate_event_destination(&self.victim_ip)?;
         validate_confidence(self.confidence)?;
         validate_top_src_ports(self.top_src_ports.as_deref())?;
-        if self.source.trim().is_empty()
-            || self.source.contains('\0')
-            || self.pps.is_some_and(|n| n < 0)
-            || self.bps.is_some_and(|n| n < 0)
-            || self.top_dst_ports.as_ref().map_or(0, Vec::len)
-                + self.top_src_ports.as_ref().map_or(0, Vec::len)
-                > 256
-        {
-            return Err(PrefixdError::InvalidRequest(
-                "invalid source or port count".into(),
-            ));
+        let count = |ports: &Option<Vec<u16>>| ports.as_ref().map_or(0, Vec::len);
+        if count(&self.top_dst_ports) + count(&self.top_src_ports) > 256 {
+            return refuse("a preview accepts at most 256 ports combined".into());
         }
         Ok(AttackEvent::from_input(AttackEventInput {
             source: self.source,
@@ -91,7 +104,6 @@ struct EventPreview {
     mode: &'static str,
     read_at: DateTime<Utc>,
     playbooks_version: String,
-    inventory_match_version: String,
     inventory: InventoryMatch,
     policy: PolicyPreview,
     not_checked: &'static [&'static str],
@@ -113,7 +125,7 @@ struct PolicyPreview {
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<PlaybookCorrelationOverride>,
-    static_checks: &'static str,
+    /// Why the sample was refused, or matched nothing, before any rule was checked.
     code: Option<ApiErrorCode>,
 }
 
@@ -130,6 +142,12 @@ struct PreviewRule {
     rate_bps: Option<u64>,
     ttl_seconds: u32,
     unban_hold_seconds: u32,
+    /// `passed`, `refused` or `not_run`. Configuration checks for a new rule
+    /// only: ingest may still extend an existing rule whose check is `refused`.
+    check: &'static str,
+    /// Why a new rule would be refused. One refused rule of a prefix event
+    /// refuses them all. An existing rule may still be extended.
+    code: Option<ApiErrorCode>,
 }
 
 pub(crate) async fn deadline(
@@ -164,6 +182,7 @@ pub(crate) async fn deadline(
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Operator access to this POP required"),
         (status = 413, description = "Body too large"),
+        (status = 415, description = "The body must be application/json"),
         (status = 429, description = "Preview busy or rate limited; see Retry-After"),
         (status = 503, description = "Controller, snapshot or authentication unavailable, or deadline elapsed")
     )
@@ -182,16 +201,21 @@ pub(crate) async fn preview_event(
             message.into(),
         ]))
     };
-    let sample = match UniqueJson::<PreviewRequest>::from_request(request, &state).await {
-        Ok(UniqueJson(PreviewRequest {
+    let raw = match Json::<Box<serde_json::value::RawValue>>::from_request(request, &state).await {
+        Ok(Json(raw)) => raw,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let sample = match decode_unique(raw.get()) {
+        Ok(PreviewRequest {
             event,
             policy: LoadedPolicy::Loaded {},
-        })) => event,
-        Err(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => return Ok(response),
-        Err(_) => return invalid("expected one sample ban and policy.kind loaded"),
+        }) => event,
+        Err(reason) => return invalid(&reason),
     };
-    let Ok(event) = sample.normalize() else {
-        return invalid("invalid sample ban");
+    let event = match sample.normalize() {
+        Ok(event) => event,
+        Err(PrefixdError::InvalidRequest(message)) => return invalid(&message),
+        Err(_) => return invalid("invalid sample ban"),
     };
     let response = match explain(&state, event).await {
         Ok(report) => Json(report).into_response(),
@@ -250,16 +274,11 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
         mode: settings.mode.as_str(),
         read_at,
         playbooks_version: version(&books)?,
-        inventory_match_version: version(&(
-            &inventory,
-            context.as_ref().map(|c| &c.allowed_ports),
-        ))?,
         inventory,
         policy: PolicyPreview {
             status: "not_reached",
             correlation_enabled: correlation.enabled,
             corroborating_only,
-            static_checks: "refused",
             ..Default::default()
         },
         not_checked: &[
@@ -271,6 +290,7 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
             "diversions",
             "correlation_group",
             "detector_credentials",
+            "adapter_mapping",
             "duplicates",
             "speaker",
             "router",
@@ -289,7 +309,12 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
         return Ok(report);
     }
     if !owned {
-        policy.code = Some(ApiErrorCode::NotOwned);
+        // Ingest refuses the prefix as invalid and records the host as not owned.
+        policy.code = Some(if prefix {
+            ApiErrorCode::ValidationFailed
+        } else {
+            ApiErrorCode::NotOwned
+        });
         return Ok(report);
     }
     let engine = PolicyEngine::for_detector(books, settings);
@@ -315,19 +340,26 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
             return Ok(report);
         }
     };
-    policy.status = "selected";
-    let checks = policy::apply_default_scope(settings, &event, Some(&mut decision))
-        .and_then(|_| policy::check_candidates(settings, &event, &decision));
-    if let Err(error) = checks {
-        policy.code = Some(error.code());
-    } else {
-        policy.static_checks = "passed";
-    }
+    let checks = match policy::apply_default_scope(settings, &event, Some(&mut decision)) {
+        Ok(_) => {
+            policy.status = "selected";
+            policy::check_candidates(settings, &event, &decision)
+                .into_iter()
+                .map(|code| (if code.is_some() { "refused" } else { "passed" }, code))
+                .collect()
+        }
+        Err(error) => {
+            policy.status = "refused";
+            policy.code = Some(error.code());
+            vec![("not_run", None); decision.intents.len()]
+        }
+    };
     policy.omitted_dst_ports = decision.omitted_dst_ports;
     policy.rules = decision
         .intents
         .into_iter()
-        .map(|selected| {
+        .zip(checks)
+        .map(|(selected, (check, code))| {
             let intent = selected.intent;
             PreviewRule {
                 selection: selected.selection,
@@ -335,7 +367,10 @@ async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<E
                 action_type: intent.action_type,
                 rate_bps: intent.action_params.rate_bps,
                 ttl_seconds: intent.ttl_seconds,
-                unban_hold_seconds: intent.unban_hold_seconds,
+                // Admission ends an unban hold at the rule's expiry.
+                unban_hold_seconds: intent.unban_hold_seconds.min(intent.ttl_seconds),
+                check,
+                code,
             }
         })
         .collect();

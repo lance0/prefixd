@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{Inventory, Settings};
 use crate::domain::{IpVersion, VpnScopeSnapshot};
+use crate::error::ApiErrorCode;
 
 pub(crate) fn resolve_inventory(
     inventory: &Inventory,
@@ -68,20 +69,21 @@ pub(crate) fn apply_default_scope(
     Ok(scope)
 }
 
-/// Checks for new rules only. Live ownership, safelist and quotas are not inferred.
+/// Each rule's configuration checks, as a new rule. Host rules stand alone; a
+/// prefix event is refused whole, so its first refusal applies to every rule.
+/// Live ownership, safelist and quotas are not inferred.
 pub(crate) fn check_candidates(
     settings: &Settings,
     event: &AttackEvent,
     decision: &PolicyDecision,
-) -> Result<()> {
+) -> Vec<Option<ApiErrorCode>> {
     use crate::guardrails;
     let limits = guardrails::Guardrails::with_timers(
         settings.guardrails.clone(),
         settings.quotas.clone(),
         &settings.timers,
     );
-    for selected in &decision.intents {
-        let intent = &selected.intent;
+    let check = |intent: &MitigationIntent| -> Result<()> {
         if intent.action_type == ActionType::Blackhole {
             guardrails::check_detector_source(&settings.blackhole, &event.source)?;
             if !settings.blackhole.enabled {
@@ -97,6 +99,17 @@ pub(crate) fn check_candidates(
                 settings.guardrails.max_lifetime_seconds,
             )?;
         }
+        Ok(())
+    };
+    let mut codes: Vec<_> = decision
+        .intents
+        .iter()
+        .map(|selected| check(&selected.intent).err().map(|error| error.code()))
+        .collect();
+    if crate::domain::is_prefix_destination(&event.victim_ip)
+        && let Some(first) = codes.iter().flatten().next().copied()
+    {
+        codes.fill(Some(first));
     }
-    Ok(())
+    codes
 }

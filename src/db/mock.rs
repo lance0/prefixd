@@ -1600,6 +1600,8 @@ impl RepositoryTrait for MockRepository {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         use crate::domain::{EventOutcome, EventOutcomeRecord};
+        #[cfg(test)]
+        self.attempted_write();
         let pop = event
             .ban_admission_pop
             .as_deref()

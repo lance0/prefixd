@@ -20,13 +20,17 @@ event, not the webhook payload. Replace `sample` with the adapter name and
 use a victim in your inventory.
 
 ```sh
-curl --fail-with-body "$PREFIXD_URL/v1/events/preview" \
-  -H "Authorization: Bearer $PREFIXD_TOKEN" \
-  --json '{"event":{"source":"sample","victim_ip":"203.0.113.10","vector":"udp_flood","top_dst_ports":[53]},"policy":{"kind":"loaded"}}'
+printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+curl -K - --fail-with-body "$PREFIXD_URL/v1/events/preview" \
+  -H 'Content-Type: application/json' \
+  --data '{"event":{"source":"sample","victim_ip":"203.0.113.10","vector":"udp_flood","top_dst_ports":[53]},"policy":{"kind":"loaded"}}'
 ```
 
 Read `policy.attempts` to see which playbook won and why earlier ones failed.
-Check `policy.rules` and `policy.omitted_dst_ports` before enabling the detector.
+Check `policy.rules`, each rule's `check` and `policy.omitted_dst_ports` before
+enabling the detector. The preview doesn't read the adapter's field mapping. An
+adapter on a detector allowlist also needs `fields.source_id` to resolve for
+every ban, or prefixd refuses the payload.
 [Preview](../../reference/api.md#preview-an-attack-event) doesn't save or
 announce anything. **Policy and current checks only. Ingest checks again.**
 
