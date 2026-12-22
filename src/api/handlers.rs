@@ -73,6 +73,7 @@ pub use signals::{
 };
 
 mod doctor;
+pub(crate) mod event_preview;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 
 mod health;
@@ -2423,24 +2424,17 @@ async fn admit_ban(
             .map_err(|error| refuse(error, None))?;
     }
     let inventory = state.inventory.read().await;
-    let (context, is_owned) = if is_prefix {
-        let context = inventory
-            .lookup_prefix(&destination)
-            .map_err(AppError)?
-            .ok_or_else(|| {
-                refuse(
-                    PrefixdError::InvalidRequest(format!(
-                        "destination prefix {destination} must fit within one inventory customer prefix without conflicting ownership"
-                    )),
-                    Some("PrefixOwnership"),
-                )
-            })?;
-        (Some(context), true)
-    } else {
-        let context = inventory.lookup_ip(&event.victim_ip);
-        let is_owned = context.is_some() || inventory.is_owned(&event.victim_ip);
-        (context, is_owned)
-    };
+    let (context, is_owned) =
+        crate::policy::resolve_inventory(&inventory, &destination, &event.victim_ip)
+            .map_err(AppError)?;
+    if is_prefix && !is_owned {
+        return Err(refuse(
+            PrefixdError::InvalidRequest(format!(
+                "destination prefix {destination} must fit within one inventory customer prefix without conflicting ownership"
+            )),
+            Some("PrefixOwnership"),
+        ));
+    }
     drop(inventory);
     // Both guards at once, in the order reload takes them, so one decision never
     // mixes playbooks and correlation settings that were not in force together.
@@ -2449,16 +2443,7 @@ async fn admit_ban(
         let correlation = state.correlation_config.read().await;
         (playbooks.clone(), correlation.clone())
     };
-    let policy = PolicyEngine::new(
-        playbooks.clone(),
-        state.settings.pop.clone(),
-        state.settings.timers.default_ttl_seconds,
-    )
-    .with_amplification(
-        state.settings.amplification.library_ports(),
-        state.settings.guardrails.max_ports,
-    )
-    .with_unban_hold(state.settings.timers.unban_hold_seconds);
+    let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
     turn.ensure().map_err(AppError)?;
     let mut decision = match policy.evaluate(&event, context.as_ref()) {
@@ -2506,34 +2491,9 @@ async fn admit_ban(
             None,
         ));
     }
-    let default_scope = state
-        .settings
-        .bgp
-        .resolve_default_scope_for(if event.victim_ip.contains(':') {
-            crate::domain::IpVersion::V6
-        } else {
-            crate::domain::IpVersion::V4
-        })
-        .map_err(AppError)?;
-    if let Some(scope) = &default_scope
-        && let Ok(decision) = &mut decision
-    {
-        if decision
-            .intents
-            .iter()
-            .any(|selected| selected.intent.action_type == ActionType::Blackhole)
-        {
-            return Err(AppError(PrefixdError::InvalidRequest(
-                "VPN default scope cannot originate a global blackhole".into(),
-            )));
-        }
-        // Scope support is checked locally on the selected backend before
-        // persistence; extensions and decisions that produce no intent perform
-        // no speaker read.
-        for selected in &mut decision.intents {
-            selected.intent.match_criteria.scope = Some(scope.clone());
-        }
-    }
+    let default_scope =
+        crate::policy::apply_default_scope(&state.settings, &event, decision.as_mut().ok())
+            .map_err(AppError)?;
     // Only allowlisted detectors reach a blackhole, whether it creates or extends (ADR 027).
     if let Ok(decision) = &decision
         && decision
@@ -8283,6 +8243,7 @@ playbooks:
         f.repo.get_mitigation(id).await.unwrap().unwrap()
     }
 
+    mod preview;
     mod waiting;
 
     mod ban_retries {

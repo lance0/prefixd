@@ -27,6 +27,7 @@ pub(super) struct RetryAfterSeconds(pub u32);
 pub enum RateLimitClass {
     /// Detector events: `POST /v1/events` and `/v1/events/batch`.
     Ingest,
+    Preview,
     /// Detector and corroborator adapters: `POST /v1/signals/*`.
     Signals,
     /// Every other matched `POST`, `PUT` and `DELETE`, including withdrawals.
@@ -39,8 +40,9 @@ pub enum RateLimitClass {
 }
 
 impl RateLimitClass {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ingest,
+        Self::Preview,
         Self::Signals,
         Self::Mutation,
         Self::Read,
@@ -50,6 +52,7 @@ impl RateLimitClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ingest => "ingest",
+            Self::Preview => "preview",
             Self::Signals => "signals",
             Self::Mutation => "mutation",
             Self::Read => "read",
@@ -70,6 +73,7 @@ impl RateLimitClass {
             return Some(Self::Read);
         }
         Some(match route {
+            "/v1/events/preview" => Self::Preview,
             r if r == "/v1/events" || r.starts_with("/v1/events/") => Self::Ingest,
             r if r.starts_with("/v1/signals/") => Self::Signals,
             _ => Self::Mutation,
@@ -235,17 +239,27 @@ pub async fn rate_limit_middleware(
                 );
             }
 
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                axum::Extension(RetryAfterSeconds(retry_after)),
-                Json(
-                    ErrorResponse::new(ApiErrorCode::RateLimited, "rate_limited")
-                        .with_retry_after_seconds(retry_after),
-                ),
-            )
-                .into_response()
+            rate_limited(retry_after, class == RateLimitClass::Preview)
         }
     }
+}
+
+pub(super) fn rate_limited(seconds: u32, header: bool) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Extension(RetryAfterSeconds(seconds)),
+        Json(
+            ErrorResponse::new(ApiErrorCode::RateLimited, "rate_limited")
+                .with_retry_after_seconds(seconds),
+        ),
+    )
+        .into_response();
+    if header {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, seconds.into());
+    }
+    response
 }
 
 #[cfg(test)]
@@ -286,7 +300,7 @@ mod tests {
         let other = Some("192.0.2.2".parse().unwrap());
         while limiter.check(Ingest, detector).is_ok() {}
         assert!(limiter.check(Ingest, detector).is_err());
-        for class in [Signals, Mutation, Read, Auth] {
+        for class in [Signals, Mutation, Read, Auth, Preview] {
             assert!(limiter.check(class, detector).is_ok(), "{class:?}");
         }
         assert!(limiter.check(Ingest, other).is_ok());
@@ -300,6 +314,7 @@ mod tests {
             (Method::GET, Some("/metrics"), None),
             (Method::POST, Some("/v1/events"), Some(Ingest)),
             (Method::POST, Some("/v1/events/batch"), Some(Ingest)),
+            (Method::POST, Some("/v1/events/preview"), Some(Preview)),
             (Method::GET, Some("/v1/events"), Some(Read)),
             (Method::POST, Some("/v1/signals/fastnetmon"), Some(Signals)),
             (

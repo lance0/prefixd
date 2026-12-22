@@ -415,7 +415,7 @@ pub fn check_detector_source(config: &BlackholeConfig, source: &str) -> Result<(
 }
 
 /// Shape, TTL, address and next-hop checks that need no inventory or database.
-fn check_intent(config: &BlackholeConfig, intent: &MitigationIntent) -> Result<IpAddr> {
+pub(crate) fn check_intent(config: &BlackholeConfig, intent: &MitigationIntent) -> Result<IpAddr> {
     if intent.action_type != ActionType::Blackhole {
         return Err(refused("intent is not a blackhole"));
     }
