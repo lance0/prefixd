@@ -429,8 +429,16 @@ async fn bounded_input_and_expansion_never_truncate() {
     amp["vector"] = json!("udp_amplification");
     amp["top_src_ports"] = json!([53]);
     let mut books = f.state.playbooks.write().await;
+    let template = books.playbooks[1].steps[0].rules[0].clone();
     let rules = &mut books.playbooks[1].steps[0].rules;
-    rules.resize(256, rules[0].clone());
+    *rules = (2..=257)
+        .map(|port| {
+            let mut rule = template.clone();
+            rule.match_criteria.src_ports =
+                Some(crate::config::SrcPortsSpec::Static(vec![1, port]));
+            rule
+        })
+        .collect();
     drop(books);
     assert_eq!(
         preview(&f, &amp).await["policy"]["rules"]
@@ -440,8 +448,9 @@ async fn bounded_input_and_expansion_never_truncate() {
         256
     );
     let mut books = f.state.playbooks.write().await;
-    let rules = &mut books.playbooks[1].steps[0].rules;
-    rules.push(rules[0].clone());
+    let mut extra = template;
+    extra.match_criteria.src_ports = Some(crate::config::SrcPortsSpec::Static(vec![1, 258]));
+    books.playbooks[1].steps[0].rules.push(extra);
     drop(books);
     post(
         &f,
