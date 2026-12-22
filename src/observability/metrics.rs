@@ -63,6 +63,26 @@ pub static SCRUBBER_LIFECYCLE_FAILURES: Lazy<Counter> = Lazy::new(|| {
 });
 
 // Event metrics
+const BUILTIN_SOURCES: &[&str] = &["fastnetmon", "fastnetmon-hostgroup", "alertmanager"];
+
+static EVENTS_NOT_OWNED: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "prefixd_events_not_owned_total",
+        "Stored bans outside customer inventory",
+        &["source"]
+    )
+    .unwrap()
+});
+
+pub(crate) fn count_not_owned(source: &str) {
+    let label = if BUILTIN_SOURCES.contains(&source) {
+        source
+    } else {
+        "other"
+    };
+    EVENTS_NOT_OWNED.with_label_values(&[label]).inc();
+}
+
 pub static EVENTS_INGESTED: Lazy<CounterVec> = Lazy::new(|| {
     register_counter_vec!(
         "prefixd_events_ingested_total",
@@ -1003,6 +1023,10 @@ pub fn init_metrics(pop: &str) {
         .with_label_values(&[env!("CARGO_PKG_VERSION")])
         .set(1.0);
     Lazy::force(&EVENTS_INGESTED);
+    // Give increase() a baseline before the first missing prefix is reported.
+    for source in BUILTIN_SOURCES.iter().copied().chain(["other"]) {
+        EVENTS_NOT_OWNED.with_label_values(&[source]);
+    }
     Lazy::force(&EVENTS_REJECTED);
     Lazy::force(&MITIGATIONS_ACTIVE);
     Lazy::force(&LEASED_MITIGATIONS_ACTIVE);
