@@ -30,7 +30,7 @@ import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { canEnd, noRuleWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { ruleState } from "@/lib/rule-state"
+import { heldNote, ruleState } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
 
@@ -49,11 +49,11 @@ export function useRuleRow(mitigation: Mitigation): RuleRow {
 
 /** The state in words. "Active" says what is known, and what routers leave out. */
 function StateText({ row }: { row: RuleRow }) {
-  const { healthIsCurrent } = useNowView()
+  const { healthIsCurrent, context: { health } } = useNowView()
   const { state, tone, label, mitigation } = row
 
   const [lead, rest] = state.id === "held"
-    ? ["The speaker holds this rule", `${healthIsCurrent ? "No export problem is reported." : "Its export is not known now."} Routers do not report whether they apply it.`]
+    ? ["The speaker holds this rule", heldNote(health, healthIsCurrent).text]
     : state.id === "ended"
       ? ["This rule has ended", mitigation.status === "withdrawn" ? "It was withdrawn." : "Its time ran out."]
       : [state.problem ?? label, state.detail]

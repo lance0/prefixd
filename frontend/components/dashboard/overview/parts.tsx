@@ -8,7 +8,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import type { Need, OverviewData } from "@/hooks/use-overview"
+import { ENDED_READ, type Need, type OverviewData } from "@/hooks/use-overview"
 import type { AttackRatesView } from "@/hooks/use-attack-rates"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
@@ -20,6 +20,13 @@ import { cn } from "@/lib/utils"
 
 /** Whether there is a time to draw, and a rate in it. */
 export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
+
+/** What the ended rules leave out, or null when nothing is missing. */
+export function endedNote(endedIs: OverviewData["endedIs"]): string | null {
+  if (endedIs === "unknown") return "The ended rules could not be loaded, so some can be missing."
+
+  return endedIs === "newest" ? `Only the ${ENDED_READ} newest of the ended rules were checked.` : null
+}
 
 export const RatesChart = dynamic(() => import("@/components/dashboard/rates-chart"), {
   ssr: false,

@@ -1,5 +1,6 @@
 "use client"
 
+import { useMemo } from "react"
 import useSWR from "swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -13,6 +14,8 @@ import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
 
 const REFRESH_INTERVAL = 5_000
+
+const NO_EVENTS: Event[] = []
 
 interface LiveRules {
   mitigations: Mitigation[]
@@ -98,16 +101,19 @@ export function useNow(): NowView {
   })
 
   const refusals = useEvents({ outcome: REFUSED_OR_OVER, limit: 1000 })
-  const refusalEvents = refusals.data?.events ?? []
+  const refusalEvents = refusals.data?.events ?? NO_EVENTS
   // The latest reports only say why an attack has no rule, so most of the time nobody needs them.
-  const needsReports = candidates.length > 0 || refusedAttacks([refusalEvents], rows, now).length > 0
+  const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
   const reports = useEvents(needsReports ? { limit: 100 } : null)
-  const refused = refusedAttacks([refusalEvents, reports.data?.events ?? []], rows, now)
+  const latest = reports.data?.events ?? NO_EVENTS
+  // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
+  const known = useMemo(() => [...new Map([...latest, ...refusalEvents].map((event) => [event.event_id, event])).values()], [latest, refusalEvents])
+  const refused = refusedAttacks(known, rows, now)
 
   const settled = [groups, correlation, playbooks, refusals, ...(needsReports ? [reports] : [])].every(({ data, error }) => data || error)
 
-  const known = groups.data !== undefined && !groups.error && !groups.data.has_more && correlation.data !== undefined
-    && refusals.data !== undefined && !refusals.error && reportsCover(refusals.data, now - RECENT_REPORT_MS)
+  const isComplete = groups.data !== undefined && !groups.error && !groups.data.has_more && correlation.data !== undefined && !correlation.error
+    && !(needsReports && reports.error) && refusals.data !== undefined && !refusals.error && reportsCover(refusals.data, now - RECENT_REPORT_MS)
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null }
 
@@ -126,7 +132,7 @@ export function useNow(): NowView {
     rules: rows.map((mitigation) => ({ mitigation, state: steadyState(mitigation, context) })),
     waiting,
     refused,
-    attacks: !settled ? "loading" : known ? "known" : "unknown",
+    attacks: !settled ? "loading" : isComplete ? "known" : "unknown",
     context,
     healthIsCurrent: health.data !== undefined && !health.error && !health.isStale,
   }

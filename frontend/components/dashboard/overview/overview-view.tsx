@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowDown, ArrowUp, ShieldCheck, TriangleAlert } from "lucide-react"
-import { BigRate, canDraw, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, RouterNote, RuleAction, RuleEnd, RuleRate, Spark, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -31,7 +31,7 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
 }
 
 function Stats({ data }: { data: OverviewData }) {
-  const { attacks, rates, rules, ended, ruleOf, health, status, total, highest } = data
+  const { attacks, rates, rules, ended, endedIs, ruleOf, health, status, total, highest } = data
   const open = attacks.filter((attack) => attack.open)
   const silent = open.filter(({ isUnrated }) => isUnrated).length
   const covered = open.filter((attack) => ruleOf(attack)).length
@@ -45,7 +45,7 @@ function Stats({ data }: { data: OverviewData }) {
     <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">
       <Stat label="Reported traffic" value={hasReports && total !== null ? <BigRate bps={total} /> : unknown(rates.status === "loading")} note={!hasReports ? null : silent > 0 ? `${silent} ${silent === 1 ? "attack has" : "attacks have"} no rate` : highest > 0 ? `Highest ${formatBps(highest)}` : "Nothing this hour"} />
       <Stat label="Attacks" value={hasReports ? open.length : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : open.length === 0 ? "None reported now" : covered === open.length ? "All have a rule" : `${covered} with a rule, ${open.length - covered} without`} />
-      <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : `${ended.length === 0 ? "None" : ended.length} ended this hour`} />
+      <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : endedWords(ended.length, endedIs)} />
       <Stat label="Routers connected" value={health ? (routers ? <>{routers.up}<span className="text-base font-normal tracking-normal text-muted-foreground"> of {routers.watched}</span></> : <span className="text-muted-foreground">Not observed</span>) : unknown(status === "loading" || status === "current")} note={health ? (health.automation?.state === "active" ? "Automation is on" : health.automation?.state === "paused" ? "Automation is paused" : "Automation state is unknown") : null} />
     </dl>
   )
@@ -131,12 +131,24 @@ const RuleLine = memo(function RuleLine({ row, attack, color, isSelected, onSele
   )
 })
 
+function endedWords(count: number, endedIs: OverviewData["endedIs"]): string | null {
+  if (endedIs === "loading") return null
+
+  if (endedIs === "unknown") return "Ended rules are unknown"
+
+  if (endedIs === "newest") return count === 0 ? "None known to have ended" : `${count} or more ended this hour`
+
+  return `${count === 0 ? "None" : count} ended this hour`
+}
+
 function RulesTable({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { rules, ended, status, attackOf, slotOf } = data
+  const { rules, ended, endedIs, status, attackOf, slotOf } = data
   const [tab, setTab] = useState<"active" | "ended">("active")
   const [sort, setSort] = useState<{ key: SortKey; isDown: boolean } | null>(null)
   const isEnded = tab === "ended"
   const all = isEnded ? ended : rules
+  const isFailed = isEnded ? endedIs === "unknown" : status === "failed"
+  const note = isEnded && !(isFailed && all.length === 0) ? endedNote(endedIs) : null
   const lines = all.map((row): Line => ({ row, attack: attackOf(row.mitigation) }))
   const sorted = sort ? lines.toSorted((a, b) => (sort.isDown ? -1 : 1) * COMPARE[sort.key](a, b)) : lines
   const shown = sorted.slice(0, MOST_ROWS)
@@ -151,8 +163,8 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
       <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 max-[23rem]:py-2">
         <Tabs value={tab} onValueChange={(value) => { setTab(value === "ended" ? "ended" : "active"); setSort(null) }}>
           <TabsList aria-label="Rules shown">
-            <TabsTrigger value="active" className="px-2.5">Active <span className="text-muted-foreground tabular-nums">{rules.length}</span></TabsTrigger>
-            <TabsTrigger value="ended" className="px-2.5">Ended this hour <span className="text-muted-foreground tabular-nums">{ended.length}</span></TabsTrigger>
+            <TabsTrigger value="active" className="px-2.5">Active <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{rules.length}</span></TabsTrigger>
+            <TabsTrigger value="ended" className="px-2.5">Ended this hour <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{endedIs === "known" ? ended.length : endedIs === "newest" ? `${ended.length}+` : null}</span></TabsTrigger>
           </TabsList>
         </Tabs>
         <Button variant="ghost" size="sm" render={<Link href="/mitigations" />} nativeButton={false} role="link" className="text-muted-foreground">All rules</Button>
@@ -161,9 +173,9 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
         <div className="border-t">{[0, 1, 2, 3, 4].map((line) => <div key={line} className="flex h-12 items-center px-4 not-first:border-t"><Skeleton className="h-4 w-full" /></div>)}</div>
       ) : shown.length === 0 ? (
         <div className="flex min-h-60 flex-1 flex-col items-center justify-center border-t px-6 py-10 text-center text-balance">
-          {status === "failed" ? <TriangleAlert aria-hidden="true" className="size-5 text-destructive" /> : <ShieldCheck aria-hidden="true" className="size-5 text-muted-foreground" />}
-          <p className="mt-3 font-medium">{status === "failed" ? "The rules could not be loaded" : isEnded ? "No rule ended in the last hour" : "No active rules"}</p>
-          <p className="mt-1 text-muted-foreground">{status === "failed" ? "The page keeps trying." : isEnded ? "Older rules are in the full list." : "Playbooks add a rule when a detector reports an attack."}</p>
+          {isFailed ? <TriangleAlert aria-hidden="true" className="size-5 text-destructive" /> : <ShieldCheck aria-hidden="true" className="size-5 text-muted-foreground" />}
+          <p className="mt-3 font-medium">{isFailed ? `The ${isEnded ? "ended " : ""}rules could not be loaded` : isEnded ? note ? "None is known to have ended in the last hour" : "No rule ended in the last hour" : "No active rules"}</p>
+          <p className="mt-1 text-muted-foreground">{isFailed ? "The page keeps trying." : isEnded ? note ?? "Older rules are in the full list." : "Playbooks add a rule when a detector reports an attack."}</p>
         </div>
       ) : (
         <table className="w-full">
@@ -184,6 +196,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
         </table>
       )}
       {sorted.length > shown.length ? <p className="border-t px-4 py-3 text-muted-foreground">The first {MOST_ROWS} of {sorted.length}. <Link href="/mitigations" className="text-foreground underline underline-offset-4">See all rules</Link></p> : null}
+      {note && shown.length > 0 ? <p className="border-t px-4 py-3 text-muted-foreground">{note}</p> : null}
     </Card>
   )
 }

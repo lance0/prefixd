@@ -39,6 +39,8 @@ export interface OverviewData {
   rules: RuleRow[]
   /** The rules that ended in the last hour, the latest first. */
   ended: RuleRow[]
+  /** `newest`: only the last rules to be added were looked at, so an old one that ended can be missing. `unknown`: they could not be read. */
+  endedIs: "loading" | "known" | "newest" | "unknown"
   rates: AttackRatesView
   /** The attacks of the last hour: open ones first, then by the order of the chart. */
   attacks: Attack[]
@@ -56,6 +58,9 @@ export interface OverviewData {
 }
 
 const NO_ROWS: Mitigation[] = []
+
+/** How many of the ended rules are looked at, the last added first. */
+export const ENDED_READ = 100
 
 /** Kept from one view to the other, so that an attack keeps its color. */
 let slots: ReadonlyMap<string, number> = new Map()
@@ -132,7 +137,10 @@ export function useOverview(): OverviewData {
   // The states are worked out at once for every page; what this page makes of them can wait for a key or a click.
   const view = useDeferredValue(useNowView())
   const rates = useAttackRates(HOUR)
-  const past = useMitigations({ status: ["expired", "withdrawn"], limit: 100 }).data?.mitigations ?? NO_ROWS
+  // ponytail: the controller lists rules by when they were added, so one page cannot prove that none is missing. Ask by the time of the end once it can.
+  const history = useMitigations({ status: ["expired", "withdrawn"], limit: ENDED_READ })
+  const past = history.data?.mitigations ?? NO_ROWS
+  const endedIs = history.error ? "unknown" : !history.data ? "loading" : history.data.has_more ? "newest" : "known"
   const names = useNames()
   const { formatClock } = useTimeFormat()
   const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker }, health: detail } } = view
@@ -204,9 +212,9 @@ export function useOverview(): OverviewData {
   const health = status === "current" && healthIsCurrent ? detail : undefined
   const namesOf = useMemo(() => (address: string) => names.byAddress.get(address) ?? null, [names])
 
-  const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
+  const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && endedIs !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
 
   return useMemo(() => ({
-    isSettled, status, title, needs, needsUnknown, rules, ended, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
-  }), [isSettled, status, title, needs, needsUnknown, rules, ended, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
+    isSettled, status, title, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
+  }), [isSettled, status, title, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
 }

@@ -93,6 +93,34 @@ describe("what is going on now", () => {
     expect(result.current.refused).toEqual([])
   })
 
+  it("ends an attack when only the other answer has the call-off", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const found = query.has("outcome") ? [report("198.51.100.40", "failed")] : [{ ...report("198.51.100.40", "no_active_mitigation"), event_id: "over", action: "unban" as const, ingested_at: at(-3) }]
+
+      return json({ events: found, count: 1, next_cursor: null, has_more: false })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
+    groups = [group("198.51.100.40")]
+    events = [report("198.51.100.40", "awaiting_corroboration")]
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, next_cursor: null, has_more: false }))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    controller.route("GET", "/v1/config/correlation", () => failure(500))
+    await act(() => handles.mutate()(() => true))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+  })
+
   it("takes the later report when the two answers disagree", async () => {
     controller.route("GET", "/v1/events", ({ query }) => {
       const found = query.has("outcome") ? [report("198.51.100.40", "failed")] : [{ ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }]

@@ -226,6 +226,36 @@ describe.each(views)("the %s", (view) => {
     expect(router.push).toHaveBeenCalledWith("/ip-history?ip=198.51.100.50")
   })
 
+  it("does not call the export of a held rule clean without a current read", async () => {
+    await open(view)
+    await item("203.0.113.1")
+    press("j")
+    const panel = await details()
+    expect(panel).toHaveTextContent("The speaker holds this rule")
+    expect(panel).toHaveTextContent("Export state could not be read.")
+    expect(panel).not.toHaveTextContent("No export problem")
+  })
+
+  it.each([
+    ["could not be read", () => failure(500), "The ended rules could not be loaded, so some can be missing."],
+    ["have more pages", () => list("mitigations", [], true), "Only the 100 newest of the ended rules were checked."],
+  ])("says so when the ended rules %s", async (_, answer, note) => {
+    controller.route("GET", "/v1/mitigations", ({ query }) => (query.get("status")?.includes("active") ? list("mitigations", live) : answer()))
+    await open(view)
+    await item("203.0.113.1")
+
+    if (view === "overview") {
+      expect(screen.queryByText("None ended this hour")).not.toBeInTheDocument()
+      const tab = screen.getByRole("tab", { name: /Ended this hour/ })
+      expect(tab).not.toHaveTextContent(/hour 0$/)
+      fireEvent.click(tab)
+      await waitFor(() => expect(screen.queryByText("No active rules")).not.toBeInTheDocument())
+      expect(screen.queryByText("No rule ended in the last hour")).not.toBeInTheDocument()
+    } else {
+      expect(await screen.findByText(note)).toBeInTheDocument()
+    }
+  })
+
   it("says when a part of the rates is missing", async () => {
     events = [report("203.0.113.1", { bps: null }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
     await open(view)

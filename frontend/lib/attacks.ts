@@ -177,16 +177,10 @@ const REFUSED: ReadonlySet<string> = new Set(["failed", "guardrail_rejected", "c
  */
 export const REFUSED_OR_OVER = [...REFUSED, "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
 
-/** The latest report of each open attack that was refused a rule and has none. The answers can have reports in common. */
-export function refusedAttacks(answers: Event[][], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
-  const latest = new Map<string, Event>()
-
-  for (const report of answers.flatMap((events) => openReports(events, now))) {
-    const key = `${report.victim_ip} ${report.vector}`
-    const known = latest.get(key)
-
-    if (!known || Date.parse(known.ingested_at) <= Date.parse(report.ingested_at)) latest.set(key, report)
-  }
+/** The latest report of each open attack that was refused a rule and has none. */
+export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
+  // The oldest come first, so the latest one stays.
+  const latest = new Map(openReports(events, now).map((report) => [`${report.victim_ip} ${report.vector}`, report]))
 
   return [...latest.values()].filter((report) => REFUSED.has(report.outcome ?? "")
     // In a conflict another rule for the address can have the traffic already.

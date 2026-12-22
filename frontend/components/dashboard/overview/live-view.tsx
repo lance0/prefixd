@@ -4,7 +4,7 @@ import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigRate, canDraw, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -187,7 +187,7 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
 })
 
 /** Every rule of the hour as a bar, from when it was added to when it ends. */
-function Timeline({ data: { rules, ended, rates: { span: [, end] }, status }, selection }: { data: OverviewData; selection: Selection }) {
+function Timeline({ data: { rules, ended, endedIs, rates: { span: [, end] }, status }, selection }: { data: OverviewData; selection: Selection }) {
   const { formatTick } = useTimeFormat()
   const start = end - 60 * MINUTE
   const at = (t: number) => `${((t - start) / (end + AHEAD - start)) * 100}%`
@@ -195,7 +195,13 @@ function Timeline({ data: { rules, ended, rates: { span: [, end] }, status }, se
 
   if (status === "loading") return <Skeleton className="h-64" />
 
-  if (lanes.length === 0) return status === "failed" ? <p className="text-muted-foreground">The rules could not be loaded. The page keeps trying.</p> : null
+  const note = endedNote(endedIs)
+
+  if (lanes.length === 0) {
+    const problem = status === "failed" ? "The rules could not be loaded. The page keeps trying." : endedIs === "unknown" ? note : null
+
+    return problem ? <p className="text-muted-foreground">{problem}</p> : null
+  }
 
   return (
     <section aria-label="Rules" className="@container">
@@ -211,6 +217,7 @@ function Timeline({ data: { rules, ended, rates: { span: [, end] }, status }, se
         {lanes.slice(0, MOST_LANES).map((lane) => <LaneLine key={lane.key} lane={lane} start={start} end={end} isSelected={selection.id === lane.shown.id} onSelect={selection.select} />)}
       </ul>
       {lanes.length > MOST_LANES ? <p className="px-2 pt-3 text-muted-foreground">And {lanes.length - MOST_LANES} more addresses in <Link href="/mitigations" className="text-foreground underline underline-offset-4">all rules</Link>.</p> : null}
+      {note ? <p className="px-2 pt-3 text-muted-foreground">{note}</p> : null}
     </section>
   )
 }
