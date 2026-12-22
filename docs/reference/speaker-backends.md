@@ -833,16 +833,27 @@ timed-out add. If the delete reaches the speaker first and answers not found,
 the withdrawal completes; an add that the speaker applies afterward leaves a
 local route with no live owner. What happens next depends on the route kind:
 
-- A FlowSpec rule is reported as unknown and never removed. A leased FlowSpec
-  rule under this controller's owner is extended by its own lease renewal, so it
-  also stays while the controller runs and lapses only after renewal stops.
-  Remove it at the speaker after checking it is prefixd's.
+- A FlowSpec rule stays in the unknown count. Reconciliation does not delete
+  it. Renewing the shared rustbgpd lease can keep it alive. For this target's
+  leased rules, a `possible late add` warning names the mitigation and operation
+  if the frozen match, scope, action, targets and owner agree with a completed
+  withdrawal or expiry of this POP and no live or pending owner holds the key.
+  GoBGP and unleased rules lack owner evidence. See
+  [manual checks and removal](../how-to/troubleshooting.md#possible-late-flowspec-add).
 - A blackhole route, unleased or leased under this controller's owner, is
   withdrawn by the next reconciliation pass and audited as orphaned when it
   exactly matches the frozen route of a withdrawn or expired, enforced-origin
   blackhole row of this POP, and no live row or pending withdrawal holds its
   prefix. The match is searched among the newest 100 rows for that victim. Any
   other blackhole route is reported as unknown and left in place.
+
+After repair, prefixd checks up to 100 candidate hashes in one history read
+and defers the rest to later passes. It compares the newest eight completed
+speaker withdrawals per hash and warns if history is incomplete. A timeout,
+purged history or an older match can leave a rule unattributed. The warning
+doesn't prove a late add. Prefixd remembers the last complete inventory's
+candidates in memory. A changed rule, reappearance, withdrawal completion or
+controller takeover can trigger another check. A restart loses that memory.
 
 Health still reports the daemon's own state, so an unconfirmed add is never
 presented as a successful install.

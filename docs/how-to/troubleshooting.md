@@ -270,6 +270,53 @@ delete. Stored-data decode failures keep `500`; check the controller logs.
 
 ---
 
+### Possible late FlowSpec add
+
+A delete can reach the speaker before an earlier add. If the add lands last,
+the speaker can keep a rule for a mitigation that prefixd shows as withdrawn
+or expired. A `possible late add` warning identifies a matching withdrawal by
+`mitigation_id` and `operation_id`. It does **not** prove who installed the
+current rule. Treat `prefixd_unknown_local_routes{kind="flowspec"}` as the
+alert even if you see no warning.
+
+1. Check the [local inventory](../reference/api.md#local-flowspec-inventory)
+   and the speaker views [above](#flowspec-not-reaching-router). Confirm the
+   POP, backend, target, owner, family, RD, all match components, action and
+   route targets against the saved withdrawal and audit history. Check all
+   active and escalated rows, including overdue ones, and pending operations
+   for the same match. A new action can reuse the old match. If an operation
+   is pending, let prefixd finish it. Stop if another writer, a guarded
+   diversion or missing history makes ownership uncertain.
+2. Arrange a maintenance window. Block detector and manual admissions, drain
+   outstanding writes and quiesce **all** writers, including standby takeover
+   and reconciliation. Pausing automation alone isn't enough. Stopping
+   controllers also stops TTL processing and can let unrelated leases expire.
+   A timeout doesn't cancel a dispatched RPC. If you can't establish that
+   earlier writes have drained, don't delete by hand. A delayed delete can
+   remove a newly admitted rule. Read the speaker and ledger again before
+   acting. If the rule has lapsed, skip the delete.
+3. **rustbgpd:** use the operator socket. For a global IPv4 rule, set `MATCH`
+   to the complete listed match and `OWNER` to its verified injection owner:
+
+   ```bash
+   docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock \
+     flowspec delete -a ipv4_flowspec --match "${MATCH:?}" --owner "${OWNER:?}"
+   ```
+
+   Use the listed family for IPv6 or VPN and supply `--rd` for VPN. Omit
+   `--owner` only for a verified unleased rule. Never override ownership.
+   Leave other rules on the shared lease alone.
+4. **GoBGP:** the local RIB has no injection owner. Require separate evidence
+   from the writer's records. With the GoBGP v4 client, call
+   `api.GoBgpService/DeletePath` on the bound speaker with `table_type` set
+   to `TABLE_TYPE_GLOBAL`, the listed IPv4 or IPv6 FlowSpec `family`, and
+   `path` containing that family, the exact local FlowSpec `nlri` and
+   `is_withdraw: true`. Leave `uuid` and `vrf_id` empty. Never send a
+   family-wide delete or use a peer's path as the local match.
+5. Confirm absence on a fresh complete speaker read. If the reply is
+   ambiguous, keep admissions blocked until you resolve it. Restore writers
+   and check the next reconciliation, peer exports and router state separately.
+
 ## Router-Specific Issues
 
 ### Juniper (Junos / Junos Evolved)

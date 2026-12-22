@@ -194,8 +194,32 @@ pub struct QuotaUsage {
     pub blackhole_global: u32,
 }
 
+/// A frozen withdrawal and its linked mitigation, never authority to delete.
+#[derive(sqlx::FromRow)]
+pub struct CompletedFlowSpec {
+    pub operation_id: Uuid,
+    pub mitigation_id: Uuid,
+    pub nlri_hash: String,
+    pub rule_json: String,
+    pub terminal_status: String,
+    pub position: i64,
+    pub pop: String,
+    pub status: String,
+    pub origin_mode: Option<String>,
+}
+
 #[async_trait]
 pub trait RepositoryTrait: Send + Sync {
+    /// Local invalidations only. A new fence epoch also requires a fresh read.
+    fn flowspec_changes(&self) -> tokio::sync::broadcast::Receiver<String>;
+
+    /// Newest eight per hash plus a ninth to signal incomplete history.
+    async fn completed_flowspec(
+        &self,
+        target: Uuid,
+        pop: &str,
+        hashes: &[String],
+    ) -> Result<Vec<CompletedFlowSpec>>;
     async fn list_diversions(&self, _pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
         Err(crate::error::PrefixdError::Internal(
             "scrubber persistence unsupported".into(),

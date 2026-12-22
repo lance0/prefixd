@@ -395,6 +395,7 @@ pub struct Repository {
     budget: Option<Arc<super::DbBudget>>,
     /// Shared by every view of this repository; see `credential_read`.
     credential_reads: Arc<tokio::sync::Semaphore>,
+    flowspec_changes: tokio::sync::broadcast::Sender<String>,
 }
 
 /// The stored reason of a paused event. It names the pause but not the operator's
@@ -1109,6 +1110,7 @@ impl Repository {
             budget: None,
             // A serial pool has no slot to spare. Its single read queues.
             credential_reads: Arc::new(tokio::sync::Semaphore::new(max.saturating_sub(1).max(1))),
+            flowspec_changes: tokio::sync::broadcast::Sender::new(1024),
         }
     }
 
@@ -1118,6 +1120,7 @@ impl Repository {
             read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
             budget: None,
             credential_reads: self.credential_reads.clone(),
+            flowspec_changes: self.flowspec_changes.clone(),
         }
     }
 
@@ -1896,6 +1899,7 @@ impl RepositoryTrait for Repository {
             read_deadline: None,
             budget: Some(Arc::new(budget)),
             credential_reads: self.credential_reads.clone(),
+            flowspec_changes: self.flowspec_changes.clone(),
         }))
     }
 
@@ -2851,6 +2855,38 @@ impl RepositoryTrait for Repository {
         Ok(WithdrawalBatchOutcome { stored, conflicts })
     }
 
+    fn flowspec_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.flowspec_changes.subscribe()
+    }
+
+    async fn completed_flowspec(
+        &self,
+        target: Uuid,
+        pop: &str,
+        hashes: &[String],
+    ) -> Result<Vec<super::CompletedFlowSpec>> {
+        let mut connection = self.bounded_read_connection().await?;
+        Ok(sqlx::query_as::<_, super::CompletedFlowSpec>(
+            r#"WITH recent AS MATERIALIZED (
+                SELECT * FROM (
+                    SELECT operation_id, mitigation_id, nlri_hash, rule_json, terminal_status,
+                           row_number() OVER (PARTITION BY nlri_hash ORDER BY completed_at DESC, operation_id DESC) AS position
+                    FROM withdrawal_requests
+                    WHERE target_id = $1 AND pop = $2 AND nlri_hash = ANY($3)
+                      AND completed_at IS NOT NULL AND rule_kind = 'flowspec' AND speaker_delete_required
+                ) ranked WHERE position <= 9
+            )
+            SELECT recent.*, m.pop, m.status, m.origin_mode FROM recent
+            JOIN mitigations m USING (mitigation_id)
+            ORDER BY nlri_hash, position"#,
+        )
+        .bind(target)
+        .bind(pop)
+        .bind(hashes)
+        .fetch_all(&mut *connection)
+        .await?)
+    }
+
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
         self.read_phase("pending_withdrawals", async |db| {
             let mut connection = db.bounded_read_connection().await?;
@@ -3119,6 +3155,9 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await?;
+        if request.rule_kind == "flowspec" && !mitigation.action_params.injection_owner.is_empty() {
+            let _ = self.flowspec_changes.send(request.nlri_hash.clone());
+        }
         Ok(Some(mitigation))
     }
 
@@ -3259,7 +3298,11 @@ impl RepositoryTrait for Repository {
             tx,
             fence,
         )
-        .await
+        .await?;
+        if !m.action_params.injection_owner.is_empty() {
+            let _ = self.flowspec_changes.send(m.scope_hash.clone());
+        }
+        Ok(())
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {

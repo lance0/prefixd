@@ -234,6 +234,11 @@ pub struct MockRepository {
     diversions: Mutex<Vec<crate::scrubber::Diversion>>,
     diversion_revision: std::sync::atomic::AtomicU64,
     withdrawals: Mutex<Vec<WithdrawalRequest>>,
+    flowspec_changes: tokio::sync::broadcast::Sender<String>,
+    #[cfg(test)]
+    pub history_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub fail_history: std::sync::atomic::AtomicBool,
     safelist: Mutex<Vec<SafelistEntry>>,
     audit: Mutex<Vec<AuditEntry>>,
     operators: Mutex<Vec<Operator>>,
@@ -620,6 +625,11 @@ impl MockRepository {
             diversions: Mutex::new(Vec::new()),
             diversion_revision: std::sync::atomic::AtomicU64::new(1),
             withdrawals: Mutex::new(Vec::new()),
+            flowspec_changes: tokio::sync::broadcast::Sender::new(1024),
+            #[cfg(test)]
+            history_reads: Default::default(),
+            #[cfg(test)]
+            fail_history: Default::default(),
             safelist: Mutex::new(Vec::new()),
             audit: Mutex::new(Vec::new()),
             operators: Mutex::new(Vec::new()),
@@ -1949,6 +1959,59 @@ impl RepositoryTrait for MockRepository {
         Ok(WithdrawalBatchOutcome { stored, conflicts })
     }
 
+    fn flowspec_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.flowspec_changes.subscribe()
+    }
+
+    async fn completed_flowspec(
+        &self,
+        target: Uuid,
+        pop: &str,
+        hashes: &[String],
+    ) -> Result<Vec<super::CompletedFlowSpec>> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.history_reads.fetch_add(1, SeqCst);
+            if self.fail_history.load(SeqCst) {
+                return Err(PrefixdError::DatabaseBudgetExceeded);
+            }
+        }
+        let rows = self.mitigations.lock().unwrap();
+        let requests = self.withdrawals.lock().unwrap();
+        let mut found = Vec::new();
+        for hash in hashes {
+            let mut history: Vec<_> = requests
+                .iter()
+                .filter(|r| {
+                    r.target_id == Some(target)
+                        && r.pop == pop
+                        && r.nlri_hash == *hash
+                        && r.completed_at.is_some()
+                        && r.rule_kind == "flowspec"
+                        && r.speaker_delete_required
+                })
+                .collect();
+            history.sort_unstable_by_key(|r| std::cmp::Reverse((r.completed_at, r.operation_id)));
+            for (index, r) in history.into_iter().take(9).enumerate() {
+                if let Some(m) = rows.iter().find(|m| m.mitigation_id == r.mitigation_id) {
+                    found.push(super::CompletedFlowSpec {
+                        operation_id: r.operation_id,
+                        mitigation_id: r.mitigation_id,
+                        nlri_hash: hash.clone(),
+                        rule_json: r.rule_json.clone(),
+                        terminal_status: r.terminal_status.clone(),
+                        position: index as i64 + 1,
+                        pop: m.pop.clone(),
+                        status: m.status.as_str().into(),
+                        origin_mode: m.origin_mode.map(|mode| mode.as_str().into()),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
         self.pending_ledger_available()?;
         #[cfg(test)]
@@ -2246,6 +2309,9 @@ impl RepositoryTrait for MockRepository {
         }
         audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Utc::now());
+        if request.rule_kind == "flowspec" && !mitigation.action_params.injection_owner.is_empty() {
+            let _ = self.flowspec_changes.send(request.nlri_hash.clone());
+        }
         #[cfg(test)]
         run_once(&self.after_withdrawal_finish);
         Ok(Some(mitigation.clone()))
@@ -2522,6 +2588,9 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         mitigations.push(m.clone());
+        if !m.action_params.injection_owner.is_empty() {
+            let _ = self.flowspec_changes.send(m.scope_hash.clone());
+        }
         record_ban_mitigation(&mut events, m);
         audit.push(AuditEntry::mitigation_created(m, actor));
         #[cfg(test)]
