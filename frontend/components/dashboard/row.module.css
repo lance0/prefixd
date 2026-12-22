@@ -1,0 +1,275 @@
+/* The one list row: 12 columns that line up with the page grid. */
+.columns,
+.row {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  column-gap: 24px;
+  align-items: center;
+}
+
+.columns {
+  padding-bottom: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--muted-foreground);
+}
+
+.row {
+  position: relative;
+  min-height: 52px;
+  padding: 14px 0;
+  row-gap: 4px;
+  box-shadow: inset 0 -1px var(--track);
+}
+
+.row:hover {
+  background: var(--raised);
+}
+
+.ended {
+  color: var(--muted-foreground);
+}
+
+.cell {
+  grid-column: span var(--span);
+  min-width: 0;
+}
+
+/* One link or checkbox label covers the row; other controls sit above it. */
+.hit {
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.ended .hit {
+  font-weight: 400;
+  color: var(--ink);
+}
+
+label.hit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  vertical-align: top;
+  cursor: pointer;
+}
+
+.hit::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.hit:focus-visible,
+.hit input:focus-visible {
+  outline: none;
+}
+
+.hit:focus-visible::after,
+.hit:has(input:focus-visible)::after {
+  z-index: 2;
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.report {
+  display: flex;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.size {
+  flex: none;
+  min-width: 74px;
+}
+
+.service {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+
+.time {
+  justify-self: end;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.action {
+  position: relative;
+  z-index: 1;
+  grid-row: 1 / 3;
+  grid-column: 12;
+  justify-self: end;
+  margin-block: -8px;
+}
+
+.why {
+  grid-column: 3 / 12;
+  color: var(--muted-foreground);
+}
+
+/* A long IPv6 address takes the first line, beside the time. */
+.row:has(.long) > .address {
+  grid-row: 1;
+  grid-column: 1 / 12;
+}
+
+.row:has(.long) > .time {
+  grid-row: 1;
+  grid-column: 12;
+}
+
+.row:has(.long) > .rule {
+  grid-column: 3 / 6;
+}
+
+@media (width <= 1100px) {
+  .columns {
+    display: none;
+  }
+
+  .row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 16px;
+    row-gap: 0;
+    padding: 12px 0 16px;
+  }
+
+  .cell {
+    grid-column: 1;
+  }
+
+  .cell.time {
+    grid-area: 1 / 2;
+  }
+
+  .cell.address {
+    grid-area: 1 / 1;
+  }
+
+  .cell.rule {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+
+  .cell.attack {
+    grid-area: 3 / 1;
+    color: var(--muted-foreground);
+  }
+
+  .cell.report {
+    grid-area: 3 / 2;
+    justify-self: end;
+  }
+
+  .size {
+    min-width: 0;
+  }
+
+  .age,
+  .cell.service {
+    display: none;
+  }
+
+  .cell.why {
+    grid-column: 1 / -1;
+  }
+
+  .waiting {
+    grid-template-columns: max-content minmax(0, 1fr) auto;
+  }
+
+  .waiting > .address {
+    grid-area: 1 / 1 / 2 / 3;
+  }
+
+  .waiting > .report {
+    justify-self: start;
+  }
+
+  .waiting > .action {
+    grid-area: 1 / 3 / 4 / 4;
+    align-self: start;
+    margin: 0;
+  }
+
+  .row:has(.long) > .address {
+    grid-area: 1 / 1 / 2 / 3;
+  }
+
+  .row:has(.long) > .time {
+    grid-area: 2 / 2;
+  }
+
+  .row:has(.long) > .rule {
+    grid-area: 2 / 1 / 3 / 2;
+  }
+}
+
+/* A live rule on a phone is two lines. The attack stays for screen readers. */
+@media (width <= 760px) {
+  .live > .attack {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .live > .rule {
+    grid-area: 2 / 1;
+  }
+
+  .live > .report {
+    grid-area: 2 / 2;
+  }
+
+  .live > .why {
+    grid-row: 3;
+  }
+
+  .long {
+    font-size: 14px;
+    letter-spacing: -0.01em;
+  }
+
+  .live:has(.long) > .rule {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+
+  .live:has(.long) > .time {
+    grid-area: 3 / 2;
+  }
+
+  .live:has(.long) > .report {
+    grid-area: 3 / 1;
+    justify-self: start;
+  }
+
+  .live:has(.long) > .why {
+    grid-row: 4;
+  }
+
+  .hit input {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+@media (width <= 360px) {
+  .long {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Shadows are not painted here. */
+@media (forced-colors: active) {
+  .row {
+    border-bottom: 1px solid GrayText;
+  }
+}

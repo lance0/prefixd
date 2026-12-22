@@ -1,9 +1,13 @@
 import type { ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
+import { useTimeFormat } from "@/components/time-zone-provider"
 
-// Shared panel states. A failed fetch must never render as an empty list, so
-// "no data" and "could not load" are separate components with separate copy.
+// Shared list states. A failed read must never look like an empty list, so
+// "no data", "could not load" and "loaded earlier" are separate components.
+
+/** On the page edge; pages that have not moved yet still put these inside a card. */
+const BLOCK = "py-6 [[data-slot=card]_&]:px-6"
 
 interface EmptyStateProps {
   title: string
@@ -15,10 +19,10 @@ interface EmptyStateProps {
 
 export function EmptyState({ title, description, action }: EmptyStateProps) {
   return (
-    <div className="space-y-1 p-6 text-sm">
-      <p className="font-medium">{title}</p>
-      {description ? <p className="text-muted-foreground text-pretty">{description}</p> : null}
-      {action ? <div className="pt-2">{action}</div> : null}
+    <div className={BLOCK}>
+      <p className="font-semibold">{title}</p>
+      {description ? <p className="max-w-[68ch] text-pretty text-muted-foreground">{description}</p> : null}
+      {action ? <div className="pt-4">{action}</div> : null}
     </div>
   )
 }
@@ -32,27 +36,51 @@ interface ErrorStateProps {
   retryLabel?: string
 }
 
+/** Nothing was ever loaded. Once something was, keep it on screen under a `StaleState`. */
 export function ErrorState({ title, detail, onRetry, retryLabel = "Retry" }: ErrorStateProps) {
   return (
-    <div role="alert" className="space-y-1 p-6 text-sm">
-      <p className="font-medium">{title}</p>
-      {detail ? <p className="text-muted-foreground text-pretty">{detail}</p> : null}
+    <div role="alert" className={BLOCK}>
+      <p className="font-semibold text-act">{title}</p>
+      {detail ? <p className="max-w-[68ch] text-pretty text-muted-foreground">{detail}</p> : null}
       {onRetry ? (
-        <div className="pt-2">
-          <Button variant="outline" size="sm" onClick={onRetry}>{retryLabel}</Button>
+        <div className="pt-4">
+          <Button variant="outline" size="lg" onClick={onRetry}>{retryLabel}</Button>
         </div>
       ) : null}
     </div>
   )
 }
 
-/** Skeleton rows shaped like the table they replace, so content does not shift on load. */
+interface StaleStateProps {
+  /** What could not be read again, e.g. "The reports could not be refreshed." */
+  title: string
+  /** When the content below was read; null when that is not known. */
+  readAt: string | null
+  onRetry: () => void
+}
+
+/** Stands above content that was loaded earlier, after a refresh failed. */
+export function StaleState({ title, readAt, onRetry }: StaleStateProps) {
+  const { formatMoment } = useTimeFormat()
+
+  return (
+    <div role="status" className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3">
+      <p className="text-pretty">
+        <strong className="font-semibold text-wait">{title}</strong>{" "}
+        {readAt === null ? "What you see is from an earlier read." : <>What you see was read at <time dateTime={readAt}>{formatMoment(readAt)}</time>.</>}
+      </p>
+      <Button variant="outline" size="lg" onClick={onRetry}>Retry</Button>
+    </div>
+  )
+}
+
+/** Rows as high as the ones they stand for. They appear after 300 ms, so a quick answer does not flash. */
 export function LoadingRows({ label, rows = 3 }: { label: string; rows?: number }) {
   return (
-    <div role="status" aria-label={label} className="divide-y">
+    <div role="status" aria-label={label} className="[animation:appear_0s_300ms_both] [[data-slot=card]_&]:px-6">
       {Array.from({ length: rows }, (_, row) => (
-        <div key={row} className="flex gap-6 px-4 py-3">
-          <Skeleton className="h-5 w-1/4" />
+        <div key={row} className="flex h-13 items-center gap-6 border-b">
+          <Skeleton className="h-5 w-1/6" />
           <Skeleton className="h-5 flex-1" />
           <Skeleton className="h-5 w-16" />
         </div>

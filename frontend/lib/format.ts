@@ -126,6 +126,13 @@ export function formatClock(value: number, timeZone = "UTC"): string {
   return `${part.hour}:${part.minute}:${part.second} ${offsetLabel(part)}`
 }
 
+/** The clock time for a moment today, and the full date for any other day. */
+export function formatMoment(value: string | number | Date, timeZone = "UTC", now: number = Date.now()): string {
+  const sameDay = displayDateKey(value, timeZone) === displayDateKey(now, timeZone)
+
+  return sameDay ? formatClock(new Date(value).getTime(), timeZone) : formatTimestamp(value, timeZone, now)
+}
+
 /** Calendar-day identity in the selected zone; does not change chart bucket instants. */
 export function displayDateKey(value: string | number | Date, timeZone = "UTC"): string {
   const date = new Date(value)
