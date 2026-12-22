@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { MODE_SENTENCES } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import type { ConfigPlaybook } from "@/lib/api"
 
 const playbooks: ConfigPlaybook[] = [{
   name: "udp-policy",
+  mode: "enforce",
   match: { vector: "udp_flood", require_top_ports: true },
   steps: [
     { action: "police", rate_bps: 8000000, ttl_seconds: 120 },
@@ -75,6 +77,7 @@ describe("playbook YAML editing", () => {
     render(<PlaybookYamlEditor playbooks={playbooks} onSave={onSave} saving={false} />)
     edit(`playbooks:
   - name: merged-policy
+    mode: enforce
     match:
       vector: udp_flood
     steps:
@@ -89,6 +92,7 @@ describe("playbook YAML editing", () => {
 
     await waitFor(() => expect(onSave).toHaveBeenCalledWith([{
       name: "merged-policy",
+      mode: "enforce",
       match: { vector: "udp_flood" },
       steps: [
         { action: "discard", ttl_seconds: 60 },
@@ -124,6 +128,58 @@ describe("playbook YAML editing", () => {
     expect(screen.getByText(/YAML parse error:|top-level 'playbooks' array/)).toBeVisible()
     fireEvent.click(screen.getByRole("button", { name: "Apply" }))
     expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it("writes mode for loaded data even when the API omitted it", () => {
+    const { mode: _mode, ...legacy } = playbooks[0]
+
+    render(<PlaybookYamlEditor playbooks={[legacy]} onSave={vi.fn()} saving={false} />)
+    expect(yamlText()).toContain("mode: enforce")
+  })
+
+  it("requires a stated mode in edited YAML before Apply or a form transfer", () => {
+    const onSave = vi.fn()
+    const onDraft = vi.fn()
+    const observing = { ...playbooks[0], mode: "observe" as const }
+
+    render(<PlaybookYamlEditor playbooks={[observing]} onSave={onSave} onDraft={onDraft} saving={false} />)
+    expect(yamlText()).toContain("mode: observe")
+    edit(yamlText().replace(/^\s*mode: observe\n/m, ""))
+
+    expect(screen.getByText("Playbook #1: Say mode: enforce or mode: observe.")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()
+    expect(onDraft.mock.lastCall?.[0]).toMatchObject({ save: null, transfer: null })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it("shows the enforce notice when YAML promotes an observer or adds an enforced playbook", () => {
+    const observing = { ...playbooks[0], mode: "observe" as const }
+
+    render(<PlaybookYamlEditor playbooks={[observing]} onSave={vi.fn()} saving={false} />)
+    expect(screen.queryByText(MODE_SENTENCES.enforce)).toBeNull()
+    edit(yamlText().replace("mode: observe", "mode: enforce"))
+    expect(screen.getByText(MODE_SENTENCES.enforce)).toBeVisible()
+    edit(`playbooks:
+  - name: new-enforced
+    mode: enforce
+    match:
+      vector: udp_flood
+    steps:
+      - action: discard
+        ttl_seconds: 60
+`)
+    expect(screen.getByText(MODE_SENTENCES.enforce)).toBeVisible()
+    edit(`playbooks:
+  - name: new-observer
+    mode: observe
+    match:
+      vector: udp_flood
+    steps:
+      - action: discard
+        ttl_seconds: 60
+`)
+    expect(screen.queryByText(MODE_SENTENCES.enforce)).toBeNull()
   })
 
   it("names an unknown step action instead of submitting it", () => {

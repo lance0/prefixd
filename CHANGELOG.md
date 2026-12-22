@@ -289,6 +289,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one playbook at a time without other changes to enforced ones. The event
   preview shows what an observing playbook would send. This version does not
   record what it would have done with real events.
+- **Choose observe or enforce for a playbook in the dashboard.** In
+  **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
+  playbooks start at `observe` and every save sends `mode`. Operators and
+  Viewers see the mode and an **Observe** badge but cannot change it. The page
+  counts observing playbooks and notes that live reports are not recorded yet.
+  The YAML editor requires an explicit mode on every edited entry and warns
+  when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
+  skips observing playbooks and says when only an observer matches, clears
+  unedited playbook defaults when the match changes, and requires choosing an
+  action when none is supplied. A confirmed save failure stays visible and a
+  retry checks the switch again.
+  A save that makes a second switch or changes another playbook is refused by
+  the controller, and the dashboard shows that message and keeps the draft.
+  The switch checks the takeover list first, shows what may take over, whether
+  nothing may match, and the active rules recorded under the name with their
+  expiry, and asks for a confirmation for each discard or blackhole takeover.
+  A `takeover_unconfirmed` reply shows the new list and asks again; edits,
+  reloads and new revisions clear the confirmation, and a check-time conflict
+  keeps the draft with the save-conflict recovery. Switching to enforce explains
+  that new reports only apply and shows the controller's coverage refusal. The
+  sample preview lists observing playbooks separately after the real result; it
+  marks a trial too large only when its rules exceed the 256-rule preview limit,
+  and shows other refusals with their reason. The Administration **Status** tab
+  lists observing playbooks; reload status reports observe switches and an
+  incomplete switch list, and the correlation settings label observing
+  overrides.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning

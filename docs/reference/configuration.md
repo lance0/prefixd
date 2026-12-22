@@ -1838,6 +1838,56 @@ still extend it.
 Changing or removing `mode` needs a reload, not a restart. Without `mode`, a
 playbook enforces.
 
+**In the dashboard**, **Configuration → Playbooks** has a **Mode** choice for
+each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
+and an existing one keeps its mode. Every save sends `mode` for every playbook.
+Admins see the choice; Operators and Viewers see the mode and the **Observe**
+badge but cannot change it. The page counts the playbooks that observe only
+and says that prefixd does not yet record what an observing playbook would have
+done with live reports. The Administration **Status** tab lists observing
+playbooks from health detail. The page and **Mitigate now** say that the first
+enforced match wins.
+
+The YAML editor writes `mode` for every loaded playbook. An edited entry
+without `mode` shows `Playbook #N: Say mode: enforce or mode: observe.` and
+blocks saving, previewing the draft, and switching to the Form view. Changing an
+observing playbook to `enforce`, or adding a new enforced playbook in YAML,
+shows the same new-reports-only notice as the Form.
+
+Switching an enforced playbook to **Observe** is its own save. A controller
+that refuses a second switch or a save that also changes another playbook's
+policy, name or order returns `400`; the dashboard shows that message as sent
+and keeps the draft. Before saving, the dashboard asks the controller to check
+the switch (`check_only`) and shows a confirmation dialog with the playbooks
+that may take over and their actions, whether nothing may match, and the active
+rules recorded under the playbook's name with their expiry. A null rule result
+says the controller could not check, not zero. When a discard or blackhole
+playbook may take over, the operator must tick a confirmation naming that pair
+and what it does to traffic: a discard drops the matching traffic, and a
+blackhole drops all traffic to the target. The save sends exactly the checked
+pairs in `confirm_takeover`. If the controller answers `409
+takeover_unconfirmed`, the dashboard shows the new list and asks again. Any
+edit, a check-time conflict, or a new configuration revision or load clears
+the confirmation. A check-time conflict shows the same recovery notice as a
+save conflict and keeps the draft.
+
+Switching an observing playbook to **Enforce** applies to new reports. An
+attack already running gets no rule if its detector keeps sending the same
+event ID. If the enforced playbook now covers an existing one, the controller
+refuses the save and the dashboard shows its message. The sample preview lists
+observing playbooks separately and marks a trial `too_large` only when its
+rules exceed the 256-rule preview limit; other refusals show their reason.
+**Mitigate now** skips observing playbooks and says when only an observing
+playbook matches; it does not prefill from one. When a match changes and no
+enforced playbook supplies an action, the action must be chosen. A refresh
+leaves the fields in place and blocks checks and creation until the vector is
+chosen again if prefilled values came from a playbook that no longer matches;
+changing the destination or ports clears unedited prefilled fields. A confirmed
+save failure stays visible in the workspace, and another attempt checks the
+switch again. The correlation settings label observing playbook overrides. A
+reload reports the playbooks the file moved to observe, their takeover
+consequences, and when the controller says the switch list may be incomplete.
+
 This example gives one customer a higher police rate, adds a blackhole when
 FastNetMon reports a very large attack on that customer, and polices everything
 else:
@@ -1948,7 +1998,10 @@ and one for every playbook you moved.
 3. Press **Test**. The result says which playbooks it tested, and lists any
    sample ports that the service's [allowed ports](#allowed-ports) leave out. It
    goes out of date when you change the draft or the sample, switch views, save
-   or reload.
+   or reload. Observing playbooks appear in their own section after the real
+   result, headed **Would have answered if enforced**. A trial whose rules
+   would take the answer past the 256-rule preview limit is marked **Too
+   large**, and the real result stays visible.
 
 **From the command line**, use `prefixdctl events preview` with the Operator role.
 Put the sample and the complete list in one file, `request.json`. The playbooks

@@ -303,7 +303,50 @@ function Report({ report }: { report: EventPreview }) {
       {policy.attempts.map((attempt, index) => (
         <Attempt key={attempt.vector} attempt={attempt} abandoned={index < policy.attempts.length - 1} />
       ))}
+      <ObservedSection observed={policy.observed ?? []} />
     </div>
+  )
+}
+
+function ObservedSection({ observed }: { observed: NonNullable<EventPreview["policy"]["observed"]> }) {
+  const id = useId()
+
+  if (observed.length === 0) return null
+
+  return (
+    <section aria-labelledby={id} className="space-y-2 border-t pt-3">
+      <h3 id={id} className="text-xs font-medium">Would have answered if enforced</h3>
+      {observed.map((entry) => (
+        <div key={entry.playbook} className="space-y-1 rounded-md bg-muted/40 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="font-mono text-xs font-medium [overflow-wrap:anywhere]">{entry.playbook}</h4>
+            {entry.status === "selected" && <StatusPill tone="neutral">Would answer</StatusPill>}
+            {entry.status === "too_large" && <StatusPill tone="warning">Too large</StatusPill>}
+          </div>
+          {entry.status === "too_large" ? (
+            <p className="text-xs text-warning">
+              Too large to list: its rules would take this answer over the 256-rule preview limit, so they are left out.
+            </p>
+          ) : null}
+          {entry.status === "refused" ? (
+            <p className="text-xs text-warning">Refused: {words(entry.code ?? "no reason given")}.</p>
+          ) : null}
+          {entry.status === "selected" && entry.rules.length === 0 ? (
+            <p className="text-xs text-muted-foreground">Would make no rules.</p>
+          ) : null}
+          {entry.rules.length > 0 ? (
+            <ol aria-label={`Rules if ${entry.playbook} were enforced`} className="space-y-2">
+              {entry.rules.map((rule, index) => <Rule key={index} rule={rule} />)}
+            </ol>
+          ) : null}
+          {entry.omitted_dst_ports.length > 0 ? (
+            <p className="text-xs text-warning [overflow-wrap:anywhere]">
+              Destination ports left out, over the limit: {entry.omitted_dst_ports.join(", ")}
+            </p>
+          ) : null}
+        </div>
+      ))}
+    </section>
   )
 }
 
@@ -375,7 +418,8 @@ function Attempt({ attempt, abandoned }: { attempt: PreviewAttempt; abandoned: b
                 {entry.result === "selected" ? abandoned ? "Matches, but makes no rule" : "Wins"
                   : entry.result === "shadowed" ? `Would match, but #${entry.shadowed_by} comes first`
                     : entry.result === "not_reached" ? `After the winner. No match either: ${failure}`
-                      : `No match: ${failure}`}
+                      : entry.result === "observing" ? "Observing; skipped for real decisions"
+                        : `No match: ${failure}`}
               </span>
             </li>
           )

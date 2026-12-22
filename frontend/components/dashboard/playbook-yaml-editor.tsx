@@ -8,7 +8,8 @@ import { StatusPill } from "@/components/dashboard/status-pill"
 import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
-import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { MODE_SENTENCES, PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { playbookMode, withExplicitModes } from "@/lib/playbook-mode"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -46,7 +47,7 @@ function isMapping(value: JsonValue | undefined): value is YamlMapping {
 // Every field the API sent is written out, including `rules` steps and keys this editor
 // does not know, so applying an untouched or edited document never drops one. Null
 // fields, which the API sends for unset options, are left out.
-const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks })
+const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks: withExplicitModes(playbooks) })
 
 interface ParsedPlaybooks {
   playbooks?: ConfigPlaybook[]
@@ -84,6 +85,10 @@ function parseYaml(text: string): ParsedPlaybooks {
     const ctx = `Playbook #${i + 1}`
 
     if (!isMapping(entry)) return { error: `${ctx} must be a mapping` }
+
+    if (entry.mode === undefined || entry.mode === null) {
+      return { error: `${ctx}: Say mode: enforce or mode: observe.` }
+    }
 
     if (!isMapping(entry.match)) return { error: `${ctx}: match must be a mapping` }
 
@@ -132,6 +137,7 @@ function fitsRule(rule: JsonValue) {
 function fitsForm(entry: JsonValue) {
   return fields(entry, {
     name: isText,
+    mode: (v) => v === "enforce" || v === "observe",
     unban_hold_seconds: integer,
     match: (match) => isMapping(match) && !(match.scope === "prefix" && match.service_id !== undefined) && fields(match, {
       vector: isText,
@@ -159,7 +165,22 @@ function fitsForm(entry: JsonValue) {
   })
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts }: EditorProps) {
+/** Enforced playbooks that were observing before or are new in a YAML draft. */
+function enforcedPromotions(loaded: ConfigPlaybook[], draft: ConfigPlaybook[]): string[] {
+  const before = new Map(loaded.map((playbook) => [playbook.name, playbook]))
+  const promoted: string[] = []
+
+  for (const playbook of draft) {
+    if (playbookMode(playbook) !== "enforce") continue
+    const previous = before.get(playbook.name)
+
+    if (!previous || playbookMode(previous) === "observe") promoted.push(playbook.name || "unnamed")
+  }
+
+  return promoted
+}
+
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
@@ -169,6 +190,11 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   const { playbooks: parsed, error, fitsForm: compatible } = useMemo(() => parseYaml(text), [text])
   const allErrors = useMemo(() => error ? [error] : parsed ? validatePlaybooks(parsed) : [], [error, parsed])
   const transferable = compatible && !allErrors.length && parsed ? parsed : null
+
+  const enforceNotice = useMemo(
+    () => parsed ? enforcedPromotions(withExplicitModes(initialPlaybooks), parsed).length > 0 : false,
+    [initialPlaybooks, parsed],
+  )
 
   useLayoutEffect(() => {
     onDraft?.({ save: !allErrors.length && parsed ? parsed : null, errors: allErrors, transfer: transferable })
@@ -205,12 +231,14 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
           <Undo2 className="h-3.5 w-3.5 mr-1.5" />
           Discard
         </Button>
-        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} />
+        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} buttonRef={saveButtonRef} />
       </div>
 
-      {alerts?.(() => text)}
+       {alerts?.(() => text)}
 
-      <SaveErrors errors={saveErrors} />
+       {enforceNotice && <p role="status" className="text-xs text-warning">{MODE_SENTENCES.enforce}</p>}
+
+       <SaveErrors errors={saveErrors} />
 
       {/* Errors */}
       {allErrors.length > 0 && hasChanges && (

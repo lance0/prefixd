@@ -32,6 +32,7 @@ import { useConfigDraft, useStaleConfirmation } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { playbookMode } from "@/lib/playbook-mode"
 import type {
   ConfigPlaybook,
   CorrelationConfig,
@@ -721,8 +722,11 @@ function PlaybookOverrides() {
                 key={playbook.name}
                 className="flex items-center justify-between py-2 border-b border-border/50 last:border-0"
               >
-                <div>
-                  <span className="text-xs font-mono font-medium">{playbook.name}</span>
+                <div className="min-w-0">
+                  <span className="text-xs font-mono font-medium [overflow-wrap:anywhere]">{playbook.name}</span>
+                  {playbookMode(playbook) === "observe" ? (
+                    <Badge variant="outline" className="ml-2 border-warning/50 text-warning">Observe</Badge>
+                  ) : null}
                   <span className="text-xs text-muted-foreground ml-2">
                     {playbook.match.vector.replace(/_/g, " ")}
                   </span>

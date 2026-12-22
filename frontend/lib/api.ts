@@ -49,6 +49,83 @@ interface ParsedApiErrorBody {
   withdrawal: "not_saved" | "unknown" | "pending" | null
   eventOutcome: JsonValue | null
   retryAfterSeconds: number | null
+  observeSwitches: ObserveSwitchReport[] | null
+}
+
+function parseTakeover(value: JsonValue | undefined): ObserveSwitchTakeover | null {
+  if (!isRecord(value) || !isText(value.playbook)) return null
+
+  if (value.action !== "police" && value.action !== "discard" && value.action !== "blackhole") return null
+
+  return { playbook: value.playbook, action: value.action }
+}
+
+function parseSwitchedRule(value: JsonValue | undefined): SwitchedRule | null {
+  if (!isRecord(value) || !isText(value.mitigation_id) || !isText(value.victim_ip) || !isText(value.action_type) || !isText(value.expires_at)) return null
+
+  if (value.rate_bps !== null && !isWholeNumber(value.rate_bps)) return null
+
+  if (Number.isNaN(Date.parse(value.expires_at))) return null
+
+  return {
+    mitigation_id: value.mitigation_id,
+    victim_ip: value.victim_ip,
+    action_type: value.action_type,
+    rate_bps: value.rate_bps,
+    expires_at: value.expires_at,
+  }
+}
+
+/** The switch reports a takeover refusal carries in `details.observe_switches`. */
+export function parseObserveSwitchReports(value: JsonValue | undefined): ObserveSwitchReport[] | null {
+  if (!Array.isArray(value)) return null
+  const reports: ObserveSwitchReport[] = []
+
+  for (const entry of value) {
+    if (!isRecord(entry) || !isText(entry.playbook) || !Array.isArray(entry.may_take_over)) return null
+
+    if (!isBoolean(entry.may_match_nothing) || !isBoolean(entry.needs_confirmation)) return null
+
+    const takeovers: ObserveSwitchTakeover[] = []
+
+    for (const takeover of entry.may_take_over) {
+      const parsed = parseTakeover(takeover)
+
+      if (!parsed) return null
+      takeovers.push(parsed)
+    }
+
+    if (entry.live_rules !== null && !Array.isArray(entry.live_rules)) return null
+
+    if (entry.live_rule_count !== null && (!isWholeNumber(entry.live_rule_count) || entry.live_rule_count < 0)) return null
+
+    if (entry.unattributed_rule_count !== null && (!isWholeNumber(entry.unattributed_rule_count) || entry.unattributed_rule_count < 0)) return null
+
+    let liveRules: SwitchedRule[] | null = null
+
+    if (Array.isArray(entry.live_rules)) {
+      liveRules = []
+
+      for (const rule of entry.live_rules) {
+        const parsed = parseSwitchedRule(rule)
+
+        if (!parsed) return null
+        liveRules.push(parsed)
+      }
+    }
+
+    reports.push({
+      playbook: entry.playbook,
+      may_take_over: takeovers,
+      may_match_nothing: entry.may_match_nothing,
+      needs_confirmation: entry.needs_confirmation,
+      live_rules: liveRules,
+      live_rule_count: entry.live_rule_count,
+      unattributed_rule_count: entry.unattributed_rule_count,
+    })
+  }
+
+  return reports
 }
 
 /**
@@ -80,6 +157,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
       withdrawal: null,
       eventOutcome: null,
       retryAfterSeconds: null,
+      observeSwitches: null,
     }
   }
 
@@ -91,6 +169,10 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
 
   const conflictReason = code === "conflict_config_revision" && details && isText(details.reason)
     ? details.reason
+    : null
+
+  const observeSwitches = code === "takeover_unconfirmed" && details
+    ? parseObserveSwitchReports(details.observe_switches)
     : null
 
   // A documented API error is not necessarily a pre-save refusal.
@@ -112,6 +194,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
     withdrawal,
     eventOutcome,
     retryAfterSeconds,
+    observeSwitches,
   }
 }
 
@@ -133,6 +216,8 @@ export class ApiError extends Error {
   readonly withdrawal: "not_saved" | "unknown" | "pending" | null
   readonly eventOutcome: JsonValue | null
   readonly retry_after_seconds: number | null
+  /** The takeover list on a `409 takeover_unconfirmed`, when the body carries a valid one. */
+  readonly observeSwitches: ObserveSwitchReport[] | null
 
   constructor(status: number, rawBody: string) {
     const body = parseApiErrorBody(rawBody, status)
@@ -146,6 +231,7 @@ export class ApiError extends Error {
     this.withdrawal = body?.withdrawal ?? null
     this.eventOutcome = body?.eventOutcome ?? null
     this.retry_after_seconds = body?.retryAfterSeconds ?? null
+    this.observeSwitches = body?.observeSwitches ?? null
   }
 }
 
@@ -874,6 +960,8 @@ export interface HealthResponse {
   reasons?: HealthReason[]
   /** Configured router session summary from the same fresh peer read. */
   router_sessions?: RouterSessionsHealth
+  /** Loaded playbooks that only observe and install no rules. */
+  observing_playbooks?: string[]
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
 }
@@ -1543,6 +1631,10 @@ function isWholeNumber(value: JsonValue | undefined): value is number {
   return Number.isSafeInteger(value)
 }
 
+function isBoolean(value: JsonValue | undefined): value is boolean {
+  return value === true || value === false
+}
+
 function isPortList(value: JsonValue | undefined): value is number[] {
   return Array.isArray(value) && value.every((port: JsonValue) => isWholeNumber(port) && port >= 0 && port <= 65535)
 }
@@ -2166,7 +2258,20 @@ export interface ReloadResponse {
   reloaded: string[]
   /** Changed `prefixd.yaml` keys that apply only after a restart. */
   restart_required: string[]
+  /** Playbooks the reloaded file moved from enforce to observe. */
+  observe_switches?: ObserveSwitchReport[]
+  /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
+  observe_switches_incomplete?: boolean
   timestamp: string
+}
+
+/** What a playbook taking over a report does to traffic. */
+export function takeoverConsequence(action: string): string {
+  if (action === "blackhole") return "drop all traffic to the target"
+
+  if (action === "discard") return "drop the matching traffic"
+
+  return "police the matching traffic"
 }
 
 export async function reloadConfig(): Promise<ReloadResponse> {
@@ -2186,9 +2291,39 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
     return { tone: "error", text: `Reload failed: ${reason}` }
   }
 
-  if (outcome.restart_required.length > 0) {
-    return { tone: "warning", text: `Reloaded; restart required for ${outcome.restart_required.join(", ")}` }
+  const notes: string[] = []
+
+  if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  const switches = outcome.observe_switches ?? []
+
+  if (switches.length > 0) {
+    const described = switches.map((report) => {
+      const consequences: string[] = []
+
+      for (const takeover of report.may_take_over) {
+        consequences.push(`${takeover.playbook} may ${takeoverConsequence(takeover.action)}`)
+      }
+
+      if (report.may_match_nothing) consequences.push("some or all of these reports may match no enforced playbook")
+
+      if (report.live_rule_count !== null && report.live_rule_count > 0) {
+        consequences.push(`${report.live_rule_count} active ${report.live_rule_count === 1 ? "rule" : "rules"} recorded under this name`)
+      }
+
+      return consequences.length > 0
+        ? `${report.playbook} now observes (${consequences.join("; ")})`
+        : `${report.playbook} now observes`
+    })
+
+    notes.push(`moved to observe: ${described.join("; ")}`)
   }
+
+  if (outcome.observe_switches_incomplete) {
+    notes.push("more than one playbook moved to observe or other playbooks changed, so the switch list may be incomplete")
+  }
+
+  if (notes.length > 0) return { tone: "warning", text: `Reloaded; ${notes.join(". ")}` }
 
   return { tone: "ok", text: "Configuration reloaded" }
 }
@@ -2391,8 +2526,12 @@ export interface ConfigInventoryResponse {
   loaded_at: string
 }
 
+export type PlaybookMode = "enforce" | "observe"
+
 export interface ConfigPlaybook {
   name: string
+  /** Missing on older controllers; the API sends `observe` or `enforce` for every entry. */
+  mode?: PlaybookMode
   match: {
     vector: string
     require_top_ports?: boolean
@@ -2440,11 +2579,46 @@ export interface PlaybookRule {
   rate_bps?: number | null
 }
 
+export interface ObserveSwitchTakeover {
+  playbook: string
+  action: "police" | "discard" | "blackhole"
+}
+
+export interface SwitchedRule {
+  mitigation_id: string
+  victim_ip: string
+  action_type: string
+  rate_bps: number | null
+  expires_at: string
+}
+
+/** One playbook that stops enforcing, for the switch confirmation dialog. */
+export interface ObserveSwitchReport {
+  playbook: string
+  may_take_over: ObserveSwitchTakeover[]
+  may_match_nothing: boolean
+  needs_confirmation: boolean
+  /** Null means the controller could not check within its deadline, never zero. */
+  live_rules: SwitchedRule[] | null
+  /** Null means the controller could not check within its deadline, never zero. */
+  live_rule_count: number | null
+  /** Null means the controller could not check within its deadline, never zero. */
+  unattributed_rule_count: number | null
+}
+
+export interface ConfirmedTakeover {
+  playbook: string
+  takes_over: string
+  action: string
+}
+
 export interface ConfigPlaybooksResponse {
   playbooks: ConfigPlaybook[]
   total_playbooks: number
   loaded_at: string
   revision: string
+  /** Present when the save or check moves an enforced playbook to observe. */
+  observe_switches?: ObserveSwitchReport[]
 }
 
 // Editors save against these answers, so a read must not join one that started before a save.
@@ -2462,10 +2636,34 @@ export async function getConfigPlaybooks(): Promise<ConfigPlaybooksResponse> {
   return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks", UNSHARED)
 }
 
-export async function updatePlaybooks(playbooks: ConfigPlaybook[], revision: string): Promise<ConfigPlaybooksResponse> {
+export interface UpdatePlaybooksOptions {
+  /** Check everything and report switches without saving. */
+  checkOnly?: boolean
+  /** The exact discard and blackhole takeovers the operator confirmed. */
+  confirmTakeover?: ConfirmedTakeover[]
+}
+
+interface UpdatePlaybooksBody {
+  playbooks: ConfigPlaybook[]
+  revision: string
+  check_only?: boolean
+  confirm_takeover?: ConfirmedTakeover[]
+}
+
+export async function updatePlaybooks(
+  playbooks: ConfigPlaybook[],
+  revision: string,
+  options: UpdatePlaybooksOptions = {},
+): Promise<ConfigPlaybooksResponse> {
+  const body: UpdatePlaybooksBody = { playbooks, revision }
+
+  if (options.checkOnly) body.check_only = true
+
+  if (options.confirmTakeover?.length) body.confirm_takeover = options.confirmTakeover
+
   return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks", {
     method: "PUT",
-    body: JSON.stringify({ playbooks, revision }),
+    body: JSON.stringify(body),
   })
 }
 
@@ -2490,7 +2688,7 @@ export interface PreviewAttempt {
   selected: number | null
   entries: {
     playbook: string
-    result: "failed" | "selected" | "shadowed" | "not_reached"
+    result: "failed" | "selected" | "shadowed" | "not_reached" | "observing"
     /** The first condition the sample did not meet. */
     failure: string | null
     shadowed_by: number | null
@@ -2516,6 +2714,20 @@ export interface PreviewRule {
   /** Configuration checks for a new rule only. */
   check: "passed" | "refused" | "not_run"
   code: string | null
+}
+
+export interface ObservedPreview {
+  playbook: string
+  /** `too_large` only when its rules exceed the 256-rule preview limit. */
+  status: "selected" | "refused" | "too_large"
+  code: string | null
+  thresholds: {
+    min_sources: number | null
+    confidence_threshold: number | null
+    confidence_decay_half_life_seconds: number | null
+  }
+  rules: PreviewRule[]
+  omitted_dst_ports: number[]
 }
 
 export interface EventPreview {
@@ -2545,6 +2757,8 @@ export interface EventPreview {
     corroborating_only: boolean
     thresholds: { min_sources: number; confidence_threshold: number } | null
     code: string | null
+    /** One entry per observing playbook, tried alone as if enforced. */
+    observed?: ObservedPreview[]
   }
   not_checked: string[]
 }

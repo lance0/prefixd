@@ -15,6 +15,7 @@ const DROPPED = "Something changed while this test ran, so its answer was droppe
 // Nulls as the controller sends them, which Save sends back.
 const playbook = (name: string): ConfigPlaybook => ({
   name,
+  mode: "enforce",
   match: { vector: "udp_flood" },
   correlation: null,
   steps: [{ action: "police", rate_bps: 8_000_000, ttl_seconds: 120, require_confidence_at_least: null }],
@@ -251,7 +252,7 @@ describe("which playbooks were tested", () => {
   it("sends YAML the form cannot hold exactly as Apply does", async () => {
     await open()
     fireEvent.click(button("YAML"))
-    type("Playbooks YAML", "playbooks:\n  - name: mine\n    future: null\n    match: {vector: udp_flood}\n    steps: [{action: discard, ttl_seconds: 60}]\n")
+    type("Playbooks YAML", "playbooks:\n  - name: mine\n    mode: enforce\n    future: null\n    match: {vector: udp_flood}\n    steps: [{action: discard, ttl_seconds: 60}]\n")
     press()
     await screen.findByText("Tested your draft")
     fireEvent.click(button(/Apply/))
@@ -433,7 +434,7 @@ describe("who can test", () => {
   it("does not offer the test to viewers", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     renderApp(<RequireAuth><ConfigPage /></RequireAuth>, { url: "/config?tab=playbooks" })
-    expect(await screen.findByText("First match wins. All specified fields must match.")).toBeVisible()
+    expect(await screen.findByText("First enforced match wins. All specified fields must match.")).toBeVisible()
     await settle()
     expect(screen.queryByText("Test a sample attack")).toBeNull()
   })
