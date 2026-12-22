@@ -856,3 +856,329 @@ async fn auth_modes_and_refused_callers_never_receive_a_revision() {
         assert_eq!(status, StatusCode::OK, "credentials token {path}: {text}");
     }
 }
+
+fn alerting_from(yaml: &str) -> AlertingConfig {
+    AlertingConfig::from_yaml(yaml)
+        .expect("valid alerting fixture")
+        .0
+}
+
+async fn reload_ok(app: &Router) -> Value {
+    let (status, report, text, _) = send(app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    report
+}
+
+#[tokio::test]
+async fn inline_alerting_reload_recovers_equal_and_reports_restart_required_when_different() {
+    for different in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let running = alerting_from("events:\n  - mitigation.created\n");
+        let inline = if different {
+            alerting_from("events: []\n")
+        } else {
+            running.clone()
+        };
+        let mut file_settings = settings(AuthMode::None);
+        file_settings.alerting = inline;
+        let mut running_settings = settings(AuthMode::None);
+        running_settings.alerting = running;
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&file_settings).unwrap(),
+        )
+        .unwrap();
+        common::reload::complete(dir.path(), &file_settings);
+        let fixture = fixture_at(AuthMode::None, dir.path(), running_settings);
+        let before = revision(&fixture.app, ALERTING, &[]).await;
+
+        // Edit an unrelated key so the prefixd.yaml bytes change.
+        let mut edited = file_settings.clone();
+        edited.timers.reconciliation_interval_seconds += 1;
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&edited).unwrap(),
+        )
+        .unwrap();
+        let report = reload_ok(&fixture.app).await;
+        let alerting_restart = report["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key.as_str().is_some_and(|key| key.starts_with("alerting")));
+        assert_eq!(alerting_restart, different, "{report}");
+
+        let after = revision(&fixture.app, ALERTING, &[]).await;
+
+        if different {
+            assert_eq!(after, before);
+        } else {
+            assert_ne!(after, before);
+        }
+        let body = put_value(
+            ALERTING,
+            json!({"destinations": [], "events": ["mitigation.withdrawn"]}),
+            &after,
+        );
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", ALERTING, &[], Some(body)).await;
+
+        if !different {
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(dir.path().join("alerting.yaml").exists());
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert_eq!(response["code"], "conflict_config_revision");
+            assert_eq!(response["details"]["reason"], "restart_required");
+            assert!(!dir.path().join("alerting.yaml").exists());
+
+            std::fs::write(
+                dir.path().join("alerting.yaml"),
+                "events:\n  - mitigation.created\n",
+            )
+            .unwrap();
+            let report = reload_ok(&fixture.app).await;
+            assert!(
+                report["reloaded"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|section| section == "alerting"),
+                "{report}"
+            );
+            let fresh = revision(&fixture.app, ALERTING, &[]).await;
+            let body = put_value(
+                ALERTING,
+                json!({"destinations": [], "events": ["mitigation.created"]}),
+                &fresh,
+            );
+            let (status, _, text, _) = send(&fixture.app, "PUT", ALERTING, &[], Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleted_alerting_file_reload_adopts_or_blocks_instead_of_failing_every_save() {
+    for different in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let running = alerting_from("events:\n  - mitigation.created\n");
+        let inline = if different {
+            alerting_from("events: []\n")
+        } else {
+            running.clone()
+        };
+        let mut file_settings = settings(AuthMode::None);
+        file_settings.alerting = inline;
+        let mut running_settings = settings(AuthMode::None);
+        running_settings.alerting = running;
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&file_settings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("alerting.yaml"),
+            "events:\n  - mitigation.created\n",
+        )
+        .unwrap();
+        common::reload::complete(dir.path(), &file_settings);
+        let fixture = fixture_at(AuthMode::None, dir.path(), running_settings);
+
+        std::fs::remove_file(dir.path().join("alerting.yaml")).unwrap();
+        let report = reload_ok(&fixture.app).await;
+        let alerting_restart = report["restart_required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key.as_str().is_some_and(|key| key.starts_with("alerting")));
+        assert_eq!(alerting_restart, different, "{report}");
+
+        let current = revision(&fixture.app, ALERTING, &[]).await;
+        let body = put_value(
+            ALERTING,
+            json!({"destinations": [], "events": ["mitigation.withdrawn"]}),
+            &current,
+        );
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", ALERTING, &[], Some(body)).await;
+
+        if !different {
+            assert_eq!(status, StatusCode::OK, "{text}");
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert_eq!(response["details"]["reason"], "restart_required");
+            std::fs::write(
+                dir.path().join("alerting.yaml"),
+                "events:\n  - mitigation.withdrawn\n",
+            )
+            .unwrap();
+            reload_ok(&fixture.app).await;
+            let fresh = revision(&fixture.app, ALERTING, &[]).await;
+            let body = put_value(
+                ALERTING,
+                json!({"destinations": [], "events": ["mitigation.created"]}),
+                &fresh,
+            );
+            let (status, _, text, _) = send(&fixture.app, "PUT", ALERTING, &[], Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_sources_keep_loaded_bytes_when_the_file_changes_before_state_builds() {
+    use prefixd::config::AppConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(AuthMode::None);
+    common::reload::complete(dir.path(), &settings);
+    let mut config = AppConfig::load(dir.path()).unwrap();
+    let sources = config.take_startup_sources();
+
+    let mut changed = config.playbooks.clone();
+    changed.playbooks[0].name = "edited_after_load".into();
+    let changed_bytes = serde_saphyr::to_string(&changed).unwrap();
+    std::fs::write(dir.path().join("playbooks.yaml"), &changed_bytes).unwrap();
+
+    let build = |sources: prefixd::config::StartupConfigSources,
+                 playbooks: prefixd::config::Playbooks,
+                 settings: Settings| {
+        let repo = Arc::new(MockRepository::new());
+        let state = AppState::with_loaded_config(
+            settings,
+            config.inventory.clone(),
+            playbooks,
+            repo,
+            Arc::new(MockAnnouncer::new()),
+            dir.path().to_path_buf(),
+            None,
+            sources,
+        )
+        .unwrap();
+        prefixd::api::create_test_router_with_session_store(state, MemoryStore::default())
+    };
+    let app = build(sources, config.playbooks.clone(), config.settings.clone());
+    let old_revision = revision(&app, PLAYBOOKS, &[]).await;
+    let body = put_value(
+        PLAYBOOKS,
+        serde_json::to_value(&changed).unwrap(),
+        &old_revision,
+    );
+    let (status, conflict, text, _) = send(&app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{text}");
+    assert_eq!(conflict["code"], "conflict_config_revision");
+    assert_eq!(conflict["details"]["reason"], "file_changed");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap(),
+        changed_bytes
+    );
+
+    // Control: building from the edited file's startup bytes accepts the save.
+    let mut fresh = AppConfig::load(dir.path()).unwrap();
+    let fresh_sources = fresh.take_startup_sources();
+    let control = build(
+        fresh_sources,
+        fresh.playbooks.clone(),
+        fresh.settings.clone(),
+    );
+    let control_revision = revision(&control, PLAYBOOKS, &[]).await;
+    let body = put_value(
+        PLAYBOOKS,
+        serde_json::to_value(&changed).unwrap(),
+        &control_revision,
+    );
+    let (status, saved, text, _) = send(&control, "PUT", PLAYBOOKS, &[], Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(saved["playbooks"][0]["name"], "edited_after_load");
+}
+
+#[tokio::test]
+async fn revisions_change_across_a_source_switch_and_inline_sections_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings(AuthMode::None);
+    settings.correlation.window_seconds = 123;
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    common::reload::complete(dir.path(), &settings);
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings);
+
+    let alerting_inline = revision(&fixture.app, ALERTING, &[]).await;
+    let correlation_inline = revision(&fixture.app, CORRELATION, &[]).await;
+    assert_ne!(alerting_inline, correlation_inline);
+
+    let prefixd_bytes = std::fs::read(dir.path().join("prefixd.yaml")).unwrap();
+    std::fs::write(dir.path().join("correlation.yaml"), &prefixd_bytes).unwrap();
+    reload_ok(&fixture.app).await;
+    let correlation_standalone = revision(&fixture.app, CORRELATION, &[]).await;
+    assert_ne!(correlation_inline, correlation_standalone);
+    let (_, correlation, text) = get(&fixture.app, CORRELATION, &[]).await;
+    assert_ne!(correlation["config"]["window_seconds"], 123, "{text}");
+}
+
+#[tokio::test]
+async fn fifo_source_and_target_do_not_block_revision_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+    )
+    .unwrap();
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings(AuthMode::None));
+    let current = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let playbooks = dir.path().join("playbooks.yaml");
+    std::fs::remove_file(&playbooks).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&playbooks)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let body = put_value(
+        PLAYBOOKS,
+        serde_json::to_value(common::test_playbooks()).unwrap(),
+        &current,
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)),
+    )
+    .await
+    .expect("a FIFO source must not block the revision check");
+    assert_eq!(result.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", result.2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(AuthMode::None);
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    common::reload::complete(dir.path(), &settings);
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings);
+    let current = revision(&fixture.app, ALERTING, &[]).await;
+    let alerting_path = dir.path().join("alerting.yaml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&alerting_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let body = put_value(
+        ALERTING,
+        json!({"destinations": [], "events": []}),
+        &current,
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(&fixture.app, "PUT", ALERTING, &[], Some(body)),
+    )
+    .await
+    .expect("a FIFO target must not block the existence check");
+    assert_eq!(result.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", result.2);
+}

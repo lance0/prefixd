@@ -42,28 +42,51 @@ sources:
 Apply the change through the dashboard's **Config → Correlation** editor, or
 send the complete configuration as JSON (the API does not accept YAML). The
 route needs an Admin session or an admin API token; the header is read from a
-file descriptor (`-H @<(...)`, bash), so the token stays off the command line:
+file descriptor (`-H @<(...)`, bash), so the token stays off the command line.
+Keep the base file in a private temporary directory and fetch its revision
+before editing:
 
 ```bash
+umask 077
+temporary=$(mktemp -d)
+trap 'rm -rf "$temporary"' EXIT
+# Start from the live configuration, not a checkout copy. Keep it before editing.
+# In Compose, stream the live file from the volume into this private copy instead.
+cp /etc/prefixd/correlation.yaml "$temporary/correlation.yaml"
+curl -fsS https://prefixd.example.com/v1/config/correlation \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+    -o "$temporary/live.json"
+revision=$(jq -er '.revision' "$temporary/live.json")
 python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-  < configs/correlation.yaml > /tmp/correlation.json
-revision=$(curl -sS https://prefixd.example.com/v1/config/correlation \
-    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") | jq -r .revision)
-jq -n --slurpfile config /tmp/correlation.json --arg revision "$revision" \
-    '{config: $config[0], revision: $revision}' \
-| curl -X PUT https://prefixd.example.com/v1/config/correlation \
+  < "$temporary/correlation.yaml" > "$temporary/correlation.json"
+# Edit $temporary/correlation.json, then build the wrapper.
+jq -n --slurpfile config "$temporary/correlation.json" --arg revision "$revision" \
+    '{config: $config[0], revision: $revision}' > "$temporary/put.json"
+status=$(curl -sS -o "$temporary/reply.json" -w '%{http_code}' \
+    -X PUT https://prefixd.example.com/v1/config/correlation \
     -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
     -H 'Content-Type: application/json' \
-    --data-binary @-
+    --data-binary @"$temporary/put.json")
+case "$status" in
+  200) ;;
+  409) echo "Configuration changed; follow details.reason, then review and retry." >&2; exit 1 ;;
+  *) cat "$temporary/reply.json" >&2; exit 1 ;;
+esac
 ```
 
-The PUT replaces the entire file, so start from the live configuration
-(`GET /v1/config/correlation`) rather than a checkout copy. In Compose that
-copy is not the live `/etc/prefixd/correlation.yaml` in `prefixd-config`.
-`GET` returns an opaque `revision` that the PUT must send beside `config`.
-If the file or running configuration changed, or the controller restarted,
-the PUT returns `409 conflict_config_revision`; fetch the live configuration
-again, review it, and resend with its current revision.
+The PUT replaces the entire file, so start from the live configuration rather
+than a checkout copy. In Compose the checkout file is not the live
+`/etc/prefixd/correlation.yaml` in `prefixd-config`. `GET` returns an opaque
+`revision` that the PUT must send beside `config`; do not send the `GET` body
+back as the PUT body because it omits HMAC adapter `secret_env` fields. Stop on
+`409 conflict_config_revision` and use its `details.reason`:
+
+- `version_changed`: the running copy is newer. Fetch it, review your changes
+  against it, and use its revision.
+- `file_changed`: the file on disk changed. Run `POST /v1/config/reload`, then
+  fetch the reloaded configuration and use its revision.
+- `restart_required`: inline alerting differs from the running copy. Restart
+  the controller, or put the alerting you want in `alerting.yaml` and reload.
 
 The validator rejects:
 

@@ -12,6 +12,28 @@ type HmacSha256 = Hmac<Sha256>;
 /// error, not an unchanged file, and is never read into memory.
 pub(crate) const MAX_CONFIG_CHECK_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Where a section's running configuration came from. Inline sections use
+/// `prefixd.yaml`; standalone sections use their own file. No source is the
+/// test-only or pre-first-save state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigSourceKind {
+    Inline,
+    Standalone,
+    #[cfg(any(test, feature = "test-utils"))]
+    None,
+}
+
+impl ConfigSourceKind {
+    fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Inline => b"inline",
+            Self::Standalone => b"standalone",
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::None => b"none",
+        }
+    }
+}
+
 /// Process-local key for opaque config revisions. It is created at startup and
 /// never logged or serialized; a restart changes every revision.
 pub(crate) struct ConfigRevisionKey([u8; 32]);
@@ -24,12 +46,19 @@ impl ConfigRevisionKey {
         Ok(Self(key))
     }
 
-    pub(crate) fn revision(&self, bytes: &[u8]) -> String {
+    pub(crate) fn revision(&self, section: &str, source: ConfigSourceKind, bytes: &[u8]) -> String {
         let mut mac =
             HmacSha256::new_from_slice(&self.0).expect("HMAC-SHA256 accepts a 32-byte key");
-        mac.update(bytes);
+        feed(&mut mac, section.as_bytes());
+        feed(&mut mac, source.as_bytes());
+        feed(&mut mac, bytes);
         hex::encode(mac.finalize().into_bytes())
     }
+}
+
+fn feed(mac: &mut HmacSha256, value: &[u8]) {
+    mac.update(&(value.len() as u64).to_be_bytes());
+    mac.update(value);
 }
 
 impl fmt::Debug for ConfigRevisionKey {
@@ -57,6 +86,29 @@ impl fmt::Display for ConfigReadFailure {
     }
 }
 
+/// Open a path for reading without blocking on a FIFO or device and refuse
+/// anything that is not a regular file. A dangling symlink is a read error,
+/// not absence.
+pub(crate) fn open_config_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a config file for the revision check. Absence is reported as
 /// `Missing`; a non-UTF-8 or changed file still yields exact bytes here.
 pub(crate) fn read_config_bytes(path: &Path) -> std::result::Result<Vec<u8>, ConfigReadFailure> {
@@ -68,7 +120,7 @@ pub(crate) fn read_config_bytes(path: &Path) -> std::result::Result<Vec<u8>, Con
 pub(crate) fn read_optional_config_bytes(
     path: &Path,
 ) -> std::result::Result<Option<Vec<u8>>, ConfigReadFailure> {
-    let file = match File::open(path) {
+    let file = match open_config_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return match std::fs::symlink_metadata(path) {
@@ -104,12 +156,31 @@ mod tests {
         let first = ConfigRevisionKey::random().unwrap();
         let second = ConfigRevisionKey::random().unwrap();
         let bytes = b"destinations:\n  - type: generic\n    secret: hunter2-seed\n";
-        let revision = first.revision(bytes);
-        assert_eq!(revision, first.revision(bytes));
-        assert_ne!(revision, second.revision(bytes));
+        let revision = first.revision("alerting", ConfigSourceKind::Standalone, bytes);
+        assert_eq!(
+            revision,
+            first.revision("alerting", ConfigSourceKind::Standalone, bytes)
+        );
+        assert_ne!(
+            revision,
+            second.revision("alerting", ConfigSourceKind::Standalone, bytes)
+        );
         assert_eq!(revision.len(), 64);
         assert!(revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(revision, hex::encode(Sha256::digest(bytes)));
+    }
+
+    #[test]
+    fn revision_inputs_separate_sections_and_source_kinds() {
+        let key = ConfigRevisionKey::random().unwrap();
+        let bytes = b"destinations: []\nevents: []\n";
+        let inline_alerting = key.revision("alerting", ConfigSourceKind::Inline, bytes);
+        let standalone_alerting = key.revision("alerting", ConfigSourceKind::Standalone, bytes);
+        let inline_correlation = key.revision("correlation", ConfigSourceKind::Inline, bytes);
+
+        assert_ne!(inline_alerting, standalone_alerting);
+        assert_ne!(inline_correlation, standalone_alerting);
+        assert_ne!(inline_alerting, inline_correlation);
     }
 
     #[test]
@@ -137,5 +208,36 @@ mod tests {
             read_config_bytes(&valid).unwrap(),
             b"bytes that need not be utf8 \xff"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_read_refuses_a_fifo_without_blocking() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("fifo.yaml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        // A blocking open would hang here; the nonblocking open returns at once.
+        assert_eq!(read_config_bytes(&fifo), Err(ConfigReadFailure::Unreadable));
+        assert_eq!(
+            read_optional_config_bytes(&fifo),
+            Err(ConfigReadFailure::Unreadable)
+        );
+
+        let regular = directory.path().join("regular.yaml");
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&regular)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(b"ok").unwrap();
+        assert_eq!(read_config_bytes(&regular).unwrap(), b"ok");
     }
 }

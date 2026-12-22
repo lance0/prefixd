@@ -305,12 +305,17 @@ impl CorrelationConfig {
 
     /// Save correlation config to a YAML file with atomic write and backup.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.save_with_bytes(path).map(|_| ())
+        self.save_with_bytes(path)
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
     }
 
     /// Save and return the exact bytes written, for the config revision.
-    pub(crate) fn save_with_bytes<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>> {
-        let yaml = serde_saphyr::to_string(self)?;
+    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
+        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
         crate::config::write_config_file(path.as_ref(), &yaml)?;
         Ok(yaml.into_bytes())
     }

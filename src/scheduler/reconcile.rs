@@ -48,6 +48,7 @@ struct ExpiryBatch {
 }
 
 mod exports;
+mod late_add;
 
 /// Audit reason for a local blackhole route withdrawn because its row is already terminal.
 pub const ORPHANED_AFTER_DOWNTIME: &str = "orphaned after controller downtime";
@@ -166,6 +167,7 @@ pub struct ReconciliationLoop {
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
+    late_adds: tokio::sync::Mutex<late_add::History>,
     /// Observed export walk costs, for paths then FlowSpec rules. Process
     /// memory only.
     export_walk_costs: [std::sync::Mutex<exports::WalkCost>; 2],
@@ -183,6 +185,7 @@ impl ReconciliationLoop {
         fence: Arc<crate::fence::ControllerFence>,
     ) -> Self {
         Self {
+            late_adds: Default::default(),
             repo,
             announcer,
             interval: Duration::from_secs(interval_seconds as u64),
@@ -496,6 +499,7 @@ impl ReconciliationLoop {
         let (mut flowspec_readd_failed, mut blackhole_readd_failed) = (readd, readd);
         let mut blackhole_readd = readd;
         let mut blackholes = None;
+        let mut unknowns = None;
         // Each stage is independent; a speaker failure must not stop expiry or health updates.
         for (stage, result) in [
             ("leased intent", self.observe_leased_intent().await),
@@ -511,7 +515,7 @@ impl ReconciliationLoop {
             ("confidence", self.refresh_decayed_confidence().await),
             (
                 "announcements",
-                self.sync_announcements_with(readd, &mut flowspec_readd_failed)
+                self.sync_announcements_with(readd, &mut flowspec_readd_failed, &mut unknowns)
                     .await,
             ),
             (
@@ -562,6 +566,9 @@ impl ReconciliationLoop {
         };
         self.observe_exports(blackholes, flowspec, sessions.as_ref(), export_epoch)
             .await;
+        if let Some(snapshot) = unknowns {
+            self.report_late_adds(turn, snapshot).await;
+        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1068,7 +1075,8 @@ impl ReconciliationLoop {
 
     #[cfg(test)]
     async fn sync_announcements(&self) -> anyhow::Result<()> {
-        self.sync_announcements_with(false, &mut false).await
+        self.sync_announcements_with(false, &mut false, &mut None)
+            .await
     }
 
     /// FlowSpec desired set against the local rule view. `readd` re-adds every
@@ -1077,12 +1085,16 @@ impl ReconciliationLoop {
         &self,
         readd: bool,
         readd_failed: &mut bool,
+        unknowns: &mut Option<late_add::Snapshot>,
     ) -> anyhow::Result<()> {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
         let turn = self.fence.begin_turn()?;
-        self.verified_speaker_binding()?;
+        let binding = self.verified_speaker_binding()?;
+        let mut snapshot = binding
+            .filter(|_| !self.dry_run && matches!(self.announcer.backend(), "rustbgpd" | "mock"))
+            .map(late_add::Snapshot::new);
         // An unreadable withdrawal ledger cannot safely authorize a repair.
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
@@ -1593,18 +1605,29 @@ impl ReconciliationLoop {
             .collect();
 
         let mut unknown = 0.0;
-        for rule in &announced {
-            if !desired_hashes.contains(&(rule.nlri_hash(), rule.owner.clone())) {
+        for rule in announced {
+            let identity = (rule.nlri_hash(), rule.owner.clone());
+            if !desired_hashes.contains(&identity) {
+                let hash = identity.0;
                 unknown += 1.0;
                 tracing::warn!(
-                    nlri_hash = %rule.nlri_hash(),
+                    nlri_hash = %hash,
                     dst_prefix = %rule.nlri.dst_prefix,
                     routing_scope = ?rule.nlri.scope,
                     route_targets = ?rule.route_targets,
                     "unknown route in BGP RIB"
                 );
+                if let Some(batch) = &mut snapshot
+                    && rule.owner == batch.owner
+                {
+                    let key = ownership_key(&rule);
+                    if !owner_counts.contains_key(&key) && !pending_keys.contains(&key) {
+                        batch.rules.insert(hash, rule);
+                    }
+                }
             }
         }
+        *unknowns = snapshot;
         crate::observability::metrics::UNKNOWN_LOCAL_ROUTES
             .with_label_values(&["flowspec"])
             .set(unknown);
@@ -4072,7 +4095,7 @@ mod tests {
                 let error = if case == "replay" {
                     let mut readd_failed = false;
                     let error = reconciler
-                        .sync_announcements_with(true, &mut readd_failed)
+                        .sync_announcements_with(true, &mut readd_failed, &mut None)
                         .await
                         .unwrap_err();
                     assert!(readd_failed, "{case} dscp {dscp}");
@@ -9639,6 +9662,7 @@ mod tests {
     mod replay_budget_tests;
 
     mod export_batches;
+    mod late_add;
     mod operations;
     mod turns;
 }

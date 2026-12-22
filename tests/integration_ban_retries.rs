@@ -621,6 +621,7 @@ async fn postgres_extension_checks_complete_snapshot_without_timestamp_change() 
             .extend_mitigation_for_event(
                 &expected,
                 &proposed,
+                None,
                 &prefixd::observability::CreationActor::detector("test"),
                 None
             )

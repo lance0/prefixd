@@ -234,6 +234,10 @@ pub struct MockRepository {
     diversions: Mutex<Vec<crate::scrubber::Diversion>>,
     diversion_revision: std::sync::atomic::AtomicU64,
     withdrawals: Mutex<Vec<WithdrawalRequest>>,
+    #[cfg(test)]
+    pub history_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub fail_history: std::sync::atomic::AtomicBool,
     safelist: Mutex<Vec<SafelistEntry>>,
     audit: Mutex<Vec<AuditEntry>>,
     operators: Mutex<Vec<Operator>>,
@@ -302,9 +306,9 @@ type MockGroupEventLink = (
     Option<chrono::DateTime<chrono::Utc>>,
 );
 
-fn record_ban_mitigation(events: &mut [AttackEvent], mitigation: &Mitigation) {
+fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_id: Uuid) {
     if let Some(event) = events.iter_mut().find(|event| {
-        event.event_id == mitigation.last_event_id
+        event.event_id == event_id
             && event.action == "ban"
             && matches!(
                 event.outcome.outcome,
@@ -313,12 +317,9 @@ fn record_ban_mitigation(events: &mut [AttackEvent], mitigation: &Mitigation) {
     }) && !event
         .outcome
         .outcome_mitigation_ids
-        .contains(&mitigation.mitigation_id)
+        .contains(&mitigation_id)
     {
-        event
-            .outcome
-            .outcome_mitigation_ids
-            .push(mitigation.mitigation_id);
+        event.outcome.outcome_mitigation_ids.push(mitigation_id);
     }
 }
 
@@ -620,6 +621,10 @@ impl MockRepository {
             diversions: Mutex::new(Vec::new()),
             diversion_revision: std::sync::atomic::AtomicU64::new(1),
             withdrawals: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            history_reads: Default::default(),
+            #[cfg(test)]
+            fail_history: Default::default(),
             safelist: Mutex::new(Vec::new()),
             audit: Mutex::new(Vec::new()),
             operators: Mutex::new(Vec::new()),
@@ -1949,6 +1954,55 @@ impl RepositoryTrait for MockRepository {
         Ok(WithdrawalBatchOutcome { stored, conflicts })
     }
 
+    async fn completed_flowspec(
+        &self,
+        target: Uuid,
+        pop: &str,
+        hashes: &[String],
+    ) -> Result<Vec<super::CompletedFlowSpec>> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.history_reads.fetch_add(1, SeqCst);
+            if self.fail_history.load(SeqCst) {
+                return Err(PrefixdError::DatabaseBudgetExceeded);
+            }
+        }
+        let rows = self.mitigations.lock().unwrap();
+        let requests = self.withdrawals.lock().unwrap();
+        let mut found = Vec::new();
+        for hash in hashes {
+            let mut history: Vec<_> = requests
+                .iter()
+                .filter(|r| {
+                    r.target_id == Some(target)
+                        && r.pop == pop
+                        && r.nlri_hash == *hash
+                        && r.completed_at.is_some()
+                        && r.rule_kind == "flowspec"
+                        && r.speaker_delete_required
+                })
+                .collect();
+            history.sort_unstable_by_key(|r| std::cmp::Reverse((r.completed_at, r.operation_id)));
+            for (index, r) in history.into_iter().take(9).enumerate() {
+                if let Some(m) = rows.iter().find(|m| m.mitigation_id == r.mitigation_id) {
+                    found.push(super::CompletedFlowSpec {
+                        operation_id: r.operation_id,
+                        mitigation_id: r.mitigation_id,
+                        nlri_hash: hash.clone(),
+                        rule_json: r.rule_json.clone(),
+                        terminal_status: r.terminal_status.clone(),
+                        position: index as i64 + 1,
+                        pop: m.pop.clone(),
+                        status: m.status.as_str().into(),
+                        origin_mode: m.origin_mode.map(|mode| mode.as_str().into()),
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
         self.pending_ledger_available()?;
         #[cfg(test)]
@@ -2522,7 +2576,7 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         mitigations.push(m.clone());
-        record_ban_mitigation(&mut events, m);
+        record_ban_mitigation(&mut events, m.last_event_id, m.mitigation_id);
         audit.push(AuditEntry::mitigation_created(m, actor));
         #[cfg(test)]
         run_once(&self.after_admission);
@@ -2660,17 +2714,24 @@ impl RepositoryTrait for MockRepository {
         &self,
         expected: &Mitigation,
         m: &Mitigation,
+        waiting_event: Option<Uuid>,
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         self.hold_automation_for(&expected.pop, actor)?;
+        let ended = waiting_event.is_some()
+            && (expected.expires_at <= Utc::now()
+                || expected.deferred_by.is_some()
+                || self
+                    .is_safelisted(&expected.match_criteria.dst_prefix)
+                    .await?);
         let mut mitigations = self.mitigations.lock().unwrap();
         let withdrawals = self.withdrawals.lock().unwrap();
         let existing = mitigations
             .iter_mut()
             .find(|row| row.mitigation_id == expected.mitigation_id)
             .ok_or(PrefixdError::MitigationNotFound(expected.mitigation_id))?;
-        if existing != expected || !existing.is_active() {
+        if existing != expected || !existing.is_active() || ended {
             return Err(PrefixdError::BanAdmissionChanged);
         }
         if withdrawals.iter().any(|request| {
@@ -2706,7 +2767,8 @@ impl RepositoryTrait for MockRepository {
                 m, deferred, actor_type, &actor_id, "ban",
             ));
         }
-        record_ban_mitigation(&mut events, m);
+        let event_id = waiting_event.unwrap_or(m.last_event_id);
+        record_ban_mitigation(&mut events, event_id, m.mitigation_id);
         Ok(())
     }
 
@@ -2764,6 +2826,7 @@ impl RepositoryTrait for MockRepository {
         victim_ip: &str,
         pop: &str,
         source: &str,
+        resolvable: bool,
     ) -> Result<Vec<Mitigation>> {
         if self
             .fail_unban_reads
@@ -2772,25 +2835,39 @@ impl RepositoryTrait for MockRepository {
             return Err(PrefixdError::Internal("seeded unban read failure".into()));
         }
         // One lock at a time, so no lock order can deadlock another method.
-        let from_source: std::collections::HashSet<Uuid> = self
+        let from_source: std::collections::HashMap<Uuid, _> = self
             .events
             .lock()
             .unwrap()
             .iter()
             .filter(|e| e.source == source)
-            .map(|e| e.event_id)
+            .map(|e| (e.event_id, (e.attack_vector(), e.external_event_id.clone())))
             .collect();
-        let mitigations = self.mitigations.lock().unwrap();
-        let mut found: Vec<_> = mitigations
+        let mut found: Vec<_> = self
+            .mitigations
+            .lock()
+            .unwrap()
             .iter()
             .filter(|m| {
                 crate::domain::same_victim(&m.victim_ip, victim_ip)
                     && m.pop == pop
                     && m.is_active()
-                    && from_source.contains(&m.triggering_event_id)
+                    && from_source.contains_key(&m.triggering_event_id)
             })
             .cloned()
             .collect();
+        if resolvable {
+            found.retain(|m| {
+                from_source
+                    .get(&m.last_event_id)
+                    .is_some_and(|(vector, id)| {
+                        vector.unban_selects(m.vector)
+                            && id
+                                .as_deref()
+                                .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
+                    })
+            });
+        }
         found.sort_by_key(|m| (m.created_at, m.mitigation_id));
         Ok(found)
     }

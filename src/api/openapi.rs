@@ -6,15 +6,15 @@ use super::handlers::{
     AuditListResponse, BatchEventRequest, BatchEventResponse, BatchEventResult,
     BlackholeRouteResponse, BulkAcknowledgeRequest, BulkAcknowledgeResponse, BulkAcknowledgeResult,
     BulkWithdrawRequest, BulkWithdrawResponse, BulkWithdrawResult, ChangePasswordRequest,
-    ConfigPlaybooksResponse, CorrelationContext, CreateMitigationRequest, CreateOperatorRequest,
-    DiversionWithdrawalError, ErrorResponse, EventResponse, EventsListResponse,
-    FastNetMonAttackDetails, FastNetMonPayload, HealthResponse, IpHistoryResponse, LoginRequest,
-    LoginResponse, MitigationResponse, MitigationsListResponse, OperationsHealth, OperatorInfo,
-    OperatorListResponse, PeerSessionEntry, PeerSessionsResponse, PendingWithdrawalAnswer,
-    PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse, SignalGroupsListResponse,
-    TimeseriesResponse, UpdateAlertingRequest, UpdateCorrelationRequest, UpdatePlaybooksRequest,
-    WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth, WithdrawalError,
-    WithdrawalPendingResponse,
+    ConfigAlertingResponse, ConfigCorrelationResponse, ConfigPlaybooksResponse, CorrelationContext,
+    CreateMitigationRequest, CreateOperatorRequest, DiversionWithdrawalError, ErrorResponse,
+    EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload, HealthResponse,
+    IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
+    OperationsHealth, OperatorInfo, OperatorListResponse, PeerSessionEntry, PeerSessionsResponse,
+    PendingWithdrawalAnswer, PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse,
+    SignalGroupsListResponse, TimeseriesResponse, UpdateAlertingRequest, UpdateCorrelationRequest,
+    UpdatePlaybooksRequest, WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth,
+    WithdrawalError, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -212,6 +212,8 @@ use crate::error::ApiErrorCode;
             ApiErrorCode,
             ReloadResponse,
             ConfigPlaybooksResponse,
+            ConfigAlertingResponse,
+            ConfigCorrelationResponse,
             UpdatePlaybooksRequest,
             UpdateAlertingRequest,
             UpdateCorrelationRequest,
@@ -497,6 +499,49 @@ mod tests {
             doc["components"]["schemas"]["ErrorResponse"]["required"],
             serde_json::json!(["code", "error"])
         );
+    }
+
+    #[test]
+    fn config_revision_requests_and_responses_have_real_schemas() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for request in [
+            "UpdatePlaybooksRequest",
+            "UpdateAlertingRequest",
+            "UpdateCorrelationRequest",
+        ] {
+            let schema = &doc["components"]["schemas"][request];
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "revision"),
+                "{request} does not require revision: {schema}"
+            );
+        }
+        for response in ["ConfigAlertingResponse", "ConfigCorrelationResponse"] {
+            let schema = &doc["components"]["schemas"][response];
+            assert!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|field| field == "revision"),
+                "{response} does not require revision: {schema}"
+            );
+        }
+        for (path, method) in [
+            ("/v1/config/alerting", "get"),
+            ("/v1/config/alerting", "put"),
+            ("/v1/config/correlation", "get"),
+            ("/v1/config/correlation", "put"),
+        ] {
+            let response = &doc["paths"][path][method]["responses"]["200"];
+            assert!(
+                response["content"]["application/json"]["schema"]["$ref"].is_string(),
+                "{method} {path} has no response schema: {response}"
+            );
+        }
     }
 
     #[test]
