@@ -722,7 +722,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [renews it](docs/reference/configuration.md#keep-a-working-rule-after-a-refusal)
   if current policy would still produce it. The refusal keeps its status, `code`
   and `error`; `details.renewed` in the answer and the audit entry names the
-  rule.
+  rule. If the database doesn't confirm the renewal, the audit entry has
+  `renewal_unconfirmed` instead.
+- **TTL expiry no longer waits for a long FlowSpec or blackhole repair pass to
+  finish.** During a long repair pass, a due-expiry check runs between repair
+  candidates at most once per second outside the lifecycle lock. Orphan cleanup
+  does not run the check, so its deletes can delay expiry by their own mutation
+  budget. A failed check stops further checks for that pass and pauses expiry
+  ticks until the next normal pass.
 - A background add or delete now spends at most 30 seconds waiting on the
   speaker, including retries. A queued withdrawal no longer waits through
   three separate 30-second timeouts for one change.
