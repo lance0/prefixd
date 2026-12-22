@@ -252,6 +252,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the standalone `prefixd-router-check` binary. It compares exact UDP
   host discard rules with read-only route and filter observations on
   vJunos-router 25.4R1.12.
+- **[Connect Wanguard 9 with a signed webhook](docs/how-to/detectors/wanguard.md).**
+  The recipe uses the generic webhook adapter for one incoming victim host in
+  dry-run, documents the Wanguard action settings and a signed sample request,
+  and explains the ban-only, TTL-only scope and the confidence threshold.
 - **[Try prefixd with FastNetMon Community on one machine](docs/tutorials/fastnetmon-starter.md).**
   `docker-compose.fastnetmon.yml` adds FastNetMon Community to the local stack
   in dry-run, with no router. `scripts/fastnetmon-demo.sh` sends a synthetic

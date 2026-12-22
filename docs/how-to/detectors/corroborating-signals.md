@@ -13,7 +13,7 @@ Typical use cases:
 
 See [ADR 021](../../adr/021-corroborating-signals.md) for the full design. To
 connect a primary detector first, see the [Kentik](kentik.md) custom webhook
-recipe.
+recipe or the [Wanguard 9](wanguard.md) signed webhook recipe.
 
 ---
 

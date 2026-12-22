@@ -8,7 +8,8 @@ maps Advanced total-hostgroup alerts to prefix events (see below).
 
 To see the Community path work on one machine first, with no router, run the
 [FastNetMon starter kit](../../tutorials/fastnetmon-starter.md). For the
-generic bearer-webhook recipe, see [Kentik](kentik.md).
+generic webhook recipes, see [Kentik](kentik.md) (bearer) and
+[Wanguard 9](wanguard.md) (signed).
 
 ## Carpet bombing and prefix events
 
