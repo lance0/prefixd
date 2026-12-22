@@ -54,10 +54,6 @@ impl SampleBan {
         use crate::domain::{DestinationError, parse_flowspec_destination};
         let refuse = |message: String| Err(PrefixdError::InvalidRequest(message));
         validate_string_len(&self.source, "source", MAX_STRING_LEN)?;
-        // PostgreSQL text can't hold NUL, so ingest never admits such a source.
-        if self.source.contains('\0') {
-            return refuse("source must not contain a NUL character".into());
-        }
         match parse_flowspec_destination(&self.victim_ip) {
             Err(DestinationError::HostBits { .. }) => {
                 return refuse("victim_ip: destination has nonzero host bits".into());
@@ -74,13 +70,11 @@ impl SampleBan {
             Ok(_) => {}
         }
         validate_string_len(&self.victim_ip, "victim_ip", 64)?;
-        validate_confidence(self.confidence)?;
-        validate_top_src_ports(self.top_src_ports.as_deref())?;
         let count = |ports: &Option<Vec<u16>>| ports.as_ref().map_or(0, Vec::len);
         if count(&self.top_dst_ports) + count(&self.top_src_ports) > 256 {
             return refuse("a preview accepts at most 256 ports combined".into());
         }
-        Ok(AttackEvent::from_input(AttackEventInput {
+        let input = AttackEventInput {
             source: self.source,
             victim_ip: self.victim_ip,
             vector: self.vector,
@@ -93,7 +87,8 @@ impl SampleBan {
             timestamp: Utc::now(),
             event_id: None,
             raw_details: None,
-        }))
+        };
+        Ok(AttackEvent::from_input(input.validated()?))
     }
 }
 

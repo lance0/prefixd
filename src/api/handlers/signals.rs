@@ -19,7 +19,10 @@ use crate::api::auth::{
 };
 use crate::auth::AuthSession;
 use crate::db::ListParams;
-use crate::domain::{AttackEventInput, AttackVector, validate_confidence};
+use crate::domain::{
+    AttackEventInput, AttackVector, refuse_nul, validate_confidence, validate_raw_details,
+    validate_source,
+};
 use crate::error::{ApiErrorCode, PrefixdError};
 
 use super::{
@@ -1113,6 +1116,8 @@ async fn ingest_fastnetmon_hostgroup(
             handle_ban(state, grant, input).await
         }
         "unban" => {
+            // The ban lookup below reads the ID before the shared unban path does.
+            let mut input = input.validated().map_err(AppError)?;
             let external_id = input.event_id.clone().unwrap_or_default();
             // Begun before the lookup, so a ban another controller has since
             // replaced never selects this unban's victim.
@@ -1608,6 +1613,17 @@ async fn ingest_corroborator_inner(
 ) -> Result<impl IntoResponse, AppError> {
     // The signal's source, weight and mode come from the grant.
     input.source = grant.source().to_string();
+    validate_source(&input.source).map_err(AppError)?;
+    for (field, value) in [
+        ("vector", &input.vector),
+        ("customer_id", &input.customer_id),
+        ("pop", &input.pop),
+        ("service_id", &input.service_id),
+        ("interface", &input.interface),
+    ] {
+        refuse_nul(field, value.as_deref()).map_err(AppError)?;
+    }
+    validate_raw_details(input.raw_details.as_ref()).map_err(AppError)?;
     validate_confidence(input.confidence).map_err(AppError)?;
     use crate::correlation::{CorrelationEngine, CorroboratingSignal, EventDimensions, SourceMode};
 
