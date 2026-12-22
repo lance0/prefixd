@@ -61,7 +61,7 @@ export function Needs({ data: { needs, needsUnknown }, selection }: { data: Over
       <ul className="divide-y">
         {shown.map((need) => <NeedLine key={need.id} need={need} selection={selection} canAdd={canWithdraw} />)}
         {needsUnknown ? (
-          <li className="flex items-center gap-3 px-4 py-2.5"><CircleHelp aria-hidden="true" className="size-4 shrink-0 text-warning" /><p className="text-pretty"><span className="font-medium">Attacks that wait for a rule could not be read.</span> <span className="text-muted-foreground">There may be more than this page shows.</span></p></li>
+          <li className="flex items-center gap-3 px-4 py-2.5"><CircleHelp aria-hidden="true" className="size-4 shrink-0 text-warning" /><p className="text-pretty"><span className="font-medium">Attacks without a rule could not all be read.</span> <span className="text-muted-foreground">There may be more than this page shows.</span></p></li>
         ) : null}
         {needs.length > shown.length ? (
           <li><button type="button" onClick={() => setShowsAll(true)} className="w-full px-4 py-2.5 text-left text-muted-foreground hover:text-foreground">Show {needs.length - shown.length} more</button></li>

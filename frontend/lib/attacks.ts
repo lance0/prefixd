@@ -171,8 +171,11 @@ export function reportedAddresses(events: Event[], now: number): Set<string> {
 /** A rule was due and did not come. What the configuration leaves out on purpose needs nobody. */
 const REFUSED: ReadonlySet<string> = new Set(["failed", "guardrail_rejected", "conflict", "paused"])
 
-/** Outcomes to ask the controller for: those, and what makes one of them old news. */
-export const REFUSED_OR_OVER = [...REFUSED, "safelisted", "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
+/**
+ * Outcomes to ask the controller for: those, and those of an unban. Not `safelisted`,
+ * since protected addresses can be reported so often that nothing else fits the answer.
+ */
+export const REFUSED_OR_OVER = [...REFUSED, "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
 
 /** The latest report of each open attack that was refused a rule and has none. */
 export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {

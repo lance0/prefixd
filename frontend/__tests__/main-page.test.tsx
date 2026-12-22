@@ -117,7 +117,7 @@ describe.each(views)("the %s", (view) => {
   it("says that attacks may be missing when the groups cannot be read", async () => {
     controller.route("GET", "/v1/signal-groups", () => failure(500))
     await open(view)
-    expect(await screen.findByText("Attacks that wait for a rule could not be read.")).toBeInTheDocument()
+    expect(await screen.findByText("Attacks without a rule could not all be read.")).toBeInTheDocument()
   })
 
   it("has no list of needs when nothing waits", async () => {
