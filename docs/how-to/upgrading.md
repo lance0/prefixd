@@ -355,12 +355,15 @@ zero, you accept that those groups can admit an event on an earlier pass. A grou
 that passed with no playbook recorded stays without one and admits no event that
 selects a playbook.
 
-An event that waits at the selected playbook's gate does not extend a rule
-another playbook created, so that rule can expire during the attack. Before you
-add a playbook for one customer or for larger attacks, make sure its
-`correlation` is no stricter than the general playbook's if one source may be
-all you get. A larger event also does not change the action or rate of an active
-rule with the same match; see
+An event that waits at the selected playbook's gate never creates a rule. It
+renews one only if that is the police rule the same source earned at a smaller
+size, under [these conditions](../reference/configuration.md#match-criteria).
+Such an event answers `extended` with a `reason`, not `awaiting_corroboration`,
+so a client must not treat `reason` as a sign that nothing is mitigated. Any
+other rule can expire during the attack. Before you add a playbook for one
+customer or for larger attacks, make sure its `correlation` is no stricter than
+the general playbook's if one source may be all you get. A larger event also
+does not change the action or rate of an active rule with the same match; see
 [match criteria](../reference/configuration.md#match-criteria).
 
 `--check` also warns about a `customer_id` or `service_id` that `inventory.yaml`

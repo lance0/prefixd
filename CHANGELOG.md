@@ -268,6 +268,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A `possible late add` warning names the matching withdrawal when an
+  unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
+  expiry. The rule stays in the unknown count. See
+  [how to check it before manual removal](docs/how-to/troubleshooting.md#possible-late-flowspec-add).
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
@@ -452,6 +456,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A corroborated signal group admits only the playbook it passed under.** An
   event that selects another playbook must pass that playbook's own
   [thresholds](docs/reference/configuration.md#match-criteria).
+- **An attack that grows keeps the police rule it already earned.** While a
+  playbook for larger attacks waits for corroboration, the source's own rule
+  from a smaller size is renewed instead of expiring, if
+  [current policy would still produce it](docs/reference/configuration.md#match-criteria).
+  The event answers `extended` with a `reason` that names both playbooks.
 - **Dashboard toolchain uses Bun 1.5.0.** `packageManager`, both CI Bun pins,
   both `oven/bun` images (pinned to their exact registry digests),
   `CONTRIBUTING.md` and the deployment baseline move from 1.4.5 to 1.5.0. The

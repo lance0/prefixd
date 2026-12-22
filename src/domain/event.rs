@@ -37,6 +37,15 @@ impl AttackVector {
         }
     }
 
+    /// Whether an unban for this vector ends a rule of vector `rule`. UDP floods
+    /// and amplification are one family, because a ban's vector can fall back
+    /// between them. `unknown` ends any. `list_live_by_victim_and_source` has
+    /// this rule in SQL too.
+    pub(crate) fn unban_selects(self, rule: Self) -> bool {
+        let udp = |vector| matches!(vector, Self::UdpFlood | Self::UdpAmplification);
+        self == Self::Unknown || self == rule || (udp(self) && udp(rule))
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::UdpFlood => "udp_flood",
