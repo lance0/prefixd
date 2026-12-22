@@ -1390,8 +1390,10 @@ playbooks:
   pending withdrawal holds it. Before deleting, reconciliation rereads that
   exact prefix in the local table under the lifecycle lock. An absent route is
   already gone and writes no audit; a changed, foreign, expired or ambiguous
-  route, or a failed, partial or timed-out read, leaves it in place. The
-  deletion is audited with the reason `orphaned after controller downtime`.
+  route, or a failed, partial or timed-out read, leaves it in place. A timed-out
+  read also skips the remaining orphan candidates for that pass, while the rest
+  of the pass still runs. The deletion is audited with the reason
+  `orphaned after controller downtime`.
   Any other route is reported in
   `prefixd_unknown_local_routes{kind="blackhole"}` and left untouched.
 

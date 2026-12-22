@@ -985,9 +985,11 @@ still matches the frozen route, prefixd deletes it under its recorded owner and
 audits the deletion with the reason `orphaned after controller downtime`. An
 absent route is already gone and writes no audit. A changed, foreign, expired
 or ambiguous route is left untouched. A failed, partial or timed-out read
-deletes nothing, reports the error and is retried from a new inventory on the
-next pass; the read is bounded as a whole, including its pages, by the
-interactive speaker deadline. Dry-run only reports the candidate. Overdue live
+deletes nothing and reports the error; a timed-out read also skips the
+remaining orphan candidates for that pass, while the rest of the pass still
+runs. The route is retried from a new inventory on the next pass; the read is
+bounded as a whole, including its pages, by the interactive speaker deadline.
+Dry-run only reports the candidate. Overdue live
 rows are expired through the normal withdrawal path first. The FlowSpec stage
 sets `kind="flowspec"` for the unknown local rules it already logs.
 

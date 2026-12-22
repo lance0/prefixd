@@ -1052,10 +1052,9 @@ pub trait BlackholeSpeaker: Send + Sync {
     async fn read_blackhole_bounded(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
         match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.read_blackhole(route)).await {
             Ok(result) => result,
-            Err(_) => Err(crate::error::PrefixdError::BgpAnnouncementFailed(format!(
-                "ListReceivedRoutes exact local route read timed out after the {} s interactive deadline; orphan cleanup left the route in place",
-                GUARDED_RPC_DEADLINE.as_secs()
-            ))),
+            Err(_) => Err(crate::error::PrefixdError::BgpReadTimeout(
+                "ListReceivedRoutes",
+            )),
         }
     }
 }

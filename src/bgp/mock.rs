@@ -723,6 +723,12 @@ pub struct FaultyBlackholes {
     pub key_read_prefixes: std::sync::Mutex<Vec<String>>,
     /// Force the next exact-prefix read result instead of consulting the RIB.
     pub key_read_result: std::sync::Mutex<Option<BlackholeRouteRead>>,
+    /// Simulated per-page delays for each exact-prefix read.
+    pub key_read_page_delays: std::sync::Mutex<Vec<std::time::Duration>>,
+    /// Fail exact-prefix reads for these prefixes only.
+    pub key_read_error_prefixes: std::sync::Mutex<Vec<String>>,
+    /// Delete calls that reached the speaker, before its own turn check.
+    pub delete_attempts: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
@@ -1018,8 +1024,9 @@ impl BlackholeSpeaker for FaultyBlackholes {
         owner: &str,
         turn: &crate::fence::Turn,
     ) -> Result<()> {
-        turn.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
+        self.delete_attempts.fetch_add(1, SeqCst);
+        turn.ensure()?;
         let delete = self.deletes.fetch_add(1, SeqCst) + 1;
         self.delete_owners.lock().unwrap().push(owner.into());
         self.blackhole_delete_prefixes
@@ -1078,7 +1085,18 @@ impl BlackholeSpeaker for FaultyBlackholes {
             self.key_read_entered.notify_one();
             self.release_key_read.notified().await;
         }
-        if self.fail_key_read.load(SeqCst) {
+        let delays = self.key_read_page_delays.lock().unwrap().clone();
+        for delay in delays {
+            tokio::time::sleep(delay).await;
+        }
+        if self.fail_key_read.load(SeqCst)
+            || self
+                .key_read_error_prefixes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|prefix| prefix == &route.prefix().to_string())
+        {
             return Err(crate::error::PrefixdError::BgpAnnouncementFailed(
                 "exact local route read failed".into(),
             ));
