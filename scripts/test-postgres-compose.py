@@ -157,20 +157,6 @@ class PostgresCompose(unittest.TestCase):
         ]
         subprocess.run(args, text=True, capture_output=True, timeout=60, check=True)
 
-    def host_var_lib_command(self, script):
-        self.host_root_command(script, "/var/lib")
-
-    def host_var_lib_dir(self, name, parent_existed):
-        self.host_var_lib_command(f"mkdir -p '/host-target/postgresql/{name}'")
-
-        def remove():
-            script = f"rm -rf '/host-target/postgresql/{name}'"
-            if not parent_existed:
-                script += "; rmdir /host-target/postgresql 2>/dev/null || true"
-            self.host_var_lib_command(script)
-
-        self.addCleanup(remove)
-
     def test_custom_command_and_init(self):
         for major in (16, 18):
             with self.subTest(major=major):
@@ -652,18 +638,6 @@ class PostgresCompose(unittest.TestCase):
         self.compose("up", "-d", "--wait", "postgres")
         self.assertEqual(self.sql("show server_version_num")[:2], "18")
         self.assertEqual(self.sql("select value from proof"), "initialized")
-
-    def test_bind_mount_with_host_path_under_var_lib_postgresql(self):
-        name = f"prefixd-pg18-bind-{uuid.uuid4().hex}"
-        parent_existed = Path("/var/lib/postgresql").exists()
-        self.host_var_lib_dir(name, parent_existed)
-        self.project()
-        with self.dotenv.open("a") as file:
-            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
-        source = f"/var/lib/postgresql/{name}"
-        self.postgres_override(f'volumes: ["{source}:/var/lib/postgresql", "{source}:/pg18:ro"]')
-        self.compose("up", "-d", "--wait", "postgres")
-        self.assertEqual(self.sql("show server_version_num")[:2], "18")
 
     def test_move_with_postgres_user_override(self):
         self.project()

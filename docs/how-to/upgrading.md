@@ -213,20 +213,20 @@ named volumes do not import their configuration.
 
 ## PostgreSQL 16 to 18
 
- **Before.** Use the same release, project, POP, mode, speaker and password
- throughout. This is for the shipped single database and an unused
- `postgres18-data`. A Compose `user:` override needs a bind-mounted storage
- folder owned by that user; the shipped named volumes are created for root.
-Rehearse first. Allow room for both clusters and a private
-backup off the volume. Freeze inputs and retries, record installed rules and
-pending withdrawals, and stop all other controllers, including standbys.
-Leave the speaker running. **Do not move during an attack.** Expect routers
-to lose leased rules until the controller is back: rustbgpd withdraws them
-within the remaining lease (60 seconds by default). Only still-eligible rules
-can return. In one small rehearsal, stopping the controller through seeing
-it healthy again took 87 seconds, even with the `.env` edit automated.
-That is an example, not a maintenance window. Unleased rules, including
-GoBGP's, can outlive their TTL.
+**Before.** Use the same release, project, POP, mode, speaker and password
+throughout. This is for the shipped single database and an unused
+`postgres18-data`. A Compose `user:` override needs a bind-mounted storage
+folder owned by that user; the shipped named volumes are created for root.
+Rehearse first. Allow room for both clusters and a private backup off the
+volume. Freeze inputs and retries, record installed rules and pending
+withdrawals, and stop all other controllers, including standbys. Leave the
+speaker running. **Do not move during an attack.** Expect routers to lose
+leased rules until the controller is back: rustbgpd withdraws them within
+the remaining lease (60 seconds by default). Only still-eligible rules can
+return. In one small rehearsal, stopping the controller through seeing it
+healthy again took 87 seconds, even with the `.env` edit automated. That is
+an example, not a maintenance window. Unleased rules, including GoBGP's, can
+outlive their TTL.
 
 **Move.** Run in Bash from the checkout. Stop on any error. For GoBGP set
 `controller=prefixd-gobgp` instead. Keep this shell open.
