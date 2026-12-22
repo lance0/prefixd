@@ -130,7 +130,13 @@ impl GoBgpAnnouncer {
                 },
                 Err(error) => last_error = Some(error),
             }
-            if attempt < policy.attempts() && tokio::time::Instant::now() < end {
+            if attempt < policy.attempts() {
+                let wait = match attempts.backoff(end, backoff) {
+                    Ok(wait) => wait,
+                    Err(stop) => {
+                        return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
+                    }
+                };
                 tracing::warn!(
                     operation = %operation,
                     attempt = attempt,
@@ -138,7 +144,6 @@ impl GoBgpAnnouncer {
                     backoff_ms = backoff.as_millis(),
                     "gRPC call failed, retrying"
                 );
-                let wait = tokio::time::sleep(backoff);
                 if let Err(stop) = attempts.prepare(end, wait).await {
                     return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
                 }

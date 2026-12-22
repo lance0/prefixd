@@ -1575,6 +1575,35 @@ async fn background_budget_retries_fast_gobgp_unavailable() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn background_budget_only_logs_gobgp_retries_that_fit() {
+    let speaker = connected().await;
+    let scene = Scene::new();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _capture =
+        crate::test_support::capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
+    // First failure is fast. The second leaves 50 ms for a 200 ms backoff.
+    let start = tokio::time::Instant::now();
+    let mut attempts = 0;
+    let error = scene
+        .attempt(&speaker, false, RetryPolicy::Durable, |_| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt == 2 {
+                    tokio::time::advance(Duration::from_millis(29_850)).await;
+                }
+                Err(first_failure())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("first failure"));
+    assert_eq!(attempts, 2);
+    assert_eq!(logs.text().matches("gRPC call failed, retrying").count(), 1);
+    assert_eq!(start.elapsed(), Duration::from_millis(29_950));
+}
+
+#[tokio::test(start_paused = true)]
 async fn background_budget_includes_gobgp_backoff_and_client_wait() {
     let speaker = connected().await;
     let scene = Scene::new();

@@ -276,6 +276,25 @@ impl<'a> Attempts<'a> {
         }
     }
 
+    /// Only schedule and log a retry if the backoff leaves time to send.
+    pub(super) fn backoff(
+        &self,
+        policy_end: Instant,
+        delay: Duration,
+    ) -> std::result::Result<tokio::time::Sleep, Stop> {
+        let retry_at = Instant::now() + delay;
+        if self
+            .lifetime_end
+            .is_some_and(|ttl| ttl <= policy_end && ttl <= retry_at)
+        {
+            return Err(Stop::Expired);
+        }
+        if retry_at >= policy_end {
+            return Err(Stop::Budget);
+        }
+        Ok(tokio::time::sleep_until(retry_at))
+    }
+
     /// Anything that sends no mutation: a client wait or a backoff.
     pub(crate) async fn prepare<T>(
         &mut self,

@@ -225,20 +225,19 @@ impl RustBgpdAnnouncer {
                     None => self.mutation_error(operation, &status),
                 });
             }
-            let last = attempt + 1 == policy.attempts() || tokio::time::Instant::now() >= end;
-            if !last {
-                warn_retry(operation, attempt, &status);
+            if attempt + 1 == policy.attempts() {
+                return Err(self.mutation_error(operation, &status));
             }
+            let Ok(backoff) = attempts.backoff(end, Duration::from_millis(100 << attempt)) else {
+                return Err(self.mutation_error(operation, &status));
+            };
+            warn_retry(operation, attempt, &status);
             ambiguous = Some(status);
-            if last {
-                break;
-            }
-            let backoff = tokio::time::sleep(Duration::from_millis(100 << attempt));
             if let Err(stop) = attempts.prepare(end, backoff).await {
                 return Err(failed_by(ambiguous, attempts.stopped(stop, operation)));
             }
         }
-        Err(failed_by(ambiguous, invalid("no attempt was made")))
+        unreachable!()
     }
 
     fn inventory_families(&self) -> Vec<i32> {

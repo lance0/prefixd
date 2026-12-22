@@ -540,6 +540,10 @@ async fn background_budget_covers_all_rustbgpd_mutations() {
         let (speaker, _server) = speaker(&daemon).await;
         let scene = Scene::new(Duration::from_secs(600));
         tokio::time::pause();
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt().with_writer(logs.clone()).finish(),
+        );
         daemon
             .errors
             .lock()
@@ -551,6 +555,8 @@ async fn background_budget_covers_all_rustbgpd_mutations() {
         assert!(
             (Duration::from_millis(100)..=Duration::from_millis(102)).contains(&start.elapsed())
         );
+        assert_eq!(logs.text().matches("retrying rustbgpd RPC").count(), 1);
+        logs.clear();
         for ms in [5000, 15000, 25000, 29950] {
             daemon.reply.close();
             if ms == 29950 {
@@ -571,10 +577,8 @@ async fn background_budget_covers_all_rustbgpd_mutations() {
             assert_eq!(daemon.sent().len(), count + 1, "{op:?}: {ms}");
             if ms == 29950 {
                 assert!(result.unwrap_err().to_string().contains("DeadlineExceeded"));
-                assert!(
-                    elapsed <= Duration::from_millis(30_001),
-                    "{op:?}: {elapsed:?}"
-                );
+                assert!(!logs.text().contains("retrying rustbgpd RPC"), "{op:?}");
+                assert_eq!(elapsed, Duration::from_millis(ms), "{op:?}");
             } else {
                 result.unwrap();
                 assert_eq!(elapsed, Duration::from_millis(ms));
