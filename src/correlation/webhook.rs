@@ -512,21 +512,6 @@ fn map_one(
         return Err(MapError::InvalidIp(victim_ip));
     }
 
-    let timestamp = match compiled.timestamp.as_ref() {
-        Some(p) => match p.query(node).at_most_one().ok().flatten() {
-            Some(v) => {
-                let s = v.as_str().ok_or(MapError::WrongType {
-                    field: "timestamp",
-                    expected: "string",
-                })?;
-                s.parse::<DateTime<Utc>>()
-                    .map_err(|_| MapError::InvalidTimestamp(s.to_string()))?
-            }
-            None => Utc::now(),
-        },
-        None => Utc::now(),
-    };
-
     let vector = {
         let raw = compiled
             .vector
@@ -536,9 +521,6 @@ fn map_one(
         let transformed = apply_string_transform(raw, compiled.transforms.get("vector"));
         resolve_vector(adapter, transformed.as_deref())
     };
-
-    let bps = extract_numeric("bps", &compiled.bps, node, compiled.transforms.get("bps"))?;
-    let pps = extract_numeric("pps", &compiled.pps, node, compiled.transforms.get("pps"))?;
 
     let confidence_raw = compiled.confidence_value(node).and_then(Value::as_f64);
     let confidence_after_transform =
@@ -577,7 +559,32 @@ fn map_one(
         }
     };
 
-    // An unban must still reach the original rules even with bad port data.
+    // An unban must still reach the original rules even with a bad time, size or
+    // port. Its time is only recorded, so a bad one becomes the receipt time.
+    let timestamp = || match compiled.timestamp.as_ref() {
+        Some(p) => match p.query(node).at_most_one().ok().flatten() {
+            Some(v) => {
+                let s = v.as_str().ok_or(MapError::WrongType {
+                    field: "timestamp",
+                    expected: "string",
+                })?;
+                s.parse::<DateTime<Utc>>()
+                    .map_err(|_| MapError::InvalidTimestamp(s.to_string()))
+            }
+            None => Ok(Utc::now()),
+        },
+        None => Ok(Utc::now()),
+    };
+    let timestamp = match timestamp() {
+        Err(_) if action == "unban" => Utc::now(),
+        timestamp => timestamp?,
+    };
+    let size = |field, path, transform| match extract_numeric(field, path, node, transform) {
+        Err(_) if action == "unban" => Ok(None),
+        size => size,
+    };
+    let bps = size("bps", &compiled.bps, compiled.transforms.get("bps"))?;
+    let pps = size("pps", &compiled.pps, compiled.transforms.get("pps"))?;
     let (top_dst_ports, top_src_ports) = if action == "ban" {
         (
             extract_ports("top_dst_ports", compiled.top_dst_ports.as_ref(), node)?,
@@ -658,7 +665,8 @@ fn extract_numeric(
             // JSON integer underflow can round to MIN; MAX rounds up to 2^63.
             // Only the exact integer fast path can safely accept the endpoints.
             if value.is_finite() && value > i64::MIN as f64 && value < i64::MAX as f64 {
-                Ok(value as i64)
+                // Not toward zero, so a size just below it stays negative.
+                Ok(value.floor() as i64)
             } else {
                 Err(MapError::InvalidValue {
                     field,
@@ -912,14 +920,14 @@ mod tests {
     }
 
     #[test]
-    fn numeric_rates_truncate_fractions_and_accept_interior_float_bounds() {
+    fn numeric_rates_round_down_and_accept_interior_float_bounds() {
         let adapter = basic_adapter();
         let compiled = CompiledAdapter::compile(&adapter).unwrap();
         for (value, expected) in [
             (12.75, 12),
-            (-12.75, -12),
+            (-12.75, -13),
             (0.99, 0),
-            (-0.99, 0),
+            (-0.99, -1),
             (-0.0, 0),
             (9_223_372_036_854_774_784.0, 9_223_372_036_854_774_784),
             (-9_223_372_036_854_774_784.0, -9_223_372_036_854_774_784),
@@ -1034,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_rate_transforms_preserve_fractional_truncation_and_missing_values() {
+    fn numeric_rate_transforms_round_down_and_keep_missing_values() {
         for field in ["bps", "pps"] {
             for transform in [
                 WebhookTransform::UnitConversion { multiplier: 2.0 },
@@ -1048,7 +1056,7 @@ mod tests {
                 let compiled = CompiledAdapter::compile(&adapter).unwrap();
                 for (value, expected) in [
                     (json!(12.875), Some(25)),
-                    (json!(-12.875), Some(-25)),
+                    (json!(-12.875), Some(-26)),
                     (Value::Null, None),
                     (json!("12.875"), None),
                     (json!(true), None),

@@ -353,34 +353,4 @@ async fn preview_leaves_database_files_and_credentials_unchanged() {
     for table in ["public.events", "public.mitigations"] {
         assert!(admitted[table].len() > before[table].len(), "{table}");
     }
-
-    // Preview takes the sizes and sources ingest takes. PostgreSQL text can't
-    // hold NUL, so ingest never admits such a source and preview refuses it.
-    for (key, value, preview, ingest) in [
-        ("bps", json!(-1), S::OK, S::ACCEPTED),
-        ("pps", json!(-1), S::OK, S::ACCEPTED),
-        ("source", json!(" "), S::OK, S::ACCEPTED),
-        (
-            "source",
-            json!("a\0b"),
-            S::BAD_REQUEST,
-            S::SERVICE_UNAVAILABLE,
-        ),
-    ] {
-        let mut ban = event.clone();
-        ban[key] = value;
-        let mut sample = ban.clone();
-        sample.as_object_mut().unwrap().remove("timestamp");
-        let body = json!({"event":sample,"policy":{"kind":"loaded"}}).to_string();
-        send(&app, PREVIEW, &admin_token, "", &body, preview).await;
-        send(
-            &app,
-            "/v1/events",
-            &admin_token,
-            "",
-            &ban.to_string(),
-            ingest,
-        )
-        .await;
-    }
 }

@@ -94,8 +94,10 @@ pub struct AttackEventInput {
     /// Host address, or a canonical CIDR for an opted-in detector prefix event.
     pub victim_ip: String,
     pub vector: AttackVector,
+    /// Measured size. A ban refuses a negative one; an unban drops it.
     #[serde(default)]
     pub bps: Option<i64>,
+    /// As for `bps`.
     #[serde(default)]
     pub pps: Option<i64>,
     /// Destination ports, stored as sent. Destination-based steps filter by service,
@@ -103,14 +105,12 @@ pub struct AttackEventInput {
     /// into rules of at most `guardrails.max_ports` ports (default five).
     #[serde(default)]
     pub top_dst_ports: Option<Vec<u16>>,
-    /// UDP source ports ranked by descending share by the detector, at most 64. Policy uses only
-    /// ports in the reflector-port library (ADR 028).
+    /// UDP source ports ranked by descending share by the detector. A ban refuses more than
+    /// 64; an unban drops them. Policy uses only ports in the reflector-port library (ADR 028).
     #[serde(default)]
-    #[schema(max_items = 64)]
     pub top_src_ports: Option<Vec<u16>>,
-    /// Optional finite detection confidence in the inclusive range 0..=1.
+    /// Optional detection confidence. A ban refuses one outside 0..=1; an unban drops it.
     #[serde(default)]
-    #[schema(minimum = 0, maximum = 1)]
     pub confidence: Option<f32>,
     /// Action type: "ban" (default) or "unban"
     #[serde(default = "default_action")]
@@ -134,13 +134,109 @@ pub(crate) fn validate_confidence(confidence: Option<f32>) -> crate::error::Resu
 pub const MAX_TOP_SRC_PORTS: usize = 64;
 
 /// Refuse an oversized source-port list before ingestion changes any state.
-pub(crate) fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
+fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
     if ports.is_some_and(|ports| ports.len() > MAX_TOP_SRC_PORTS) {
         return Err(crate::error::PrefixdError::InvalidRequest(format!(
             "top_src_ports accepts at most {MAX_TOP_SRC_PORTS} entries"
         )));
     }
     Ok(())
+}
+
+/// Longest source, event ID or reason. A longer ID can exceed PostgreSQL's
+/// index entry limit, which a resend can't change.
+pub(crate) const MAX_STRING_LEN: usize = 1024;
+
+pub(crate) fn validate_string_len(
+    value: &str,
+    field: &str,
+    max: usize,
+) -> crate::error::Result<()> {
+    if value.len() > max {
+        Err(crate::error::PrefixdError::InvalidRequest(format!(
+            "{} exceeds maximum length of {} bytes",
+            field, max
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// PostgreSQL stores no NUL in text or JSONB, so a resend would fail again.
+pub(crate) fn refuse_nul(field: &str, value: Option<&str>) -> crate::error::Result<()> {
+    if value.is_some_and(|value| value.contains('\0')) {
+        return Err(nul_error(field));
+    }
+    Ok(())
+}
+
+fn nul_error(field: &str) -> crate::error::PrefixdError {
+    crate::error::PrefixdError::InvalidRequest(format!("{field} must not contain a NUL character"))
+}
+
+pub(crate) fn validate_source(source: &str) -> crate::error::Result<()> {
+    if source.trim().is_empty() {
+        return Err(crate::error::PrefixdError::InvalidRequest(
+            "source must not be blank".into(),
+        ));
+    }
+    refuse_nul("source", Some(source))
+}
+
+pub(crate) fn validate_raw_details(raw: Option<&serde_json::Value>) -> crate::error::Result<()> {
+    if raw.is_some_and(has_nul) {
+        return Err(nul_error("raw_details"));
+    }
+    Ok(())
+}
+
+fn has_nul(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(members) => members
+            .iter()
+            .any(|(key, value)| key.contains('\0') || has_nul(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+impl AttackEventInput {
+    /// The value checks every ban and unban passes before anything is read or
+    /// stored, and which event preview shares. An unban's size, confidence,
+    /// source ports and raw payload select no rule, so a bad one is dropped
+    /// instead of stopping the withdrawal.
+    pub(crate) fn validated(mut self) -> crate::error::Result<Self> {
+        validate_source(&self.source)?;
+        if let Some(id) = &self.event_id {
+            validate_string_len(id, "event_id", MAX_STRING_LEN)?;
+            refuse_nul("event_id", Some(id))?;
+        }
+        if self.action == "unban" {
+            self.bps = self.bps.filter(|bps| *bps >= 0);
+            self.pps = self.pps.filter(|pps| *pps >= 0);
+            self.confidence = self
+                .confidence
+                .filter(|value| validate_confidence(Some(*value)).is_ok());
+            self.top_src_ports = self
+                .top_src_ports
+                .filter(|ports| validate_top_src_ports(Some(ports)).is_ok());
+            self.raw_details = self.raw_details.filter(|raw| !has_nul(raw));
+            return Ok(self);
+        }
+        validate_confidence(self.confidence)?;
+        validate_top_src_ports(self.top_src_ports.as_deref())?;
+        for (field, size) in [("bps", self.bps), ("pps", self.pps)] {
+            if size.is_some_and(|size| size < 0) {
+                return Err(crate::error::PrefixdError::InvalidRequest(format!(
+                    "{field} must not be negative"
+                )));
+            }
+        }
+        validate_raw_details(self.raw_details.as_ref())?;
+        Ok(self)
+    }
 }
 
 /// Internal event representation
