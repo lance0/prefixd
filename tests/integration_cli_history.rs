@@ -520,6 +520,18 @@ async fn filters_are_encoded_and_repeated_on_every_page() {
             "/v1/audit",
             "entries",
             &[
+                "--action",
+                "create",
+                "--actor-type",
+                "operator",
+                "--actor-id",
+                "token:a",
+                "--operation-id",
+                "00000000-0000-0000-0000-000000000001",
+                "--victim-ip",
+                "192.0.2.0/24",
+                "--search",
+                "%_",
                 "--target-type",
                 "a#b",
                 "--target-id",
@@ -529,7 +541,8 @@ async fn filters_are_encoded_and_repeated_on_every_page() {
                 "--end",
                 "y",
             ],
-            "target_type=a%23b&target_id=c%3Fd&start=x&end=y",
+            "action=create&actor_type=operator&actor_id=token%3Aa&operation_id=00000000-0000-0000-0000-000000000001\
+             &victim_ip=192.0.2.0%2F24&q=%25_&target_type=a%23b&target_id=c%3Fd&start=x&end=y",
         ),
         (
             "signal-groups",

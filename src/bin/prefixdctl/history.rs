@@ -92,6 +92,30 @@ pub(super) enum EventCommands {
 pub(super) enum AuditCommands {
     /// List audit entries, newest first (operator role or above)
     List {
+        /// Exact action name
+        #[arg(long)]
+        action: Option<String>,
+
+        /// system, detector or operator
+        #[arg(long)]
+        actor_type: Option<String>,
+
+        /// Exact actor identifier
+        #[arg(long)]
+        actor_id: Option<String>,
+
+        /// Recorded operation UUID
+        #[arg(long)]
+        operation_id: Option<String>,
+
+        /// Exact address or network in the entry or on its targeted mitigation
+        #[arg(long)]
+        victim_ip: Option<String>,
+
+        /// Address or network, or a literal substring of audit ID, action, actor or target
+        #[arg(long)]
+        search: Option<String>,
+
         /// Filter by exact target type, such as mitigation
         #[arg(long)]
         target_type: Option<String>,
@@ -553,6 +577,12 @@ pub(super) async fn cmd_audit(
     format: OutputFormat,
 ) -> Result<(), CliError> {
     let AuditCommands::List {
+        action,
+        actor_type,
+        actor_id,
+        operation_id,
+        victim_ip,
+        search,
         target_type,
         target_id,
         range,
@@ -571,6 +601,12 @@ pub(super) async fn cmd_audit(
         refuse_zero: true,
     };
     let filters = [
+        ("action", action),
+        ("actor_type", actor_type),
+        ("actor_id", actor_id),
+        ("operation_id", operation_id),
+        ("victim_ip", victim_ip),
+        ("q", search),
         ("target_type", target_type),
         ("target_id", target_id),
         ("start", range.start),
