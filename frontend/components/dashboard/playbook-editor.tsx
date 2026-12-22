@@ -491,6 +491,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
 
       return
     }
+
     setDraft(toDraft(initialPlaybooks))
     setRefusal(undefined)
     setEditingIndex(null)

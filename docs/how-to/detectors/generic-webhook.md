@@ -88,9 +88,8 @@ into a private temporary directory; the second sends it after you edit:
 ```bash
 (
   umask 077
-  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
-  rm -rf -- "$edit_dir"
-  mkdir -p -m 700 -- "$edit_dir"
+  edit_dir="$HOME/prefixd-config-edit"
+  mkdir -m 700 -- "$edit_dir"
   # Fetch the revision first, then copy the file that revision belongs to.
   curl -fsS http://prefixd.example.com/v1/config/correlation \
     -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
@@ -109,7 +108,7 @@ into a private temporary directory; the second sends it after you edit:
 ```bash
 (
   umask 077
-  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
+  edit_dir="$HOME/prefixd-config-edit"
   if cmp -s "$edit_dir/correlation.json" "$edit_dir/original.json"; then
     echo "Edit $edit_dir/correlation.json before running the send block." >&2
   else
@@ -122,7 +121,7 @@ into a private temporary directory; the second sends it after you edit:
       -H 'Content-Type: application/json' \
       --data-binary @"$edit_dir/put.json")
     case "$status" in
-      200) echo "Configuration saved." ;;
+      200) echo "Configuration saved."; rm -rf -- "$edit_dir" ;;
       409) echo "Configuration changed; follow details.reason, then review and retry." >&2 ;;
       *) cat "$edit_dir/reply.json" >&2 ;;
     esac

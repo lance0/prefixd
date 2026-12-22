@@ -9,10 +9,11 @@ const base = { name: "edge", match: { vector: "udp_flood", scope: "prefix" }, st
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-  let file = { playbooks: [base], loaded_at: "2026-12-21T08:00:00Z" }
+  let file = { playbooks: [base], total_playbooks: 1, loaded_at: "2026-12-21T08:00:00Z", revision: "playbooks-rev-1" }
   controller.route("GET", path, () => json(file))
   controller.route("PUT", path, (request) => {
-    file = { ...JSON.parse(request.body ?? ""), loaded_at: "2026-12-21T09:00:00Z" }
+    const body = JSON.parse(request.body ?? "")
+    file = { playbooks: body.playbooks, total_playbooks: body.playbooks.length, loaded_at: "2026-12-21T09:00:00Z", revision: "playbooks-rev-2" }
 
     return json(file)
   })
@@ -20,7 +21,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/config/correlation", () => json({ config: { webhook_adapters: [
     { name: "hmac-east", enabled: true, auth: { type: "hmac" } },
     { name: "hmac-west", enabled: false, auth: { type: "hmac" } },
-  ] } }))
+  ] }, loaded_at: "2026-12-21T08:00:00Z", revision: "correlation-rev-1" }))
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
 })
 
@@ -71,12 +72,29 @@ it.each([
 
 function holdSave() {
   const pending = deferred<Response>()
-  let file = { playbooks: [base, { ...base, name: "second" }], loaded_at: "2026-12-21T08:00:00Z" }
+
+  let file = {
+    playbooks: [base, { ...base, name: "second" }],
+    total_playbooks: 2,
+    loaded_at: "2026-12-21T08:00:00Z",
+    revision: "playbooks-rev-1",
+  }
+
   controller.route("GET", path, () => json(file))
   controller.route("PUT", path, async (request) => {
     const reply = await pending.promise
 
-    if (reply.ok) file = { ...JSON.parse(request.body ?? ""), loaded_at: "2026-12-21T09:00:00Z" }
+    if (reply.ok) {
+      const body = JSON.parse(request.body ?? "")
+      file = {
+        playbooks: body.playbooks,
+        total_playbooks: body.playbooks.length,
+        loaded_at: "2026-12-21T09:00:00Z",
+        revision: "playbooks-rev-2",
+      }
+
+      return json(file)
+    }
 
     return reply
   })
@@ -133,8 +151,9 @@ it("locks YAML during a pending save and reloads the submitted draft", async () 
   expect(editor).toHaveAttribute("readonly")
   expect(button("Form")).toBeDisabled()
   pending.resolve(json({}))
-  await waitFor(() => expect(editor).not.toBeInTheDocument())
-  expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/name: renamed/)
+  await waitFor(() => expect(editor).toHaveDisplayValue(/name: renamed/))
+  expect(editor).not.toHaveAttribute("readonly")
+  expect(button("Form")).toBeEnabled()
 })
 
 it.each(["form", "yaml"])("unlocks %s after a refused pending save", async (view) => {
@@ -175,9 +194,9 @@ it("stays in YAML after Apply refreshes the file", async () => {
   const editor = await openYaml()
   fireEvent.change(editor, { target: { value: JSON.stringify({ playbooks: [{ ...base, name: "changed" }] }) } })
   fireEvent.click(button("Apply"))
-  await waitFor(() => expect(editor).not.toBeInTheDocument())
+  await waitFor(() => expect(editor).toHaveDisplayValue(/changed/))
   expect(button("YAML")).toHaveAttribute("aria-pressed", "true")
-  expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/changed/)
+  expect(screen.getByLabelText("Playbooks YAML")).toBe(editor)
 })
 
 it("sends the same Apply payload with or without a form round trip", async () => {

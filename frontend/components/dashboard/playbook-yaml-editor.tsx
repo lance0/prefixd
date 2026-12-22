@@ -205,6 +205,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
 
       return
     }
+
     setText(initialYaml)
     setSaveErrors([])
   }, [initialYaml, onRequestDiscard])

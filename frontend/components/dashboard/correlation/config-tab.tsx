@@ -43,7 +43,6 @@ import {
   correlationChanges,
   correlationEquals,
   correlationSnapshot,
-  stableEqual,
 } from "@/lib/config-revision"
 import {
   ConfigReviewPanel,
@@ -91,6 +90,7 @@ function CorrelationSettingsEditor() {
 
   const form = formState ?? correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
   const hasChanges = correlation.dirty
+
   const summary = correlation.baseSnapshot && correlation.latestSnapshot
     ? correlationChanges(correlation.baseSnapshot, correlation.latestSnapshot)
     : ""
@@ -139,10 +139,10 @@ function CorrelationSettingsEditor() {
       if (fresh) {
         setFormState(null)
         setValidationErrors([])
-        setDiscardOpen(false)
       }
     } finally {
       setDiscarding(false)
+      setDiscardOpen(false)
     }
   }
 
@@ -335,7 +335,7 @@ interface SourceDialogState {
 }
 
 function SignalSourceCards() {
-  const { data: server, error, isLoading, mutate } = useCorrelationConfig()
+  const { data: server, error, mutate } = useCorrelationConfig()
   const { isAdmin } = usePermissions()
   const [dialog, setDialog] = useState<SourceDialogState | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
@@ -351,6 +351,7 @@ function SignalSourceCards() {
     forceDirty: dialog?.touched ?? false,
     onFollow: (snapshot) => setDialog((previous) => {
       if (!previous) return previous
+
       if (!previous.isNew && previous.originalName && !snapshot.sources?.[previous.originalName]) return null
 
       return { ...previous, snapshot }
@@ -360,30 +361,11 @@ function SignalSourceCards() {
   const config = correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
   useUnsavedChangesWarning(correlation.dirty)
 
-  if (isLoading && !config) {
-    return (
-      <Card>
-        <CardHeader><CardTitle>Signal sources</CardTitle></CardHeader>
-        <LoadingRows label="Loading signal sources" />
-      </Card>
-    )
-  }
-
-  if (!config) {
-    return error ? (
-      <Card>
-        <CardHeader><CardTitle>Signal sources</CardTitle></CardHeader>
-        <ErrorState
-          title="Unable to load signal sources"
-          detail={apiErrorMessage(error, "The correlation configuration could not be read; retry to reload.")}
-          onRetry={() => { void mutate() }}
-        />
-      </Card>
-    ) : null
-  }
+  if (!config) return null
 
   const sources = Object.entries(config.sources ?? {})
   const latest = correlation.latestSnapshot
+
   const summary = correlation.baseSnapshot && latest
     ? correlationChanges(correlation.baseSnapshot, latest)
     : ""
@@ -442,6 +424,7 @@ function SignalSourceCards() {
     if (!dialog.isNew && dialog.originalName && dialog.originalName !== name) {
       delete updated.sources[dialog.originalName]
     }
+
     updated.sources[name] = sourceConfig
 
     try {

@@ -120,6 +120,7 @@ export function useConfigRevision<T extends Revisioned, S>({
         latestRef.current = fresh
         setLatest(fresh)
       }
+
       setSyncError(null)
 
       return latestRef.current ?? fresh
@@ -154,13 +155,21 @@ export function useConfigRevision<T extends Revisioned, S>({
   const dirty = Boolean(
     forceDirty || (draft !== null && (base === null || !equals(draft, base.snapshot))),
   )
+
   const latestSnapshot = useMemo(
     () => (latest ? extract(latest) : null),
     [latest, extract],
   )
+
   const baseSnapshot = base?.snapshot ?? null
   const baseRevision = base?.revision ?? null
   const hasNewer = Boolean(dirty && latest && base && latest.revision !== base.revision)
+
+  useEffect(() => {
+    if (conflict && latest && base && latest.revision !== base.revision) {
+      setConflict(null)
+    }
+  }, [conflict, latest, base])
 
   useEffect(() => {
     if (!latest) return
@@ -175,6 +184,7 @@ export function useConfigRevision<T extends Revisioned, S>({
     }
 
     const currentDraft = draftRef.current
+
     const currentDirty = forceDirty || (
       currentDraft !== null && !equalsRef.current(currentDraft, currentBase.snapshot)
     )
@@ -187,6 +197,7 @@ export function useConfigRevision<T extends Revisioned, S>({
       if (onFollowRef.current) onFollowRef.current(nextSnapshot)
       else draftRef.current = nextSnapshot
     }
+
     setConflict(null)
     setReviewOpen(false)
   }, [forceDirty, latest, base, draft, setBase])
@@ -224,6 +235,7 @@ export function useConfigRevision<T extends Revisioned, S>({
     if (currentBase.revision !== candidate.revision) {
       superseded.current.add(currentBase.revision)
     }
+
     setBase({
       revision: candidate.revision,
       snapshot: extractRef.current(candidate),
@@ -243,6 +255,7 @@ export function useConfigRevision<T extends Revisioned, S>({
     if (currentBase && currentBase.revision !== fresh.revision) {
       superseded.current.add(currentBase.revision)
     }
+
     setBase({
       revision: fresh.revision,
       snapshot: extractRef.current(fresh),

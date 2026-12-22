@@ -63,6 +63,7 @@ export function PlaybookWorkspace({ server, error, mutate, loaded, view, onViewC
 
   const base = revision.baseSnapshot ?? revision.latestSnapshot ?? server.playbooks
   const latest = revision.latestSnapshot
+
   const summary = revision.baseSnapshot && latest
     ? playbookChanges(revision.baseSnapshot, latest)
     : ""
@@ -138,6 +139,7 @@ export function PlaybookWorkspace({ server, error, mutate, loaded, view, onViewC
   )
 
   const seed = handoff?.view === view ? handoff.seed : undefined
+
   const editorProps = {
     seed,
     onDraft: receive,

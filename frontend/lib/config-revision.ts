@@ -1,23 +1,34 @@
 import {
   ApiError,
+  isRecord,
   type AlertingDestination,
   type ConfigPlaybook,
   type CorrelationConfig,
   type CorrelationConfigResponse,
+  type JsonValue,
 } from "@/lib/api"
 
 export type ConflictReason = "version_changed" | "file_changed" | "restart_required"
 
-function normalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalize)
+function toJsonValue<T>(value: T): JsonValue | undefined {
+  const serialized = JSON.stringify(value)
 
-  if (value && typeof value === "object") {
-    const ordered: Record<string, unknown> = {}
+  if (serialized === undefined) return undefined
+
+  // SAFETY: configuration values are JSON-serializable API data; JSON.parse yields a JsonValue.
+  return JSON.parse(serialized) as JsonValue
+}
+
+function normalizeJson(value: JsonValue): JsonValue {
+  if (Array.isArray(value)) return value.map(normalizeJson)
+
+  if (isRecord(value)) {
+    const ordered: { [key: string]: JsonValue } = {}
 
     for (const key of Object.keys(value).sort()) {
-      const entry = (value as Record<string, unknown>)[key]
+      const entry = value[key]
 
-      if (entry !== undefined) ordered[key] = normalize(entry)
+      if (entry !== undefined) ordered[key] = normalizeJson(entry)
     }
 
     return ordered
@@ -26,8 +37,13 @@ function normalize(value: unknown): unknown {
   return value
 }
 
-export function stableEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b))
+export function stableEqual<T>(a: T, b: T): boolean {
+  const left = toJsonValue(a)
+  const right = toJsonValue(b)
+
+  if (left === undefined || right === undefined) return left === right
+
+  return JSON.stringify(normalizeJson(left)) === JSON.stringify(normalizeJson(right))
 }
 
 export function correlationSnapshot(response: CorrelationConfigResponse): CorrelationConfig {
@@ -39,7 +55,7 @@ export function correlationEquals(a: CorrelationConfig, b: CorrelationConfig): b
 }
 
 /** The controller's conflict reason; unknown or missing reasons mean a newer version. */
-export function conflictReasonOf(error: unknown): ConflictReason | null {
+export function conflictReasonOf(error: Error): ConflictReason | null {
   if (!(error instanceof ApiError) || error.code !== "conflict_config_revision") return null
 
   if (error.conflictReason === "file_changed" || error.conflictReason === "restart_required") {
@@ -47,10 +63,6 @@ export function conflictReasonOf(error: unknown): ConflictReason | null {
   }
 
   return "version_changed"
-}
-
-export function isConfigConflict(error: unknown): boolean {
-  return error instanceof ApiError && error.code === "conflict_config_revision"
 }
 
 function playbookName(playbook: ConfigPlaybook, index: number): string {
@@ -65,20 +77,21 @@ export function playbookChanges(base: ConfigPlaybook[], latest: ConfigPlaybook[]
   const newByName = new Map(latest.map((playbook, index) => [playbookName(playbook, index), playbook]))
   const added = [...newByName.keys()].filter((name) => !oldByName.has(name))
   const removed = [...oldByName.keys()].filter((name) => !newByName.has(name))
-  const changed = [...newByName.entries()]
-    .filter(([name, playbook]) => {
-      const previous = oldByName.get(name)
 
-      return previous !== undefined && !stableEqual(previous, playbook)
+  const changed = [...newByName.entries()].flatMap(([name, playbook]) => {
+    const previous = oldByName.get(name)
+
+    return previous !== undefined && !stableEqual(previous, playbook) ? [name] : []
+  })
+
+  const commonNames = (source: ConfigPlaybook[], lookup: Map<string, ConfigPlaybook>) =>
+    source.flatMap((playbook, index) => {
+      const name = playbookName(playbook, index)
+
+      return lookup.has(name) ? [name] : []
     })
-    .map(([name]) => name)
-  const commonBefore = base
-    .map((playbook, index) => playbookName(playbook, index))
-    .filter((name) => newByName.has(name))
-  const commonAfter = latest
-    .map((playbook, index) => playbookName(playbook, index))
-    .filter((name) => oldByName.has(name))
-  const orderChanged = commonBefore.join("\0") !== commonAfter.join("\0")
+
+  const orderChanged = commonNames(base, newByName).join("\0") !== commonNames(latest, oldByName).join("\0")
   const parts: string[] = []
 
   if (added.length > 0) parts.push(`added ${added.join(", ")}`)
@@ -144,37 +157,30 @@ const CORRELATION_FIELD_LABELS: Array<[keyof CorrelationConfig, string]> = [
 export function correlationChanges(base: CorrelationConfig, latest: CorrelationConfig): string {
   if (stableEqual(base, latest)) return ""
 
-  const changed = CORRELATION_FIELD_LABELS
-    .filter(([field]) => !stableEqual(base[field], latest[field]))
-    .map(([, label]) => label)
+  const changed = CORRELATION_FIELD_LABELS.flatMap(([field, label]) => (
+    stableEqual(base[field], latest[field]) ? [] : [label]
+  ))
 
   return changed.length > 0 ? `Fields changed: ${changed.join(", ")}.` : "Fields changed."
 }
 
-const SECRET_FIELDS = new Set(["webhook_url", "bot_token", "routing_key", "api_key", "url", "secret"])
-
 function hasRedactedSecret(dest: AlertingDestination): boolean {
-  for (const field of SECRET_FIELDS) {
-    if ((dest as unknown as Record<string, unknown>)[field] === "***") return true
-  }
-
-  return Object.values(dest.headers ?? {}).some((value) => value === "***")
+  return [dest.webhook_url, dest.bot_token, dest.routing_key, dest.api_key, dest.url, dest.secret]
+    .some((value) => value === "***") ||
+    Object.values(dest.headers ?? {}).some((value) => value === "***")
 }
 
 function destinationIdentity(dest: AlertingDestination): string {
-  const identity: Record<string, unknown> = {}
-
-  for (const [key, value] of Object.entries(dest)) {
-    if (key === "events" || key === "operations" || key === "headers") continue
-    if (SECRET_FIELDS.has(key)) continue
-    if (value !== undefined) identity[key] = value
+  const identity = {
+    type: dest.type,
+    channel: dest.channel,
+    chat_id: dest.chat_id,
+    events_url: dest.events_url,
+    region: dest.region,
+    header_names: dest.headers ? Object.keys(dest.headers).sort() : undefined,
   }
 
-  if (dest.headers && Object.keys(dest.headers).length > 0) {
-    identity.header_names = Object.keys(dest.headers).sort()
-  }
-
-  return JSON.stringify(normalize(identity))
+  return JSON.stringify(identity) ?? ""
 }
 
 /**

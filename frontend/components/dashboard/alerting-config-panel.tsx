@@ -107,13 +107,6 @@ function stripDraftId(d: DraftDestination): AlertingDestination {
   return rest
 }
 
-// Destinations as JSON with each destination's keys sorted, so a field the
-// draft removed and added again compares equal wherever its key now sits.
-// The editor never reorders nested `headers` or `events`.
-function canonicalDestinations(destinations: AlertingDestination[]): string {
-  return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(dest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
-}
-
 function destSummary(d: AlertingDestination): string {
   if (d.type === "slack" && d.channel) return d.channel
 
@@ -188,20 +181,20 @@ function DestinationOperationsToggle({ dest, onChange }: { dest: DraftDestinatio
   )
 }
 
-function secretFieldFor(type: DestType): keyof DraftDestination {
-  switch (type) {
+function secretValueFor(dest: AlertingDestination): string | undefined {
+  switch (dest.type) {
     case "slack":
     case "discord":
     case "teams":
-      return "webhook_url"
+      return dest.webhook_url
     case "telegram":
-      return "bot_token"
+      return dest.bot_token
     case "pagerduty":
-      return "routing_key"
+      return dest.routing_key
     case "opsgenie":
-      return "api_key"
+      return dest.api_key
     case "generic":
-      return "secret"
+      return dest.secret
   }
 }
 
@@ -216,7 +209,8 @@ function DestinationForm({
 }) {
   const id = useId()
   const update = (field: string, value: string) => onChange({ ...dest, [field]: value })
-  const secretValue = (dest as unknown as Record<string, unknown>)[secretFieldFor(dest.type)]
+  const secretValue = secretValueFor(dest)
+
   const secretPlaceholder = (fallback: string) => (
     secretValue === "***"
       ? requiresSecretReentry ? "Enter the secret again" : "Leave as *** to keep existing"
@@ -417,6 +411,7 @@ const alertingSnapshot = (response: AlertingConfigResponse): AlertingSnapshot =>
   destinations: response.destinations,
   events: response.events,
 })
+
 const alertingEquals = (a: AlertingSnapshot, b: AlertingSnapshot) => stableEqual(a, b)
 
 export function AlertingConfigPanel() {
@@ -457,8 +452,21 @@ export function AlertingConfigPanel() {
   const base = revision.baseSnapshot
   const display = latest ?? base ?? (data ? alertingSnapshot(data) : null)
   const latestFingerprint = useMemo(() => JSON.stringify(latest ?? null), [latest])
+  const latestReady = useRef(false)
+  const latestSeen = useRef(latestFingerprint)
 
   useEffect(() => {
+    if (!latest) return
+
+    if (!latestReady.current) {
+      latestReady.current = true
+      latestSeen.current = latestFingerprint
+
+      return
+    }
+
+    if (latestSeen.current === latestFingerprint) return
+    latestSeen.current = latestFingerprint
     testGeneration.current += 1
     setTestResults(null)
     setTestError(null)
@@ -466,7 +474,7 @@ export function AlertingConfigPanel() {
     // saved positions may now name other destinations. Keep the edits, but
     // treat every card like an added one: no result until a new draft.
     setDraft((prev) => prev?.map((dest) => ({ ...dest, _source: undefined })) ?? null)
-  }, [latestFingerprint])
+  }, [latest, latestFingerprint])
 
   const isEditing = draft !== null
   const hasChanges = revision.dirty
@@ -534,6 +542,7 @@ export function AlertingConfigPanel() {
         events: draftEvents,
         revision: revision.baseRevision,
       })
+
       await revision.commitSave(response)
       // Results name positions in the configuration that was just replaced.
       setTestResults(null)
@@ -606,7 +615,7 @@ export function AlertingConfigPanel() {
     }))
   }, [display])
 
-  if (isLoading && !display) {
+  if (isLoading && !error && !display) {
     return (
       <Card>
         <CardHeader>
@@ -712,13 +721,18 @@ export function AlertingConfigPanel() {
             <div className="space-y-2">
               <p>{summary}</p>
               <ul className="space-y-1">
-                {latest.destinations.map((dest, index) => (
-                  <li key={`${dest.type}-${index}`} className="font-mono">
-                    {DEST_LABELS[dest.type] ?? dest.type}
-                    {dest.operations ? " · operational incidents" : ""}
-                    {dest.events && dest.events.length > 0 ? ` · ${dest.events.join(", ")}` : ""}
-                  </li>
-                ))}
+                {latest.destinations.map((dest, index) => {
+                  const summary = destSummary(dest)
+
+                  return (
+                    <li key={`${dest.type}-${index}`} className="font-mono">
+                      {DEST_LABELS[dest.type] ?? dest.type}
+                      {summary && summary !== "***" ? ` · ${summary}` : ""}
+                      {dest.operations ? " · operational incidents" : ""}
+                      {dest.events && dest.events.length > 0 ? ` · ${dest.events.join(", ")}` : ""}
+                    </li>
+                  )
+                })}
               </ul>
               <p>Event filters: {latest.events.length > 0 ? latest.events.join(", ") : "all events"}</p>
             </div>
@@ -826,7 +840,7 @@ export function AlertingConfigPanel() {
             <Button
               size="sm"
               onClick={handleSave}
-              disabled={!hasChanges || saving || discarding || revision.saveBlocked}
+              disabled={!hasChanges || saving || discarding || revision.saveBlocked || missingSecretIndices.length > 0}
             >
               <Save className="h-3.5 w-3.5 mr-1.5" />
               {saving ? "Saving…" : "Save"}
@@ -967,7 +981,7 @@ export function AlertingConfigPanel() {
       <DiscardDraftDialog
         open={toolbarDiscardOpen}
         onOpenChange={setToolbarDiscardOpen}
-        onConfirm={() => { void handleDiscard() }}
+        onConfirm={() => { void handleDiscard().finally(() => setToolbarDiscardOpen(false)) }}
         busy={discarding}
       />
     </div>

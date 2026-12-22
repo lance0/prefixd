@@ -37,7 +37,7 @@ function destinationRow(label: string) {
 
 describe("alerting panel test results", () => {
   it("puts a result on the destination its configuration index names", async () => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     // Two destinations, one result. The result array position is 0, and the
     // matching destination's configuration position is 1.
     controller.route("POST", "/v1/config/alerting/test", () =>
@@ -55,7 +55,7 @@ describe("alerting panel test results", () => {
 })
 
 it("matches edit-mode results to the saved destination each card came from", async () => {
-  controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+  controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
   // Test runs the saved configuration, so results name saved positions.
   controller.route("POST", "/v1/config/alerting/test", () =>
     json({
@@ -85,7 +85,7 @@ it("matches edit-mode results to the saved destination each card came from", asy
 
 it("shows no result on draft cards after the saved configuration changes under the draft", async () => {
   let saved = destinations
-  controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: [] }))
+  controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "alerting-rev-1" }))
   // The saved configuration now holds only Slack, at index 0.
   controller.route("POST", "/v1/config/alerting/test", () =>
     json({ results: [{ index: 0, destination: "slack", status: "error", error: "slack test failure" }] }),
@@ -111,8 +111,8 @@ it("shows no result on draft cards after the saved configuration changes under t
 
 it("discards an in-flight test result when configuration is saved", async () => {
   const pending = deferred<Response>()
-  controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
-  controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+  controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
+  controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
   controller.route("POST", "/v1/config/alerting/test", () => pending.promise)
   renderApp(<AlertingConfigPanel />)
   fireEvent.click(await screen.findByRole("button", { name: "Test" }))
@@ -128,7 +128,7 @@ it("discards an in-flight test result when configuration is saved", async () => 
 
 describe("alerting panel options", () => {
   it("offers only the events prefixd sends", async () => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
@@ -143,7 +143,7 @@ describe("alerting panel options", () => {
 
   it("shows the controller's guidance when a save is refused", async () => {
     const guidance = "events[0]: `mitigation.escalated` was removed; list the events to keep or remove the destination."
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     controller.route("PUT", "/v1/config/alerting", () => json({ code: "validation_failed", error: "invalid alerting config", details: { errors: [guidance] } }, 400))
     renderApp(<AlertingConfigPanel />)
 
@@ -155,7 +155,7 @@ describe("alerting panel options", () => {
   })
 
   it("labels the Slack channel as legacy-only with an explanation", async () => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
@@ -171,8 +171,8 @@ describe("alerting panel options", () => {
 
 describe("alerting panel operational incidents", () => {
   it("opts one destination in with a labeled, keyboard-focusable checkbox", async () => {
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
-    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
@@ -200,8 +200,8 @@ describe("alerting panel operational incidents", () => {
   it("shows the opt-in and removes it cleanly when unchecked", async () => {
     // The saved key comes first, so unchecking and checking again moves it to the end.
     const opted: AlertingDestination[] = [{ operations: true, ...destinations[0]! }, destinations[1]!]
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [] }))
-    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [], revision: "alerting-rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
 
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
@@ -226,7 +226,7 @@ describe("alerting panel operational incidents", () => {
   it("marks an opted-in destination in the read-only view", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     const opted: AlertingDestination[] = [{ ...destinations[0]!, operations: true }, destinations[1]!]
-    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [] }))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
     await screen.findByText("PagerDuty")
 

@@ -88,6 +88,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
   const detailErrors = (code === "validation_failed" || code === "config_invalid") && details && Array.isArray(details.errors)
     ? details.errors.filter((entry): entry is string => isText(entry))
     : []
+
   const conflictReason = code === "conflict_config_revision" && details && isText(details.reason)
     ? details.reason
     : null

@@ -252,7 +252,10 @@ export function ConfigRevisionAlerts({
         onOpenChange={setDiscardOpen}
         onConfirm={() => {
           setDiscarding(true)
-          void Promise.resolve(onDiscard()).finally(() => setDiscarding(false))
+          void Promise.resolve(onDiscard()).finally(() => {
+            setDiscarding(false)
+            setDiscardOpen(false)
+          })
         }}
         busy={discarding}
       />

@@ -16,7 +16,7 @@ const refusal = "webhook_adapter 'radware': auth.secret_env PREFIXD_WEBHOOK_RADW
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-  controller.route("GET", "/v1/config/correlation", () => json({ config: correlation, loaded_at: "2026-11-16T00:00:00Z" }))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: correlation, loaded_at: "2026-11-16T00:00:00Z", revision: "correlation-rev-1" }))
 })
 
 afterEach(() => {
@@ -68,16 +68,16 @@ describe("webhook adapter editor", () => {
     expect(screen.getByRole("dialog", { name: "New webhook adapter" })).toBeInTheDocument()
     expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
 
-    await act(async () => { save.resolve(json({ config: correlation, loaded_at: "2026-11-16T00:00:00Z" })) })
+    await act(async () => { save.resolve(json({ config: correlation, loaded_at: "2026-11-16T00:00:00Z", revision: "correlation-rev-2" })) })
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New webhook adapter" })).not.toBeInTheDocument())
   })
 
   it("closes once the controller accepts the adapter", async () => {
-    controller.route("PUT", "/v1/config/correlation", (request) => json({ config: JSON.parse(request.body ?? "{}"), loaded_at: "2026-11-16T00:00:00Z" }))
+    controller.route("PUT", "/v1/config/correlation", (request) => json({ config: JSON.parse(request.body ?? "{}").config, loaded_at: "2026-11-16T00:00:00Z", revision: "correlation-rev-2" }))
     const dialog = await draft()
     fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), { target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
     fireEvent.click(dialog.getByRole("button", { name: "Save" }))
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New webhook adapter" })).not.toBeInTheDocument())
-    expect(JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0].body ?? "").webhook_adapters[0]).toMatchObject({ name: "radware", auth: { secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
+    expect(JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0].body ?? "").config.webhook_adapters[0]).toMatchObject({ name: "radware", auth: { secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
   })
 })

@@ -873,7 +873,11 @@ only the active adapters need their secrets in the environment. Only an
 absent `correlation.yaml` selects inline settings. A dangling symlink,
 unreadable file or invalid configuration stops loading.
 The authenticated correlation editor saves to this standalone file, so saved
-changes also survive a daemon restart.
+changes also survive a daemon restart. The dashboard editors for playbooks,
+alerting and correlation keep unsaved drafts across failed refetches and newer
+saved versions. A dirty editor names what changed and requires reviewing the
+newer version before saving; discarding replaces the draft with the latest
+version, while a clean editor follows it.
 
 The multi-signal correlation engine groups related attack events from multiple detection sources and uses corroboration to make high-confidence mitigation decisions.
 

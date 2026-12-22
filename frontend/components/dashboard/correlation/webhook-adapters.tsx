@@ -84,6 +84,7 @@ export function WebhookAdaptersEditor() {
     forceDirty: dialog?.touched ?? false,
     onFollow: (snapshot) => setDialog((previous) => {
       if (!previous) return previous
+
       if (!previous.isNew && previous.originalName && !(snapshot.webhook_adapters ?? []).some((adapter) => adapter.name === previous.originalName)) return null
 
       return { ...previous, snapshot }
@@ -95,6 +96,7 @@ export function WebhookAdaptersEditor() {
   const config = correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
   const adapters = config?.webhook_adapters ?? []
   const latest = correlation.latestSnapshot
+
   const summary = correlation.baseSnapshot && latest
     ? correlationChanges(correlation.baseSnapshot, latest)
     : ""
@@ -158,6 +160,7 @@ export function WebhookAdaptersEditor() {
     if (!deleteTarget || !config || !correlation.baseRevision) return
     const name = deleteTarget
     setDeleteTarget(null)
+
     const next: CorrelationConfig = {
       ...config,
       webhook_adapters: (config.webhook_adapters ?? []).filter((adapter) => adapter.name !== name),
@@ -436,10 +439,12 @@ function AdapterDialog({
 }) {
   const id = useId()
   const [form, setFormState] = useState<WebhookAdapter>(initial ?? newAdapter())
+
   const setForm = (next: WebhookAdapter) => {
     onDirty?.()
     setFormState(next)
   }
+
   const [saving, setSaving] = useState(false)
   const [refused, setRefused] = useState<string[]>([])
 

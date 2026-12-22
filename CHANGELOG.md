@@ -34,7 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   how-to clients, check existing `alerting.yaml`, `correlation.yaml` and
   `.bak` modes and group access (use `chgrp` and `chmod g+s` on the directory
   to keep operator access), and note that external edits can still race the
-  check-to-rename window. Inventory has no `PUT`. See
+  check-to-rename window. Inventory has no `PUT`. The dashboard keeps unsaved
+  drafts across failed refetches and newer versions, names what changed, and
+  requires reviewing a newer version before a stale draft can overwrite it;
+  discarding replaces the draft with the latest configuration. See
   [configuration revisions](docs/reference/api.md#configuration-revisions),
   [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
   and
