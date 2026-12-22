@@ -45,19 +45,23 @@ export function diffLines(before: string, after: string): DiffLine[] {
   const head = b.slice(0, start).map(same)
   const tail = b.slice(b.length - end).map(same)
 
+  const width = newLines.length + 1
+  const cells = (oldLines.length + 1) * width
+
   // The matrix below grows with the square of the changed region; past the cap, show it as replaced.
-  if (oldLines.length * newLines.length > MAX_DIFF_CELLS) {
+  if (oldLines.length === 0 || newLines.length === 0 || cells > MAX_DIFF_CELLS) {
     const marked = (lines: string[], change: DiffLine["change"]) => lines.map((text) => ({ text, change }))
 
     return [...head, ...marked(oldLines, "removed"), ...marked(newLines, "added"), ...tail]
   }
 
-  // common[i][j] is the longest common run of lines from oldLines[i] and newLines[j] onward.
-  const common = Array.from({ length: oldLines.length + 1 }, () => new Uint32Array(newLines.length + 1))
+  // common[i * width + j] is the longest common run of lines from oldLines[i] and newLines[j] onward.
+  const common = new Uint32Array(cells)
 
   for (let i = oldLines.length - 1; i >= 0; i--) {
     for (let j = newLines.length - 1; j >= 0; j--) {
-      common[i][j] = oldLines[i] === newLines[j] ? common[i + 1][j + 1] + 1 : Math.max(common[i + 1][j], common[i][j + 1])
+      const at = i * width + j
+      common[at] = oldLines[i] === newLines[j] ? common[at + width + 1] + 1 : Math.max(common[at + width], common[at + 1])
     }
   }
 
@@ -69,7 +73,7 @@ export function diffLines(before: string, after: string): DiffLine[] {
     if (i < oldLines.length && j < newLines.length && oldLines[i] === newLines[j]) {
       middle.push(same(newLines[j++]))
       i++
-    } else if (i < oldLines.length && (j === newLines.length || common[i + 1][j] >= common[i][j + 1])) {
+    } else if (i < oldLines.length && (j === newLines.length || common[(i + 1) * width + j] >= common[i * width + j + 1])) {
       middle.push({ text: oldLines[i++], change: "removed" })
     } else {
       middle.push({ text: newLines[j++], change: "added" })

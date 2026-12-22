@@ -1,11 +1,11 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import { useSWRConfig, type SWRResponse } from "swr"
+import { useSWRConfig, type ScopedMutator, type SWRResponse } from "swr"
 import { toast } from "sonner"
 import { useAuth } from "@/hooks/use-auth"
 import { refreshConfiguration } from "@/hooks/use-api"
-import { reloadConfig, reloadStatus, requestOutcomeUnknown } from "@/lib/api"
+import { reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"
 import { conflictReasonOf, type ConflictReason } from "@/lib/config-revision"
 
 export interface ConfigDraft<T> {
@@ -37,6 +37,18 @@ export interface ConfigDraft<T> {
 
 function asError<E>(cause: E): Error {
   return cause instanceof Error ? cause : new Error(String(cause))
+}
+
+/** Brings each mounted draft up to date after a reload. */
+const drafts = new Set<(outcome: ReloadResponse) => Promise<void>>()
+
+/** Reloads the files on the controller, then rereads every section and settles the open drafts. */
+export async function reloadConfiguration(mutate: ScopedMutator): Promise<ReloadResponse> {
+  const outcome = await reloadConfig()
+  await refreshConfiguration(mutate)
+  await Promise.all([...drafts].map((settle) => settle(outcome)))
+
+  return outcome
 }
 
 /**
@@ -158,25 +170,31 @@ export function useConfigDraft<T extends { revision: string }>(
     }
   }
 
+  const settle = async (outcome: ReloadResponse) => {
+    // A save reads the result itself.
+    if (!base || saving || !(await latest())) return
+    setRefused(outcome.restart_required.some((key) => key.split(".")[0] === section) ? "restart_required" : null)
+  }
+
+  // Runs after every render, so a reload never settles a draft from an older one.
+  useEffect(() => {
+    drafts.add(settle)
+
+    return () => { drafts.delete(settle) }
+  })
+
   const reload = async () => {
     setReading(true)
-    let restart = false
 
     try {
-      const outcome = await reloadConfig()
-      const status = reloadStatus(outcome)
-      restart = outcome.restart_required.some((key) => key.split(".")[0] === section)
+      const status = reloadStatus(await reloadConfiguration(mutateAll))
 
       if (status.tone !== "ok") toast.warning(status.text)
-      await refreshConfiguration(mutateAll)
     } catch (cause) {
       setProblem(new Error(reloadStatus(asError(cause)).text))
+    } finally {
       setReading(false)
-
-      return
     }
-
-    if (await latest()) setRefused(restart ? "restart_required" : null)
   }
 
   return {

@@ -481,6 +481,25 @@ describe("a file edited on disk", () => {
     expect(alerting.field()).toHaveDisplayValue("#mine")
   })
 
+  it.each([
+    ["clears the refusal", [], false],
+    ["keeps it while the section needs a restart", ["alerting.destinations"], true],
+  ])("the page's Reload %s when the revision is unchanged", async (_what, waiting, blocked) => {
+    await draftIn(alerting)
+    controller.route("PUT", ALERTING, () => conflict("file_changed"))
+    controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: waiting, timestamp: "x" }))
+    fireEvent.click(alerting.save())
+    const refusal = "This configuration file was edited on disk."
+    expect(await screen.findByText(refusal)).toBeInTheDocument()
+    await waitFor(() => expect(button("Reload configuration")).toBeEnabled())
+
+    fireEvent.click(button("Reload"))
+    await waitFor(() => expect(screen.queryByText(refusal)).not.toBeInTheDocument())
+    expect(screen.queryByText("The controller must be restarted to load this configuration.") !== null).toBe(blocked)
+    expect(alerting.save().hasAttribute("disabled")).toBe(blocked)
+    expect(alerting.field()).toHaveDisplayValue("#mine")
+  })
+
   it("rereads every configuration section from the page's Reload", async () => {
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" }))
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
@@ -533,6 +552,18 @@ describe("the draft in the review", () => {
   it("marks added and removed lines, including moved ones", () => {
     const changes = diffLines("a\nb\nc\nd", "a\nc\nb\nx\nd").filter((line) => line.change).map((line) => `${line.change} ${line.text}`)
     expect(changes).toEqual(["removed b", "added b", "added x"])
+  })
+
+  it("shows a long deletion or addition without comparing it", () => {
+    const lines = Array.from({ length: 100_000 }, (_, index) => `line ${index}`)
+    const [long, short] = [["first", ...lines, "last"].join("\n"), "first\nlast"]
+    const matrix = vi.spyOn(globalThis, "Uint32Array")
+    expect(diffLines(long, short).filter((line) => line.change === "removed")).toHaveLength(100_000)
+    expect(diffLines(short, long).filter((line) => line.change === "added")).toHaveLength(100_000)
+    expect(matrix).not.toHaveBeenCalled()
+    // 701 rows of 1,429 cells: the extra row and column pass the cap.
+    diffLines(["first", ...lines.slice(0, 700), "last"].join("\n"), ["first", ...Array.from({ length: 1428 }, () => "new"), "last"].join("\n"))
+    expect(matrix).not.toHaveBeenCalled()
   })
 
   it("shows a long changed region as replaced instead of comparing every pair of its lines", () => {

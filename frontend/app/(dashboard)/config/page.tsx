@@ -9,8 +9,9 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { refreshConfiguration, useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
-import { apiErrorMessage, reloadConfig, reloadStatus, reloadStatusClass, type ReloadStatus } from "@/lib/api"
+import { useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
+import { reloadConfiguration } from "@/hooks/use-config-draft"
+import { apiErrorMessage, reloadStatus, reloadStatusClass, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useTabParam } from "@/hooks/use-tab-param"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -41,8 +42,7 @@ export default function ConfigPage() {
     setReloadResult(null)
 
     try {
-      const result = reloadStatus(await reloadConfig())
-      await refreshConfiguration(mutate)
+      const result = reloadStatus(await reloadConfiguration(mutate))
       setReloadResult(result)
 
       // Keys waiting on a restart stay visible until the next reload.
