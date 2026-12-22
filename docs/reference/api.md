@@ -345,14 +345,15 @@ type, such as `"bps": "high"`, is different: the body can't be decoded, so
 `/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
 Generic webhook mappings instead drop a bad time, size, confidence or port list
 from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
-so a resend would fail the same way. A batch, Alertmanager or generic webhook request refuses only the bad item, with
-code `validation_failed`, and keeps its usual status. The event ID and
-`raw_details` of an adapter come from the
-[fields it maps](#retrying-after-a-connection-error). For the FastNetMon and generic
-webhook adapters, `raw_details` is the payload as sent, so a NUL in a field
-prefixd doesn't use counts too. The corroborator route refuses a blank `source`
-and a NUL in any text field. A `source` with leading or trailing spaces is
-accepted as sent and counts as a different source.
+so a resend would fail the same way. A batch, Alertmanager or generic webhook
+request refuses only the bad item, with code `validation_failed`, and keeps its
+usual status. An adapter's event ID comes from the
+[fields it maps](#retrying-after-a-connection-error). FastNetMon's `raw_details`
+is the whole payload. A generic webhook's is the node that `root_path` matched
+for that event, or the whole payload without a `root_path`. A NUL in a field
+there that prefixd doesn't use counts too. The corroborator route refuses a blank
+`source` and a NUL in any text field. A `source` with leading or trailing spaces
+is accepted as sent and counts as a different source.
 
 Confidence validation includes adapter-mapped events, after their existing
 confidence normalization. Generic webhook adapters

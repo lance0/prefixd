@@ -147,9 +147,16 @@ impl Fixture {
         assert!(rule.is_string(), "{path} {case}: {banned}");
         let (status, answer) = self.post(path, &unban).await;
         let result = first(&answer);
-        type Stored = (Option<i64>, Option<i64>, Option<f32>, Option<String>);
+        type Stored = (
+            Option<i64>,
+            Option<i64>,
+            Option<f32>,
+            Option<String>,
+            Option<Value>,
+        );
+        let nul = unban.to_string().contains("\\u0000");
         let stored: Option<Stored> = sqlx::query_as(
-            "SELECT bps, pps, confidence, top_src_ports_json FROM events
+            "SELECT bps, pps, confidence, top_src_ports_json, raw_details FROM events
              WHERE action = 'unban' AND event_id::text = $1",
         )
         .bind(result["event_id"].as_str())
@@ -161,11 +168,12 @@ impl Fixture {
             || result["mitigation_id"] != rule
             || !stored
                 .as_ref()
-                .is_some_and(|(bps, pps, confidence, ports)| {
+                .is_some_and(|(bps, pps, confidence, ports, raw)| {
                     bps.is_none()
                         && pps.is_none()
                         && confidence.is_none_or(|value| (0.0..=1.0).contains(&value))
                         && ports.is_none()
+                        && (!nul || raw.is_none())
                 })
         {
             self.failures.push(format!(

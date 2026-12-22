@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_rate_transforms_preserve_fractional_truncation_and_missing_values() {
+    fn numeric_rate_transforms_round_down_and_keep_missing_values() {
         for field in ["bps", "pps"] {
             for transform in [
                 WebhookTransform::UnitConversion { multiplier: 2.0 },

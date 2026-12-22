@@ -202,7 +202,8 @@ accepted a blank source or a negative size and answered a NUL with a `503`,
 or a `500` on the corroborator route. A very long adapter event ID also got a
 `503`. An unban now drops a negative size, an out-of-range confidence, more than
 64 source ports or raw details that contain NUL, so none of them stops a
-withdrawal. It still needs a usable source and event ID.
+withdrawal. It still needs a usable source. An event ID is optional except where
+the adapter requires one, but any ID sent must be valid.
 
 An Alertmanager or FastNetMon hostgroup unban repeats its ban's event ID. If a
 live rule came from an adapter ID over 1024 bytes that an earlier release could
@@ -217,6 +218,11 @@ Fix the sender, because none of the documented senders resends these:
   again. That item fails the same way each time and stores nothing.
 - `/v1/events` clients get `400`, and batch clients get `207` with the item
   marked `rejected`. Don't resend either.
+
+A ban that was stored but failed before it made a rule can still be resent after
+the upgrade with the same source and event ID. If the new request is valid,
+prefixd [continues with the stored event](../reference/api.md#interrupted-ban-retries),
+including its original sizes.
 
 Only an Admin credential, a verified mTLS client or auth mode `none` could send a
 blank source. If one did, its detector can no longer unban the rules it created.
