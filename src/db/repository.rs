@@ -1086,14 +1086,18 @@ impl Repository {
         Ok(())
     }
 
-    async fn record_ban_mitigation_on(connection: &mut PgConnection, m: &Mitigation) -> Result<()> {
+    async fn record_ban_mitigation_on(
+        connection: &mut PgConnection,
+        event_id: Uuid,
+        mitigation_id: Uuid,
+    ) -> Result<()> {
         sqlx::query(
             "UPDATE events SET outcome_mitigation_ids = array_append(outcome_mitigation_ids, $2)
              WHERE event_id = $1 AND action = 'ban' AND (outcome IS NULL OR outcome = 'failed')
                AND NOT ($2 = ANY(outcome_mitigation_ids))",
         )
-        .bind(m.last_event_id)
-        .bind(m.mitigation_id)
+        .bind(event_id)
+        .bind(mitigation_id)
         .execute(connection)
         .await?;
         Ok(())
@@ -3235,7 +3239,7 @@ impl RepositoryTrait for Repository {
             // Same transaction as the row: never an entry without a row, or a row without one.
             Self::insert_audit_on(&mut tx, &AuditEntry::mitigation_created(m, actor)).await?;
             Self::insert_mitigation_on(&mut tx, m).await?;
-            Self::record_ban_mitigation_on(&mut tx, m).await?;
+            Self::record_ban_mitigation_on(&mut tx, m.last_event_id, m.mitigation_id).await?;
             Ok::<_, PrefixdError>(tx)
                 },
             )
@@ -3270,6 +3274,7 @@ impl RepositoryTrait for Repository {
         &self,
         expected: &Mitigation,
         m: &Mitigation,
+        waiting_event: Option<Uuid>,
         actor: &CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
@@ -3306,7 +3311,22 @@ impl RepositoryTrait for Repository {
                         return Err(PrefixdError::BanAdmissionChanged);
                     }
                     Self::update_mitigation_on(&mut tx, m).await?;
-                    Self::record_ban_mitigation_on(&mut tx, m).await?;
+                    let event_id = waiting_event.unwrap_or(m.last_event_id);
+                    Self::record_ban_mitigation_on(&mut tx, event_id, m.mitigation_id).await?;
+                    if waiting_event.is_some() {
+                        // Last, after every lock wait. now() is from before them.
+                        let ended: bool = sqlx::query_scalar(
+                            "SELECT $1::timestamptz <= clock_timestamp()
+                                 OR EXISTS (SELECT 1 FROM safelist WHERE $2::inet && prefix::inet)",
+                        )
+                        .bind(current.expires_at)
+                        .bind(&current.match_criteria.dst_prefix)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if ended || current.deferred_by.is_some() {
+                            return Err(PrefixdError::BanAdmissionChanged);
+                        }
+                    }
                     // A detector ban that clears a deferral audits it in the same
                     // transaction (ADR 036 §3).
                     if let Some(deferred) = &current.deferred_by {
@@ -3592,9 +3612,10 @@ impl RepositoryTrait for Repository {
         pop: &str,
         source: &str,
     ) -> Result<Vec<Mitigation>> {
-        let mut connection = self.bounded_read_connection().await?;
-        let rows = sqlx::query_as::<_, MitigationRow>(
-            r#"
+        self.read_phase("list_live_by_victim_and_source", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let rows = sqlx::query_as::<_, MitigationRow>(
+                r#"
             SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id,
                    m.victim_ip, m.vector, m.match_json, m.action_type, m.action_params_json,
                    m.status, m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
@@ -3611,14 +3632,16 @@ impl RepositoryTrait for Repository {
               AND m.status IN ('active', 'escalated')
             ORDER BY m.created_at, m.mitigation_id
             "#,
-        )
-        .bind(victim_ip)
-        .bind(pop)
-        .bind(source)
-        .bind(crate::domain::victim_lookup_keys(victim_ip))
-        .fetch_all(&mut *connection)
-        .await?;
-        rows.into_iter().map(Mitigation::from_row).collect()
+            )
+            .bind(victim_ip)
+            .bind(pop)
+            .bind(source)
+            .bind(crate::domain::victim_lookup_keys(victim_ip))
+            .fetch_all(&mut *connection)
+            .await?;
+            rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
     }
 
     async fn list_mitigations_with_pending(

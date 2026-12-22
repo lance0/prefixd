@@ -772,7 +772,7 @@ async fn extension_lock_timeout_logs_once_with_the_mitigation_id() {
     let actor = CreationActor::Operator("admin".into());
     let call = ctx
         .repo
-        .extend_mitigation_for_event(&mitigation, &extended, &actor, None);
+        .extend_mitigation_for_event(&mitigation, &extended, None, &actor, None);
     tokio::pin!(call);
     tokio::select! {
         done = &mut call => panic!("extension did not wait on the row lock: {done:?}"),

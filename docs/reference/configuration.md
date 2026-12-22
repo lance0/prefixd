@@ -1712,11 +1712,29 @@ match, such as other ports, creates another mitigation. Detector unbans and
 operator withdrawals never consult playbooks.
 
 An event that does not meet the selected playbook's own gate is not admitted.
-It waits for corroboration and **does not extend the existing rule**, which can
-then expire during the attack. This happens when an attack grows past a floor
-into a playbook with stricter thresholds. If one source may be all you get, do
-not give a playbook for one customer or for larger attacks a higher
+It waits for corroboration and never creates a rule. When an attack grows past
+a floor into a playbook with stricter thresholds, the police rule it already
+earned is renewed while the larger playbook waits, if all of these hold:
+
+- The same source created the rule for the same host and vector at this POP,
+  with correlation enabled. The rule is still live, with no unban or
+  withdrawal waiting.
+- With only `pps` and `bps` lowered to the floors of the playbook that created
+  the rule, the current playbooks still select that playbook first and produce
+  exactly that rule. Other ports, a changed rate or a renamed playbook do not.
+- That playbook's own gate passes on the evidence in the current signal group.
+- The host is not on the safelist.
+
+The renewal uses the TTL, hold and lifetime cap of the rule's own playbook. It
+keeps the action and rate, and the [event's reason](api.md#ingest-attack-event)
+names both playbooks. A `discard`, a blackhole, a prefix rule or a multi-rule
+playbook is never renewed this way, and neither is a rule another source
+created. Those rules can expire during the attack. If one source may be all you
+get, do not give a playbook for one customer or for larger attacks a higher
 `min_sources` or `confidence_threshold` than the general playbook below it.
+
+A safelist entry that a controller of another POP is adding at the same moment
+can miss one renewal.
 
 This example gives one customer a higher police rate, adds a blackhole when
 FastNetMon reports a very large attack on that customer, and polices everything

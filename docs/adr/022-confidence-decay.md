@@ -162,6 +162,41 @@ therefore belongs to the playbook the group names, not to the whole group:
 
 No column was added.
 
+*Amendment, 2026-12-21: an earned rule outlives a larger playbook's wait.* An
+attack that grows past a floor selects another playbook. While that playbook
+waits for corroboration, its events used to renew nothing, so the rule the
+attack had earned at a smaller size expired in the middle of the attack.
+
+A waiting event now extends at most one rule: a live host `police` rule that
+the same source created for the same victim and vector at this POP, with a
+recorded pass. The authority is not new. The source could renew that rule by
+reporting a smaller size, and the check is exactly that:
+
+- Policy runs again on an in-memory copy of the event whose `pps` and `bps` are
+  lowered to the floors of the playbook that earned the rule. First match must
+  select that playbook and produce the saved rule: match, scope, action, rate,
+  POP, customer and service.
+- That playbook's gate is computed fresh on the current group with its own
+  thresholds and decay. The sticky pass does not count, whichever playbook it
+  belongs to, and the renewal stores no pass, name or metric.
+- The write can only extend the row that was read. Under the row lock it
+  repeats the pending withdrawal and row checks and also refuses a rule that is
+  due by the database clock, deferred or safelisted. The safelist check matters
+  because reconciliation does not withdraw destination host FlowSpec.
+
+The rule keeps its action, rate and `last_event_id`. Moving `last_event_id`
+would give a waiting alert the episode, and its resolution would withdraw a rule
+that the smaller alert still needs. The waiting playbook is not weakened: it
+creates nothing until its own gate passes.
+
+Not renewed: `discard` and blackhole rules, prefix rules, multi-rule steps and
+rules of another source. Once the larger playbook passes, its event extends or
+creates only its own matches, as before. Playbooks
+and correlation settings are read together, so one decision never mixes two
+configurations. A safelist entry that another POP's controller has not
+committed when the write checks can miss one renewal, as with an operator
+extension.
+
 ### Observability
 
 - **Metric:** `prefixd_signal_group_decay_refreshes_total` counter,

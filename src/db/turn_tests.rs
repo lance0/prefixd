@@ -441,7 +441,7 @@ impl Prepared {
                     .await
             }
             "extend mitigation" => {
-                repo.extend_mitigation_for_event(&self.stored, &self.extended, &actor, fence)
+                repo.extend_mitigation_for_event(&self.stored, &self.extended, None, &actor, fence)
                     .await
             }
             "admit diversion" => repo

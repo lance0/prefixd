@@ -526,8 +526,9 @@ same database, and a controller that lost its fence does not write it.
 and `warning` on each result when present; `POST /v1/signals/alertmanager`
 includes `warning` when present.
 
-`reason` is present only when `status` is `awaiting_corroboration`; it is
-omitted for every other status. It says which corroboration comparisons failed
+`reason` is present when `status` is `awaiting_corroboration`, and when a ban
+is `extended` only because an [earned rule was renewed](configuration.md#match-criteria)
+while the selected playbook waits. It is omitted otherwise. It says which corroboration comparisons failed
 for the signal group after this event was included, with no source names,
 weights, group IDs or configuration values beyond the effective minimum. The
 group confidence is the weighted, time-decay-adjusted value, and the minimum is
@@ -543,6 +544,14 @@ non-numeric mapped score such as `"0.9"`, the clause reads
 - Confidence below the minimum: `No mitigation: group confidence 0.0 is below the minimum 0.5.`
 - Too few sources: `No mitigation: 1 distinct source; minimum 2.` (`sources` when the count is not one)
 - Both: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
+
+A renewal answers `extended` with one entry in `rules` and a reason that names
+both playbooks, such as `playbook large is waiting for corroboration: 1 distinct
+source; minimum 2. Renewed 550e8400-e29b-41d4-a716-446655440000 under playbook
+small.` The larger playbook is still waiting; the rule keeps its action, rate and
+`last_event_id`, so an Alertmanager resolution of the waiting alert does not
+withdraw it. If the rule changes or a read or write fails during the attempt,
+the answer is `5xx` and the same event ID can be sent again.
 
 `awaiting_corroboration` records the event without creating or extending a
 rule. It has no `announcement_outcome`, `error` or `warning`. The single-event
@@ -862,8 +871,7 @@ storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
 `status` is the event response status: `accepted`, `extended`,
 `accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration` or
-`rejected`. A result with `awaiting_corroboration` also carries the same
-`reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
+`rejected`. A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
 
 **Response (all accepted — 202):**
 
@@ -1018,7 +1026,8 @@ authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
 withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
-withdrawal. For `awaiting_corroboration` it matches the response `reason`.
+withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
+earned rule, it matches the response `reason`.
 For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
 `warning`. When a different playbook extends a recorded owner, the extended

@@ -222,6 +222,7 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
     repo.extend_mitigation_for_event(
         &expected,
         &updated,
+        None,
         &CreationActor::detector("fastnetmon"),
         None,
     )
@@ -569,6 +570,7 @@ async fn mock_updates_and_extensions_keep_policy_decision() {
     mock.extend_mitigation_for_event(
         &stored,
         &extended,
+        None,
         &CreationActor::Operator("operator".into()),
         None,
     )

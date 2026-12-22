@@ -213,7 +213,8 @@ pub struct EventResponse {
     pub external_event_id: Option<String>,
     /// Processing status
     pub status: String,
-    /// Unmet thresholds for `awaiting_corroboration` only.
+    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The first mitigation this request created, extended or withdrew, if any.
@@ -2452,7 +2453,13 @@ async fn admit_ban(
         (context, is_owned)
     };
     drop(inventory);
-    let playbooks = state.playbooks.read().await.clone();
+    // Both guards at once, in the order reload takes them, so one decision never
+    // mixes playbooks and correlation settings that were not in force together.
+    let (playbooks, correlation_config) = {
+        let playbooks = state.playbooks.read().await;
+        let correlation = state.correlation_config.read().await;
+        (playbooks.clone(), correlation.clone())
+    };
     let policy = PolicyEngine::new(
         playbooks.clone(),
         state.settings.pop.clone(),
@@ -2510,7 +2517,7 @@ async fn admit_ban(
             None,
         ));
     }
-    if let Some(scope) = state
+    let default_scope = state
         .settings
         .bgp
         .resolve_default_scope_for(if event.victim_ip.contains(':') {
@@ -2518,7 +2525,8 @@ async fn admit_ban(
         } else {
             crate::domain::IpVersion::V4
         })
-        .map_err(AppError)?
+        .map_err(AppError)?;
+    if let Some(scope) = &default_scope
         && let Ok(decision) = &mut decision
     {
         if decision
@@ -2669,7 +2677,6 @@ async fn admit_ban(
 
     // ── Correlation step ───────────────────────────────────────────────
     // If correlation.enabled, find/create a signal group and add the event.
-    let correlation_config = state.correlation_config.read().await.clone();
 
     // The gate belongs to the playbook policy selected, after any fallback, so
     // the thresholds and the action always come from the same entry.
@@ -2920,6 +2927,63 @@ async fn admit_ban(
                 source_count as u32,
                 correlation_config.effective_min_sources(playbook_override),
             );
+            if !is_prefix
+                && let Some(waiting) = selected_name
+                && owners.iter().all(Result::is_ok)
+            {
+                // Current policy for a copy of this event, when it is one rule.
+                let select = |copy: &AttackEvent| {
+                    let mut decision = policy.evaluate(copy, context.as_ref()).ok()?;
+                    let mut selected = decision.intents.pop()?;
+                    selected.intent.match_criteria.scope = default_scope.clone();
+                    decision.intents.is_empty().then_some(selected)
+                };
+                // Fresh on the group's evidence: no sticky pass, nothing stored.
+                let passes = |playbook: &crate::config::Playbook| {
+                    let gate = playbook.correlation.as_ref();
+                    let confidence = CorrelationEngine::compute_derived_confidence_decayed(
+                        &confidence_triples,
+                        chrono::Utc::now(),
+                        correlation_config.effective_decay_half_life(gate),
+                    );
+                    CorrelationEngine::check_corroboration(
+                        source_count,
+                        confidence,
+                        &correlation_config,
+                        gate,
+                    )
+                };
+                let actor = grant.creation_actor(automation.revision);
+                match renew_while_waiting(
+                    &state,
+                    repo,
+                    &event,
+                    &playbooks,
+                    select,
+                    passes,
+                    &guardrails,
+                    &actor,
+                    turn,
+                )
+                .await
+                {
+                    Ok(Some((rule, earned))) => {
+                        let unmet = reason.trim_start_matches("No mitigation: ");
+                        let reason = format!(
+                            "playbook {} is waiting for corroboration: {unmet} Renewed {} under playbook {}.",
+                            waiting.escape_debug(),
+                            rule.mitigation_id,
+                            earned.escape_debug()
+                        );
+                        return Ok(finish_renewed_ban(&state, &event, &rule, reason, trace));
+                    }
+                    Ok(None) => {}
+                    Err(PrefixdError::AutomationPaused) => {
+                        return finish_paused_ban(repo, &event, trace, turn).await;
+                    }
+                    Err(error) => return Err(AppError(turn.refuse(error))),
+                }
+            }
             let outcome = EventOutcome::AwaitingCorroboration;
             let mut response = EventResponse::new(
                 event.event_id,
@@ -3102,18 +3166,15 @@ async fn admit_ban(
                         )?;
                     }
                 }
-                repo.extend_mitigation_for_event(&expected, &existing, &actor, Some(turn.held()))
-                    .await?;
-                if let Some(lease) = state.lease.as_deref() {
-                    lease.observe_leased_write(&existing);
-                }
-                if turn.ensure().is_ok() {
-                    let _ = state
-                        .ws_broadcast
-                        .send(crate::ws::WsMessage::MitigationUpdated {
-                            mitigation: MitigationResponse::from(&existing),
-                        });
-                }
+                repo.extend_mitigation_for_event(
+                    &expected,
+                    &existing,
+                    None,
+                    &actor,
+                    Some(turn.held()),
+                )
+                .await?;
+                observe_extension(&state, &existing, turn);
                 tracing::info!(
                     mitigation_id = %existing.mitigation_id,
                     "extended existing mitigation TTL"
@@ -3480,6 +3541,172 @@ async fn admit_ban(
             warning,
         }),
     ))
+}
+
+/// After an extension commits: raise the lease bound and tell the dashboard.
+fn observe_extension(state: &AppState, extended: &Mitigation, turn: &Turn) {
+    if let Some(lease) = state.lease.as_deref() {
+        lease.observe_leased_write(extended);
+    }
+    if turn.ensure().is_ok() {
+        let _ = state
+            .ws_broadcast
+            .send(crate::ws::WsMessage::MitigationUpdated {
+                mitigation: MitigationResponse::from(extended),
+            });
+    }
+}
+
+/// While the selected playbook waits for corroboration, renew at most one live
+/// police rule that this source created for the same attack, if current policy
+/// would extend it for the same report with only a smaller size. Never creates
+/// a rule. `None` wrote nothing; the name is the playbook that earned the rule.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "private helper sharing admit_ban's resolved inputs"
+)]
+async fn renew_while_waiting(
+    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
+    event: &AttackEvent,
+    playbooks: &crate::config::Playbooks,
+    select: impl Fn(&AttackEvent) -> Option<crate::policy::SelectedIntent>,
+    passes: impl Fn(&crate::config::Playbook) -> bool,
+    guardrails: &Guardrails,
+    actor: &crate::observability::CreationActor,
+    turn: &Turn,
+) -> crate::error::Result<Option<(Mitigation, String)>> {
+    let candidates = repo
+        .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source)
+        .await?;
+    let now = state.clock.now();
+    let renewable = |rule: &Mitigation| {
+        let record = rule.policy_record()?;
+        // A retry may arrive after its rule ended: never renew a successor.
+        if record.correlation.signal_group_id().is_none()
+            || record.selection.original_vector != event.attack_vector()
+            || rule.deferred_by.is_some()
+            || rule.expires_at <= now
+            || rule.created_at > event.ingested_at
+            || rule.is_dry_run_origin() != state.is_dry_run()
+        {
+            return None;
+        }
+        let earned = playbooks
+            .playbooks
+            .iter()
+            .find(|playbook| playbook.name == record.selection.playbook)?;
+        // Sizes only drop, to the floors at most, so a copy that selects this
+        // playbook proves that the event itself matches it.
+        let lower = |actual: Option<i64>, floor: Option<u64>| {
+            Some(actual?.min(i64::try_from(floor?).ok()?))
+        };
+        let mut smaller = event.clone();
+        smaller.pps = lower(event.pps, earned.match_criteria.min_pps);
+        smaller.bps = lower(event.bps, earned.match_criteria.min_bps);
+        let crate::policy::SelectedIntent { intent, selection } = select(&smaller)?;
+        (selection.playbook == earned.name
+            && selection.rule_index.is_none()
+            && selection.effective_vector == rule.vector
+            && intent.action_type == ActionType::Police
+            && rule.action_type == intent.action_type
+            && rule.action_params.rate_bps == intent.action_params.rate_bps
+            && rule.action_params.dscp == intent.action_params.dscp
+            && rule.match_criteria == intent.match_criteria
+            && rule.pop == intent.pop
+            && rule.customer_id == intent.customer_id
+            && rule.service_id == intent.service_id
+            && passes(earned))
+        .then(|| (intent, earned.name.clone()))
+    };
+    let Some((rule, (intent, earned))) = candidates
+        .into_iter()
+        .find_map(|rule| renewable(&rule).map(|found| (rule, found)))
+    else {
+        return Ok(None);
+    };
+    // Reconciliation does not withdraw host FlowSpec for a safelisted
+    // destination, so an entry must stop the renewal here.
+    let safelisted = repo.is_safelisted(&event.victim_ip).await?;
+    if guardrails.validate_rule(&intent, safelisted).is_err() {
+        return Ok(None);
+    }
+    match rule_owner(state, repo, &intent).await {
+        Ok(Some(owner)) if owner == rule => {}
+        // `BanAdmissionChanged` is a pending withdrawal here, not a lost race.
+        Ok(_) | Err(PrefixdError::BanAdmissionChanged) => return Ok(None),
+        Err(error) if error.status_code().is_server_error() => return Err(error),
+        Err(_) => return Ok(None),
+    }
+    // The row keeps its last event, so a waiting alert never takes over the
+    // episode whose resolution withdraws this rule.
+    let mut renewed = rule.clone();
+    renewed.extend_ttl(
+        intent.ttl_seconds,
+        rule.last_event_id,
+        state.clock.now(),
+        intent.unban_hold_seconds,
+    );
+    if renewed.expires_at > rule.expires_at
+        && crate::guardrails::validate_total_lifetime(
+            renewed.expires_at - renewed.created_at,
+            state.settings.guardrails.max_lifetime_seconds,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    turn.ensure()?;
+    let waiting = Some(event.event_id);
+    repo.extend_mitigation_for_event(&rule, &renewed, waiting, actor, Some(turn.held()))
+        .await?;
+    observe_extension(state, &renewed, turn);
+    tracing::info!(
+        mitigation_id = %renewed.mitigation_id,
+        playbook = %earned,
+        "renewed an earned rule while the selected playbook waits for corroboration"
+    );
+    Ok(Some((renewed, earned)))
+}
+
+/// Answer and record a ban that only renewed an earned rule.
+fn finish_renewed_ban(
+    state: &AppState,
+    event: &AttackEvent,
+    rule: &Mitigation,
+    reason: String,
+    trace: &mut BanTrace,
+) -> (StatusCode, Json<EventResponse>) {
+    let outcome = if state.is_dry_run() {
+        EventOutcome::DryRun
+    } else {
+        EventOutcome::Extended
+    };
+    trace.outcome = Some(EventOutcomeRecord::new(
+        outcome,
+        Some(reason.clone()),
+        vec![rule.mitigation_id],
+    ));
+    let mut response = EventResponse::new(
+        event.event_id,
+        event.external_event_id.clone(),
+        "extended",
+        Some(rule.mitigation_id),
+    );
+    response.reason = Some(reason);
+    response.rules.push(EventRuleOutcome {
+        outcome: RuleOutcome::Extended,
+        scope_hash: rule.scope_hash.clone(),
+        scope: rule.match_criteria.clone(),
+        action_type: rule.action_type,
+        rate_bps: rule.action_params.rate_bps,
+        quota_type: None,
+        mitigation_id: Some(rule.mitigation_id),
+        code: None,
+        reason: None,
+        announcement_outcome: None,
+    });
+    (StatusCode::ACCEPTED, Json(response))
 }
 
 enum ConfidenceInput {
@@ -8046,6 +8273,8 @@ playbooks:
     async fn get(f: &Fixture, id: Uuid) -> Mitigation {
         f.repo.get_mitigation(id).await.unwrap().unwrap()
     }
+
+    mod waiting;
 
     mod ban_retries {
         use super::*;
