@@ -1,19 +1,5 @@
 # Upgrade Guide
 
-## PostgreSQL 16 minimum
-
-PostgreSQL 16 or later is required; 16 and 18 are tested. Versions 14 and 15
-are no longer tested, and 14 has had no fixes since 2026-11-12. prefixd does
-not check the server version, so a controller still starts against 14 or 15
-and nothing refuses to start. Upgrade the database to 16 or 18 before relying
-on the controller there.
-
-Back up with `pg_dump`, restore into a fresh 16 or 18 cluster, verify the
-restore, and then point the controller at it. Use your provider's supported
-in-place major upgrade where one is available. The shipped Compose file still
-pins PostgreSQL 16.16; an existing data volume keeps its major version, so a
-newer image alone does not upgrade it.
-
 ## Docker Compose Upgrade
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain
@@ -221,6 +207,13 @@ Do not enable both profiles. Older deployments with the `prefixd` service and
 named volumes do not import their configuration.
 
 ## After 0.30.0
+
+### PostgreSQL 16 minimum
+
+PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. prefixd
+does not check the server version, so 14 or 15 still starts; to move off them,
+stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
+18 cluster, compare the restored data, then point the controller at it.
 
 ### Identify the running build
 

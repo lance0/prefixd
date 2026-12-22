@@ -63,8 +63,8 @@ jobs:
       matrix:
         arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
-          - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp }
-          - { name: all features, step: Test all backend features, recipe: test-all }
+          - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp, postgres: 16 }
+          - { name: all features, step: Test all backend features, recipe: test-all, postgres: 18 }
         exclude:
           - arch: arm64
             suite: { recipe: test-gobgp }
@@ -90,24 +90,10 @@ jobs:
           key: ${{ matrix.suite.recipe }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: ${{ matrix.suite.step }}
-        run: just ${{ matrix.suite.recipe }}
-
-      # Reuse the compiled all-features tests for PostgreSQL 18 on amd64; the
-      # GoBGP-only suite keeps the default PostgreSQL 16 tag.
-      - name: Test database and integration suites on PostgreSQL 18
-        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+      - name: ${{ matrix.suite.step }} (PostgreSQL ${{ matrix.suite.postgres }})
         env:
-          PREFIXD_TEST_POSTGRES_TAG: 18-alpine
-        run: |
-          cargo test --locked --all-features --lib -- \
-            db:: \
-            api::handlers::health:: \
-            doctor::tests:: \
-            scheduler::operations::incident_evaluator_tests:: \
-            scheduler::reconcile::tests:: \
-            scrubber::controller::tests::turns::
-          cargo test --locked --all-features --test 'integration*' --test fastnetmon_vector
+          PREFIXD_TEST_POSTGRES_TAG: ${{ matrix.suite.postgres }}-alpine
+        run: just ${{ matrix.suite.recipe }}
 
       - name: Install cosign for recorded release checks
         if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
