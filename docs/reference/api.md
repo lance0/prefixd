@@ -170,8 +170,8 @@ values return `400` with a JSON `error`; date/status validation follows each
 endpoint's existing authentication and role checks and precedes listing.
 
 Use RFC3339 timestamps, including offsets; encode a query-string `+` as `%2B`.
-Start is inclusive and end is exclusive. Equal or reversed valid bounds return
-an empty page.
+Start is inclusive and end is exclusive. Equal or reversed bounds return
+`400` for audit and an empty page for the other lists.
 
 Mitigation status lists accept exact case-sensitive tokens separated by commas;
 duplicates are accepted. Every component must be nonempty and known, without
@@ -5808,10 +5808,35 @@ Authorization: Bearer <token>
 |-------|------|-------------|
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `a1` continuation from the previous `next_cursor` (maximum 128 bytes) |
+| `action` | string | Exact action name, such as `create` or `withdraw` |
+| `actor_type` | string | `operator`, `detector` or `system` |
+| `actor_id` | string | Exact recorded identifier, such as `token:monitor` |
+| `operation_id` | UUID | Exact `details.operation_id` |
+| `victim_ip` | string | Exact address or network in `details.victim_ip` or on the targeted mitigation. No containment matching. |
+| `q` | string | A valid address or network works like `victim_ip`. Otherwise, a literal substring of the audit ID, action, actor type or ID, or target type or ID. Ignores ASCII case. `%` and `_` are ordinary characters. |
+| `include_actions` | boolean | `true` adds `actions`, a sorted list of distinct action names across the whole log, independent of filters and cursor. Omit on subsequent pages to avoid another scan. |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
 | `end` | string | RFC3339 end (exclusive); see [list filters](#list-filters) |
 | `target_type` | string | Exact, case-sensitive target type such as `mitigation`, `event` or `safelist`; 1-256 UTF-8 bytes without NUL |
 | `target_id` | string | Exact, case-sensitive target identifier such as a mitigation UUID; 1-256 UTF-8 bytes without NUL |
+
+Requires Operator or Admin. The log covers every POP in the database.
+All filters must match. Action, actor ID and target filters are case-sensitive.
+Those values and `q` take 1–256 UTF-8 bytes without NUL. Names are open-ended:
+a well-formed name absent from the log matches nothing. `q` never searches
+arbitrary details. The server normalizes the supplied UUID and address or
+network. `operation_id` only matches entries that record that operation.
+Invalid addresses in `victim_ip`, networks with host bits in `victim_ip`,
+conflicting addresses in `q` and `victim_ip`, invalid UUIDs and unknown
+actor types return `400`.
+
+`GET /v1/audit?q=203.0.113.10` includes withdrawals, expirations and every
+other action targeting a mitigation for that address, even when the audit
+details omit the address. Each entry returns `victim_ip` from the recorded
+details first, then from the matching mitigation ID when `target_type` is
+`mitigation`. If neither is available, `victim_ip` is null. Searches match
+equivalent IPv6 spellings and IPv4-mapped hosts. The response preserves
+the recorded spelling and the original details.
 
 `target_type` and `target_id` apply independently; pass both to list one
 target's history, for example
@@ -5824,7 +5849,16 @@ listing. Malformed, oversized, wrong-endpoint and superseded timestamp-only
 cursors return `400` with a JSON `error`. Restart from the first page to obtain a
 current audit cursor. Filters apply before pagination. Undecodable eligible stored rows
 cause `500`, including the lookahead row used for
-`has_more`. Response fields are unchanged; terminal pages have `next_cursor: null`.
+`has_more`. Unfiltered pages and lookups by `target_type` and `target_id`
+together, with only `limit` or `cursor` for paging, bypass the search queue.
+Other filters and action discovery share two search slots. The five-second
+read budget includes time waiting for a slot. A timeout returns `503` with
+`code: "storage_unavailable"`. Narrow the time range and retry.
+
+For export, keep requesting pages until `has_more` is false and
+`next_cursor` is null. This is **not a snapshot**. Entries added ahead of
+the cursor won't appear on later pages. Older inserts can appear and
+entries removed during the walk can disappear.
 
 **Response:**
 
@@ -5833,6 +5867,7 @@ cause `500`, including the lookahead row used for
   "entries": [
     {
       "audit_id": "f4f0f8f1-d715-4ec3-ae8d-f695f5cd4e1a",
+      "victim_ip": "203.0.113.10",
       "timestamp": "2026-01-18T10:31:00Z",
       "schema_version": 1,
       "actor_type": "operator",

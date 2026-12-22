@@ -952,6 +952,13 @@ prefixdctl audit list
 # The history of one mitigation
 prefixdctl audit list --target-type mitigation \
   --target-id 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+
+# All recorded creations for this address by one operator
+prefixdctl audit list --action create --actor-type operator --actor-id jsmith \
+  --victim-ip 192.0.2.4 --all
+
+# Entries that record this operation
+prefixdctl audit list --operation-id 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
 ```
 
 ```bash
@@ -969,6 +976,14 @@ prefixdctl audit list --limit 2
 
 `REASON` is the reason in the entry's details, when it has one. Use `-f json`
 for the complete details.
+
+`--search 203.0.113.10` works like `--victim-ip 203.0.113.10`. Both include
+withdrawals and expirations linked to that address through the mitigation.
+Use `-f json` to see the resolved `victim_ip`. For text other than an address
+or network, `--search` matches a literal substring of the audit ID, action,
+actor or target, ignoring ASCII case. Combine any
+[audit filters](api.md#list-audit-entries) with `--start`, `--end` and
+`--all`. The export walks live pages, not a snapshot.
 
 ### Signal Groups
 

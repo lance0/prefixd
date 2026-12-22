@@ -102,6 +102,8 @@ pub struct AppState {
     pub announcer: Arc<dyn FlowSpecAnnouncer>,
     pub shutdown_tx: broadcast::Sender<()>,
     pub(crate) event_preview_slots: tokio::sync::Semaphore,
+    pub(crate) audit_search: Arc<dyn RepositoryTrait>,
+    pub(crate) audit_slots: tokio::sync::Semaphore,
     /// Records what observing playbooks would have done (ADR 044).
     pub(crate) observer: crate::api::handlers::Observer,
     pub(crate) attack_rates: crate::api::handlers::RateCache,
@@ -360,7 +362,24 @@ impl AppState {
             .as_ref()
             .map(|_| crate::auth::oidc::IssuerAccess::new());
 
+        // Keep scans off both the admission pool and the observation worker's pool.
+        const SEARCHES: u32 = 2;
+        let audit_search: Arc<dyn RepositoryTrait> = match &db_pool {
+            Some(pool) => Arc::new(crate::db::Repository::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(SEARCHES)
+                    .connect_lazy_with(
+                        pool.connect_options()
+                            .as_ref()
+                            .clone()
+                            .application_name("prefixd-audit"),
+                    ),
+            )),
+            None => repo.clone(),
+        };
         Ok(Arc::new(Self {
+            audit_search,
+            audit_slots: tokio::sync::Semaphore::new(SEARCHES as usize),
             observer: crate::api::handlers::Observer::new(repo.clone()),
             attack_rates: Default::default(),
             settings,

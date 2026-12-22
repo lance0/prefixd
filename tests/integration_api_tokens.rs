@@ -461,6 +461,116 @@ async fn ingest_tokens_reach_only_the_ingest_routes() {
     }
 }
 
+#[tokio::test]
+async fn audit_filters_preserve_database_wide_operator_access() {
+    use prefixd::observability::{ActorType, AuditEntry};
+    for mode in [AuthMode::None, AuthMode::Mtls, AuthMode::Credentials] {
+        let f = fixture(mode);
+        let entry = AuditEntry::new(
+            ActorType::Operator,
+            Some("alice".into()),
+            "create",
+            Some("mitigation"),
+            Some("external".into()),
+            json!({"pop":"another-pop"}),
+        );
+        f.repo.insert_audit(&entry).await.unwrap();
+        let mut cases = Vec::new();
+        if mode == AuthMode::Credentials {
+            cases.push((vec![], StatusCode::UNAUTHORIZED));
+            for (name, role, expected) in [
+                ("reader", OperatorRole::Viewer, StatusCode::FORBIDDEN),
+                ("writer", OperatorRole::Operator, StatusCode::OK),
+                ("owner", OperatorRole::Admin, StatusCode::OK),
+            ] {
+                cases.push((
+                    vec![("cookie", login(&f.app, &f.repo, name, role).await)],
+                    expected,
+                ));
+            }
+            for (name, scope, source, pop, expected) in [
+                (
+                    "detector",
+                    TokenScope::Ingest,
+                    Some("fastnetmon"),
+                    None,
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    "operator-token",
+                    TokenScope::Operator,
+                    None,
+                    None,
+                    StatusCode::OK,
+                ),
+                ("admin-token", TokenScope::Admin, None, None, StatusCode::OK),
+                (
+                    "elsewhere",
+                    TokenScope::Admin,
+                    None,
+                    Some("another-pop"),
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let (_, secret) = prefixd::auth::token::create(
+                    f.repo.as_ref(),
+                    prefixd::auth::token::NewToken {
+                        name: name.into(),
+                        scope,
+                        source: source.map(Into::into),
+                        pop: pop.map(Into::into),
+                        expires_at: None,
+                    },
+                    "admin",
+                    &prefixd::domain::AccessWriter::LocalCli,
+                    chrono::Utc::now(),
+                )
+                .await
+                .unwrap();
+                cases.push((vec![("authorization", bearer(&secret))], expected));
+            }
+        } else {
+            cases.push((vec![], StatusCode::OK));
+        }
+        for (headers, expected) in cases {
+            let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let mut denied = None;
+            for query in [
+                "",
+                "?include_actions=true&action=create&actor_id=alice",
+                "?include_actions=true&q=absent",
+            ] {
+                let (status, _, text) =
+                    send(&f.app, "GET", &format!("/v1/audit{query}"), &headers, None).await;
+                assert_eq!(status, expected, "{mode:?}: {query}");
+                for (_, value) in &headers {
+                    assert!(!text.contains(value.trim_start_matches("Bearer ")));
+                }
+                if status == StatusCode::OK {
+                    let data: Value = serde_json::from_str(&text).unwrap();
+                    let found = data["entries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["audit_id"] == json!(entry.audit_id));
+                    assert_eq!(found, !query.contains("absent"));
+                    if !query.is_empty() {
+                        assert!(
+                            data["actions"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!("create"))
+                        );
+                    }
+                } else {
+                    assert!(!text.contains("external") && !text.contains("actions"));
+                    assert_eq!(denied.get_or_insert_with(|| text.clone()), &text);
+                }
+            }
+        }
+    }
+}
+
 /// An ingest token cannot read data or create or withdraw manual rules; an
 /// operator token still can.
 #[tokio::test]
