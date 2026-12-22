@@ -5833,6 +5833,344 @@ async fn public_list_page(app: &axum::Router, uri: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn audit_filters_and_live_pages_agree_with_mock() {
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use prefixd::observability::{ActorType, AuditEntry};
+    use serde_json::json;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let ctx = TestContext::new().await;
+    let mock = Arc::new(MockRepository::new());
+    let apps = [
+        ctx.router().await,
+        prefixd::api::create_test_router(
+            prefixd::AppState::new(
+                common::test_settings(),
+                common::test_inventory(),
+                common::test_playbooks(),
+                mock.clone(),
+                Arc::new(prefixd::bgp::MockAnnouncer::new()),
+                ".".into(),
+            )
+            .unwrap(),
+        ),
+    ];
+    let timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+    let operation = Uuid::from_u128(0xabc);
+    let insert = async |n: u128| {
+        let mut entry = AuditEntry::new(
+            ActorType::System,
+            None,
+            "announce",
+            Some("event"),
+            Some("other".into()),
+            json!({"reason": "private-note"}),
+        );
+        entry.timestamp = timestamp;
+        entry.audit_id = Uuid::from_u128(n);
+        if n == 1 || n == 800 {
+            entry.action = "create".into();
+            entry.target_type = Some("mitigation".into());
+            entry.actor_type = ActorType::Operator;
+            entry.actor_id = Some("AL%_ice".into());
+            entry.details = json!({"victim_ip": "2001:db8::1"});
+        }
+        if n == 1 || n == 950 {
+            entry.target_id = Some("match".into());
+            entry.details["operation_id"] = json!(operation);
+        }
+        ctx.repo.insert_audit(&entry).await.unwrap();
+        mock.insert_audit(&entry).await.unwrap();
+    };
+    for n in 1..=1000 {
+        insert(n).await;
+    }
+    let mut path = "/v1/audit?limit=200".to_owned();
+    for page in 0..5 {
+        let pg = public_list_page(&apps[0], &path).await;
+        assert_eq!(pg, public_list_page(&apps[1], &path).await);
+        assert!(pg.get("actions").is_none());
+        let ids: Vec<_> = pg["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                Uuid::parse_str(e["audit_id"].as_str().unwrap())
+                    .unwrap()
+                    .as_u128()
+            })
+            .collect();
+        let top = 1000 - page * 200;
+        assert_eq!(ids, (top - 199..=top).rev().collect::<Vec<_>>());
+        assert_eq!(pg["has_more"], page < 4);
+        if page == 4 {
+            assert!(pg["next_cursor"].is_null());
+        } else {
+            let cursor = pg["next_cursor"].as_str().unwrap();
+            assert!(cursor.starts_with("a1."));
+            path = format!("/v1/audit?limit=200&cursor={cursor}");
+            insert(1001 + page).await;
+        }
+    }
+
+    for (query, expected) in [
+        ("action=create", vec![800, 1]),
+        ("actor_type=operator", vec![800, 1]),
+        ("actor_id=AL%25_ice", vec![800, 1]),
+        ("target_type=mitigation", vec![800, 1]),
+        ("target_id=match", vec![950, 1]),
+        (
+            "operation_id=00000000-0000-0000-0000-000000000ABC",
+            vec![950, 1],
+        ),
+        ("victim_ip=2001:0DB8::1/128", vec![800, 1]),
+        ("q=%25_", vec![800, 1]),
+        ("q=MaTcH", vec![950, 1]),
+        ("q=private-note", vec![]),
+        ("action=CREATE", vec![]),
+        ("actor_id=al%25_ice", vec![]),
+        ("action=create&target_id=match", vec![1]),
+        ("actor_type=system&q=match", vec![950]),
+        (
+            "victim_ip=2001:db8::1&target_id=other&actor_id=AL%25_ice",
+            vec![800],
+        ),
+    ] {
+        let path = format!("/v1/audit?include_actions=true&{query}");
+        let page = public_list_page(&apps[0], &path).await;
+        assert_eq!(page, public_list_page(&apps[1], &path).await, "{query}");
+        assert_eq!(page["actions"], json!(["announce", "create"]));
+        let ids: Vec<_> = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                Uuid::parse_str(e["audit_id"].as_str().unwrap())
+                    .unwrap()
+                    .as_u128()
+            })
+            .collect();
+        assert_eq!(ids, expected, "{query}");
+        assert_eq!(page["has_more"], false);
+    }
+}
+
+#[tokio::test]
+async fn audit_filters_follow_mitigation_history_without_changing_details() {
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use prefixd::observability::{ActorType, AuditEntry};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let ctx = TestContext::new().await;
+    let mock = Arc::new(MockRepository::new());
+    let mock_app = prefixd::api::create_test_router(
+        prefixd::AppState::new(
+            common::test_settings(),
+            common::test_inventory(),
+            common::test_playbooks(),
+            mock.clone(),
+            Arc::new(prefixd::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap(),
+    );
+    let pg = ctx.router().await;
+    let at = "2026-12-01T00:00:00Z".parse().unwrap();
+    let actions = [
+        "create",
+        "announce",
+        "extend",
+        "escalate",
+        "unban_deferred",
+        "unban_deferral_cleared",
+        "withdraw",
+        "expire",
+    ];
+    for (network, address) in [
+        ("203.0.113.10/32", "203.0.113.10"),
+        ("2001:db8::/64", "2001:db8::/64"),
+    ] {
+        let mut rule =
+            inventory_mitigation(network, "another-pop", at, MitigationStatus::Withdrawn);
+        rule.victim_ip = address.into();
+        ctx.repo.insert_mitigation(&rule).await.unwrap();
+        mock.insert_mitigation(&rule).await.unwrap();
+        let target = rule.mitigation_id.to_string();
+        for action in actions.into_iter().chain(["unrelated"]) {
+            let mut entry = AuditEntry::new(
+                ActorType::Operator,
+                Some("alice".into()),
+                action,
+                Some(if action == "unrelated" {
+                    "event"
+                } else {
+                    "mitigation"
+                }),
+                Some(target.clone()),
+                if action == "create" {
+                    json!({"victim_ip":address})
+                } else {
+                    json!({})
+                },
+            );
+            entry.timestamp = at;
+            ctx.repo.insert_audit(&entry).await.unwrap();
+            mock.insert_audit(&entry).await.unwrap();
+        }
+        for key in ["q", "victim_ip"] {
+            let mut found = Vec::new();
+            let base = format!("/v1/audit?limit=3&{key}={network}");
+            let mut path = base.clone();
+            for _ in 0..3 {
+                let page = public_list_page(&pg, &path).await;
+                assert_eq!(page, public_list_page(&mock_app, &path).await);
+                for e in page["entries"].as_array().unwrap() {
+                    assert_eq!(e["victim_ip"], address);
+                    assert_eq!(e["actor_id"], "alice");
+                    if e["action"] != "create" {
+                        assert_eq!(e["details"], json!({}));
+                    }
+                    found.push(e["action"].as_str().unwrap().to_owned());
+                }
+                if !page["has_more"].as_bool().unwrap() {
+                    break;
+                }
+                path = format!("{base}&cursor={}", page["next_cursor"].as_str().unwrap());
+            }
+            found.sort();
+            let mut expected = actions;
+            expected.sort();
+            assert_eq!(found, expected);
+        }
+        let page = public_list_page(&pg, &format!("/v1/audit?target_id={target}")).await;
+        for e in page["entries"].as_array().unwrap() {
+            assert_eq!(
+                e.get("victim_ip"),
+                Some(&if e["action"] == "unrelated" {
+                    json!(null)
+                } else {
+                    json!(address)
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn audit_filters_shed_twenty_slow_searches_without_delaying_bans() {
+    use std::sync::Arc;
+    use tokio::time::{Duration, Instant, timeout};
+    let ctx = TestContext::new().await;
+    let state = prefixd::AppState::with_pool(
+        common::test_settings(),
+        common::test_inventory(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+        Some(ctx.pool.clone()),
+    )
+    .unwrap();
+    let app = prefixd::api::create_test_router(state);
+    // Only scans on the search pool wait. The view remains insertable by intake.
+    sqlx::raw_sql(
+        r#"
+        ALTER TABLE audit_log RENAME TO audit_rows;
+        INSERT INTO audit_rows (audit_id,timestamp,actor_type,action,details_json)
+        VALUES (gen_random_uuid(), now(), 'system', 'hold', '{}');
+        CREATE FUNCTION hold_search() RETURNS boolean LANGUAGE plpgsql AS $$
+        BEGIN
+          IF current_setting('application_name') = 'prefixd-audit' THEN
+            PERFORM pg_advisory_xact_lock_shared(101);
+          END IF;
+          RETURN true;
+        END $$;
+        CREATE VIEW audit_log AS SELECT * FROM audit_rows WHERE hold_search();
+    "#,
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let mut lock = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(101)")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut searches = tokio::task::JoinSet::new();
+    let start = Instant::now();
+    for _ in 0..20 {
+        let app = app.clone();
+        searches.spawn(async move {
+            let response = app
+                .oneshot(
+                    Request::get("/v1/audit?q=hold")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .contains("Narrow the time range")
+            );
+        });
+    }
+    timeout(Duration::from_secs(2), async {
+        for _ in 0..18 {
+            searches.join_next().await.unwrap().unwrap();
+        }
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND application_name = 'prefixd-audit'
+                AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+            )
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            if blocked == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("18 immediate refusals and two database waiters");
+    let intake = Instant::now();
+    timeout(Duration::from_secs(2), async {
+        for host in [10, 11] {
+            let event = serde_json::json!({"timestamp":"2026-01-17T10:00:00Z", "source":"integration_test",
+                "victim_ip": format!("203.0.113.{host}"), "vector":"udp_flood",
+                "bps":500000000, "pps":100000, "top_dst_ports":[53], "confidence":0.95});
+            let response = app.clone().oneshot(Request::post("/v1/events").header("content-type","application/json")
+                .body(Body::from(event.to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+        let page = public_list_page(&app, "/v1/audit").await;
+        assert_eq!(page["entries"].as_array().unwrap().iter().filter(|e| e["action"] == "create").count(), 2);
+    }).await.expect("both bans and the plain first page finish while searches wait");
+    println!("two accepted bans and first page: {:?}", intake.elapsed());
+    assert!(searches.try_join_next().is_none());
+    timeout(Duration::from_secs(6), async {
+        while let Some(result) = searches.join_next().await {
+            result.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    println!("searches finished after {:?}", start.elapsed());
+    lock.rollback().await.unwrap();
+    assert_eq!(public_list_page(&app, "/v1/audit?q=hold").await["count"], 1);
+}
+
+#[tokio::test]
 async fn test_public_list_cursors_are_complete_filtered_and_strict() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use chrono::{DateTime, Duration, SecondsFormat, Utc};

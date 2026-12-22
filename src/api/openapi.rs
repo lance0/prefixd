@@ -971,10 +971,23 @@ mod tests {
     #[test]
     fn audit_target_filters_are_documented() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(doc["paths"]["/v1/audit"]["get"]["responses"]["503"].is_object());
+        let entry = &doc["components"]["schemas"]["AuditListEntry"];
+        assert!(entry.to_string().contains("\"victim_ip\""), "{entry}");
         let params = doc["paths"]["/v1/audit"]["get"]["parameters"]
             .as_array()
             .unwrap();
-        for name in ["target_type", "target_id"] {
+        for name in [
+            "target_type",
+            "target_id",
+            "action",
+            "actor_id",
+            "actor_type",
+            "q",
+            "operation_id",
+            "victim_ip",
+            "include_actions",
+        ] {
             assert!(
                 params
                     .iter()

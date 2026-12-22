@@ -24,8 +24,11 @@ use super::{
 
 #[derive(Serialize, ToSchema)]
 pub struct AuditListResponse {
+    /// Distinct actions in the whole audit log, only with include_actions=true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions: Option<Vec<String>>,
     /// List of audit entries in this page
-    entries: Vec<crate::observability::AuditEntry>,
+    entries: Vec<crate::db::AuditListEntry>,
     /// Number of entries returned in this page
     count: usize,
     /// Cursor for the next page (null if no more pages)
@@ -36,6 +39,13 @@ pub struct AuditListResponse {
 
 #[derive(Deserialize)]
 pub struct ListAuditQuery {
+    action: Option<String>,
+    actor_type: Option<String>,
+    actor_id: Option<String>,
+    operation_id: Option<String>,
+    victim_ip: Option<String>,
+    q: Option<String>,
+    include_actions: Option<bool>,
     limit: Option<u32>,
     cursor: Option<String>,
     start: Option<String>,
@@ -50,6 +60,13 @@ pub struct ListAuditQuery {
     path = "/v1/audit",
     tag = "audit",
     params(
+        ("action" = Option<String>, Query, description = "Exact action name"),
+        ("actor_type" = Option<String>, Query, description = "system, detector or operator"),
+        ("actor_id" = Option<String>, Query, description = "Exact actor identifier"),
+        ("operation_id" = Option<Uuid>, Query, description = "Exact operation UUID in details"),
+        ("victim_ip" = Option<String>, Query, description = "Exact canonical address or CIDR recorded in details or on the targeted mitigation"),
+        ("q" = Option<String>, Query, description = "Address or network searches like victim_ip; otherwise a literal ASCII case-insensitive substring of audit ID, action, actor or target type or ID. Text filters take 1-256 UTF-8 bytes without NUL."),
+        ("include_actions" = Option<bool>, Query, description = "Include sorted distinct action names across the entire log, independent of filters"),
         ("target_type" = Option<String>, Query, description = "Exact case-sensitive target type, e.g. mitigation; 1-256 UTF-8 bytes without NUL. Omit for every type."),
         ("target_id" = Option<String>, Query, description = "Exact case-sensitive target identifier, e.g. a mitigation UUID; 1-256 UTF-8 bytes without NUL. Omit for every target."),
         ("limit" = Option<u32>, Query, description = "Max results (default 100)"),
@@ -59,7 +76,11 @@ pub struct ListAuditQuery {
     ),
     responses(
         (status = 200, description = "List of audit log entries", body = AuditListResponse),
-        (status = 400, description = "Invalid target/date filter or invalid/superseded audit cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid audit filter, limit or cursor", body = ErrorResponse),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Operator role required"),
+        (status = 500, description = "Audit read failed"),
+        (status = 503, description = "Search busy or timed out; retry with a narrower time range", body = ErrorResponse)
     )
 )]
 pub async fn list_audit(
@@ -71,6 +92,9 @@ pub async fn list_audit(
     let _operator = require_role(&principal, OperatorRole::Operator)?;
 
     for (name, value) in [
+        ("action", &query.action),
+        ("actor_id", &query.actor_id),
+        ("q", &query.q),
         ("target_type", &query.target_type),
         ("target_id", &query.target_id),
     ] {
@@ -85,7 +109,51 @@ pub async fn list_audit(
         }
     }
 
+    let invalid =
+        |message: &str| AppError(PrefixdError::InvalidRequest(message.into())).into_response();
+    if !matches!(
+        query.actor_type.as_deref(),
+        None | Some("system" | "detector" | "operator")
+    ) {
+        return Ok(invalid("actor_type must be system, detector or operator"));
+    }
+    let operation_id = match query
+        .operation_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+    {
+        Ok(id) => id.map(|v| v.to_string()),
+        Err(_) => return Ok(invalid("operation_id must be a UUID")),
+    };
+    let mut victim_ip = match query
+        .victim_ip
+        .as_deref()
+        .map(crate::domain::canonical_destination)
+        .transpose()
+    {
+        Ok(ip) => ip,
+        Err(_) => {
+            return Ok(invalid(
+                "victim_ip must be an IP address or network CIDR without host bits",
+            ));
+        }
+    };
+    let mut search = query.q;
+    if let Some(ip) = search
+        .as_deref()
+        .and_then(|q| crate::domain::canonical_destination(q).ok())
+    {
+        if victim_ip.as_ref().is_some_and(|v| v != &ip) {
+            return Ok(invalid("q and victim_ip specify different addresses"));
+        }
+        victim_ip = Some(ip);
+        search = None;
+    }
     let limit = clamp_limit(query.limit.unwrap_or(100));
+    if limit == 0 {
+        return Ok(invalid("limit must be at least 1"));
+    }
     let cursor = match query.cursor.as_deref() {
         None => None,
         Some(value) => match decode_list_cursor(value, "a1.") {
@@ -99,6 +167,9 @@ pub async fn list_audit(
         Ok(bounds) => bounds,
         Err(error) => return Ok(AppError(error).into_response()),
     };
+    if start.zip(end).is_some_and(|(s, e)| s >= e) {
+        return Ok(invalid("start must be earlier than end"));
+    }
     let params = ListParams {
         limit: limit + 1,
         cursor,
@@ -106,15 +177,74 @@ pub async fn list_audit(
         end,
     };
 
-    let mut entries = state
-        .repo
-        .list_audit_filtered(&crate::db::AuditListParams {
-            pagination: params,
-            target_type: query.target_type,
-            target_id: query.target_id,
-        })
-        .await
-        .map_err(super::internal_error)?;
+    let include_actions = query.include_actions.unwrap_or(false);
+    let plain = !include_actions
+        && start.is_none()
+        && end.is_none()
+        && query.action.is_none()
+        && query.actor_type.is_none()
+        && query.actor_id.is_none()
+        && query.target_type.is_none()
+        && query.target_id.is_none()
+        && operation_id.is_none()
+        && victim_ip.is_none()
+        && search.is_none();
+    let busy = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorResponse::new(
+                ApiErrorCode::StorageUnavailable,
+                "Audit search busy or timed out. Narrow the time range and retry.",
+            )),
+        )
+            .into_response()
+    };
+    let _slot = if plain {
+        None
+    } else {
+        let Ok(slot) = state.audit_slots.try_acquire() else {
+            return Ok(busy());
+        };
+        Some(slot)
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let read = async {
+        let repo = if plain {
+            &state.repo
+        } else {
+            &state.audit_search
+        };
+        let repo = repo.clone().for_bounded_reads(deadline)?;
+        let entries = repo
+            .list_audit_filtered(&crate::db::AuditListParams {
+                pagination: params,
+                action: query.action,
+                actor_type: query.actor_type,
+                actor_id: query.actor_id,
+                operation_id,
+                victim_ip,
+                query: search,
+                target_type: query.target_type,
+                target_id: query.target_id,
+            })
+            .await?;
+        let actions = if include_actions {
+            Some(repo.audit_actions().await?)
+        } else {
+            None
+        };
+        Ok((entries, actions))
+    };
+    let (mut entries, actions) = match tokio::time::timeout_at(deadline, read).await {
+        Ok(Ok(page)) => page,
+        Err(_)
+        | Ok(Err(
+            PrefixdError::DatabaseBudgetExceeded
+            | PrefixdError::Database(sqlx::Error::PoolTimedOut),
+        )) => return Ok(busy()),
+        Ok(Err(e)) if e.sqlstate().as_deref() == Some("57014") => return Ok(busy()),
+        Ok(Err(e)) => return Err(super::internal_error(e)),
+    };
 
     let has_more = entries.len() > limit as usize;
     if has_more {
@@ -123,12 +253,13 @@ pub async fn list_audit(
     let next_cursor = if has_more {
         entries
             .last()
-            .map(|e| encode_list_cursor(e.timestamp, e.audit_id, "a1."))
+            .map(|e| encode_list_cursor(e.entry.timestamp, e.entry.audit_id, "a1."))
     } else {
         None
     };
     let count = entries.len();
     Ok(Json(AuditListResponse {
+        actions,
         entries,
         count,
         next_cursor,

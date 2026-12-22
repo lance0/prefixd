@@ -271,6 +271,7 @@ struct AuditRow {
     target_type: Option<String>,
     target_id: Option<String>,
     details_json: String,
+    mitigation_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -2979,20 +2980,47 @@ impl RepositoryTrait for Repository {
         })
     }
 
+    async fn audit_actions(&self) -> Result<Vec<String>> {
+        let db = self.at_deadline(Instant::now() + Duration::from_secs(5));
+        Ok(
+            sqlx::query_scalar("SELECT DISTINCT action COLLATE \"C\" FROM audit_log ORDER BY 1")
+                .fetch_all(&mut *db.bounded_read_connection().await?)
+                .await?,
+        )
+    }
+
     async fn list_audit_filtered(
         &self,
         filters: &super::AuditListParams,
-    ) -> Result<Vec<AuditEntry>> {
+    ) -> Result<Vec<super::AuditListEntry>> {
         let params = &filters.pagination;
+        let db = self.at_deadline(Instant::now() + Duration::from_secs(5));
         let rows = sqlx::query_as::<_, AuditRow>(
             r#"
-            SELECT audit_id, timestamp, schema_version, actor_type, actor_id, action, target_type, target_id, details_json
+            SELECT audit_id, timestamp, schema_version, actor_type, actor_id, action, target_type, target_id, details_json,
+                   CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
+                        THEN (SELECT victim_ip FROM mitigations WHERE mitigation_id = audit_log.target_id::uuid)
+                   END AS mitigation_ip
             FROM audit_log
             WHERE ($2::timestamptz IS NULL OR (timestamp, audit_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR timestamp >= $3)
               AND ($4::timestamptz IS NULL OR timestamp < $4)
               AND ($6::text IS NULL OR target_type = $6)
               AND ($7::text IS NULL OR target_id = $7)
+              AND ($8::text IS NULL OR action = $8)
+              AND ($9::text IS NULL OR actor_type = $9)
+              AND ($10::text IS NULL OR actor_id = $10)
+              AND ($11::text IS NULL OR details_json::json ->> 'operation_id' = $11)
+              AND ($12::text IS NULL OR details_json::json ->> 'victim_ip' = $12
+                   OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
+                           THEN target_id::uuid END IN
+                       (SELECT mitigation_id FROM mitigations WHERE victim_ip = $12))
+              AND ($13::text IS NULL OR strpos(audit_id::text, $13) > 0
+                   OR strpos(lower(action COLLATE "C"), $13) > 0
+                   OR strpos(actor_type, $13) > 0
+                   OR strpos(lower(actor_id COLLATE "C"), $13) > 0
+                   OR strpos(lower(target_type COLLATE "C"), $13) > 0
+                   OR strpos(lower(target_id COLLATE "C"), $13) > 0)
             ORDER BY timestamp DESC, audit_id DESC LIMIT $1
             "#,
         )
@@ -3003,10 +3031,26 @@ impl RepositoryTrait for Repository {
         .bind(params.cursor.map(|c| c.id))
         .bind(filters.target_type.as_deref())
         .bind(filters.target_id.as_deref())
-        .fetch_all(&self.pool)
+        .bind(filters.action.as_deref())
+        .bind(filters.actor_type.as_deref())
+        .bind(filters.actor_id.as_deref())
+        .bind(filters.operation_id.as_deref())
+        .bind(filters.victim_ip.as_deref())
+        .bind(filters.query.as_ref().map(|q| q.to_ascii_lowercase()))
+        .fetch_all(&mut *db.bounded_read_connection().await?)
         .await?;
 
-        rows.into_iter().map(AuditEntry::from_row).collect()
+        rows.into_iter()
+            .map(|mut row| {
+                let mitigation_ip = row.mitigation_ip.take();
+                let entry = AuditEntry::from_row(row)?;
+                let victim_ip = entry.details["victim_ip"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or(mitigation_ip);
+                Ok(super::AuditListEntry { entry, victim_ip })
+            })
+            .collect()
     }
 
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>> {
@@ -6356,7 +6400,7 @@ mod checked_timestamp_rows {
         );
         check_row!(
             AuditRow,
-            "gen_random_uuid() AS audit_id, 1::integer AS schema_version, 'system'::text AS actor_type, NULL::text AS actor_id, 'test'::text AS action, NULL::text AS target_type, NULL::text AS target_id, '{}'::text AS details_json",
+            "gen_random_uuid() AS audit_id, 1::integer AS schema_version, 'system'::text AS actor_type, NULL::text AS actor_id, 'test'::text AS action, NULL::text AS target_type, NULL::text AS target_id, '{}'::text AS details_json, NULL::text AS mitigation_ip",
             [timestamp],
             []
         );

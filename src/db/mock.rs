@@ -2016,14 +2016,86 @@ impl RepositoryTrait for MockRepository {
         Ok(super::ObservedPage { rows, oldest_kept })
     }
 
+    async fn audit_actions(&self) -> Result<Vec<String>> {
+        let audit = self.audit.lock().unwrap();
+        Ok(audit
+            .iter()
+            .map(|entry| &entry.action)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect())
+    }
+
     async fn list_audit_filtered(
         &self,
         filters: &super::AuditListParams,
-    ) -> Result<Vec<AuditEntry>> {
+    ) -> Result<Vec<super::AuditListEntry>> {
         let params = &filters.pagination;
+        let mitigations = self.mitigations.lock().unwrap();
+        let addresses: std::collections::HashMap<_, _> = mitigations
+            .iter()
+            .map(|m| (m.mitigation_id, m.victim_ip.as_str()))
+            .collect();
+        let mitigation_ip = |e: &AuditEntry| {
+            if e.target_type.as_deref() != Some("mitigation") {
+                return None;
+            }
+            addresses
+                .get(&Uuid::parse_str(e.target_id.as_deref()?).ok()?)
+                .copied()
+        };
         let audit = self.audit.lock().unwrap();
         let mut matching: Vec<_> = audit
             .iter()
+            .filter(|e| filters.action.as_ref().is_none_or(|v| v == &e.action))
+            .filter(|e| {
+                filters
+                    .actor_type
+                    .as_deref()
+                    .is_none_or(|v| v == e.actor_type.as_str())
+            })
+            .filter(|e| {
+                filters
+                    .actor_id
+                    .as_ref()
+                    .is_none_or(|v| Some(v) == e.actor_id.as_ref())
+            })
+            .filter(|e| {
+                filters
+                    .operation_id
+                    .as_deref()
+                    .is_none_or(|v| e.details["operation_id"] == v)
+            })
+            .filter(|e| {
+                filters
+                    .victim_ip
+                    .as_deref()
+                    .is_none_or(|v| e.details["victim_ip"] == v || mitigation_ip(e) == Some(v))
+            })
+            .filter(|e| {
+                filters.query.as_deref().is_none_or(|q| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let mut id = uuid::Uuid::encode_buffer();
+                    [
+                        Some(&*e.audit_id.as_hyphenated().encode_lower(&mut id)),
+                        Some(e.action.as_str()),
+                        Some(e.actor_type.as_str()),
+                        e.actor_id.as_deref(),
+                        e.target_type.as_deref(),
+                        e.target_id.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|s| {
+                        s.as_bytes()
+                            .windows(q.len())
+                            .any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+                    })
+                })
+            })
             .filter(|e| {
                 filters
                     .target_type
@@ -2046,7 +2118,13 @@ impl RepositoryTrait for MockRepository {
         Ok(matching
             .into_iter()
             .take(params.limit as usize)
-            .cloned()
+            .map(|e| super::AuditListEntry {
+                entry: e.clone(),
+                victim_ip: e.details["victim_ip"]
+                    .as_str()
+                    .or_else(|| mitigation_ip(e))
+                    .map(str::to_owned),
+            })
             .collect())
     }
 

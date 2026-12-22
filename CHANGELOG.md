@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
+  Older controllers ignore new filters. `GET /v1/audit` now rejects zero
+  limits and empty or reversed time ranges with `400`.
+  Allow two extra PostgreSQL connections per controller for searches.
 - **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
   PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
   prefixd does not check the server version and still starts against 14 or 15;
@@ -292,6 +296,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
+  `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
+  recorded operation ID and victim address, and accept literal searches.
+  Address searches include actions linked through the mitigation, such as
+  withdrawal and expiry. Request `include_actions=true` for recorded actions.
+  Busy or timed-out searches return `503`.
 - **Review configuration changes before saving.** Playbook, alerting and
   correlation editors in the dashboard open one review dialog before sending a
   save. It names playbook mode, action, addition, removal and order changes;
