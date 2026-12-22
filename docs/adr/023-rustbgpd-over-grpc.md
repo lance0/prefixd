@@ -2,6 +2,10 @@
 
 ## Status
 
+**Amendment, 2026-12-22.** Compose ships rustbgpd 0.89.1; the minimum stays
+0.88.0 and both are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0891-keep-the-0880-minimum).
+
 **Amendment, 2026-12-20.** After prefixd 0.30.0, the rustbgpd 0.88.0
 minimum replaces the VPN family probe described below. Scope registration
 is local and has no RPC deadline. The ordinary and guarded inventory reads
@@ -300,3 +304,29 @@ An unversioned whole-table reply no longer counts as a complete inventory.
 The upgrade guide gives the ordered
 speaker upgrade; starting a newer controller against an older speaker runs
 migrations before refusing the speaker.
+
+## Amendment: ship rustbgpd 0.89.1, keep the 0.88.0 minimum
+
+**Status:** Accepted 2026-12-22. It replaces "0.88.0 is the only qualified
+release" above; the rest of the decision stands.
+
+### Context
+
+rustbgpd 0.89.1 fixes two cases where a removed injected route or FlowSpec rule
+could stay at a client after a planned Graceful Restart. prefixd needs no new
+RPC, field or behavior from it. There is no 0.89.0 container image.
+
+### Decision
+
+Compose and the CI labs pin 0.89.1. The minimum stays 0.88.0, because a
+controller must not refuse a daemon that meets its contract. Both releases are
+qualified, so both run the full fixture suite in CI. The vendored proto stays at
+0.88.0: generated from the minimum, the stubs cannot offer a field that a
+supported daemon lacks. prefixd has no version-dependent code.
+
+### Consequences
+
+CI runs one more speaker lane. A test checks that the fixture releases, the CI
+matrix and the release policy list the same versions, and that Compose and the
+CI labs pin the newest. A release that prefixd does need still raises the
+minimum.
