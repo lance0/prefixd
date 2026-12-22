@@ -697,7 +697,7 @@ export function EvidenceLadder({
   }
 
   return (
-    <section aria-label="Evidence ladder" data-testid="evidence-ladder" className="rounded-md border bg-card">
+    <section aria-label="Evidence ladder" data-testid="evidence-ladder" className="rounded-xl bg-card ring-1 ring-foreground/10">
       <div className="border-b px-4 py-3">
         <h2 className="text-sm font-semibold">Evidence ladder</h2>
         <p className="mt-0.5 text-xs text-muted-foreground text-pretty">

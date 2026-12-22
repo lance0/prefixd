@@ -246,8 +246,8 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
             message.type === "mitigation_expired" ||
             message.type === "mitigation_withdrawn"
           ) {
-            // Toast notifications (filtered by preferences)
-            if (showToast) {
+            // The main page shows these changes itself, and the toasts would cover them.
+            if (showToast && !document.querySelector("[data-shows-rules]")) {
               if (message.type === "mitigation_created" && message.mitigation) {
                 toast.error(`Mitigation Created: ${message.mitigation.victim_ip}`, {
                   description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,

@@ -1,0 +1,174 @@
+"use client"
+
+import { useState, type ReactNode } from "react"
+import NumberFlow from "@number-flow/react"
+import dynamic from "next/dynamic"
+import { ChevronRight, CircleHelp } from "lucide-react"
+import { Address, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
+import { useTimeFormat } from "@/components/time-zone-provider"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
+import type { Need, OverviewData } from "@/hooks/use-overview"
+import type { AttackRatesView } from "@/hooks/use-attack-rates"
+import { usePermissions } from "@/hooks/use-permissions"
+import { openAddRule } from "@/lib/add-rule"
+import type { HealthResponse } from "@/lib/api"
+import type { Tone } from "@/lib/rule-row"
+import { cn } from "@/lib/utils"
+
+// What the Overview and the Live view have in common.
+
+export const RatesChart = dynamic(() => import("@/components/dashboard/rates-chart"), {
+  ssr: false,
+  loading: () => <Skeleton className="size-full" />,
+})
+
+/** What is selected, and how to select something else. Items carry their ID in `data-item`. */
+export interface Selection {
+  id: string | null
+  select: (id: string) => void
+}
+
+const UNITS = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"]
+
+/** One decimal, so that the number and its unit keep their width while it moves. */
+export function BigRate({ bps, unitClassName }: { bps: number; unitClassName?: string }) {
+  const step = bps < 1000 ? 0 : Math.min(UNITS.length - 1, Math.floor(Math.log10(bps) / 3))
+
+  return (
+    <span className="inline-flex items-baseline gap-1.5 proportional-nums">
+      <NumberFlow value={bps / 1000 ** step} format={step > 0 ? { minimumFractionDigits: 1, maximumFractionDigits: 1 } : { maximumFractionDigits: 0 }} />
+      <span className={cn("text-base font-normal tracking-normal text-muted-foreground", unitClassName)}>{UNITS[step]}</span>
+    </span>
+  )
+}
+
+export function BigCount({ value }: { value: number }) {
+  return <NumberFlow value={value} className="proportional-nums" />
+}
+
+const MOST_NEEDS = 4
+
+/** Rules in trouble and attacks without a rule. Nothing is there when nothing waits for a person. */
+export function Needs({ data: { needs, needsUnknown }, selection }: { data: OverviewData; selection: Selection }) {
+  const [showsAll, setShowsAll] = useState(false)
+  const { canWithdraw } = usePermissions()
+  const shown = showsAll ? needs : needs.slice(0, MOST_NEEDS)
+
+  if (needs.length === 0 && !needsUnknown) return null
+
+  return (
+    <Card size="sm" className="gap-0 py-0" role="region" aria-label="Needs you">
+      <ul className="divide-y">
+        {shown.map((need) => <NeedLine key={need.id} need={need} selection={selection} canAdd={canWithdraw} />)}
+        {needsUnknown ? (
+          <li className="flex items-center gap-3 px-4 py-2.5"><CircleHelp aria-hidden="true" className="size-4 shrink-0 text-warning" /><p className="text-pretty"><span className="font-medium">Attacks that wait for a rule could not be read.</span> <span className="text-muted-foreground">There may be more than this page shows.</span></p></li>
+        ) : null}
+        {needs.length > shown.length ? (
+          <li><button type="button" onClick={() => setShowsAll(true)} className="w-full px-4 py-2.5 text-left text-muted-foreground hover:text-foreground">Show {needs.length - shown.length} more</button></li>
+        ) : null}
+      </ul>
+    </Card>
+  )
+}
+
+function NeedLine({ need, selection, canAdd }: { need: Need; selection: Selection; canAdd: boolean }) {
+  const isSelected = selection.id === need.id
+
+  return (
+    <li className={cn("relative flex items-center gap-3 px-4 py-2.5 hover:bg-foreground/3", isSelected && "bg-foreground/5")}>
+      <StatusIcon tone={need.tone} className="max-sm:mt-0.5 max-sm:self-start" />
+      <button type="button" data-item={need.id} aria-current={isSelected || undefined} onClick={() => selection.select(need.id)} className="min-w-0 flex-1 text-left text-pretty outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset">
+        <Address className="mr-3">{need.address}</Address>
+        <span className={cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning")}>{need.problem}</span>{" "}
+        <span className="text-muted-foreground max-sm:hidden">{need.detail}</span>
+      </button>
+      {need.rule || !canAdd
+        ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+        : <Button variant="outline" size="sm" className="relative bg-card" onClick={() => openAddRule()}>Add rule</Button>}
+    </li>
+  )
+}
+
+/** "Older reports are not loaded, so this begins at 14:20." Empty when the whole time is there. */
+export function useCoverage({ status, shortened, span, attacks }: AttackRatesView): string {
+  const { formatTick } = useTimeFormat()
+
+  const missing = attacks.filter(({ peak }) => peak === null).length
+
+  return [
+    status === "stale" ? `No new reports since ${formatTick(span[1])}.` : "",
+    shortened && status !== "failed" && status !== "loading" ? `Older reports are not loaded, so this begins at ${formatTick(span[0])}.` : "",
+    missing > 0 ? `${missing} ${missing === 1 ? "attack is" : "attacks are"} not drawn: the detectors sent no rate.` : "",
+  ].filter(Boolean).join(" ")
+}
+
+interface Check {
+  label: string
+  value: string
+  tone: Tone
+}
+
+/** Whether prefixd would act on the next attack. */
+function readiness(health: HealthResponse): Check[] {
+  const { automation, mode, gobgp } = health
+  const isOn = automation?.state === "active"
+  const isConnected = gobgp.status === "connected"
+  const routers = routersOf(health)
+
+  return [
+    { label: "Automation", value: isOn ? "On" : automation?.state === "paused" ? "Paused" : "Unknown", tone: isOn ? "ok" : "warn" },
+    { label: "Mode", value: mode === "enforced" ? "Enforced" : mode === "dry-run" ? "Dry run" : "Unknown", tone: mode === "enforced" ? "ok" : "warn" },
+    { label: "Speaker", value: isConnected ? "Connected" : "Not connected", tone: isConnected ? "ok" : "bad" },
+    ...(routers ? [{ label: "Routers", value: `${routers.up} of ${routers.watched} connected`, tone: routers.up >= routers.watched ? "ok" as const : "bad" as const }] : []),
+  ]
+}
+
+/** The sessions of the routers that should be up, or null when they are not observed. */
+export function routersOf(health: HealthResponse | undefined): { up: number; watched: number } | null {
+  const routers = health?.router_sessions
+
+  if (!health?.speaker?.capabilities.peer_observer || routers?.status !== "observed") return null
+
+  return { up: routers.established ?? 0, watched: (routers.configured ?? 0) - (routers.disabled ?? 0) }
+}
+
+/** Beside an empty list. */
+export function Ready({ health }: { health: HealthResponse | undefined }) {
+  if (!health) return null
+
+  return (
+    <Card className="gap-0 py-0" role="region" aria-label="Ready for the next attack">
+      <h2 className="flex h-14 items-center border-b px-4 font-medium">Ready for the next attack</h2>
+      <dl className="divide-y">
+        {readiness(health).map(({ label, value, tone }) => (
+          <div key={label} className="flex h-12 items-center justify-between px-4">
+            <dt className="text-muted-foreground">{label}</dt>
+            <dd className="flex items-center gap-2"><StatusDot tone={tone} />{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </Card>
+  )
+}
+
+/** Words in the place of a chart that has nothing to draw. */
+export function NothingDrawn({ rates }: { rates: AttackRatesView }): ReactNode {
+  const { formatTick } = useTimeFormat()
+
+  if (rates.status === "loading") return <Skeleton className="size-full" />
+
+  const [lead, rest] = rates.status === "failed"
+    ? ["The reports could not be loaded", "The page keeps trying."]
+    : rates.attacks.length > 0
+      ? ["No rates to draw", "The detectors reported attacks, but sent no rate with them."]
+      : ["No attacks reported", `Detectors have reported nothing since ${formatTick(rates.span[0])}.`]
+
+  return (
+    <div className="flex size-full flex-col items-center justify-center rounded-lg border border-dashed px-6 text-center text-balance">
+      <p className="font-medium">{lead}</p>
+      <p className="mt-1 text-muted-foreground">{rest}</p>
+    </div>
+  )
+}

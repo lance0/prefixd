@@ -131,11 +131,11 @@ function unbanSelects(unban: string, attack: string): boolean {
 }
 
 /**
- * Addresses that a detector reported in the last 15 minutes and has not called
- * off since. A report counts whatever came of it, also without a recorded
+ * The reports of attacks that a detector made in the last 15 minutes and has not
+ * called off since. A report counts whatever came of it, also without a recorded
  * outcome, and only the same detector can call its own attack off.
  */
-export function reportedAddresses(events: Event[], now: number): Set<string> {
+export function openReports(events: Event[], now: number): Event[] {
   const oldestFirst = events
     .filter((event) => now - Date.parse(event.ingested_at) <= RECENT_REPORT_MS)
     .toReversed()
@@ -148,7 +148,11 @@ export function reportedAddresses(events: Event[], now: number): Set<string> {
     else open = open.filter((ban) => ban.source !== event.source || ban.victim_ip !== event.victim_ip || !unbanSelects(event.vector, ban.vector))
   }
 
-  return new Set(open.map((ban) => ban.victim_ip))
+  return open
+}
+
+export function reportedAddresses(events: Event[], now: number): Set<string> {
+  return new Set(openReports(events, now).map((ban) => ban.victim_ip))
 }
 
 /** One line of the Now page: a live rule, or a waiting attack that has none. */

@@ -106,7 +106,7 @@ export function Proof({ mitigation, context, peerName = (address) => address }: 
       <tbody>
         {proofLines(mitigation, context, peerName).map(({ label, value, tone, at }) => (
           <tr key={label}>
-            <th scope="row" className="whitespace-nowrap text-muted-foreground max-md:whitespace-normal">{label}</th>
+            <th scope="row" className="w-2/5 text-muted-foreground">{label}</th>
             <td className={cn("wrap-anywhere", tone === "unknown" && "text-muted-foreground")}>
               {tone === "bad" ? <strong className="font-medium text-destructive">{value}</strong> : value}
             </td>

@@ -6,6 +6,7 @@ import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
+import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-session-list"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -471,6 +472,8 @@ export default function AdminPage() {
                 </Card>
               ) : null}
             </div>
+            {/* The cards above already say when there is no health. */}
+            {health && !healthError ? <BgpSessionStatus /> : null}
           </section>
 
           <section aria-labelledby="points-of-presence" className="space-y-3">

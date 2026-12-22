@@ -104,13 +104,13 @@ export function UserMenu({ collapsed = false, onShortcuts }: UserMenuProps) {
       <DropdownMenu>
         <DropdownMenuTrigger
           ref={trigger}
-          aria-label={name ? `Operator menu for ${name}` : undefined}
           className={cn("flex h-11 w-full items-center gap-2.5 rounded-lg px-1 text-left hover:bg-sidebar-accent data-popup-open:bg-sidebar-accent", !collapsed && "px-1.5")}
         >
           <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-md bg-foreground/10 text-xs font-medium uppercase">{name ? name.slice(0, 2) : <CircleUser className="size-4" />}</span>
           <span className={cn("grid min-w-0 flex-1 leading-tight", collapsed && "sr-only")}>
-            <span className="truncate">{name ? <bdi>{name}</bdi> : "Menu"}</span>
-            {name ? <span className="text-xs text-muted-foreground capitalize">{namedOperator?.role}</span> : null}
+            {name ? <span className="sr-only">{`Operator menu for ${name}`}</span> : null}
+            <span aria-hidden={name ? true : undefined} className="truncate">{name ? <bdi>{name}</bdi> : "Menu"}</span>
+            {name ? <span aria-hidden="true" className="text-xs text-muted-foreground capitalize">{namedOperator?.role}</span> : null}
           </span>
           {collapsed ? null : <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
         </DropdownMenuTrigger>

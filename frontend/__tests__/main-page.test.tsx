@@ -1,0 +1,275 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { NowProvider } from "@/components/dashboard/now-provider"
+import { MainPage } from "@/components/dashboard/overview/main-page"
+import { WebSocketProvider } from "@/components/websocket-provider"
+import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
+import type { Operator } from "@/lib/auth"
+import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+
+const controller = useFakeController()
+const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+
+function rule(id: string, victim_ip: string, overrides: Partial<Mitigation> = {}): Mitigation {
+  return {
+    mitigation_id: id, scope_hash: id, status: "active", customer_id: "acme", service_id: null, pop: "iad1", victim_ip, vector: "udp_flood",
+    action_type: "discard", rate_bps: null, dst_prefix: `${victim_ip}/32`, protocol: 17, dst_ports: [53], created_at: at(-600), updated_at: at(-600),
+    expires_at: at(900), withdrawn_at: null, withdrawal_pending: null, triggering_event_id: id, last_event_id: id, reason: "", acknowledged_at: null,
+    acknowledged_by: null, origin_mode: "enforced", ...overrides,
+  }
+}
+
+const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `${victim_ip}/32`, src_prefix: null, protocol: 17, dst_ports: [53] }, actions: [{ action_type: "discard" }] })
+
+const group = (victim_ip: string): SignalGroup => ({
+  group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large",
+})
+
+const report = (victim_ip: string, overrides: Partial<Event> = {}): Event => ({
+  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome: "mitigated", ...overrides,
+})
+
+let live: Mitigation[]
+let ended: Mitigation[]
+let events: Event[]
+let groups: SignalGroup[]
+let held: string[]
+let isWide: boolean
+
+const list = <T,>(name: string, rows: T[], more = false) => json({ [name]: rows, count: rows.length, next_cursor: null, has_more: more })
+
+beforeEach(() => {
+  live = [rule("one", "203.0.113.1"), rule("two", "203.0.113.2")]
+  ended = []
+  events = [report("203.0.113.1"), report("203.0.113.2")]
+  groups = []
+  held = ["203.0.113.1", "203.0.113.2"]
+  isWide = true
+  localStorage.clear()
+  vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+  vi.stubGlobal("matchMedia", (media: string) => ({ media, matches: media.includes("min-width: 1280") && isWide, addEventListener() {}, removeEventListener() {} }))
+  controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
+  controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials" }))
+  controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: held.map(route) }))
+  controller.route("GET", "/v1/mitigations", ({ query }) => list("mitigations", query.get("status")?.includes("active") ? live : query.get("status") ? ended : [...live, ...ended]))
+  controller.route("GET", "/v1/signal-groups", () => list("groups", groups))
+  controller.route("GET", "/v1/events", () => list("events", events))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
+  controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [{ name: "udp_flood_large", match: { vector: "udp_flood" }, steps: [] }], total_playbooks: 1, loaded_at: at(0) }))
+  controller.route("GET", "/v1/config/settings", () => json({ settings: { mode: "enforced", pop: "iad1", guardrails: { min_ttl_seconds: 30, max_ttl_seconds: 1800 } }, loaded_at: at(0) }))
+  controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
+  controller.route("GET", "/v1/audit", () => list("entries", []))
+
+  for (const id of ["one", "two"]) controller.route("GET", `/v1/mitigations/${id}`, () => json(live.find(({ mitigation_id }) => mitigation_id === id)))
+})
+
+type View = "overview" | "live"
+
+async function open(view: View = "overview", role: Operator["role"] = "operator") {
+  signIn(controller, "credentials", operatorResponse(role))
+  const app = renderApp(<WebSocketProvider><NowProvider><main id="main-content" tabIndex={-1}><MainPage /></main></NowProvider></WebSocketProvider>, { url: `/?view=${view}` })
+  await screen.findByRole("heading", { level: 1 })
+  await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).not.toHaveTextContent(/loading|checking/i))
+
+  return app
+}
+
+const views: View[] = ["overview", "live"]
+const press = (key: string) => fireEvent.keyDown(document.activeElement ?? document.body, { key })
+const item = async (name: string) => (await screen.findAllByRole("button", { name }))[0]
+const details = () => screen.findByRole("complementary", { name: "Details" })
+
+describe.each(views)("the %s", (view) => {
+  it("shows a rule in trouble, a rule that is not removed and an attack without a rule above everything else", async () => {
+    held = ["203.0.113.2"]
+    live = [rule("one", "203.0.113.1"), rule("two", "203.0.113.2", { withdrawal_pending: { requested_at: at(-600), operation_id: "op", actor: "alice", reason: "done" } })]
+    groups = [group("198.51.100.40")]
+    events.push(report("198.51.100.40", { outcome: "awaiting_corroboration" }))
+    await open(view)
+
+    const needs = await screen.findByRole("region", { name: "Needs you" })
+    await waitFor(() => expect(within(needs).getAllByRole("listitem")).toHaveLength(3))
+    expect(needs).toHaveTextContent(/203\.0\.113\.1.*Missing from the speaker/)
+    expect(needs).toHaveTextContent(/203\.0\.113\.2.*Still in the speaker/)
+    expect(needs).toHaveTextContent(/198\.51\.100\.40.*No rule yet\. Waiting for a second detector/)
+    // The first item of the page, right after its title.
+    expect(document.querySelector("[data-item]")).toBe(within(needs).getAllByRole("button")[0])
+  })
+
+  it("says that attacks may be missing when the groups cannot be read", async () => {
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    await open(view)
+    expect(await screen.findByText("Attacks that wait for a rule could not be read.")).toBeInTheDocument()
+  })
+
+  it("has no list of needs when nothing waits", async () => {
+    await open(view)
+    await item("203.0.113.1")
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 2 addresses."))
+    expect(screen.queryByRole("region", { name: "Needs you" })).not.toBeInTheDocument()
+  })
+
+  it("moves with J and K, opens the page with Enter and gives the focus back on Escape", async () => {
+    const { router } = await open(view)
+    await item("203.0.113.1")
+    press("j")
+    expect(within(await details()).getByRole("heading", { level: 2, name: "203.0.113.1" })).toBeInTheDocument()
+    press("j")
+    expect(within(await details()).getByRole("heading", { level: 2, name: "203.0.113.2" })).toBeInTheDocument()
+    expect(document.activeElement).toBe(await item("203.0.113.2"))
+    press("k")
+    press("Enter")
+    expect(router.push).toHaveBeenCalledWith("/mitigations/one")
+
+    act(() => within(screen.getByRole("complementary", { name: "Details" })).getByRole("button", { name: "Close details" }).focus())
+    press("Escape")
+    expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument()
+    expect(document.activeElement).toBe(await item("203.0.113.1"))
+  })
+
+  it("does not take keys that are typed into a field or a dialog", async () => {
+    await open(view)
+    await item("203.0.113.1")
+    const field = document.body.appendChild(document.createElement("input"))
+    field.focus()
+    press("j")
+    field.remove()
+    const dialog = document.body.appendChild(document.createElement("div"))
+    dialog.setAttribute("role", "dialog")
+    dialog.setAttribute("data-open", "")
+    press("j")
+    dialog.remove()
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument()
+  })
+
+  it("asks before W withdraws, sends the reason, and returns the focus on Keep rule", async () => {
+    controller.route("POST", "/v1/mitigations/one/withdraw", () => json({ ...live[0], status: "withdrawn", withdrawn_at: at(0) }))
+    await open(view)
+    await item("203.0.113.1")
+    press("j")
+    press("w")
+    const dialog = await screen.findByRole("alertdialog", { name: "Withdraw the rule for 203.0.113.1?" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep rule" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(async () => expect(document.activeElement).toBe(await item("203.0.113.1")))
+    expect(controller.calls("POST", "/v1/mitigations/one/withdraw")).toHaveLength(0)
+
+    press("w")
+    const again = await screen.findByRole("alertdialog")
+    fireEvent.change(within(again).getByLabelText("Withdrawal reason"), { target: { value: "over" } })
+    fireEvent.click(within(again).getByRole("button", { name: "Withdraw rule" }))
+    await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/one/withdraw").map(({ body }) => body)).toEqual(['{"reason":"over"}']))
+  })
+
+  it("lets a viewer read everything and change nothing", async () => {
+    groups = [group("198.51.100.40")]
+    events.push(report("198.51.100.40", { outcome: "awaiting_corroboration" }))
+    await open(view, "viewer")
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = await details()
+    expect(within(panel).getByRole("button", { name: "Report" })).toBeInTheDocument()
+    press("w")
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Withdraw|Extend|Add rule/ })).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/audit")).toHaveLength(0)
+  })
+
+  it.each(["operator", "admin"] as const)("gives an %s the actions in the panel", async (role) => {
+    await open(view, role)
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = await details()
+    expect(within(panel).getByRole("button", { name: /^Withdraw/ })).toBeInTheDocument()
+    expect(await within(panel).findByRole("button", { name: "Extend lifetime" })).toBeInTheDocument()
+    fireEvent.click(within(panel).getByRole("button", { name: "Decision, history and full record" }))
+    expect(await within(panel).findByTestId("evidence-ladder")).toBeInTheDocument()
+  })
+
+  it("opens the details over the page on a narrow screen, where J still moves", async () => {
+    isWide = false
+    await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    const sheet = await screen.findByRole("dialog", { name: "203.0.113.1" })
+    fireEvent.keyDown(sheet, { key: "j" })
+    expect(await screen.findByRole("dialog", { name: "203.0.113.2" })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Close details" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  })
+
+  it("says that the chart is shorter when the older reports are not loaded", async () => {
+    controller.route("GET", "/v1/events", () => list("events", [report("203.0.113.1"), report("203.0.113.1", { event_id: "older", ingested_at: at(-1200) })], true))
+    await open(view)
+    expect(await screen.findByText(/Older reports are not loaded, so this begins at \d\d:\d\d\./)).toBeInTheDocument()
+  })
+
+  it("does not call traffic without a rate zero", async () => {
+    events = [report("203.0.113.1", { bps: null })]
+    await open(view)
+    expect(await screen.findByText(/1 attack is not drawn: the detectors sent no rate\./)).toBeInTheDocument()
+    expect(screen.getByText("Reported traffic", { selector: "dt" }).nextElementSibling).toHaveTextContent("Unknown")
+  })
+
+  it("does not show numbers that could not be read", async () => {
+    controller.route("GET", "/v1/mitigations", () => failure(500))
+    controller.route("GET", "/v1/events", () => failure(500))
+    await open(view)
+    expect(await screen.findByText("The reports could not be loaded")).toBeInTheDocument()
+    expect(screen.getByText("Active rules", { selector: "dt" }).nextElementSibling).toHaveTextContent("Unknown")
+    expect(screen.queryByText("No active rules")).not.toBeInTheDocument()
+  })
+
+  it("keeps the details of a rule that ended meanwhile", async () => {
+    const { mutate } = await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    await details()
+    live = [{ ...live[0], status: "expired", expires_at: at(-1) }, live[1]]
+    const [gone] = live
+    controller.route("GET", "/v1/mitigations", ({ query }) => list("mitigations", query.get("status")?.includes("active") ? [live[1]] : []))
+    await act(async () => { await mutate()(() => true) })
+    await waitFor(() => expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent("This rule has ended"))
+    expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent(gone.victim_ip)
+  })
+})
+
+describe("the rules table", () => {
+  it("names a rule that matches only a source, and a dry run", async () => {
+    live = [rule("one", "any", { dst_prefix: "", src_prefix: "198.51.100.0/24" }), rule("two", "203.0.113.2", { origin_mode: "dry-run" })]
+    await open()
+    expect(await item("198.51.100.0/24 → any")).toBeInTheDocument()
+    expect((await item("203.0.113.2")).closest("tr")).toHaveTextContent("Dry run")
+  })
+
+  it("sorts up, down and back to what needs a person first", async () => {
+    live = [rule("one", "203.0.113.20"), rule("two", "203.0.113.3")]
+    held = ["203.0.113.3"]
+    await open()
+    const order = () => [...document.querySelectorAll<HTMLElement>("tbody [data-item]")].map(({ dataset }) => dataset.item)
+    await waitFor(() => expect(order()).toEqual(["one", "two"]))
+    const header = screen.getByRole("columnheader", { name: "Address" })
+    const click = () => fireEvent.click(within(header).getByRole("button"))
+    click()
+    expect(order()).toEqual(["two", "one"])
+    expect(header).toHaveAttribute("aria-sort", "ascending")
+    click()
+    expect(order()).toEqual(["one", "two"])
+    click()
+    expect(header).not.toHaveAttribute("aria-sort")
+  })
+
+  it("draws at most 50 rules and says how many there are", async () => {
+    live = Array.from({ length: 60 }, (_, index) => rule(`rule-${index}`, `203.0.113.${index}`))
+    await open()
+    expect(await screen.findByText(/The first 50 of 60\./)).toBeInTheDocument()
+    expect(document.querySelectorAll("tbody tr")).toHaveLength(50)
+  })
+})
+
+it("the Live view shows at most eight attacks as cards and names the rest", async () => {
+  events = Array.from({ length: 40 }, (_, index) => report(`203.0.113.${index}`))
+  await open("live")
+  const attacks = await screen.findByRole("region", { name: "Attacks" })
+  await waitFor(() => expect(within(attacks).getAllByRole("listitem")).toHaveLength(8))
+  expect(attacks).toHaveTextContent("And 32 smaller or later.")
+})

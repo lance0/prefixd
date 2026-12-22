@@ -1,0 +1,110 @@
+"use client"
+
+import { useMemo } from "react"
+import useSWR, { unstable_serialize, useSWRConfig } from "swr"
+import { useEverySecond } from "@/hooks/use-controller-now"
+import { getEvents, type Event } from "@/lib/api"
+import { attackRates, MINUTE, REPORT_HOLDS_MS, type AttackRates } from "@/lib/attack-rates"
+import type { ReportPage } from "@/lib/attacks"
+import { controllerNow } from "@/lib/controller-clock"
+import { STALE_AFTER_MS } from "@/lib/freshness"
+
+export const HOUR = 60 * MINUTE
+
+const REFRESH_INTERVAL = 5_000
+
+/** Reports in one answer; the controller sends no more. */
+const PAGE = 1000
+
+/** Answers to ask for in one turn before the older reports are given up. */
+const MOST_PAGES = 3
+
+/** The most reports that the page keeps. Beyond it the chart gets shorter, and says so. */
+const MOST_REPORTS = 5000
+
+/** A report can be stored a little after a later one, and gets its outcome after it is stored. */
+const READ_AGAIN_MS = 15_000
+
+/** The word at the start makes the live feed refresh it with the other reports. */
+const KEY = ["events", "rates"]
+
+interface Loaded {
+  page: ReportPage
+  /** Controller time of the last answer. */
+  readAt: number
+}
+
+function same(a: Event, b: Event): boolean {
+  return a.event_id === b.event_id && a.outcome === b.outcome
+}
+
+/**
+ * The reports of the last hour, newest first. Only the first call reads all of
+ * them; later ones add what is new, so an open page asks for little.
+ *
+ * ponytail: this adds up single reports in the browser. Read rates from the
+ * controller here once it has an endpoint for them; nothing else knows of the pages.
+ */
+async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
+  const readAt = controllerNow()
+  const [newest] = known?.events ?? []
+  const again = newest ? Date.parse(newest.ingested_at) - READ_AGAIN_MS : null
+  const from = again === null ? undefined : new Date(again).toISOString()
+  const read: Event[] = []
+  const wanted = readAt - HOUR - REPORT_HOLDS_MS
+  let cursor: string | undefined
+  let more = true
+
+  for (let count = 0; count < MOST_PAGES; count++) {
+    const answer = await getEvents({ limit: PAGE, start: from, cursor })
+    read.push(...answer.events)
+    cursor = answer.next_cursor ?? undefined
+    more = answer.has_more
+
+    if (!more || !cursor || Date.parse(read.at(-1)?.ingested_at ?? "") < wanted) break
+  }
+
+  // With a gap between the new reports and the known ones, only the new ones count.
+  const older = known && again !== null && !more ? known.events.filter(({ ingested_at }) => Date.parse(ingested_at) < again) : []
+  const all = [...read, ...older]
+  const beyond = known && !more ? known.has_more : more
+  // The first one before the hour stays, as the proof that nothing is missing after it.
+  const end = all.findIndex(({ ingested_at }) => Date.parse(ingested_at) < wanted)
+  const kept = Math.min(end === -1 ? all.length : end + 1, MOST_REPORTS)
+  const page: ReportPage = { events: kept < all.length ? all.slice(0, kept) : all, has_more: beyond || kept < all.length }
+
+  // The same object when nothing changed, so that nothing is added up again.
+  const unchanged = known && known.has_more === page.has_more && known.events.length === page.events.length && page.events.every((event, index) => same(event, known.events[index]))
+
+  return { page: unchanged ? known : page, readAt }
+}
+
+export interface AttackRatesView extends AttackRates {
+  /** `stale`: the last answers failed, so the span ends at the last good one. */
+  status: "loading" | "failed" | "stale" | "current"
+  page: ReportPage | undefined
+}
+
+const NOTHING: ReportPage = { events: [], has_more: false }
+
+/** The reported rate of each attack over the last `windowMs`, at most an hour. It moves every 10 seconds. */
+export function useAttackRates(windowMs: number): AttackRatesView {
+  const { cache } = useSWRConfig()
+
+  const { data, error } = useSWR<Loaded>(KEY, () => {
+    // SAFETY: only this hook writes under its key.
+    const known = cache.get(unstable_serialize(KEY))?.data as Loaded | undefined
+
+    return loadReports(known?.page)
+  }, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
+
+  const readAt = data?.readAt ?? null
+  // Between two answers the end moves with the clock; without answers it stays.
+  const isStale = useEverySecond((now) => (readAt !== null && now - readAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
+  const tick = useEverySecond((now) => Math.floor(now / 10_000) * 10_000)
+  const end = isStale && readAt !== null ? readAt : tick
+  const page = data?.page
+  const rates = useMemo(() => attackRates(page ?? NOTHING, end, windowMs), [page, end, windowMs])
+
+  return { ...rates, page, status: page ? (isStale ? "stale" : "current") : error ? "failed" : "loading" }
+}

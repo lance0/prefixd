@@ -130,7 +130,7 @@ export function Shell({ children }: { children: ReactNode }) {
             <ControllerStrip />
           </header>
           <SectionNav />
-          <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-7xl min-w-0 flex-1 px-4 pb-16 outline-hidden lg:px-6">{children}</main>
+          <main id="main-content" tabIndex={-1} className="mx-auto w-full max-w-7xl min-w-0 flex-1 px-4 pb-16 outline-hidden has-data-wide:max-w-none lg:px-6">{children}</main>
         </div>
       </div>
       <News />

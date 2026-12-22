@@ -419,6 +419,17 @@ describe("WebSocketProvider server frames", () => {
     expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", toastKind)
   })
 
+  it("shows no toast for a rule while the page itself shows the rules", async () => {
+    const { socket, result } = await mountProvider()
+    const page = document.body.appendChild(document.createElement("div"))
+    page.dataset.showsRules = ""
+    act(() => socket.receive({ type: "mitigation_created", mitigation }))
+    await settle()
+    page.remove()
+    expect(result.current.lastMessage).toMatchObject({ type: "mitigation_created" })
+    expect(toasts()).toEqual([])
+  })
+
   it("refreshes paginated mitigation reads through the shared cache on mutations and resync", async () => {
     controller.route("GET", "/v1/mitigations", () => json({
       mitigations: controller.calls("GET", "/v1/mitigations").length > 1 ? [mitigation] : [],

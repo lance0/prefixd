@@ -1,0 +1,156 @@
+import type { Event } from "./api"
+import { openReports, reportsCover, type ReportPage } from "./attacks"
+
+export const MINUTE = 60_000
+
+/** A point has the highest rate that was reported in this time before it. */
+export const REPORT_HOLDS_MS = 2 * MINUTE
+
+/** One attack: the reports for one address and one kind of traffic. */
+export interface Attack {
+  key: string
+  address: string
+  vector: string
+  /** 0 where nothing was reported. A report without a rate adds nothing here. */
+  points: { t: number; bps: number }[]
+  /** The latest report that is not a call-off. */
+  last: Event
+  /** The latest reports, newest first. */
+  recent: Event[]
+  detectors: string[]
+  /** The highest reported rate, or null when no report had one. */
+  peak: number | null
+  reports: number
+  /** Reported in the last 15 minutes and not called off. */
+  open: boolean
+}
+
+export interface AttackRates {
+  /** The first and the last point. */
+  span: [number, number]
+  /** The loaded reports do not reach back over the whole window, so the span is shorter than it. */
+  shortened: boolean
+  attacks: Attack[]
+}
+
+export const attackKey = (item: { victim_ip: string; vector: string }) => `${item.victim_ip} ${item.vector}`
+
+/** A point for every whole minute, and one for each end. */
+function timesOf(start: number, end: number): number[] {
+  const times = [start]
+
+  for (let t = Math.floor(start / MINUTE) * MINUTE + MINUTE; t < end; t += MINUTE) times.push(t)
+
+  return [...times, end]
+}
+
+function pointsOf(bans: Event[], times: number[]): Attack["points"] {
+  const points = times.map((t) => ({ t, bps: 0 }))
+
+  for (const { bps, ingested_at } of bans) {
+    const at = Date.parse(ingested_at)
+
+    if (bps === null) continue
+
+    for (let index = times.findLastIndex((t) => t < at) + 1; index < times.length && times[index] < at + REPORT_HOLDS_MS; index++) {
+      points[index].bps = Math.max(points[index].bps, bps)
+    }
+  }
+
+  return points
+}
+
+/**
+ * The reported rate of every attack over the window that ends at `end`. Where the
+ * loaded reports begin later than the window, the span begins there too: a time
+ * without data must not look like a time without attacks.
+ */
+export function attackRates(page: ReportPage, end: number, windowMs: number): AttackRates {
+  const wanted = end - windowMs
+  const shortened = !reportsCover(page, wanted)
+  const oldest = page.events.at(-1)
+  const start = shortened && oldest ? Math.min(end - MINUTE, Date.parse(oldest.ingested_at)) : wanted
+  const times = timesOf(start, end)
+  const groups = new Map<string, Event[]>()
+
+  for (const event of page.events) {
+    const key = attackKey(event)
+    const same = groups.get(key)
+
+    if (same) same.push(event)
+    else groups.set(key, [event])
+  }
+
+  const open = new Set(openReports(page.events, end).map(attackKey))
+
+  const attacks = Array.from(groups).flatMap(([key, group]): Attack[] => {
+    // The first point looks back too.
+    const bans = group.filter(({ action, ingested_at }) => action === "ban" && Date.parse(ingested_at) > start - REPORT_HOLDS_MS)
+    const [last] = bans
+
+    if (!last) return []
+    const rates = bans.flatMap(({ bps }) => (bps === null ? [] : [bps]))
+
+    return [{
+      key, address: last.victim_ip, vector: last.vector, points: pointsOf(bans, times), last,
+      recent: group.slice(0, 6),
+      detectors: [...new Set(bans.map(({ source }) => source))].toSorted(),
+      peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,
+      reports: bans.length,
+      open: open.has(key),
+    }]
+  })
+
+  return { span: [start, end], shortened, attacks }
+}
+
+export const rateNow = (attack: Attack | null | undefined) => attack?.points.at(-1)?.bps ?? 0
+
+/* The colors of the chart --------------------------------------------------- */
+
+const SLOTS = [0, 1, 2, 3]
+
+/** One of the four colors, or null for the attacks that share gray. */
+export type Slot = number | null
+
+export const slotColor = (slot: Slot) => (slot === null ? "var(--series-other)" : `var(--series-${slot + 1})`)
+
+type Sized = Pick<Attack, "key" | "open" | "peak">
+
+/** An attack takes the color of a smaller one only when it is this much larger, so colors rarely change. */
+const CLEARLY_LARGER = 2
+
+/**
+ * The largest attacks get the four colors. An attack keeps its color while it
+ * lasts. One that is over gives it up when an open one needs it, and so does a
+ * small one for a much larger one.
+ */
+export function assignSlots(held: ReadonlyMap<string, number>, attacks: Sized[]): Map<string, number> {
+  const known = new Map(attacks.map((attack) => [attack.key, attack]))
+  const slots = new Map([...held].filter(([key]) => known.has(key)))
+  const size = (key: string) => known.get(key)?.peak ?? 0
+
+  // What is over comes first in the line of those that give up their color, then the smallest.
+  const order = attacks.toSorted((a, b) => Number(b.open) - Number(a.open) || size(b.key) - size(a.key))
+
+  for (const { key, open } of order) {
+    if (slots.has(key)) continue
+    const taken = new Set(slots.values())
+    const free = SLOTS.find((slot) => !taken.has(slot))
+
+    if (free !== undefined) {
+      slots.set(key, free)
+      continue
+    }
+
+    if (!open) continue
+    const last = order.findLast((other) => slots.has(other.key))
+    const slot = last && slots.get(last.key)
+
+    if (!last || slot === undefined || (last.open && size(key) < CLEARLY_LARGER * Math.max(1, size(last.key)))) continue
+    slots.delete(last.key)
+    slots.set(key, slot)
+  }
+
+  return slots
+}

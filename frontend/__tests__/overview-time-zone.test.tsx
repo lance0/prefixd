@@ -1,14 +1,18 @@
 import { describe, expect, it, vi } from "vitest"
 import { fireEvent, screen, waitFor } from "@testing-library/react"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
-import { ActiveMitigationsMini } from "@/components/dashboard/active-mitigations-mini"
+import { RuleSummary } from "@/components/dashboard/rule-details"
 import { AuditLogContentLive } from "@/components/dashboard/audit-log-content-live"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { ruleRow } from "@/lib/rule-row"
+import type { RuleState } from "@/lib/rule-state"
 import type { AuditEntry, Mitigation } from "@/lib/api"
 import { TimeReadout, installTimeZoneSetup } from "./support/time-zone-preferences"
 
 const controller = useFakeController()
 const stamp = "2026-11-01T06:30:00Z"
+
+const held: RuleState = { id: "held", group: "held", line: "none", problem: null, detail: null }
 
 installTimeZoneSetup()
 
@@ -35,14 +39,14 @@ describe("browser display timezone", () => {
 
     signIn(controller, "credentials", operatorResponse("operator"))
     controller.route("GET", "/v1/audit", () => json({ entries: [audit], count: 1, next_cursor: null, has_more: false }))
-    const { container } = renderApp(<TimeZoneProvider><TimeReadout /><ActiveMitigationsMini mitigations={[mitigation]} /><AuditLogContentLive /></TimeZoneProvider>)
+    const { container } = renderApp(<TimeZoneProvider><TimeReadout /><RuleSummary row={ruleRow(mitigation, held, { byAddress: new Map(), byId: new Map() })} attack={null} /><AuditLogContentLive /></TimeZoneProvider>)
     expect(await screen.findByText("01 Nov 06:30:00 UTC")).toBeInTheDocument()
-    expect(screen.getByText("1h 5m")).toBeInTheDocument()
+    expect(screen.getByRole("timer")).toHaveTextContent(/^65.min$/)
     const requests = controller.requests.map(request => [request.method, request.path, request.query.toString()])
     fireEvent.click(screen.getByRole("button", { name: "Choose New York" }))
-    expect(screen.getByText("01 Nov 01:05:00 UTC-05:00")).toBeInTheDocument()
+    expect(screen.getByTitle("01 Nov 01:05:00 UTC-05:00")).toBeInTheDocument()
     expect(screen.getByText("01 Nov 01:30:00 UTC-05:00")).toBeInTheDocument()
-    expect(screen.getByText("1h 5m")).toBeInTheDocument()
+    expect(screen.getByRole("timer")).toHaveTextContent(/^65.min$/)
     expect(container.querySelector(`time[datetime="${expires}"]`)).toBeInTheDocument()
     expect(container.querySelector(`time[datetime="${stamp}"]`)).toBeInTheDocument()
     await waitFor(() => expect(controller.requests.map(request => [request.method, request.path, request.query.toString()])).toEqual(requests))

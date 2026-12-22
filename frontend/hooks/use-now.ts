@@ -64,6 +64,8 @@ export interface NowView {
   waiting: { group: SignalGroup; attack: WaitingAttack }[]
   /** `unknown` when `waiting` can be too short: the groups or what they need could not be read. */
   attacks: "loading" | "known" | "unknown"
+  /** What the states were worked out from. */
+  context: RuleStateContext
 }
 
 /** Every live rule with its state, and the attacks that wait for one. Recomputed every second. */
@@ -114,11 +116,12 @@ export function useNow(): NowView {
     rules: rows.map((mitigation) => ({ mitigation, state: steadyState(mitigation, context) })),
     waiting,
     attacks: !settled ? "loading" : known ? "known" : "unknown",
+    context,
   }
 }
 
 /** Addresses that need a person; `undefined` while loading and `null` when that is not known. */
-export function addressesInNeed({ status, rules, waiting, attacks }: NowView): string[] | null | undefined {
+export function addressesInNeed({ status, rules, waiting, attacks }: Omit<NowView, "context">): string[] | null | undefined {
   if (status === "failed" || status === "stale" || attacks === "unknown") return null
 
   if (status === "loading" || attacks === "loading") return undefined

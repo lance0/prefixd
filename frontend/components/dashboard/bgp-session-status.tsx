@@ -181,7 +181,7 @@ export function BgpSessionStatus() {
             : ""
 
   return (
-    <section aria-label="Speaker and controller health" className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-md border bg-card px-4 py-3 text-sm">
+    <section aria-label="Speaker and controller health" className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-xl bg-card px-4 py-3 text-sm ring-1 ring-foreground/10">
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground">Backend</span>
         <span className="font-medium">{observed ? observed.speaker?.backend ?? "Unknown backend" : "Unavailable"}</span>
