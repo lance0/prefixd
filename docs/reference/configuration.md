@@ -1830,8 +1830,10 @@ and one for every playbook you moved.
 2. Enter the source, victim and vector. Add rates, ports or confidence only if
    the detector reports them: `0` is a measured value, and an empty field is a
    missing one.
-3. Press **Test**. The result says which playbooks it tested. It goes out of
-   date when you change the draft or the sample, switch views, save or reload.
+3. Press **Test**. The result says which playbooks it tested, and lists any
+   sample ports that the service's [allowed ports](#allowed-ports) leave out. It
+   goes out of date when you change the draft or the sample, switch views, save
+   or reload.
 
 **From the command line**, use `prefixdctl events preview` with the Operator role.
 Put the sample and the complete list in one file, `request.json`. The playbooks

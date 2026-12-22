@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Check each rule in multi-rule ban responses.** Some saved rules can now
+  return `unconfirmed` sooner, without an add attempt. The next successful
+  reconciliation pass can install missing rules that are still eligible.
+  See [Interactive speaker deadline](docs/reference/speaker-backends.md#interactive-speaker-deadline).
 - **Add configuration revisions to every config `PUT`.** `GET
   /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
   now return an opaque top-level `revision`, and their `PUT` requests must send
@@ -356,7 +360,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [a draft before saving it](docs/reference/configuration.md#test-playbooks-before-you-save-them),
   with `POST /v1/events/preview` or `prefixdctl events preview`. A draft gets the
   same checks as a save. Nothing is saved or announced. Policy and current checks
-  only. Ingest checks again.
+  only. Ingest checks again. The report's `disallowed_dst_ports` and
+  `disallowed_protocol`, the dashboard and `prefixdctl` list the sample's
+  destination ports that the service's allowed UDP or TCP ports in the inventory
+  leave out. The dashboard and `prefixdctl` explain a sample refused because none
+  are allowed.
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
@@ -753,6 +761,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as `customers[0].services[0].allowed_port`, and never the value. A typo
   that previously dropped port limits now produces a warning; `policy_profile`
   remains accepted.
+- A multi-rule detector ban no longer holds up withdrawals for one timeout
+  per rule. FlowSpec adds stop at the first timeout or after six seconds
+  across the event. A slow speaker can still accept eight rules at 500 ms each.
 - **Operator text with a NUL character gets a `400` instead of a `500` or a
   stored row.** Manual, VPN and source-only mitigation creation, safelist
   additions and removals answered `500`; lifetime extension stored the escaped

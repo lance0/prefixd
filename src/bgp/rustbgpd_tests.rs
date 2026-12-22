@@ -3720,12 +3720,11 @@ async fn mute_daemon_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     tokio::time::pause();
     let before = service.attempts.load(SeqCst);
     let started = tokio::time::Instant::now();
-    assert!(
-        speaker
-            .announce_bounded(&rule, crate::fence::fixture::auth())
-            .await
-            .is_err()
-    );
+    let auth = crate::fence::fixture::auth().with_cutoff(started + GUARDED_RPC_DEADLINE);
+    assert!(matches!(
+        speaker.announce_bounded(&rule, auth).await,
+        Err(crate::error::PrefixdError::BgpAddTimeout(_))
+    ));
     let bounded = started.elapsed();
     // Tokio documents at most 1 ms of upward rounding on paused timers.
     assert!(

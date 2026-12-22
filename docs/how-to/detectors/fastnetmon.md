@@ -738,6 +738,10 @@ becomes a prefix event instead; see
 
 ## Testing
 
+Before you connect FastNetMon,
+[test a sample attack against your playbooks](../../reference/configuration.md#test-playbooks-before-you-save-them)
+in the dashboard or with `prefixdctl events preview`.
+
 Test the script manually:
 
 ```bash

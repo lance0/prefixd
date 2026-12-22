@@ -75,6 +75,20 @@ fn unconfirmed_withdrawal(operation: &str) -> crate::error::PrefixdError {
     ))
 }
 
+/// Tonic reports its local request timer as Cancelled with a typed cause.
+/// A remote cancellation alone is not a deadline.
+pub(super) fn rpc_timed_out(status: &tonic::Status) -> bool {
+    use std::error::Error;
+    let mut cause = status.source();
+    while let Some(error) = cause {
+        if error.is::<tonic::TimeoutExpired>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    status.code() == tonic::Code::DeadlineExceeded
+}
+
 /// Authority for one add: the turn that selected it and the expiry of the exact
 /// row it announces. At or after that instant no attempt starts. Build it once
 /// from the admitted or re-read row, never from configuration or a lease.
@@ -83,6 +97,7 @@ pub struct AddAuth<'a> {
     turn: &'a Turn,
     expires_at: DateTime<Utc>,
     clock: &'a dyn Clock,
+    cutoff: Option<Instant>,
 }
 
 impl<'a> AddAuth<'a> {
@@ -92,6 +107,25 @@ impl<'a> AddAuth<'a> {
             turn,
             expires_at,
             clock,
+            cutoff: None,
+        }
+    }
+
+    pub(crate) fn with_cutoff(mut self, end: Instant) -> Self {
+        self.cutoff = Some(end);
+        self
+    }
+
+    fn bounded_end(self) -> Instant {
+        let end = Instant::now() + GUARDED_RPC_DEADLINE;
+        self.cutoff.map_or(end, |limit| end.min(limit))
+    }
+
+    fn timed_out(self, operation: &'static str) -> PrefixdError {
+        if self.cutoff.is_some() {
+            PrefixdError::BgpAddTimeout(operation)
+        } else {
+            unconfirmed_add(operation)
         }
     }
 
@@ -152,6 +186,17 @@ impl Stop {
 }
 
 impl<'a> Mutation<'a> {
+    pub(super) fn is_event_add(self) -> bool {
+        matches!(self, Self::Add(auth) if auth.cutoff.is_some())
+    }
+
+    pub(crate) fn attempt_end(self, policy: RetryPolicy) -> Instant {
+        if let (Self::Add(auth), RetryPolicy::Bounded) = (self, policy) {
+            return auth.bounded_end();
+        }
+        Instant::now() + policy.attempt_deadline()
+    }
+
     pub(crate) fn turn(&self) -> &'a Turn {
         match self {
             Self::Add(auth) => auth.turn,
@@ -476,10 +521,9 @@ pub trait FlowSpecWriter: Send + Sync {
     /// override this to honor the budget inside their own retry loop; the default
     /// cancels the retrying call at the deadline.
     async fn announce_bounded(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
-        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.announce(rule, auth)).await {
-            Ok(result) => result,
-            Err(_) => Err(unconfirmed_add("AddFlowSpec")),
-        }
+        tokio::time::timeout_at(auth.bounded_end(), self.announce(rule, auth))
+            .await
+            .map_err(|_| auth.timed_out("AddFlowSpec"))?
     }
     /// Leased upsert under the rule's owner, returning the owner's live
     /// generation (ADR 027). It never falls back to `announce`. Backends
@@ -501,15 +545,12 @@ pub trait FlowSpecWriter: Send + Sync {
         lease_seconds: u32,
         auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
-        match tokio::time::timeout(
-            GUARDED_RPC_DEADLINE,
+        tokio::time::timeout_at(
+            auth.bounded_end(),
             self.announce_leased(rule, lease_seconds, auth),
         )
         .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(unconfirmed_add("AddLeasedFlowSpec")),
-        }
+        .map_err(|_| auth.timed_out("AddLeasedFlowSpec"))?
     }
     /// Idempotent delete; passes the rule's recorded owner where supported.
     async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()>;
@@ -1117,6 +1158,16 @@ impl dyn FlowSpecAnnouncer + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_deadline_and_local_timer_are_not_generic_cancellations() {
+        assert!(rpc_timed_out(&tonic::Status::deadline_exceeded("")));
+        assert!(rpc_timed_out(&tonic::Status::from_error(Box::new(
+            tonic::TimeoutExpired(())
+        ))));
+        assert!(!rpc_timed_out(&tonic::Status::cancelled("Timeout expired")));
+        assert!(!rpc_timed_out(&tonic::Status::unavailable("refused")));
+    }
 
     #[test]
     fn blackhole_capability_is_reported_only_by_supporting_backends() {

@@ -273,7 +273,16 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
   entries are `not_reached`. A second attempt explains an amplification
   fallback. `rules` gives the first step's matches and actions in admission
   order, rates, TTLs and unban holds. Selection indices start at zero.
-  Check `omitted_dst_ports` for incomplete coverage.
+- `omitted_dst_ports` and `disallowed_dst_ports` list the sample's destination
+  ports that no rule covers. `omitted_dst_ports` holds allowed ports over the
+  [limit of eight](#destination-ports-and-splitting).
+  `disallowed_dst_ports` holds, sorted and without repeats, the ports that the
+  service's [allowed ports](configuration.md#allowed-ports) for the protocol
+  leave out. `disallowed_protocol` names that protocol, `udp` or `tcp`, and is
+  null when the list is empty. The list is empty when the step doesn't use the reported destination
+  ports, as with a `rules` step or a blackhole. If no reported port is allowed,
+  the sample is `refused` with the code `no_allowed_ports`. Ingest refuses such a
+  ban with `422` too, and never makes a rule for all ports instead.
 - Each rule has a `check` of `passed` or `refused`, with the reason in its
   `code`. These configuration checks are for new rules. If the rule already
   exists, ingest may still extend it even when the check is `refused`. Ingest
@@ -914,6 +923,15 @@ includes the mitigation ID plus `"announcement_outcome": "unconfirmed"`.
 The controller retains that intent for readable reconciliation and TTL/withdrawal
 cleanup. This request did not receive a successful speaker reply; the rule may
 already exist remotely.
+
+For a multi-rule FlowSpec ban, the first add timeout or six seconds from the
+first dispatch stops further adds for that event. Admission continues. Each
+newly saved rule that prefixd skipped also has `announcement_outcome:
+"unconfirmed"` in `rules`, and the response carries the same flag if any rule
+is unconfirmed. Check the individual rules rather than resending the event.
+The next successful reconciliation with a complete inventory can install
+missing rules that are still live and safe to announce. A withdrawal can
+cancel saved intent before repair. See [Interactive speaker deadline](speaker-backends.md#interactive-speaker-deadline).
 
 `announcement_outcome` is optional and request-local. It is omitted for ordinary
 success, dry-run, responses that did not create a rule, and subsequent list/detail
