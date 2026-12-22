@@ -93,6 +93,8 @@ export interface LadderSpeakerEvidence {
   speaker: SpeakerInventoryEvidence
   /** `undefined` while loading, `null` when unknown. */
   controllerPop: string | null | undefined
+  /** Controller time of the last complete read, kept after a failed one; unset before the first. */
+  lastReadAt?: string
 }
 
 function rowVersion(mitigation: Mitigation): string {
@@ -130,7 +132,7 @@ export function useLadderSpeakerEvidence(rows: Mitigation[] | undefined): Ladder
     return requestedAt !== undefined && seen !== undefined && requestedAt > seen
   })
 
-  return { speaker, controllerPop }
+  return { speaker, controllerPop, lastReadAt: query.data?.read_at }
 }
 
 const STATE_LABEL: Record<EvidenceState, string> = {
