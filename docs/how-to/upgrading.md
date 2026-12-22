@@ -609,6 +609,20 @@ or omit the field to inherit the global value. Startup, reload and
 A failed reload or update keeps the running configuration. The PUT returns
 `400` and leaves the file unchanged.
 
+### Playbooks that only observe
+
+A playbook can now have [`mode: observe`](../reference/configuration.md#observe-a-playbook-before-enforcing-it).
+Files without `mode` behave as before, and prefixd writes only `mode: observe`
+to `playbooks.yaml`, never the default.
+
+`GET /v1/config/playbooks` returns `mode` for every playbook. A client that
+saves playbooks must send the field back. While a playbook observes, a save that
+leaves it out for that playbook or for a new name returns `400`.
+
+Older versions refuse a file that contains `mode`. Before you go back to one,
+**delete each observing playbook**. Removing only its `mode` line makes the
+older version enforce it.
+
 ### Check playbook order and matchers
 
 Before upgrading, run the new release's `prefixd --check --config <dir>`. It

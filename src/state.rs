@@ -744,6 +744,8 @@ impl AppState {
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
+        let mode_changes = playbooks_guard.mode_changes(&playbooks);
+        let observe_switches = playbooks_guard.observe_switches(&playbooks);
         *playbooks_guard =
             ConfigVersion::new(playbooks, playbooks_revision, Some(self.playbooks_path()));
         *playbooks_loaded_at = now;
@@ -787,6 +789,8 @@ impl AppState {
         Ok(ReloadReport {
             reloaded,
             restart_required,
+            mode_changes,
+            observe_switches,
         })
     }
 
@@ -841,6 +845,10 @@ impl AppState {
 pub struct ReloadReport {
     pub reloaded: Vec<String>,
     pub restart_required: Vec<String>,
+    /// Playbooks whose mode this reload changed, with the new mode.
+    pub mode_changes: Vec<(String, crate::config::PlaybookMode)>,
+    /// Playbooks that enforced before and now only observe.
+    pub observe_switches: Vec<crate::config::ObserveSwitch>,
 }
 
 /// Why a reload failed. Nothing was published either way.

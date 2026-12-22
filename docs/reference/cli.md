@@ -329,6 +329,10 @@ additive `reasons` and `router_sessions` fields; the indented export-reason
 lines are human-only. A successful health read still exits 0 when status is
 `degraded`; exit codes describe request success, not health.
 
+When playbooks only [observe](configuration.md#observe-a-playbook-before-enforcing-it),
+status prints `Observing, no rules installed:` with their names. JSON lists them
+in `observing_playbooks`.
+
 In dry-run mode, a simulated mitigation is local intent and is not announced.
 The FlowSpec and blackhole export summaries exclude dry-run rows, and
 `router_session_down` applies only in enforced mode. With one fresh dry-run
@@ -1274,6 +1278,11 @@ prefixdctl reload
 # Restart required: timers.reconciliation_interval_seconds
 # Timestamp: 2026-11-14T12:00:00.000000+00:00
 ```
+
+When the reload switched a playbook to
+[observe](configuration.md#observe-a-playbook-before-enforcing-it), a
+`Now observing:` line names what may answer its reports instead and how many of
+its live rules stay in place.
 
 When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 

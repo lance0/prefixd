@@ -1080,3 +1080,39 @@ fn sqlx_connect_option_secrets_stay_out_of_the_log_under_any_filter() {
         "{text}"
     );
 }
+
+/// `--check` names what may answer the reports of an observing playbook, and
+/// still accepts the file.
+#[test]
+fn check_warns_what_may_take_over_from_an_observing_playbook() {
+    let run = |playbooks: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        write_directory(directory.path(), SHIPPED);
+        std::fs::write(directory.path().join("playbooks.yaml"), playbooks).unwrap();
+        let output = check(directory.path());
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let narrow = "playbooks:
+  - name: narrow
+    mode: observe
+    match: {vector: udp_flood, min_bps: 1000}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+";
+    let stderr = run(narrow);
+    assert!(
+        stderr.contains("playbook \"narrow\" only observes and installs no rules; its reports may match no enforced playbook"),
+        "{stderr}"
+    );
+    let stderr = run(&format!(
+        "{narrow}  - name: catch_all
+    match: {{vector: udp_flood, min_bps: 1}}
+    steps: [{{action: discard, ttl_seconds: 120}}]
+"
+    ));
+    assert!(
+        stderr.contains("its reports may go to discard playbook \"catch_all\""),
+        "{stderr}"
+    );
+    assert!(!run(&narrow.replace("observe", "enforce")).contains("observes"));
+}

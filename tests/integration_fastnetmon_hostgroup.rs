@@ -125,6 +125,7 @@ fn prefix_playbook(vector: AttackVector, action: PlaybookAction) -> Playbook {
             ..PlaybookMatch::new(vector)
         },
         correlation: None,
+        mode: None,
         unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(action),

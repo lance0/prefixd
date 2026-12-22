@@ -1,10 +1,12 @@
 mod inventory;
+mod observe;
 mod playbooks;
 mod revision;
 mod settings;
 mod vpn_scope;
 
 pub use inventory::*;
+pub use observe::*;
 pub use playbooks::*;
 pub(crate) use revision::{
     ConfigReadFailure, ConfigRevisionKey, ConfigSourceKind, open_config_file, read_config_bytes,
@@ -721,6 +723,7 @@ impl AppConfig {
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
                     .chain(playbooks.catch_all_warnings())
+                    .chain(playbooks.observe_warnings())
                     .chain(
                         loaded
                             .inventory

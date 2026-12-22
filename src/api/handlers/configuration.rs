@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
 
+use super::observe::{SwitchReport, audit_mode_changes, read_live_rules, report_switches};
 use super::{AppError, ErrorResponse};
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
@@ -87,6 +88,9 @@ pub struct ReloadResponse {
     reloaded: Vec<String>,
     /// `prefixd.yaml` keys that differ from the running config but take effect only after a restart
     restart_required: Vec<String>,
+    /// Playbooks that enforced before this reload and now only observe. The file
+    /// is the operator's own edit, so a reload reports and never refuses.
+    observe_switches: Vec<SwitchReport>,
     /// Reload timestamp
     timestamp: String,
 }
@@ -111,16 +115,23 @@ pub async fn reload_config(
     principal: AuthPrincipal,
 ) -> Result<Response, StatusCode> {
     use crate::domain::OperatorRole;
-    let _operator = require_role(&principal, OperatorRole::Admin)?;
+    let operator = require_role(&principal, OperatorRole::Admin)?;
 
     match state.reload_config_in(&turn).await {
         Ok(report) => {
             crate::observability::CONFIG_RELOADS
                 .with_label_values(&["success"])
                 .inc();
+            audit_mode_changes(&state, &operator.username, &report.mode_changes).await;
+            let live = if report.observe_switches.is_empty() {
+                None
+            } else {
+                read_live_rules(&state).await
+            };
             Ok(Json(ReloadResponse {
                 reloaded: report.reloaded,
                 restart_required: report.restart_required,
+                observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
                 timestamp: chrono::Utc::now().to_rfc3339(),
             })
             .into_response())
@@ -278,6 +289,10 @@ pub struct ConfigPlaybooksResponse {
     total_playbooks: usize,
     loaded_at: String,
     revision: String,
+    /// Playbooks this save moves from enforce to observe, with what may answer
+    /// their reports instead. Omitted from a `GET`, and when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    observe_switches: Vec<SwitchReport>,
 }
 
 #[utoipa::path(
@@ -296,7 +311,11 @@ pub async fn get_config_playbooks(
     require_auth(&principal)?;
 
     let playbooks_guard = state.playbooks.read().await;
-    let playbooks = playbooks_guard.playbooks.clone();
+    let playbooks = playbooks_guard
+        .value
+        .clone()
+        .with_explicit_modes()
+        .playbooks;
     let total_playbooks = playbooks.len();
     let revision = playbooks_guard.revision.clone();
     drop(playbooks_guard);
@@ -308,6 +327,7 @@ pub async fn get_config_playbooks(
         playbooks,
         loaded_at,
         revision,
+        observe_switches: Vec::new(),
     }))
 }
 
@@ -350,6 +370,14 @@ pub struct UpdatePlaybooksRequest {
     #[serde(default)]
     #[schema(required = true)]
     revision: String,
+    /// Names of the discard and blackhole playbooks that may take over the
+    /// reports of a playbook this save moves to observe, as the refusal lists them.
+    #[serde(default)]
+    confirm_takeover: Vec<String>,
+    /// Check everything and report `observe_switches`, but save nothing. The
+    /// answer then carries the running playbooks and revision.
+    #[serde(default)]
+    check_only: bool,
 }
 
 #[utoipa::path(
@@ -359,10 +387,10 @@ pub struct UpdatePlaybooksRequest {
     request_body = UpdatePlaybooksRequest,
     responses(
         (status = 200, description = "Updated playbook definitions", body = ConfigPlaybooksResponse),
-        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, or revision is missing"),
+        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, revision is missing, or mode is missing while a playbook observes"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
+        (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required. Or takeover_unconfirmed; details.observe_switches lists what may take over. Nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
         (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
     )
@@ -397,8 +425,16 @@ pub async fn update_playbooks(
     let UpdatePlaybooksRequest {
         playbooks,
         revision,
+        confirm_takeover,
+        check_only,
     } = body;
-    let new_playbooks = Playbooks { playbooks };
+    let mut new_playbooks = Playbooks { playbooks };
+    // Before the write lock, which every ban's playbook read waits for.
+    let live = if new_playbooks.observing().next().is_some() {
+        read_live_rules(&state).await
+    } else {
+        None
+    };
 
     // Serialize concurrent updates and keep in-memory state consistent with disk updates.
     let mut playbooks_guard = state.playbooks.write().await;
@@ -409,9 +445,44 @@ pub async fn update_playbooks(
         return Ok(config_revision_refused("playbooks", error));
     }
 
-    let errors = check_playbooks(&state, &new_playbooks);
+    // Names first: other errors may repeat an unchecked one.
+    let mut errors = check_playbooks(&state, &new_playbooks);
+    errors.extend(new_playbooks.missing_mode_errors(&playbooks_guard));
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
+    }
+    new_playbooks.normalize_modes();
+    let mode_changes = playbooks_guard.mode_changes(&new_playbooks);
+    let switches = playbooks_guard.observe_switches(&new_playbooks);
+    let observe_switches = report_switches(switches, &confirm_takeover, live.as_deref());
+    if check_only {
+        let running = playbooks_guard.value.clone().with_explicit_modes();
+        let revision = playbooks_guard.revision.clone();
+        drop(playbooks_guard);
+        return Ok(Json(ConfigPlaybooksResponse {
+            total_playbooks: running.playbooks.len(),
+            playbooks: running.playbooks,
+            loaded_at: state.playbooks_loaded_at.read().await.to_rfc3339(),
+            revision,
+            observe_switches,
+        })
+        .into_response());
+    }
+    if observe_switches
+        .iter()
+        .any(|report| report.needs_confirmation)
+    {
+        return Ok((
+            ApiErrorCode::TakeoverUnconfirmed.status(),
+            Json(
+                ErrorResponse::new(
+                    ApiErrorCode::TakeoverUnconfirmed,
+                    "a discard or blackhole playbook may take over; name it in confirm_takeover to save",
+                )
+                .with_details(serde_json::json!({ "observe_switches": observe_switches })),
+            ),
+        )
+            .into_response());
     }
 
     if let Err(error) = turn.ensure_request() {
@@ -446,6 +517,7 @@ pub async fn update_playbooks(
     if let Err(e) = state.repo.insert_audit(&audit).await {
         tracing::warn!(target: "prefixd::api::handlers", error = %e, "failed to insert audit entry for playbook update");
     }
+    audit_mode_changes(&state, &operator.username, &mode_changes).await;
 
     tracing::info!(target: "prefixd::api::handlers",
         operator = %operator.username,
@@ -455,9 +527,10 @@ pub async fn update_playbooks(
 
     Ok(Json(ConfigPlaybooksResponse {
         total_playbooks: new_playbooks.playbooks.len(),
-        playbooks: new_playbooks.playbooks,
+        playbooks: new_playbooks.with_explicit_modes().playbooks,
         loaded_at: loaded_at.to_rfc3339(),
         revision,
+        observe_switches,
     })
     .into_response())
 }
@@ -942,6 +1015,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
                     revision: old.clone(),
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             ));
             let mut second = Box::pin(update_playbooks(
@@ -951,6 +1026,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
                     revision: old,
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             ));
             assert!(futures_util::poll!(first.as_mut()).is_pending());
@@ -1071,6 +1148,8 @@ mod tests {
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: example.playbooks.clone(),
                     revision,
+                    confirm_takeover: Vec::new(),
+                    check_only: false,
                 })),
             );
             let guard = state.playbooks.write().await;

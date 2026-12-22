@@ -1042,7 +1042,7 @@ impl ReconciliationLoop {
             let resolved_playbook = group
                 .playbook_name
                 .as_deref()
-                .and_then(|name| playbooks.playbooks.iter().find(|p| p.name == name));
+                .and_then(|name| playbooks.enforced_named(name));
             let override_ = resolved_playbook.and_then(|p| p.correlation.as_ref());
             let half_life = cfg.effective_decay_half_life(override_);
             if half_life == 0 {

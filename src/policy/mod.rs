@@ -9,7 +9,9 @@ use crate::domain::{
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 
+mod observe;
 mod preparation;
+pub(crate) use observe::*;
 pub(crate) use preparation::*;
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -217,8 +219,14 @@ impl PolicyEngine {
                 .iter()
                 .enumerate()
                 .map(|(i, book)| {
-                    let failure = book.match_criteria.first_failure(&query);
+                    let failure = if book.is_observing() {
+                        None
+                    } else {
+                        book.match_criteria.first_failure(&query)
+                    };
                     let (result, shadowed_by) = match (selected, failure) {
+                        // Real selection skips it, wherever it is in the file.
+                        _ if book.is_observing() => ("observing", None),
                         (None, Some(_)) => ("failed", None),
                         (None, None) => {
                             selected = Some(i + 1);
@@ -700,6 +708,7 @@ mod tests {
                         ..PlaybookMatch::new(AttackVector::UdpFlood)
                     },
                     correlation: None,
+                    mode: None,
                     unban_hold_seconds: None,
                     steps: vec![PlaybookStep {
                         action: Some(PlaybookAction::Police),
@@ -719,6 +728,7 @@ mod tests {
                         ..PlaybookMatch::new(AttackVector::SynFlood)
                     },
                     correlation: None,
+                    mode: None,
                     unban_hold_seconds: None,
                     steps: vec![PlaybookStep {
                         action: Some(PlaybookAction::Discard),
@@ -787,6 +797,7 @@ mod tests {
                 ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
+            mode: None,
             unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Discard),
@@ -820,6 +831,7 @@ mod tests {
                 ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
+            mode: None,
             unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
@@ -862,6 +874,7 @@ mod tests {
                 ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
+            mode: None,
             unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Discard),
@@ -892,6 +905,7 @@ mod tests {
                 ..PlaybookMatch::new(AttackVector::UdpFlood)
             },
             correlation: None,
+            mode: None,
             unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Blackhole),
@@ -1284,6 +1298,7 @@ mod tests {
                     ..PlaybookMatch::new(AttackVector::UdpFlood)
                 },
                 correlation: None,
+                mode: None,
                 unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Discard),

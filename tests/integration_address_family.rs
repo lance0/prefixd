@@ -80,6 +80,7 @@ fn prefix_state(
             scope: prefixd::config::EventScope::Prefix,
             ..prefixd::config::PlaybookMatch::new(AttackVector::UdpFlood)
         },
+        mode: None,
         correlation: None,
         steps: vec![prefixd::config::PlaybookStep {
             action: Some(prefixd::config::PlaybookAction::Discard),

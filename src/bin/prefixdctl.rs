@@ -601,6 +601,9 @@ struct HealthResponse {
     /// Absent from controllers that predate the pause (ADR 039).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation: Option<AutomationHealth>,
+    /// Playbooks that only observe; empty from controllers without observe mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    observing_playbooks: Vec<String>,
     /// Controller (prefixd) version, shown as sent; an unreadable one reads as absent.
     #[serde(
         default,
@@ -2120,6 +2123,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "Mode: {}",
                 human_text(health.mode.as_deref().unwrap_or("unavailable"))
             );
+            if !health.observing_playbooks.is_empty() {
+                let names: Vec<_> = health
+                    .observing_playbooks
+                    .iter()
+                    .map(|name| human_text(name))
+                    .collect();
+                println!("Observing, no rules installed: {}", names.join(", "));
+            }
             println!(
                 "Controller version: {}",
                 health
@@ -2903,7 +2914,32 @@ struct ReloadResponse {
     reloaded: Vec<String>,
     #[serde(default)]
     restart_required: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    observe_switches: Vec<serde_json::Value>,
     timestamp: String,
+}
+
+/// What a playbook that stopped enforcing leaves behind.
+fn observe_switch_line(switch: &serde_json::Value) -> Option<String> {
+    let mut next: Vec<String> = switch["may_take_over"]
+        .as_array()?
+        .iter()
+        .filter_map(|next| {
+            let (name, action) = (next["playbook"].as_str()?, next["action"].as_str()?);
+            Some(format!("{} ({action})", human_text(name)))
+        })
+        .collect();
+    if switch["may_match_nothing"] == true {
+        next.push("nothing".into());
+    }
+    let live = switch["live_rule_count"]
+        .as_u64()
+        .map_or("unknown".into(), |count| count.to_string());
+    Some(format!(
+        "Now observing: {}; its reports may go to: {}; live rules that stay: {live}",
+        human_text(switch["playbook"].as_str()?),
+        next.join(", ")
+    ))
 }
 
 async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliError> {
@@ -2919,6 +2955,9 @@ async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliErro
             println!("Reloaded: {}", resp.reloaded.join(", "));
             if !resp.restart_required.is_empty() {
                 println!("Restart required: {}", resp.restart_required.join(", "));
+            }
+            for line in resp.observe_switches.iter().filter_map(observe_switch_line) {
+                println!("{line}");
             }
             println!("Timestamp: {}", resp.timestamp);
         }
@@ -5455,6 +5494,25 @@ mod tests {
             "missing dscp",
         ]);
         assert!(missing.request(false).is_err());
+    }
+
+    #[test]
+    fn a_reload_names_what_may_take_over_and_the_rules_that_stay() {
+        let mut switch = serde_json::json!({
+            "playbook": "narrow", "may_match_nothing": true, "live_rule_count": 2,
+            "may_take_over": [{"playbook": "rest", "action": "discard"}],
+        });
+        assert_eq!(
+            observe_switch_line(&switch).unwrap(),
+            "Now observing: narrow; its reports may go to: rest (discard), nothing; live rules that stay: 2"
+        );
+        // Unread is not zero.
+        switch["live_rule_count"] = serde_json::Value::Null;
+        assert!(
+            observe_switch_line(&switch)
+                .unwrap()
+                .ends_with("stay: unknown")
+        );
     }
 
     #[test]

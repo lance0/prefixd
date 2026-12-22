@@ -113,6 +113,7 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictConfigRevision,
+    TakeoverUnconfirmed,
     ConflictLastAdmin,
     AcknowledgmentRejected,
     ConfigInvalid,
@@ -228,6 +229,7 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictConfigRevision,
+        Self::TakeoverUnconfirmed,
         Self::ConflictLastAdmin,
         Self::AcknowledgmentRejected,
         Self::ConfigInvalid,
@@ -433,6 +435,7 @@ impl ApiErrorCode {
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
             | Self::ConflictConfigRevision
+            | Self::TakeoverUnconfirmed
             | Self::ConflictLastAdmin
             | Self::AcknowledgmentRejected => StatusCode::CONFLICT,
         }
@@ -1253,6 +1256,7 @@ mod tests {
                 ApiErrorCode::ConflictConfigRevision => {
                     ("conflict_config_revision", StatusCode::CONFLICT)
                 }
+                ApiErrorCode::TakeoverUnconfirmed => ("takeover_unconfirmed", StatusCode::CONFLICT),
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
                 ApiErrorCode::AcknowledgmentRejected => {
                     ("acknowledgment_rejected", StatusCode::CONFLICT)

@@ -75,6 +75,7 @@ pub use signals::{
 
 mod doctor;
 pub(crate) mod event_preview;
+mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 
 mod health;
@@ -2474,7 +2475,9 @@ async fn admit_ban(
     let (playbooks, correlation_config) = {
         let playbooks = state.playbooks.read().await;
         let correlation = state.correlation_config.read().await;
-        (playbooks.clone(), correlation.clone())
+        // Observing playbooks do not exist from here on: they never select,
+        // renew a rule, name a signal group or pass one (ADR 044).
+        (playbooks.value.clone().enforced(), correlation.clone())
     };
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
@@ -8297,6 +8300,7 @@ playbooks:
     }
 
     mod add_window;
+    mod observe;
     mod preview;
     mod waiting;
 

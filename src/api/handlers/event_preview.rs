@@ -169,6 +169,65 @@ struct PolicyPreview {
     thresholds: Option<PlaybookCorrelationOverride>,
     /// Why the sample was refused, or matched nothing, before any rule was checked.
     code: Option<ApiErrorCode>,
+    /// Observing playbooks that would answer the sample if they alone were
+    /// switched to enforce. They select nothing here or in ingest.
+    observed: Vec<ObservedPreview>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ObservedPreview {
+    playbook: String,
+    /// `selected` or `refused`.
+    status: &'static str,
+    /// Why policy refused the sample before it made a rule.
+    code: Option<ApiErrorCode>,
+    thresholds: PlaybookCorrelationOverride,
+    rules: Vec<PreviewRule>,
+    omitted_dst_ports: Vec<u16>,
+}
+
+fn thresholds(
+    correlation: &crate::correlation::CorrelationConfig,
+    gate: Option<&PlaybookCorrelationOverride>,
+) -> PlaybookCorrelationOverride {
+    PlaybookCorrelationOverride {
+        min_sources: Some(correlation.effective_min_sources(gate)),
+        confidence_threshold: Some(correlation.effective_confidence_threshold(gate)),
+        confidence_decay_half_life_seconds: Some(correlation.effective_decay_half_life(gate)),
+    }
+}
+
+fn check_rules(
+    settings: &crate::config::Settings,
+    event: &AttackEvent,
+    decision: policy::PolicyDecision,
+) -> Vec<PreviewRule> {
+    let checks = policy::check_candidates(settings, event, &decision)
+        .into_iter()
+        .map(|code| (if code.is_some() { "refused" } else { "passed" }, code))
+        .collect();
+    preview_rules(decision, checks)
+}
+
+fn preview_rules(
+    decision: policy::PolicyDecision,
+    checks: Vec<(&'static str, Option<ApiErrorCode>)>,
+) -> Vec<PreviewRule> {
+    let rule = |(selected, (check, code)): (policy::SelectedIntent, _)| {
+        let intent = selected.intent;
+        PreviewRule {
+            selection: selected.selection,
+            match_criteria: intent.match_criteria,
+            action_type: intent.action_type,
+            rate_bps: intent.action_params.rate_bps,
+            ttl_seconds: intent.ttl_seconds,
+            // Admission ends an unban hold at the rule's expiry.
+            unban_hold_seconds: intent.unban_hold_seconds.min(intent.ttl_seconds),
+            check,
+            code,
+        }
+    };
+    decision.intents.into_iter().zip(checks).map(rule).collect()
 }
 
 fn version(data: &impl Serialize) -> crate::error::Result<String> {
@@ -281,12 +340,13 @@ async fn report(state: &AppState, body: &str) -> Result<EventPreview, Failure> {
     let draft = match request.policy {
         PreviewPolicy::Loaded {} => None,
         PreviewPolicy::Draft { playbooks } => {
-            let draft = Playbooks { playbooks };
+            let mut draft = Playbooks { playbooks };
             check_count(&draft)?;
             let errors = check_playbooks(state, &draft);
             if !errors.is_empty() {
                 return Err(Failure::Invalid(errors));
             }
+            draft.normalize_modes();
             Some(draft)
         }
     };
@@ -399,6 +459,26 @@ async fn explain(
         });
         return Ok(report);
     }
+    for found in policy::observe(&books, settings, &event, context.as_ref()) {
+        let mut observed = ObservedPreview {
+            playbook: found.playbook.name.clone(),
+            status: "refused",
+            code: None,
+            thresholds: thresholds(&correlation, found.playbook.correlation.as_ref()),
+            rules: Vec::new(),
+            omitted_dst_ports: Vec::new(),
+        };
+        match found.result {
+            Ok(mut decision) => {
+                observed.status = "selected";
+                observed.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
+                observed.rules = check_rules(settings, &event, decision);
+            }
+            Err(e @ PrefixdError::InvalidRequest(_)) => return Err(e),
+            Err(e) => observed.code = Some(e.code()),
+        }
+        policy.observed.push(observed);
+    }
     let engine = PolicyEngine::for_detector(books, settings);
     let result = engine.evaluate_with_trace(&event, context.as_ref(), Some(&mut policy.attempts));
     if let Some(disallowed) = policy.attempts.last_mut().and_then(|a| a.disallowed.take()) {
@@ -406,12 +486,7 @@ async fn explain(
         policy.disallowed_protocol = Some(disallowed.protocol);
     }
     if let Some(n) = policy.attempts.last().and_then(|a| a.selected) {
-        let gate = engine.selected_gate(n);
-        policy.thresholds = Some(PlaybookCorrelationOverride {
-            min_sources: Some(correlation.effective_min_sources(gate)),
-            confidence_threshold: Some(correlation.effective_confidence_threshold(gate)),
-            confidence_decay_half_life_seconds: Some(correlation.effective_decay_half_life(gate)),
-        });
+        policy.thresholds = Some(thresholds(&correlation, engine.selected_gate(n)));
     }
     let mut decision = match result {
         Ok(d) => d,
@@ -426,39 +501,19 @@ async fn explain(
             return Ok(report);
         }
     };
-    let checks = match policy::apply_default_scope(settings, &event, Some(&mut decision)) {
+    let scoped = policy::apply_default_scope(settings, &event, Some(&mut decision));
+    policy.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
+    policy.rules = match scoped {
         Ok(_) => {
             policy.status = "selected";
-            policy::check_candidates(settings, &event, &decision)
-                .into_iter()
-                .map(|code| (if code.is_some() { "refused" } else { "passed" }, code))
-                .collect()
+            check_rules(settings, &event, decision)
         }
         Err(error) => {
             policy.status = "refused";
             policy.code = Some(error.code());
-            vec![("not_run", None); decision.intents.len()]
+            let checks = vec![("not_run", None); decision.intents.len()];
+            preview_rules(decision, checks)
         }
     };
-    policy.omitted_dst_ports = decision.omitted_dst_ports;
-    policy.rules = decision
-        .intents
-        .into_iter()
-        .zip(checks)
-        .map(|(selected, (check, code))| {
-            let intent = selected.intent;
-            PreviewRule {
-                selection: selected.selection,
-                match_criteria: intent.match_criteria,
-                action_type: intent.action_type,
-                rate_bps: intent.action_params.rate_bps,
-                ttl_seconds: intent.ttl_seconds,
-                // Admission ends an unban hold at the rule's expiry.
-                unban_hold_seconds: intent.unban_hold_seconds.min(intent.ttl_seconds),
-                check,
-                code,
-            }
-        })
-        .collect();
     Ok(report)
 }

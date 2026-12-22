@@ -70,6 +70,8 @@ pub struct HealthResponse {
     automation: super::AutomationStatus,
     /// Enabled/disabled router session summary from health's fresh peer read.
     router_sessions: RouterSessionsHealth,
+    /// Playbooks that only observe and install no rules (ADR 044).
+    observing_playbooks: Vec<String>,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
@@ -875,6 +877,9 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        observing_playbooks: (state.playbooks.read().await.observing())
+            .map(|book| book.name.clone())
+            .collect(),
         operations,
         reasons,
     }))

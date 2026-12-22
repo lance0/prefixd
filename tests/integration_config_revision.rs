@@ -1252,3 +1252,293 @@ async fn a_fifo_in_place_of_any_file_fails_the_reload_and_frees_mitigations() {
         }
     }
 }
+
+/// A small police above a catch-all discard, as a file and as a save.
+const NARROW_ABOVE_DISCARD: &str = "
+playbooks:
+  - name: narrow
+    match: {vector: udp_flood, min_bps: 1000}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: catch_all
+    match: {vector: udp_flood}
+    steps: [{action: discard, ttl_seconds: 120}]
+";
+
+fn observe_books(yaml: &str) -> Value {
+    serde_json::to_value(prefixd::config::Playbooks::from_yaml(yaml).unwrap()).unwrap()
+}
+
+async fn observe_fixture(mode: AuthMode, yaml: &str) -> (tempfile::TempDir, Fixture) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings(mode);
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    common::reload::complete(dir.path(), &settings);
+    std::fs::write(
+        dir.path().join("inventory.yaml"),
+        serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("playbooks.yaml"), yaml).unwrap();
+    let repo = Arc::new(MockRepository::new());
+    let state = AppState::new(
+        settings,
+        common::test_inventory(),
+        prefixd::config::Playbooks::from_yaml(yaml).unwrap(),
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        dir.path().to_path_buf(),
+    )
+    .unwrap();
+    let app =
+        prefixd::api::create_test_router_with_session_store(state.clone(), MemoryStore::default());
+    (dir, Fixture { state, repo, app })
+}
+
+async fn put_books(
+    f: &Fixture,
+    headers: &[(&str, &str)],
+    mut books: Value,
+    options: Value,
+) -> (StatusCode, Value) {
+    books["revision"] = json!(revision(&f.app, PLAYBOOKS, headers).await);
+    for (key, value) in options.as_object().unwrap() {
+        books[key] = value.clone();
+    }
+    let (status, body, _, _) = send(&f.app, "PUT", PLAYBOOKS, headers, Some(books)).await;
+    (status, body)
+}
+
+async fn audit_actions(f: &Fixture) -> Vec<String> {
+    let params = ListParams {
+        limit: 100,
+        ..Default::default()
+    };
+    let entries = f.repo.list_audit(&params).await.unwrap();
+    entries.into_iter().map(|entry| entry.action).collect()
+}
+
+#[tokio::test]
+async fn a_switch_to_observe_is_refused_until_a_discard_takeover_is_confirmed() {
+    let (dir, f) = observe_fixture(AuthMode::None, NARROW_ABOVE_DISCARD).await;
+    let file = dir.path().join("playbooks.yaml");
+    let event = json!({
+        "source": "detector", "victim_ip": "203.0.113.10", "vector": "udp_flood",
+        "bps": 5000, "confidence": 0.9, "timestamp": chrono::Utc::now(), "event_id": "live-1",
+    });
+    let (status, ban, _, _) = send(&f.app, "POST", "/v1/events", &[], Some(event)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ban}");
+    let audits = audit_actions(&f).await;
+
+    let mut books = observe_books(NARROW_ABOVE_DISCARD);
+    books["playbooks"][0]["mode"] = json!("observe");
+    // A name that takes nothing over confirms nothing.
+    for options in [json!({}), json!({"confirm_takeover": ["narrow"]})] {
+        let (status, refused) = put_books(&f, &[], books.clone(), options).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "takeover_unconfirmed");
+        let switch = &refused["details"]["observe_switches"][0];
+        assert_eq!(switch["playbook"], "narrow");
+        assert_eq!(
+            switch["may_take_over"],
+            json!([{"playbook": "catch_all", "action": "discard"}])
+        );
+        assert_eq!(switch["may_match_nothing"], false);
+        assert_eq!(switch["needs_confirmation"], true);
+        assert_eq!(switch["live_rule_count"], 1);
+        let live = &switch["live_rules"][0];
+        assert_eq!(live["mitigation_id"], ban["mitigation_ids"][0]);
+        assert_eq!(live["victim_ip"], "203.0.113.10");
+        assert!(live["expires_at"].is_string());
+    }
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        NARROW_ABOVE_DISCARD
+    );
+    assert_eq!(f.state.playbooks.read().await.observing().count(), 0);
+    assert_eq!(audit_actions(&f).await, audits);
+
+    let confirm = json!({"confirm_takeover": ["catch_all"]});
+    let (status, saved) = put_books(&f, &[], books, confirm).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["playbooks"][0]["mode"], "observe");
+    assert_eq!(saved["playbooks"][1]["mode"], "enforce");
+    assert_eq!(saved["observe_switches"][0]["needs_confirmation"], false);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("mode: observe")
+    );
+    let actions = audit_actions(&f).await;
+    assert_eq!(actions.len(), audits.len() + 2);
+    assert!(actions.contains(&"change_playbook_mode".to_string()));
+    // The switch leaves the live rule alone.
+    let id = ban["mitigation_ids"][0].as_str().unwrap();
+    let (_, rule, _) = get(&f.app, &format!("/v1/mitigations/{id}"), &[]).await;
+    assert_eq!(rule["status"], "active", "{rule}");
+}
+
+#[tokio::test]
+async fn a_switch_with_nothing_below_needs_no_confirmation_and_says_so() {
+    const ALONE: &str = "
+playbooks:
+  - name: narrow
+    match: {vector: udp_flood, min_bps: 1000}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: other_vector
+    match: {vector: syn_flood}
+    steps: [{action: discard, ttl_seconds: 120}]
+";
+    let (_dir, f) = observe_fixture(AuthMode::None, ALONE).await;
+    let mut books = observe_books(ALONE);
+    books["playbooks"][0]["mode"] = json!("observe");
+    let (status, saved) = put_books(&f, &[], books, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let switch = &saved["observe_switches"][0];
+    assert_eq!(switch["may_take_over"], json!([]));
+    assert_eq!(switch["may_match_nothing"], true);
+    assert_eq!(switch["live_rules"], json!([]));
+}
+
+/// `check_only` needs the same admin as a save, and changes nothing.
+#[tokio::test]
+async fn check_only_needs_an_admin_and_writes_nothing() {
+    let (dir, f) = observe_fixture(AuthMode::Credentials, NARROW_ABOVE_DISCARD).await;
+    let admin = login(&f.app, &f.repo, "admin", OperatorRole::Admin).await;
+    let mut books = observe_books(NARROW_ABOVE_DISCARD);
+    books["playbooks"][0]["mode"] = json!("observe");
+    let current = revision(&f.app, PLAYBOOKS, &[("cookie", &admin)]).await;
+    let mut body = put_value(PLAYBOOKS, books.clone(), &current);
+    body["check_only"] = json!(true);
+    let mut refused = vec![(StatusCode::UNAUTHORIZED, None)];
+    for (name, role) in [
+        ("operator", OperatorRole::Operator),
+        ("viewer", OperatorRole::Viewer),
+    ] {
+        let cookie = login(&f.app, &f.repo, name, role).await;
+        refused.push((StatusCode::FORBIDDEN, Some(cookie)));
+    }
+    let audits = audit_actions(&f).await;
+    let files = || {
+        let mut files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|e| {
+                (
+                    e.path(),
+                    std::fs::read(e.path()).unwrap(),
+                    e.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    for (expected, cookie) in &refused {
+        let headers: Vec<_> = cookie.iter().map(|c| ("cookie", c.as_str())).collect();
+        let (status, answer, _, _) =
+            send(&f.app, "PUT", PLAYBOOKS, &headers, Some(body.clone())).await;
+        assert_eq!(status, *expected, "{answer}");
+        assert!(answer.get("observe_switches").is_none(), "{answer}");
+    }
+    let headers = [("cookie", admin.as_str())];
+    // Confirmed or not, a check reports and saves nothing.
+    for confirmed in [json!([]), json!(["catch_all"])] {
+        body["confirm_takeover"] = confirmed.clone();
+        let (status, report, _, _) =
+            send(&f.app, "PUT", PLAYBOOKS, &headers, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["playbooks"][0]["mode"], "enforce");
+        assert_eq!(report["revision"], current.as_str());
+        let needs = &report["observe_switches"][0]["needs_confirmation"];
+        assert_eq!(*needs, confirmed == json!([]));
+    }
+    assert_eq!(files(), before);
+    assert_eq!(audit_actions(&f).await, audits);
+    assert_eq!(revision(&f.app, PLAYBOOKS, &headers).await, current);
+    assert_eq!(f.state.playbooks.read().await.observing().count(), 0);
+}
+
+/// A tuned copy may observe above its original. Enforcing both is refused,
+/// because the copy would make the original unreachable.
+#[tokio::test]
+async fn a_tuned_copy_observes_above_its_original_and_a_save_must_name_modes() {
+    const TUNED: &str = "
+playbooks:
+  - name: tuned
+    mode: observe
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+  - name: original
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+";
+    let (dir, f) = observe_fixture(AuthMode::None, TUNED).await;
+    reload_ok(&f.app).await;
+    assert_eq!(f.state.playbooks.read().await.observing().count(), 1);
+    let refuse = async |books: Value| {
+        let (status, body) = put_books(&f, &[], books, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "validation_failed", "{body}");
+        body.to_string()
+    };
+    let mut both = observe_books(TUNED);
+    both["playbooks"][0]["mode"] = json!("enforce");
+    let text = refuse(both.clone()).await;
+    assert!(
+        text.contains("tuned") && text.contains("original"),
+        "{text}"
+    );
+
+    // A client that does not know `mode` would silently enforce the copy.
+    let mut old_client = observe_books(TUNED);
+    let books = old_client["playbooks"].as_array_mut().unwrap();
+    books.truncate(1);
+    books[0].as_object_mut().unwrap().remove("mode");
+    let text = refuse(old_client.clone()).await;
+    assert!(text.contains("mode is required"), "{text}");
+    // A new name may be a rename of the observing one.
+    old_client["playbooks"][0]["name"] = json!("renamed");
+    assert!(refuse(old_client).await.contains("mode is required"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap(),
+        TUNED
+    );
+
+    // Replacing the original is the way to enforce the copy.
+    both["playbooks"].as_array_mut().unwrap().truncate(1);
+    let (status, saved) = put_books(&f, &[], both, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(f.state.playbooks.read().await.observing().count(), 0);
+}
+
+/// The file is the operator's own edit: a reload warns, reports and audits the
+/// switch, and never refuses it.
+#[tokio::test]
+async fn a_reload_warns_about_a_takeover_and_applies_the_switch() {
+    let (dir, f) = observe_fixture(AuthMode::None, NARROW_ABOVE_DISCARD).await;
+    let edited = NARROW_ABOVE_DISCARD.replacen("narrow\n", "narrow\n    mode: observe\n", 1);
+    std::fs::write(dir.path().join("playbooks.yaml"), edited).unwrap();
+    let logs = common::log_capture::CapturedLogs::default();
+    let capture = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let report = reload_ok(&f.app).await;
+    drop(capture);
+    let switch = &report["observe_switches"][0];
+    assert_eq!(switch["may_take_over"][0]["playbook"], "catch_all");
+    assert_eq!(switch["needs_confirmation"], true);
+    assert_eq!(f.state.playbooks.read().await.observing().count(), 1);
+    assert_eq!(audit_actions(&f).await, ["change_playbook_mode"]);
+    let logs = logs.text();
+    assert!(logs.contains("WARN"), "{logs}");
+    assert!(
+        logs.contains("may go to discard playbook") && logs.contains("catch_all"),
+        "{logs}"
+    );
+    // Nothing changed since, so the next reload reports no switch.
+    assert_eq!(reload_ok(&f.app).await["observe_switches"], json!([]));
+}
