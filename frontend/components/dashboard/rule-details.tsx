@@ -110,6 +110,9 @@ function Heading({ children, aside, level: Level = "h3" }: { children: ReactNode
   return <div className="mb-2 flex items-baseline justify-between gap-3"><Level className="font-medium">{children}</Level>{aside ? <span className="text-xs text-muted-foreground tabular-nums">{aside}</span> : null}</div>
 }
 
+/** Beside a list, `--attack` is the color that the attack has there. */
+const COLOR = "var(--attack, var(--series-1))"
+
 /** The rate of one attack over the last hour, and its latest reports. */
 function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
   return (
@@ -118,14 +121,14 @@ function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
         <Heading level={level} aside={attack.peak === null ? null : `Highest ${formatBps(attack.peak)}`}>Reported rate, last hour</Heading>
         {attack.peak === null
           ? <p className="text-muted-foreground">The detectors sent no rate with their reports.</p>
-          : <AttackChart attack={attack} color="var(--brand)" className="h-33" />}
+          : <AttackChart attack={attack} color={COLOR} className="h-33" />}
       </section>
       <section aria-label="Latest reports">
         <Heading level={level} aside={`${attack.reports} in the last hour`}>Latest reports</Heading>
         <ul>
           {attack.recent.map((event) => (
             <li key={event.event_id} className="flex h-8 items-center gap-3">
-              <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", event.action === "ban" ? "bg-brand" : "bg-muted-foreground")} />
+              <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", event.action !== "ban" && "bg-muted-foreground")} style={event.action === "ban" ? { background: COLOR } : undefined} />
               <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="truncate rounded-sm hover:underline">{event.source}</Link>
               <span className="whitespace-nowrap tabular-nums">{event.action === "unban" ? "Called it off" : event.bps !== null ? formatBps(event.bps) : event.pps !== null ? formatPps(event.pps) : "No rate"}</span>
               <span className="ml-auto text-muted-foreground"><Ago at={event.ingested_at} /></span>

@@ -7,7 +7,7 @@
 @custom-variant data-horizontal (&[data-orientation="horizontal"]);
 @custom-variant data-vertical (&[data-orientation="vertical"]);
 
-/* Neutral surfaces and one accent, --brand. Color says that something is wrong:
+/* Neutral surfaces, black and white controls. Color says that something is wrong:
    --destructive for a failure that needs a person, --warning for what is
    uncertain or waiting. --success marks a state that was read and is good. The
    --series colors only tell attacks apart, and a name always stands beside them. */
@@ -40,7 +40,6 @@
   --input-border: oklch(0.63 0 0);
   --ring: oklch(0.55 0 0);
 
-  --brand: #2563eb;
   --series-1: #2563eb;
   --series-2: #0d9488;
   --series-3: #9333ea;
@@ -87,7 +86,6 @@
   --input-border: oklch(0.56 0 0);
   --ring: oklch(0.65 0 0);
 
-  --brand: #3b82f6;
   --series-1: #3b82f6;
   --series-2: #14a394;
   --series-3: #9b72f8;
@@ -135,7 +133,6 @@
   --color-input: var(--input);
   --color-input-border: var(--input-border);
   --color-ring: var(--ring);
-  --color-brand: var(--brand);
   --color-series-1: var(--series-1);
   --color-series-2: var(--series-2);
   --color-series-3: var(--series-3);

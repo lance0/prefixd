@@ -36,9 +36,11 @@ describe("the reported rate of each attack", () => {
   })
 
   it("begins where the loaded reports begin, and says so, instead of drawing zero", () => {
-    const partial = attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, HOUR)
-    expect(partial).toMatchObject({ shortened: true, span: [end - 20 * MINUTE, end] })
-    expect(partial.attacks[0].times[0]).toBe(end - 20 * MINUTE)
+    const partial = attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 19, 5e9), report("203.0.113.1", 20, 1e9)], true), end, HOUR)
+    // The first point also needs the two minutes before it.
+    expect(partial).toMatchObject({ shortened: true, span: [end - 18 * MINUTE, end] })
+    expect(partial.attacks[0].times[0]).toBe(end - 18 * MINUTE)
+    expect(partial.attacks[0].bps[0]).toBe(5e9)
 
     // The same reports answer a shorter window in full.
     expect(attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, 15 * MINUTE)).toMatchObject({ shortened: false, span: [end - 15 * MINUTE, end] })

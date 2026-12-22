@@ -1,6 +1,6 @@
 "use client"
 
-import { useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
+import { useDeferredValue, useEffect, useEffectEvent, useMemo, useRef, useState, type CSSProperties } from "react"
 import { useRouter } from "next/navigation"
 import { LiveView } from "@/components/dashboard/overview/live-view"
 import { OverviewView } from "@/components/dashboard/overview/overview-view"
@@ -13,7 +13,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useMedia } from "@/hooks/use-media"
 import { useOverview, type Need, type OverviewData } from "@/hooks/use-overview"
 import { usePermissions } from "@/hooks/use-permissions"
-import { attackKey, type Attack } from "@/lib/attack-rates"
+import { attackKey, slotColor, type Attack } from "@/lib/attack-rates"
 import { canEnd, type RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
@@ -152,9 +152,14 @@ function Content() {
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
-  const panel = subject && (subject.rule
+  // SAFETY: React passes custom properties on, but its types do not know them.
+  const color = { "--attack": subject?.attack ? slotColor(data.slotOf(subject.attack)) : undefined } as CSSProperties
+
+  const details = subject && (subject.rule
     ? <RulePanel key={subject.rule.id} row={subject.rule} attack={subject.attack} Title={isWide ? "h2" : SheetTitle} onClose={close} />
     : <AttackPanel key={subject.id} address={subject.address} vector={subject.vector} service={data.namesOf(subject.address)?.service ?? null} attack={subject.attack} need={subject.need} groupId={subject.need?.id ?? null} Title={isWide ? "h2" : SheetTitle} onClose={close} />)
+
+  const panel = details && <div className="contents" style={color}>{details}</div>
 
   return (
     <div data-shows-rules data-wide={view === "live" || (isWide && panel) ? "" : undefined} className="flex">
