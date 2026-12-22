@@ -23,6 +23,9 @@ interface LiveRules {
   receivedAt: number
 }
 
+/** When the rules were last read, on the monotonic clock of the browser, also after the reading stopped. */
+export const useRulesReadAt = () => useSWR<LiveRules>("live-rules", null).data?.receivedAt ?? null
+
 let loaded = new Map<string, { text: string; mitigation: Mitigation }>()
 
 /** A rule that did not change keeps its object, so nothing about it is computed or drawn again. */

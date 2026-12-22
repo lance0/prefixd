@@ -115,7 +115,8 @@ function isLiveKey(key: Arguments): boolean {
 
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
 
-export function WebSocketProvider({ children }: { children: React.ReactNode }) {
+/** `quiet` raises no messages, for a screen where nobody can dismiss them. */
+export function WebSocketProvider({ children, quiet = false }: { children: React.ReactNode; quiet?: boolean }) {
   const connectionTimeout = 10000
 
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected")
@@ -229,7 +230,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
           setLastMessage(message)
 
           const prefs = notifPrefsRef.current
-          const showToast = shouldShowToast(message.type, prefs)
+          const showToast = !quiet && shouldShowToast(message.type, prefs)
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
@@ -290,7 +291,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
             else operationsCausesRef.current.set(incident.incident_id, incident.causes)
 
-            if (raise && shouldShowOperationsToast(incident.status, prefs)) {
+            if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs)) {
               if (incident.status === "resolved") {
                 toast.success("Operations incident resolved", { subject: "operations", description: `POP ${incident.pop}` })
               } else {
@@ -310,7 +311,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [mutate])
+  }, [mutate, quiet])
 
   const connect = useCallback(() => {
     stoppedRef.current = false

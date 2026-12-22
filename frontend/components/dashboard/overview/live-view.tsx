@@ -4,7 +4,7 @@ import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigRate, canDraw, endedNote, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, figuresOf, NothingDrawn, RatesChart, Ready, useCoverage, type Figures, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -25,13 +25,12 @@ function Figure({ label, children, aside }: { label: string; children: ReactNode
 }
 
 function Hero({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { attacks, rates, rules, ended, slotOf, status, total, highest } = data
+  const { attacks, rates, rules, ended, slotOf } = data
   const both = useMemo(() => [...rules, ...ended], [rules, ended])
   const series = seriesOf(attacks, slotOf)
   const coverage = useCoverage(rates)
-  const hasReports = rates.page !== undefined
-  const hasRules = status === "current" || status === "stale"
-  const unknown = (isLoading: boolean) => (isLoading ? <Skeleton className="h-7 w-14" /> : "Unknown")
+  const figures = figuresOf(data)
+  const words = (figure: Figures[keyof Figures]) => (figure === undefined ? <Skeleton className="h-7 w-14" /> : figure ?? "Unknown")
 
   return (
     <section aria-label="Reported traffic">
@@ -39,12 +38,12 @@ function Hero({ data, selection }: { data: OverviewData; selection: Selection })
         <div className="mr-auto max-sm:basis-full">
           <dt className="text-muted-foreground">Reported traffic</dt>
           <dd className="mt-1 h-12 text-5xl leading-12 font-semibold tracking-[-0.03em]">
-            {hasReports && total !== null ? <BigRate bps={total} unitClassName="text-2xl tracking-tight" /> : rates.status === "loading" ? <Skeleton className="h-12 w-52" /> : <span className="text-3xl tracking-tight text-muted-foreground">Unknown</span>}
+            {figures.traffic != null ? <BigRate bps={figures.traffic} unitClassName="text-2xl tracking-tight" /> : figures.traffic === undefined ? <Skeleton className="h-12 w-52" /> : <span className="text-3xl tracking-tight text-muted-foreground">Unknown</span>}
           </dd>
         </div>
-        <Figure label="Attacks">{hasReports ? attacks.filter((attack) => attack.open).length : unknown(rates.status === "loading")}</Figure>
-        <Figure label="Active rules" aside={<RouterNote />}>{hasRules ? rules.length : unknown(status === "loading")}</Figure>
-        <Figure label="Highest this hour">{hasReports ? (highest > 0 ? formatBps(highest) : "None") : unknown(rates.status === "loading")}</Figure>
+        <Figure label="Attacks">{words(figures.attacks)}</Figure>
+        <Figure label="Active rules" aside={<RouterNote />}>{words(figures.rules)}</Figure>
+        <Figure label="Highest this hour">{words(figures.highest)}</Figure>
       </dl>
       <div className={cn("mt-3 h-52", (canDraw(rates) || rates.status === "loading") && "-mx-4 lg:-mx-6")}>
         {canDraw(rates) ? <RatesChart kind="wall" rates={rates} slotOf={slotOf} rules={both} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
@@ -125,7 +124,7 @@ const LEFT_FILL: Record<Tone, string> = {
   bad: "border-destructive bg-destructive/30", muted: "border-foreground/40 bg-foreground/15",
 }
 
-interface Lane {
+export interface Lane {
   key: string
   /** The live rule, or the one that ended last. */
   shown: RuleRow
@@ -147,14 +146,37 @@ export function lanesOf(rules: RuleRow[], ended: RuleRow[]): Lane[] {
   return [...lanes.values()]
 }
 
+/** The rules of one line over the time from `start` to a while after `end`, which is now. */
+export function LaneBars({ rows, start, end, className }: { rows: RuleRow[]; start: number; end: number; className?: string }) {
+  const { formatTick } = useTimeFormat()
+  const whole = end + AHEAD - start
+  const at = (t: number) => Math.min(100, Math.max(0, ((t - start) / whole) * 100))
+
+  return (
+    <div aria-hidden="true" className={cn("relative h-6", className)}>
+      <span className="absolute inset-y-0 w-px bg-foreground/25" style={{ left: `${at(end)}%` }} />
+      {rows.map((row) => {
+        const isOver = row.state.group === "ended"
+        const left = at(row.start)
+        const right = at(row.end)
+        const now = isOver ? right : at(Math.min(end, row.end))
+
+        return (
+          <span key={row.id} title={`${actionWords(row.mitigation)}, ${formatTick(row.start)} to ${formatTick(row.end)}`} className="absolute inset-y-0 flex min-w-1 overflow-hidden rounded-md" style={{ left: `${left}%`, width: `${right - left}%` }}>
+            <span className={cn("h-full", isOver ? "bg-foreground/22" : "bg-foreground/9")} style={{ width: `${((now - left) / Math.max(0.01, right - left)) * 100}%` }} />
+            {isOver ? null : <span className={cn("h-full flex-1 border-r-2", LEFT_FILL[row.tone])} />}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
 const MOST_LANES = 12
 
 const GRID = "@2xl:grid-cols-[14rem_1fr_7rem]"
 
 const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isSelected, onSelect }: { lane: Lane; start: number; end: number; isSelected: boolean; onSelect: (id: string) => void }) {
-  const { formatTick } = useTimeFormat()
-  const whole = end + AHEAD - start
-  const at = (t: number) => Math.min(100, Math.max(0, ((t - start) / whole) * 100))
   const isLive = shown.state.group !== "ended"
 
   return (
@@ -163,22 +185,7 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
         <span className="flex items-center gap-2"><StatusDot tone={shown.tone} /><button type="button" data-item={shown.id} aria-current={isSelected || undefined} className="rounded-sm"><Address className={isLive ? "" : "font-normal text-muted-foreground"}>{shown.address}</Address></button></span>
         <span className="block truncate pl-4 text-xs text-muted-foreground">{actionWords(shown.mitigation)} {matchWords(shown.mitigation)}</span>
       </div>
-      <div aria-hidden="true" className="relative h-6 @max-2xl:order-last @max-2xl:col-span-2 @max-2xl:h-4">
-        <span className="absolute inset-y-0 w-px bg-foreground/25" style={{ left: `${at(end)}%` }} />
-        {rows.map((row) => {
-          const isOver = row.state.group === "ended"
-          const left = at(row.start)
-          const right = at(row.end)
-          const now = isOver ? right : at(Math.min(end, row.end))
-
-          return (
-            <span key={row.id} title={`${actionWords(row.mitigation)}, ${formatTick(row.start)} to ${formatTick(row.end)}`} className="absolute inset-y-0 flex min-w-1 overflow-hidden rounded-md" style={{ left: `${left}%`, width: `${right - left}%` }}>
-              <span className={cn("h-full", isOver ? "bg-foreground/22" : "bg-foreground/9")} style={{ width: `${((now - left) / Math.max(0.01, right - left)) * 100}%` }} />
-              {isOver ? null : <span className={cn("h-full flex-1 border-r-2", LEFT_FILL[row.tone])} />}
-            </span>
-          )
-        })}
-      </div>
+      <LaneBars rows={rows} start={start} end={end} className="@max-2xl:order-last @max-2xl:col-span-2 @max-2xl:h-4" />
       <div className="text-right whitespace-nowrap">
         {!isLive ? <span className="text-muted-foreground">Ended <Ago at={shown.end} /></span> : shown.tone === "ok" ? <RuleEnd row={shown} /> : <StatusWord row={shown} />}
       </div>

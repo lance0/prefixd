@@ -13,6 +13,7 @@ import type { AttackRatesView } from "@/hooks/use-attack-rates"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
 import type { HealthResponse } from "@/lib/api"
+import { formatBps } from "@/lib/format"
 import type { Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
@@ -51,6 +52,27 @@ export function BigRate({ bps, unitClassName }: { bps: number; unitClassName?: s
       <span className={cn("text-base font-normal tracking-normal text-muted-foreground", unitClassName)}>{UNITS[step]}</span>
     </span>
   )
+}
+
+/** The numbers of the Live view and the wall. Null is unknown; undefined is not loaded yet. */
+export interface Figures {
+  /** Bits per second. */
+  traffic: number | null | undefined
+  attacks: number | null | undefined
+  rules: number | null | undefined
+  highest: string | null | undefined
+}
+
+export function figuresOf({ attacks, rates, rules, status, total, highest }: OverviewData): Figures {
+  const noReports = rates.status === "loading" ? undefined : null
+  const hasReports = rates.page !== undefined
+
+  return {
+    traffic: hasReports ? total : noReports,
+    attacks: hasReports ? attacks.filter((attack) => attack.open).length : noReports,
+    rules: status === "current" || status === "stale" ? rules.length : status === "loading" ? undefined : null,
+    highest: hasReports ? (highest > 0 ? formatBps(highest) : "None") : noReports,
+  }
 }
 
 const MOST_NEEDS = 4
@@ -118,7 +140,7 @@ interface Check {
 }
 
 /** Whether prefixd would act on the next attack. */
-function readiness(health: HealthResponse): Check[] {
+export function readiness(health: HealthResponse): Check[] {
   const { automation, mode, gobgp } = health
   const isOn = automation?.state === "active"
   const isConnected = gobgp.status === "connected"
