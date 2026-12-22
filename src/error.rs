@@ -769,6 +769,9 @@ pub enum PrefixdError {
     #[error("{0} RPC deadline exceeded; announcement outcome unconfirmed")]
     BgpAddTimeout(&'static str),
 
+    #[error("{0} RPC read deadline exceeded; no mutation was dispatched")]
+    BgpReadTimeout(&'static str),
+
     #[error("BGP withdrawal failed: {0}")]
     BgpWithdrawalFailed(String),
 
@@ -1047,6 +1050,7 @@ impl PrefixdError {
             | Self::LeaseReadTimeout
             | Self::BgpAnnouncementFailed(_)
             | Self::BgpAddTimeout(_)
+            | Self::BgpReadTimeout(_)
             | Self::BgpWithdrawalFailed(_)
             | Self::BgpSessionError { .. }
             | Self::Migration(_)

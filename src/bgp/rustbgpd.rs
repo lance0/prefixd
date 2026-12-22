@@ -1,9 +1,9 @@
 use super::{
-    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
-    DaemonHealthObserver, DoctorPeers, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
-    FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
-    LeaseGeneration, LeaseObservation, PeerAdminState, PeerExport, PeerFamilies, PeerObserver,
-    PeerStatus, RetryPolicy, SessionState, UnrecognizedRoute,
+    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeRouteRead, BlackholeSpeaker,
+    DaemonHealth, DaemonHealthObserver, DoctorPeers, ExportDisposition, ExportObserver,
+    FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE,
+    InjectionLeases, LeaseGeneration, LeaseObservation, PeerAdminState, PeerExport, PeerFamilies,
+    PeerObserver, PeerStatus, RetryPolicy, SessionState, UnrecognizedRoute,
     announcer::{Attempts, Mutation, Stop, bounded_peer_description},
     rustbgpd_pb as pb,
 };
@@ -2220,58 +2220,57 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
             pb::AddressFamily::Ipv4Unicast as i32,
             pb::AddressFamily::Ipv6Unicast as i32,
         ] {
-            let mut page_token = String::new();
-            let mut snapshot = None;
-            let mut received = 0_u64;
-            // A mutation mid-walk returns ABORTED, which fails the whole read.
-            loop {
-                let response = self
-                    .rpc("ListReceivedRoutes", || async {
-                        pb::rib_service_client::RibServiceClient::new(self.channel.clone())
-                            .list_received_routes(self.request(pb::ListRoutesRequest {
-                                neighbor_address: "0.0.0.0".into(),
-                                afi_safi: family,
-                                page_size: ROUTE_PAGE_SIZE,
-                                page_token: page_token.clone(),
-                                // Injected routes are not part of a startup
-                                // selection release, so a page read during one
-                                // is complete; `selection_release` is ignored.
-                                accept_releasing: true,
-                                // `live_paging` stays false: a live walk can
-                                // miss a row added behind its cursor, so every
-                                // page keeps the version fence.
-                                ..Default::default()
-                            }))
-                            .await
-                    })
-                    .await?;
-                let version = response
-                    .page_version
-                    .ok_or_else(|| invalid("local intent read carried no page version"))?;
-                let page = (version, response.total_count);
-                if *snapshot.get_or_insert(page) != page {
-                    return Err(invalid("local intent changed during the read"));
-                }
-                // Count wire rows, including expired and unrecognized routes.
-                received += response.routes.len() as u64;
-                if received > response.total_count
-                    || (response.next_page_token.is_empty() && received != response.total_count)
-                {
-                    return Err(invalid("local intent read count mismatch"));
-                }
-                for route in response.routes {
-                    decode_blackhole(route, family, &mut inventory)?;
-                }
-                if response.next_page_token.is_empty() {
-                    break;
-                }
-                if response.next_page_token == page_token {
-                    return Err(invalid("local intent read did not advance"));
-                }
-                page_token = response.next_page_token;
-            }
+            self.walk_local_blackholes(family, None, &mut inventory)
+                .await?;
         }
         Ok(inventory)
+    }
+
+    async fn read_blackhole(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+        super::require_host_route(&route.prefix())?;
+        let family = if route.prefix().addr().is_ipv4() {
+            pb::AddressFamily::Ipv4Unicast as i32
+        } else {
+            pb::AddressFamily::Ipv6Unicast as i32
+        };
+        let mut inventory = BlackholeInventory::default();
+        self.walk_local_blackholes(family, Some(&route.prefix()), &mut inventory)
+            .await?;
+        if inventory
+            .routes
+            .iter()
+            .chain(inventory.expired.iter())
+            .any(|found| found.prefix() != route.prefix())
+            || inventory
+                .unrecognized
+                .iter()
+                .any(|found| found.prefix != route.prefix())
+        {
+            return Err(invalid(
+                "exact local route read returned a different prefix",
+            ));
+        }
+        let total = inventory.routes.len() + inventory.expired.len() + inventory.unrecognized.len();
+        if total == 0 {
+            return Ok(BlackholeRouteRead::Absent);
+        }
+        if total > 1 {
+            return Ok(BlackholeRouteRead::Ambiguous);
+        }
+        if !inventory.expired.is_empty() {
+            return Ok(BlackholeRouteRead::Expired);
+        }
+        if !inventory.unrecognized.is_empty() {
+            return Ok(BlackholeRouteRead::Changed);
+        }
+        let found = &inventory.routes[0];
+        if found == route {
+            Ok(BlackholeRouteRead::Same)
+        } else if found.owner() != route.owner() {
+            Ok(BlackholeRouteRead::Foreign)
+        } else {
+            Ok(BlackholeRouteRead::Changed)
+        }
     }
 }
 
@@ -2684,6 +2683,78 @@ impl ExportObserver for RustBgpdAnnouncer {
 }
 
 impl RustBgpdAnnouncer {
+    /// Walks retained local injected intent for one family to the last page.
+    /// Shared by the complete blackhole inventory and one exact-prefix read.
+    async fn walk_local_blackholes(
+        &self,
+        family: i32,
+        exact_prefix: Option<&ipnet::IpNet>,
+        inventory: &mut BlackholeInventory,
+    ) -> Result<()> {
+        let mut page_token = String::new();
+        let mut snapshot = None;
+        let mut received = 0_u64;
+        let (prefix_filter, prefix_filter_length, longer_prefixes) = match exact_prefix {
+            Some(prefix) => (
+                prefix.addr().to_string(),
+                u32::from(prefix.prefix_len()),
+                false,
+            ),
+            None => (String::new(), 0, false),
+        };
+        // A mutation mid-walk returns ABORTED, which fails the whole read.
+        loop {
+            let response = self
+                .rpc("ListReceivedRoutes", || async {
+                    pb::rib_service_client::RibServiceClient::new(self.channel.clone())
+                        .list_received_routes(self.request(pb::ListRoutesRequest {
+                            neighbor_address: "0.0.0.0".into(),
+                            afi_safi: family,
+                            page_size: ROUTE_PAGE_SIZE,
+                            page_token: page_token.clone(),
+                            prefix_filter: prefix_filter.clone(),
+                            prefix_filter_length,
+                            longer_prefixes,
+                            // Injected routes are not part of a startup
+                            // selection release, so a page read during one
+                            // is complete; `selection_release` is ignored.
+                            accept_releasing: true,
+                            // `live_paging` stays false: a live walk can
+                            // miss a row added behind its cursor, so every
+                            // page keeps the version fence.
+                            ..Default::default()
+                        }))
+                        .await
+                })
+                .await?;
+            let version = response
+                .page_version
+                .ok_or_else(|| invalid("local intent read carried no page version"))?;
+            let page = (version, response.total_count);
+            if *snapshot.get_or_insert(page) != page {
+                return Err(invalid("local intent changed during the read"));
+            }
+            // Count wire rows, including expired and unrecognized routes.
+            received += response.routes.len() as u64;
+            if received > response.total_count
+                || (response.next_page_token.is_empty() && received != response.total_count)
+            {
+                return Err(invalid("local intent read count mismatch"));
+            }
+            for route in response.routes {
+                decode_blackhole(route, family, inventory)?;
+            }
+            if response.next_page_token.is_empty() {
+                break;
+            }
+            if response.next_page_token == page_token {
+                return Err(invalid("local intent read did not advance"));
+            }
+            page_token = response.next_page_token;
+        }
+        Ok(())
+    }
+
     /// The one complete `ListNeighbors` walk shared by peer observations.
     async fn list_neighbors(&self) -> Result<pb::ListNeighborsResponse> {
         self.rpc("ListNeighbors", || async {

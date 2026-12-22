@@ -724,6 +724,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `error`; `details.renewed` in the answer and the audit entry names the
   rule. If the database doesn't confirm the renewal, the audit entry has
   `renewal_unconfirmed` instead.
+- **Orphan blackhole cleanup verifies the exact local route before deleting it.**
+  A blackhole withdrawn while reconciliation walked the speaker inventory could
+  be deleted and audited a second time. Cleanup now rereads that one local
+  path under the lifecycle lock before dispatch: an identical route is deleted
+  and audited once, an absent route is already gone with no audit, and a
+  changed, foreign, expired or ambiguous route is left untouched. A failed,
+  partial or timed-out read deletes nothing and retries on the next pass; a
+  timed-out read also skips the remaining orphan candidates for that pass,
+  while the rest of the pass still runs.
 - **TTL expiry no longer waits for a long FlowSpec or blackhole repair pass to
   finish.** During a long repair pass, a due-expiry check runs between repair
   candidates at most once per second outside the lifecycle lock. Orphan cleanup
