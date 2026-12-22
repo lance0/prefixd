@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import useSWR, { useSWRConfig } from "swr"
+import useSWR, { useSWRConfig, type ScopedMutator } from "swr"
 import useSWRInfinite from "swr/infinite"
 import * as api from "@/lib/api"
 
@@ -296,6 +296,11 @@ export function useApiTokens() {
     mutate,
   }
 }
+
+/** Rereads every configuration section after the controller reloads its files. */
+export const refreshConfiguration = (mutate: ScopedMutator) => Promise.all(
+  ["config-settings", "config-playbooks", "config-inventory", "alerting-config", "correlation-config"].map((key) => mutate(key)),
+)
 
 // Config endpoints (read-only, no auto-refresh)
 export function useConfigSettings() {

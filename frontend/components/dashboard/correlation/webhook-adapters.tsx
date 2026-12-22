@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useId, type ReactNode } from "react"
+import { useId, useRef, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { copyText } from "@/lib/clipboard"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -36,18 +36,15 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useCorrelationConfig } from "@/hooks/use-api"
+import { useConfigDraft, useStaleConfirmation } from "@/hooks/use-config-draft"
+import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
-import { useConfigRevision, useUnsavedChangesWarning } from "@/hooks/use-config-revision"
-import { serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
 import type {
-  CorrelationConfig,
-  CorrelationConfigResponse,
   WebhookAdapter,
   WebhookAuth,
   WebhookFieldMap,
 } from "@/lib/api"
-import { correlationChanges, correlationEquals, correlationSnapshot } from "@/lib/config-revision"
-import { ConfigRevisionAlerts, ConfigSyncError } from "@/components/dashboard/config-revision"
 import {
   Plus,
   Pencil,
@@ -56,132 +53,72 @@ import {
   Loader2,
   Copy,
 } from "lucide-react"
+import { CorrelationAlerts, SECRET_ENV_PREFIX } from "./correlation-alerts"
 
 // The adapter name is its source, so it follows the token source rule without underscores.
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
-const SECRET_ENV_PREFIX = "PREFIXD_WEBHOOK_"
 
-interface AdapterDialogState {
-  isNew: boolean
-  originalName?: string
-  snapshot: CorrelationConfig
-  touched: boolean
-}
-
-export function WebhookAdaptersEditor() {
-  const { data: server, error, isLoading, mutate } = useCorrelationConfig()
+export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) {
+  const response = useCorrelationConfig()
+  const { data, error, isLoading, mutate } = response
+  const doc = useConfigDraft(response, getCorrelationConfigResponse)
   const { isAdmin } = usePermissions()
-  const [dialog, setDialog] = useState<AdapterDialogState | null>(null)
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
+  const opener = useRef<Element | null>(null)
 
-  const correlation = useConfigRevision<CorrelationConfigResponse, CorrelationConfig>({
-    server,
-    error,
-    mutate,
-    extract: correlationSnapshot,
-    equals: correlationEquals,
-    draft: dialog ? dialog.snapshot : null,
-    forceDirty: dialog?.touched ?? false,
-    onFollow: (snapshot) => setDialog((previous) => {
-      if (!previous) return previous
-
-      if (!previous.isNew && previous.originalName && !(snapshot.webhook_adapters ?? []).some((adapter) => adapter.name === previous.originalName)) return null
-
-      return { ...previous, snapshot }
-    }),
-  })
-
-  useUnsavedChangesWarning(correlation.dirty)
-
-  const config = correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
-  const adapters = config?.webhook_adapters ?? []
-  const latest = correlation.latestSnapshot
-
-  const summary = correlation.baseSnapshot && latest
-    ? correlationChanges(correlation.baseSnapshot, latest)
-    : ""
-
-  const openNew = () => {
-    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
-
-    if (!snapshot) return
-    correlation.clearConflict()
-    setDialog({ isNew: true, snapshot, touched: false })
+  const show = (kind: "add" | "edit" | "remove", name = "") => {
+    opener.current = document.activeElement
+    doc.start()
+    setOpen({ kind, name })
   }
 
-  const openEdit = (adapter: WebhookAdapter) => {
-    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
-
-    if (!snapshot || !(snapshot.webhook_adapters ?? []).some((entry) => entry.name === adapter.name)) return
-    correlation.clearConflict()
-    setDialog({ isNew: false, originalName: adapter.name, snapshot, touched: false })
+  const close = () => {
+    doc.end()
+    setOpen(null)
   }
 
-  const closeDialog = () => {
-    setDialog(null)
-    correlation.clearConflict()
+  // These dialogs have no Radix trigger, so return focus to the button that opened them.
+  const returnFocus = (event: Event) => {
+    event.preventDefault()
+
+    if (opener.current instanceof HTMLElement) opener.current.focus()
   }
 
-  /** Saves the adapters; returns the controller's refusal reasons, or null once saved or conflicted. */
-  const handleUpsert = async (adapter: WebhookAdapter): Promise<string[] | null> => {
-    if (!dialog || !correlation.baseRevision) return ["The correlation configuration is not loaded. Retry."]
+  useStaleConfirmation(doc, open?.kind === "remove" ? open.name : null, close)
 
-    const list = [...(dialog.snapshot.webhook_adapters ?? [])]
+  const adapters = data?.config.webhook_adapters ?? []
+  const base = doc.base?.config
+  const baseAdapters = base?.webhook_adapters ?? []
+  const editing = open && base && open.kind !== "remove" ? open : null
 
-    if (!dialog.isNew && dialog.originalName) {
-      const idx = list.findIndex((entry) => entry.name === dialog.originalName)
+  /** This adapter in place of the one being edited, or at the end when it is new. */
+  const withAdapter = (adapter: WebhookAdapter) => editing?.kind === "edit"
+    ? baseAdapters.map((existing) => (existing.name === editing.name ? adapter : existing))
+    : [...baseAdapters, adapter]
 
-      if (idx >= 0) list[idx] = adapter
-      else list.push(adapter)
-    } else {
-      list.push(adapter)
-    }
+  /** Saves the adapters; throws the controller's refusal. */
+  const persist = async (next: WebhookAdapter[]) => {
+    if (!base || !(await doc.save((revision) => updateCorrelationConfig({ ...base, webhook_adapters: next }, revision)))) return
+    toast.success("Webhook adapters saved")
+    setOpen(null)
+  }
 
-    const next: CorrelationConfig = {
-      ...dialog.snapshot,
-      webhook_adapters: list,
-    }
-
+  const handleDelete = async (name: string) => {
     try {
-      const response = await updateCorrelationConfig(next, correlation.baseRevision)
-      await correlation.commitSave(response)
-      toast.success("Webhook adapters saved")
-      setDialog(null)
-
-      return null
+      await persist(baseAdapters.filter((adapter) => adapter.name !== name))
     } catch (e) {
-      if (e instanceof Error && await correlation.reportConflict(e)) return null
-
-      return e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"]
+      toast.error("Failed to save", { description: e instanceof Error ? serverErrors(e).join(" ") : undefined })
     }
   }
 
-  const handleDelete = async () => {
-    if (!deleteTarget || !config || !correlation.baseRevision) return
-    const name = deleteTarget
-    setDeleteTarget(null)
-
-    const next: CorrelationConfig = {
-      ...config,
-      webhook_adapters: (config.webhook_adapters ?? []).filter((adapter) => adapter.name !== name),
-    }
-
-    try {
-      const response = await updateCorrelationConfig(next, correlation.baseRevision)
-      await correlation.commitSave(response)
-      toast.success("Webhook adapters saved")
-    } catch (e) {
-      if (e instanceof Error && await correlation.reportConflict(e)) {
-        toast.error("The configuration changed. Review it and try again.")
-      } else {
-        toast.error("Failed to save", {
-          description: e instanceof Error ? serverErrors(e).join(" ") : "Failed to update webhook adapters",
-        })
-      }
-    }
+  const handleLoad = () => {
+    if (open?.kind === "edit" && !doc.newer?.config.webhook_adapters?.some((adapter) => adapter.name === open.name)) {
+      toast.warning(`Adapter "${open.name}" was removed in the newer version.`)
+      close()
+    } else doc.start()
   }
 
-  if (isLoading && !error && !config) {
+  if (isLoading && !error) {
     return (
       <Card>
         <CardHeader>
@@ -194,7 +131,7 @@ export function WebhookAdaptersEditor() {
     )
   }
 
-  if (error && !config) {
+  if (error && !data) {
     return (
       <Card>
         <CardHeader>
@@ -211,10 +148,6 @@ export function WebhookAdaptersEditor() {
     )
   }
 
-  const initialAdapter = dialog && !dialog.isNew && dialog.originalName
-    ? (dialog.snapshot.webhook_adapters ?? []).find((adapter) => adapter.name === dialog.originalName) ?? null
-    : null
-
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
@@ -228,13 +161,15 @@ export function WebhookAdaptersEditor() {
           <Button
             size="sm"
             variant="outline"
-            onClick={openNew}
+            onClick={() => show("add")}
+            disabled={locked}
           >
             <Plus className="h-3 w-3 mr-1" /> Add adapter
           </Button>
         )}
       </CardHeader>
       <CardContent className="space-y-2">
+        {isAdmin && locked ? <p className="text-xs text-muted-foreground">Save or cancel the correlation settings before you change adapters.</p> : null}
         <p className="text-xs text-muted-foreground">
           Generic webhook endpoints at{" "}
           <code className="px-1 py-0.5 bg-muted rounded">
@@ -259,77 +194,58 @@ export function WebhookAdaptersEditor() {
                 key={a.name}
                 adapter={a}
                 canEdit={isAdmin}
-                onEdit={() => openEdit(a)}
-                onDelete={() => setDeleteTarget(a.name)}
+                locked={locked}
+                onEdit={() => show("edit", a.name)}
+                onDelete={() => show("remove", a.name)}
               />
             ))}
           </div>
         )}
       </CardContent>
 
-      <AdapterDialog
-        open={dialog != null}
-        onOpenChange={(o) => {
-          if (!o) closeDialog()
-        }}
-        initial={initialAdapter}
-        existingNames={adapters.map((a) => a.name)}
-        onSubmit={handleUpsert}
-        onDirty={() => setDialog((previous) => previous && !previous.touched ? { ...previous, touched: true } : previous)}
-        saveBlocked={correlation.saveBlocked}
-        revisionAlerts={dialog && correlation.dirty ? (
-          <ConfigRevisionAlerts
-            conflictKind={correlation.conflictKind}
-            summary={summary}
-            reviewOpen={correlation.reviewOpen}
-            reviewContent={latest ? (
-              <dl className="space-y-1">
-                {(latest.webhook_adapters ?? []).map((adapter) => (
-                  <div key={adapter.name}>
-                    <dt className="font-mono font-medium text-foreground">{adapter.name}</dt>
-                    <dd className="text-muted-foreground">
-                      {adapter.enabled ? "enabled" : "disabled"} · auth {adapter.auth.type}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            ) : undefined}
-            syncError={correlation.syncError}
-            refreshing={correlation.refreshing}
-            onReview={() => correlation.setReviewOpen(true)}
-            onCloseReview={() => correlation.setReviewOpen(false)}
-            onKeepDraft={() => correlation.rebaseDraft()}
-            onRefresh={() => { void correlation.refresh() }}
-            onDiscard={async () => {
-              const fresh = await correlation.discardDraft()
-
-              if (fresh) closeDialog()
-            }}
-          />
-        ) : correlation.syncError ? (
-          <ConfigSyncError
-            error={correlation.syncError}
-            onRetry={() => { void correlation.refresh() }}
-            retrying={correlation.refreshing}
-          />
-        ) : null}
-      />
+      {editing && base ? (
+        <AdapterDialog
+          key={`${editing.name}:${doc.base?.revision}`}
+          onClose={close}
+          onCloseAutoFocus={returnFocus}
+          initial={baseAdapters.find((adapter) => adapter.name === editing.name) ?? newAdapter()}
+          existingNames={baseAdapters.map((adapter) => adapter.name)}
+          isNew={editing.kind === "add"}
+          busy={doc.busy}
+          saveBlocked={doc.saveBlocked}
+          onSubmit={(adapter) => persist(withAdapter(adapter))}
+          alerts={(adapter) => (
+            <CorrelationAlerts draft={doc} mine={{ ...base, webhook_adapters: withAdapter(adapter) }} onLoad={handleLoad} />
+          )}
+        />
+      ) : null}
 
       <AlertDialog
-        open={deleteTarget !== null}
-        onOpenChange={(o) => !o && setDeleteTarget(null)}
+        open={open?.kind === "remove"}
+        onOpenChange={(next) => { if (!next && !doc.busy) close() }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent onCloseAutoFocus={returnFocus}>
           <AlertDialogHeader>
             <AlertDialogTitle>Remove webhook adapter?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will disable the <code>/v1/signals/webhook/{deleteTarget}</code>{" "}
+              This will disable the <code>/v1/signals/webhook/{open?.name}</code>{" "}
               endpoint. Existing events are unaffected. You can re-add it later.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {base ? <CorrelationAlerts draft={doc} mine={base} onLoad={close} /> : null}
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { void handleDelete() }}>Remove</AlertDialogAction>
+            <AlertDialogCancel disabled={doc.busy}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(event) => {
+                // The confirmation stays until the controller answers.
+                event.preventDefault()
+
+                if (open) void handleDelete(open.name)
+              }}
+              disabled={doc.busy || doc.saveBlocked}
+            >
+              {doc.busy ? "Removing…" : "Remove"}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -340,11 +256,13 @@ export function WebhookAdaptersEditor() {
 function AdapterRow({
   adapter,
   canEdit,
+  locked,
   onEdit,
   onDelete,
 }: {
   adapter: WebhookAdapter
   canEdit: boolean
+  locked: boolean
   onEdit: () => void
   onDelete: () => void
 }) {
@@ -400,6 +318,7 @@ function AdapterRow({
             className="h-7 w-7 p-0"
             aria-label="Edit adapter"
             onClick={onEdit}
+            disabled={locked}
           >
             <Pencil className="h-3 w-3" />
           </Button>
@@ -409,6 +328,7 @@ function AdapterRow({
             className="h-7 w-7 p-0 text-destructive hover:text-destructive"
             aria-label="Remove adapter"
             onClick={onDelete}
+            disabled={locked}
           >
             <Trash2 className="h-3 w-3" />
           </Button>
@@ -419,89 +339,67 @@ function AdapterRow({
 }
 
 function AdapterDialog({
-  open,
-  onOpenChange,
+  onClose,
+  onCloseAutoFocus,
   initial,
   existingNames,
+  isNew,
+  busy,
+  saveBlocked,
   onSubmit,
-  onDirty,
-  saveBlocked = false,
-  revisionAlerts,
+  alerts,
 }: {
-  open: boolean
-  onOpenChange: (o: boolean) => void
-  initial: WebhookAdapter | null
+  onClose: () => void
+  onCloseAutoFocus: (event: Event) => void
+  initial: WebhookAdapter
   existingNames: string[]
-  onSubmit: (a: WebhookAdapter) => Promise<string[] | null>
-  onDirty?: () => void
-  saveBlocked?: boolean
-  revisionAlerts?: ReactNode
+  isNew: boolean
+  busy: boolean
+  saveBlocked: boolean
+  onSubmit: (a: WebhookAdapter) => Promise<void>
+  alerts: (a: WebhookAdapter) => ReactNode
 }) {
   const id = useId()
-  const [form, setFormState] = useState<WebhookAdapter>(initial ?? newAdapter())
-
-  const setForm = (next: WebhookAdapter) => {
-    onDirty?.()
-    setFormState(next)
-  }
-
-  const [saving, setSaving] = useState(false)
+  const [form, setForm] = useState<WebhookAdapter>(initial)
   const [refused, setRefused] = useState<string[]>([])
-
-  // Reset form whenever `initial` changes (dialog opened for a different adapter or a clean follow).
-  useEffect(() => {
-    setFormState(initial ?? newAdapter())
-    setRefused([])
-  }, [initial])
-
-  const isNew = !existingNames.includes(form.name)
   const errors = validateAdapter(form, existingNames, isNew)
-  const canSave = errors.length === 0
   const auth = form.auth
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial)
+  useUnsavedChanges(dirty)
 
   const handleSave = async () => {
-    if (!canSave || saveBlocked) return
-    setSaving(true)
     setRefused([])
 
     try {
-      setRefused((await onSubmit(form)) ?? [])
-    } finally {
-      setSaving(false)
+      await onSubmit(form)
+    } catch (e) {
+      // A refused save keeps the editor open with the controller's reasons.
+      setRefused(e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"])
     }
   }
 
+  const requestClose = () => {
+    if (!busy && (!dirty || confirmDiscard())) onClose()
+  }
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(o) => {
-        // A save in flight closes this editor when it lands, so the editor stays until then:
-        // dismissing it early would let that completion close a newer one.
-        if (saving) return
-        onOpenChange(o)
-
-        if (o && initial) setFormState(initial)
-
-        if (o && !initial) setFormState(newAdapter())
-      }}
-    >
-      <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+    <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="max-w-2xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="text-sm">
-            {initial && existingNames.includes(initial.name)
-              ? `Edit ${initial.name}`
-              : "New webhook adapter"}
+            {isNew ? "New webhook adapter" : `Edit ${initial.name}`}
           </DialogTitle>
         </DialogHeader>
 
-        <div className="space-y-4 text-xs">
-          {revisionAlerts}
+        {alerts(form)}
+
+        <fieldset disabled={busy} className="min-w-0 space-y-4 text-xs disabled:pointer-events-none">
           <Field
             label="Name"
             hint="URL path segment and the adapter's source: lowercase letters, digits and hyphens, starting with a letter or digit"
             value={form.name}
             onChange={(v) => setForm({ ...form, name: v })}
-            disabled={initial !== null && existingNames.includes(initial.name)}
+            disabled={!isNew}
             error={
               !NAME_PATTERN.test(form.name) ? "Must match ^[a-z0-9][a-z0-9-]{0,63}$" : undefined
             }
@@ -562,7 +460,7 @@ function AdapterDialog({
                 <Field
                   label="Secret env var"
                   hint={`A controller environment variable starting with ${SECRET_ENV_PREFIX}, holding at least 32 bytes. Only the name is saved here.`}
-                  value={auth.secret_env}
+                  value={auth.secret_env ?? ""}
                   onChange={(v) =>
                     setForm({
                       ...form,
@@ -654,23 +552,23 @@ function AdapterDialog({
               ))}
             </div>
           )}
-        </div>
+        </fieldset>
 
         <DialogFooter>
           <Button
             variant="outline"
             size="sm"
-            onClick={() => onOpenChange(false)}
-            disabled={saving}
+            onClick={requestClose}
+            disabled={busy}
           >
             Cancel
           </Button>
           <Button
             size="sm"
             onClick={handleSave}
-            disabled={!canSave || saving || saveBlocked}
+            disabled={errors.length > 0 || busy || saveBlocked}
           >
-            {saving ? (
+            {busy ? (
               <Loader2 className="h-3 w-3 mr-1 animate-spin" />
             ) : (
               <Save className="h-3 w-3 mr-1" />
@@ -852,7 +750,7 @@ export function validateAdapter(
   // The controller skips the credential checks for a disabled adapter until it is enabled.
   if (adapter.auth.type === "hmac" && !adapter.auth.secret_env) {
     errors.push("auth.secret_env is required for HMAC")
-  } else if (adapter.enabled && adapter.auth.type === "hmac" && !adapter.auth.secret_env.startsWith(SECRET_ENV_PREFIX)) {
+  } else if (adapter.enabled && adapter.auth.type === "hmac" && !adapter.auth.secret_env?.startsWith(SECRET_ENV_PREFIX)) {
     errors.push(`auth.secret_env must start with ${SECRET_ENV_PREFIX}`)
   }
 

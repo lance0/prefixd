@@ -1,12 +1,13 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState } from "react"
 import * as yaml from "js-yaml"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { StatusPill } from "@/components/dashboard/status-pill"
 import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
+import { toYaml } from "@/lib/config-revision"
 import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
 
 /**
@@ -45,11 +46,7 @@ function isMapping(value: JsonValue | undefined): value is YamlMapping {
 // Every field the API sent is written out, including `rules` steps and keys this editor
 // does not know, so applying an untouched or edited document never drops one. Null
 // fields, which the API sends for unset options, are left out.
-export function playbooksToYaml(playbooks: ConfigPlaybook[]): string {
-  const document = JSON.parse(JSON.stringify({ playbooks }, (_key, value) => value ?? undefined))
-
-  return yaml.dump(document, { lineWidth: 120, noRefs: true })
-}
+const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks })
 
 interface ParsedPlaybooks {
   playbooks?: ConfigPlaybook[]
@@ -162,35 +159,12 @@ function fitsForm(entry: JsonValue) {
   })
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, resetToken = 0, revisionAlerts, onRequestDiscard }: EditorProps) {
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
 
   const hasChanges = text !== initialYaml
-  const textRef = useRef(text)
-  textRef.current = text
-  const initialRef = useRef(initialPlaybooks)
-  const initialYamlRef = useRef(initialYaml)
-  const resetRef = useRef(resetToken)
-
-  useLayoutEffect(() => {
-    const initialChanged = initialRef.current !== initialPlaybooks
-    const resetChanged = resetRef.current !== resetToken
-
-    if (!initialChanged && !resetChanged) return
-
-    const wasDirty = textRef.current !== initialYamlRef.current
-
-    initialRef.current = initialPlaybooks
-    initialYamlRef.current = initialYaml
-    resetRef.current = resetToken
-
-    if (resetChanged || !wasDirty) {
-      setText(initialYaml)
-      setSaveErrors([])
-    }
-  }, [initialPlaybooks, initialYaml, resetToken])
 
   const { playbooks: parsed, error, fitsForm: compatible } = useMemo(() => parseYaml(text), [text])
   const allErrors = error ? [error] : parsed ? validatePlaybooks(parsed) : []
@@ -200,26 +174,16 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const handleDiscard = useCallback(() => {
-    if (onRequestDiscard) {
-      onRequestDiscard()
-
-      return
-    }
-
     setText(initialYaml)
     setSaveErrors([])
-  }, [initialYaml, onRequestDiscard])
+  }, [initialYaml])
 
   const handleSave = useCallback(async () => {
     if (!parsed) return
     setSaveErrors([])
 
     try {
-      const result = await onSave(parsed)
-
-      if (result && !result.ok && !result.conflict) {
-        setSaveErrors(result.errors ?? ["Failed to save playbooks"])
-      }
+      await onSave(parsed)
     } catch (e) {
       setSaveErrors(e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"])
     }
@@ -227,7 +191,6 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
 
   return (
     <div className="space-y-3">
-      {revisionAlerts}
       {onDraft && !compatible && !allErrors.length && (
         <p role="alert" className="text-xs text-warning">The form cannot preserve this YAML. Check for blank values, unknown keys or incorrect field types.</p>
       )}
@@ -235,12 +198,14 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
         {hasChanges && (
           <StatusPill tone="warning">Unsaved changes</StatusPill>
         )}
-        <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving}>
+        <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving || discardBlocked}>
           <Undo2 className="h-3.5 w-3.5 mr-1.5" />
           Discard
         </Button>
         <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} />
       </div>
+
+      {alerts?.(() => text)}
 
       <SaveErrors errors={saveErrors} />
 

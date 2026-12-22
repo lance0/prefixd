@@ -127,7 +127,7 @@ it("locks the order and form fields during a pending save", async () => {
   }
 
   fireEvent.click(button("Saving…"))
-  expect(controller.calls("PUT", path)).toHaveLength(1)
+  await waitFor(() => expect(controller.calls("PUT", path)).toHaveLength(1))
   pending.resolve(json({}))
   await waitFor(() => expect(source).not.toBeInTheDocument())
   expect(screen.getByText(/Source: sensor/)).toBeVisible()
@@ -151,9 +151,8 @@ it("locks YAML during a pending save and reloads the submitted draft", async () 
   expect(editor).toHaveAttribute("readonly")
   expect(button("Form")).toBeDisabled()
   pending.resolve(json({}))
-  await waitFor(() => expect(editor).toHaveDisplayValue(/name: renamed/))
-  expect(editor).not.toHaveAttribute("readonly")
-  expect(button("Form")).toBeEnabled()
+  await waitFor(() => expect(editor).not.toBeInTheDocument())
+  expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/name: renamed/)
 })
 
 it.each(["form", "yaml"])("unlocks %s after a refused pending save", async (view) => {
@@ -194,9 +193,9 @@ it("stays in YAML after Apply refreshes the file", async () => {
   const editor = await openYaml()
   fireEvent.change(editor, { target: { value: JSON.stringify({ playbooks: [{ ...base, name: "changed" }] }) } })
   fireEvent.click(button("Apply"))
-  await waitFor(() => expect(editor).toHaveDisplayValue(/changed/))
+  await waitFor(() => expect(editor).not.toBeInTheDocument())
   expect(button("YAML")).toHaveAttribute("aria-pressed", "true")
-  expect(screen.getByLabelText("Playbooks YAML")).toBe(editor)
+  expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/changed/)
 })
 
 it("sends the same Apply payload with or without a form round trip", async () => {

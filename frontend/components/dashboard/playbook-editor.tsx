@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState, useId, type ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -13,28 +13,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
+import { toYaml } from "@/lib/config-revision"
 import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
 
 const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
 
-export interface PlaybookSaveResult {
-  ok: boolean
-  conflict?: boolean
-  errors?: string[]
-}
-
 export interface EditorProps {
   seed?: ConfigPlaybook[]
   onDraft?: (current: ConfigPlaybook[] | null) => void
-  onDirtyChange?: (dirty: boolean) => void
   playbooks: ConfigPlaybook[]
-  onSave: (playbooks: ConfigPlaybook[]) => Promise<PlaybookSaveResult | void> | PlaybookSaveResult | void
-  saving: boolean
+  onDirtyChange?: (dirty: boolean) => void
+  /** Resolves to false when a conflict refused the save, which `alerts` explains. */
+  onSave: (playbooks: ConfigPlaybook[]) => Promise<boolean | void>
   saveBlocked?: boolean
-  resetToken?: number
-  revisionAlerts?: ReactNode
-  onRequestDiscard?: () => void
+  discardBlocked?: boolean
+  /** Conflict notices for the draft, given as YAML. */
+  alerts?: (draft: () => string) => ReactNode
+  saving: boolean
 }
 
 type DraftStep = PlaybookStep & { _id: string }
@@ -76,7 +72,7 @@ function toDraft(playbooks: ConfigPlaybook[]): DraftPlaybook[] {
 }
 
 // null and an absent key mean the same thing to the API; compare them as equal.
-export function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
+function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
   return JSON.stringify(a, (_key, value) => value ?? undefined) === JSON.stringify(b, (_key, value) => value ?? undefined)
 }
 
@@ -425,7 +421,7 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, resetToken = 0, revisionAlerts, onRequestDiscard, customers, inventoryLoading, sources = [] }: EditorProps & {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, customers, inventoryLoading, sources = [] }: EditorProps & {
   customers?: ConfigCustomer[]
   inventoryLoading?: boolean
   sources?: string[]
@@ -442,31 +438,6 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
   const hasChanges = invalidFloor || !samePlaybooks(apiDraft, initialPlaybooks)
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
-
-  const draftRef = useRef(draft)
-  draftRef.current = draft
-  const initialRef = useRef(initialPlaybooks)
-  const resetRef = useRef(resetToken)
-
-  useLayoutEffect(() => {
-    const initialChanged = initialRef.current !== initialPlaybooks
-    const resetChanged = resetRef.current !== resetToken
-
-    if (!initialChanged && !resetChanged) return
-
-    const wasDirty = draftRef.current.some((item) => Object.values(item._floors).some((raw) => !validFloor(raw))) ||
-      !samePlaybooks(toApiPlaybooks(draftRef.current), initialRef.current)
-
-    initialRef.current = initialPlaybooks
-    resetRef.current = resetToken
-
-    if (resetChanged || !wasDirty) {
-      setDraft(toDraft(initialPlaybooks))
-      setRefusal(undefined)
-    }
-
-    if (resetChanged) setEditingIndex(null)
-  }, [initialPlaybooks, resetToken])
 
   useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
@@ -486,16 +457,10 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
   }, [draft.length])
 
   const handleDiscard = useCallback(() => {
-    if (onRequestDiscard) {
-      onRequestDiscard()
-
-      return
-    }
-
     setDraft(toDraft(initialPlaybooks))
     setRefusal(undefined)
     setEditingIndex(null)
-  }, [initialPlaybooks, onRequestDiscard])
+  }, [initialPlaybooks])
 
   function move(index: number, target: number) {
     if (saving || target < 0 || target >= draft.length) return
@@ -511,14 +476,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
     setRefusal(undefined)
 
     try {
-      const result = await onSave(apiDraft)
-
-      if (!result || result.ok) {
-        setEditingIndex(null)
-        setRefusal(undefined)
-      } else if (!result.conflict) {
-        setRefusal({ draft, errors: result.errors ?? ["Failed to save playbooks"] })
-      }
+      if ((await onSave(apiDraft)) !== false) setEditingIndex(null)
     } catch (e) {
       setRefusal({ draft, errors: e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"] })
     }
@@ -526,7 +484,6 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
 
   return (
     <div className="space-y-3">
-      {revisionAlerts}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button variant="outline" size="sm" onClick={addPlaybook} disabled={invalidFloor || saving}>
           <Plus className="h-3.5 w-3.5 mr-1.5" />
@@ -536,13 +493,15 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
           <span className={`min-w-32 ${hasChanges ? "" : "invisible"}`} aria-live="polite">
             <StatusPill tone="warning">{hasChanges ? "Unsaved changes" : "No changes"}</StatusPill>
           </span>
-          <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving}>
+          <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving || discardBlocked}>
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
           <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0 || saveBlocked} onSave={handleSave} />
         </div>
       </div>
+
+      {alerts?.(() => toYaml({ playbooks: apiDraft }))}
 
       <SaveErrors errors={saveErrors.filter((error) => coverageIndex(error) >= draft.length)} />
 

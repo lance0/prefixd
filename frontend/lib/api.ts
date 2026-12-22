@@ -2447,6 +2447,9 @@ export interface ConfigPlaybooksResponse {
   revision: string
 }
 
+// Editors save against these answers, so a read must not join one that started before a save.
+const UNSHARED: RequestInit = { cache: "no-store" }
+
 export async function getConfigSettings(): Promise<ConfigSettingsResponse> {
   return fetchApi<ConfigSettingsResponse>("/v1/config/settings")
 }
@@ -2456,7 +2459,7 @@ export async function getConfigInventory(): Promise<ConfigInventoryResponse> {
 }
 
 export async function getConfigPlaybooks(): Promise<ConfigPlaybooksResponse> {
-  return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks")
+  return fetchApi<ConfigPlaybooksResponse>("/v1/config/playbooks", UNSHARED)
 }
 
 export async function updatePlaybooks(playbooks: ConfigPlaybook[], revision: string): Promise<ConfigPlaybooksResponse> {
@@ -2556,7 +2559,7 @@ export interface AlertingTestResponse {
 }
 
 export async function getAlertingConfig(): Promise<AlertingConfigResponse> {
-  return fetchApi<AlertingConfigResponse>("/v1/config/alerting")
+  return fetchApi<AlertingConfigResponse>("/v1/config/alerting", UNSHARED)
 }
 
 export async function testAlerting(): Promise<AlertingTestResponse> {
@@ -2729,7 +2732,7 @@ export interface WebhookFieldMap {
 }
 
 export type WebhookAuth =
-  | { type: "hmac"; secret_env: string; header: string; algorithm: string }
+  | { type: "hmac"; /** Left out when it is not a PREFIXD_WEBHOOK_ name. */ secret_env?: string; header: string; algorithm: string }
   | { type: "bearer" }
   | { type: "none" }
 
@@ -2764,7 +2767,7 @@ export interface CorrelationConfigResponse {
 }
 
 export async function getCorrelationConfigResponse(): Promise<CorrelationConfigResponse> {
-  return fetchApi<CorrelationConfigResponse>("/v1/config/correlation")
+  return fetchApi<CorrelationConfigResponse>("/v1/config/correlation", UNSHARED)
 }
 
 export async function getCorrelationConfig(): Promise<CorrelationConfig> {

@@ -19,6 +19,7 @@ import {
 import { LayoutDashboard, Shield, ShieldAlert, Activity, FileText, Zap, Database, FileCode, History, Waypoints } from "lucide-react"
 import { useMitigations, useEvents } from "@/hooks/use-api"
 import { requestMitigateNow } from "@/lib/mitigate-now"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 
 interface CommandPaletteProps {
   open: boolean
@@ -40,7 +41,8 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
   const runCommand = useCallback(
     (command: () => void) => {
       onOpenChange(false)
-      command()
+
+      if (confirmLeave()) command()
     },
     [onOpenChange],
   )

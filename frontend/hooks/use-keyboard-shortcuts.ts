@@ -3,6 +3,19 @@
 import { useEffect, useCallback, useRef } from "react"
 import { usePathname, useRouter } from "next/navigation"
 import { requestMitigateNow } from "@/lib/mitigate-now"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
+
+/** Pages opened by `g` and a letter. */
+const GO_TO = new Map([
+  ["o", "/"],
+  ["m", "/mitigations"],
+  ["e", "/events"],
+  ["r", "/correlation"],
+  ["a", "/audit-log"],
+  ["i", "/inventory"],
+  ["c", "/config"],
+  ["h", "/ip-history"],
+])
 
 interface KeyboardShortcutsOptions {
   onCommandPalette?: () => void
@@ -63,7 +76,8 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
       // n for Mitigate Now, for roles that can create a mitigation
       if (canMitigate && e.key === "n" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
-        requestMitigateNow(pathname, router)
+
+        if (confirmLeave("/mitigations")) requestMitigateNow(pathname, router)
 
         return
       }
@@ -92,39 +106,12 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
           gTimeoutRef.current = null
         }
 
-        switch (e.key) {
-          case "o":
-            e.preventDefault()
-            router.push("/")
-            break
-          case "m":
-            e.preventDefault()
-            router.push("/mitigations")
-            break
-          case "e":
-            e.preventDefault()
-            router.push("/events")
-            break
-          case "r":
-            e.preventDefault()
-            router.push("/correlation")
-            break
-          case "a":
-            e.preventDefault()
-            router.push("/audit-log")
-            break
-          case "i":
-            e.preventDefault()
-            router.push("/inventory")
-            break
-          case "c":
-            e.preventDefault()
-            router.push("/config")
-            break
-          case "h":
-            e.preventDefault()
-            router.push("/ip-history")
-            break
+        const href = GO_TO.get(e.key)
+
+        if (href) {
+          e.preventDefault()
+
+          if (confirmLeave(href)) router.push(href)
         }
       }
     },

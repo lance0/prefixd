@@ -1,988 +1,605 @@
+import { useEffect, useState, type ReactNode } from "react"
+import { SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
-import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
-import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
-import type {
-  AlertingConfigResponse,
-  AlertingDestination,
-  ConfigPlaybook,
-  ConfigPlaybooksResponse,
-  CorrelationConfig,
-  CorrelationConfigResponse,
-  WebhookAdapter,
-} from "@/lib/api"
-import {
-  deferred,
-  failure,
-  json,
-  operatorResponse,
-  renderApp,
-  settle,
-  signIn,
-  useFakeController,
-} from "./support/fake-controller"
+import { RequireAuth } from "@/components/require-auth"
+import { UserMenu } from "@/components/user-menu"
+import { diffLines } from "@/lib/config-revision"
+import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
-const BANNER = "Someone changed this configuration while you were editing."
+const PLAYBOOKS = "/v1/config/playbooks"
+const ALERTING = "/v1/config/alerting"
+const CORRELATION = "/v1/config/correlation"
+const CHANGED = "This configuration changed while you were editing."
 
-const playbook: ConfigPlaybook = {
-  name: "edge",
+const playbook = (name: string): ConfigPlaybook => ({
+  name,
   match: { vector: "udp_flood", scope: "prefix" },
   steps: [{ action: "police", rate_bps: 8_000_000, ttl_seconds: 120 }],
-}
+})
 
-const slack: AlertingDestination = { type: "slack", webhook_url: "https://hooks.example/secret", channel: "#alerts" }
+const slack = (channel: string): AlertingDestination => ({ type: "slack", webhook_url: "***", channel })
 
-const correlationConfig: CorrelationConfig = {
+const adapter = (description: string): WebhookAdapter => ({
+  name: "radware",
+  description,
   enabled: true,
-  window_seconds: 300,
+  auth: { type: "hmac", secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET", header: "X-Signature-SHA256", algorithm: "sha256" },
+  fields: { victim_ip: "$.victim_ip" },
+})
+
+const correlation = (window: number, weight = 1, description = "old"): CorrelationConfig => ({
+  enabled: true,
+  window_seconds: window,
   min_sources: 2,
   confidence_threshold: 0.5,
   default_weight: 1,
-  sources: {
-    fastnetmon: { weight: 1, type: "detector", confidence_mapping: {} },
-  },
-  webhook_adapters: [],
+  sources: { fastnetmon: { weight, type: "detector", confidence_mapping: {} } },
+  webhook_adapters: [adapter(description)],
+})
+
+type DocumentPath = typeof PLAYBOOKS | typeof ALERTING | typeof CORRELATION
+
+/** The part of a document a test sets; the rest keeps its running value. */
+interface DocumentBody {
+  playbooks?: ConfigPlaybook[]
+  destinations?: AlertingDestination[]
+  config?: CorrelationConfig
 }
 
-const adapter: WebhookAdapter = {
-  name: "radware",
-  description: "old description",
-  enabled: true,
-  auth: { type: "hmac", secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET", header: "X-Signature-SHA256", algorithm: "sha256" },
-  root_path: null,
-  fields: {
-    victim_ip: "$.victim_ip",
-    vector: null,
-    timestamp: null,
-    bps: null,
-    pps: null,
-    confidence: null,
-    source_id: null,
-    top_dst_ports: null,
-    top_src_ports: null,
-    action: null,
-  },
-  vector_map: {},
-  default_vector: null,
-  confidence_scale: null,
-  source_id_prefix: null,
-}
+/** The controller's three documents. A save is refused unless it names the running revision. */
+function createDocuments() {
+  const running = new Map<DocumentPath, DocumentBody & { revision: string }>([
+    [PLAYBOOKS, { revision: "rev-a", playbooks: [playbook("edge")] }],
+    [ALERTING, { revision: "rev-a", destinations: [slack("#old")] }],
+    [CORRELATION, { revision: "rev-a", config: correlation(300) }],
+  ])
 
-function playbooks(rev: string, list: ConfigPlaybook[] = [playbook]): ConfigPlaybooksResponse {
-  return {
-    playbooks: list,
-    total_playbooks: list.length,
-    loaded_at: rev.endsWith("-1") ? "2026-12-21T08:00:00Z" : "2026-12-21T09:00:00Z",
-    revision: rev,
+  const set = (path: DocumentPath, revision: string, body: DocumentBody) => {
+    running.set(path, { ...running.get(path), ...body, revision })
   }
+
+  const answer = (path: DocumentPath) => json({ events: [], loaded_at: "2026-12-21T08:00:00Z", ...running.get(path) })
+
+  for (const path of running.keys()) {
+    controller.route("GET", path, () => answer(path))
+    controller.route("PUT", path, (request) => {
+      const { revision, ...body } = JSON.parse(request.body ?? "")
+
+      if (revision !== running.get(path)?.revision) return conflict("version_changed")
+      set(path, `${revision}+`, body)
+
+      return answer(path)
+    })
+  }
+
+  return { set }
 }
 
-function alerting(rev: string, destinations: AlertingDestination[] = [slack], events: string[] = []): AlertingConfigResponse {
-  return { destinations, events, revision: rev }
-}
+let documents: ReturnType<typeof createDocuments>
+let confirm: MockInstance<typeof window.confirm>
 
-function correlation(rev: string, config: CorrelationConfig = correlationConfig): CorrelationConfigResponse {
-  return { config, loaded_at: "2026-12-21T08:00:00Z", revision: rev }
-}
-
-function conflict(reason?: string): Response {
-  return json({
-    code: "conflict_config_revision",
-    error: "configuration changed",
-    details: reason === undefined ? {} : { reason },
-  }, 409)
-}
-
-function admin() {
+beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
-}
-
-async function refetch(mutate: ReturnType<typeof renderApp>["mutate"], key: string) {
-  await act(async () => {
-    await mutate()(key).catch(() => {})
-  })
-}
-
-async function discardDraft() {
-  fireEvent.click(screen.getByRole("button", { name: "Discard my draft" }))
-  const dialog = await screen.findByRole("alertdialog", { name: "Discard your draft?" })
-  fireEvent.click(within(dialog).getByRole("button", { name: "Discard draft" }))
-  await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Discard your draft?" })).not.toBeInTheDocument())
-}
-
-interface PlaybookState {
-  response: ConfigPlaybooksResponse
-  fail?: boolean
-  put?: (body: { playbooks: ConfigPlaybook[]; revision: string }) => Response | Promise<Response>
-}
-
-interface AlertingState {
-  response: AlertingConfigResponse
-  fail?: boolean
-  put?: (body: AlertingConfigResponse) => Response
-}
-
-interface CorrelationState {
-  response: CorrelationConfigResponse
-  fail?: boolean
-  put?: (body: { config: CorrelationConfig; revision: string }) => Response
-}
-
-function playbookRoutes(state: PlaybookState) {
-  controller.route("GET", "/v1/config/settings", () => json({ settings: {} }))
+  controller.route("GET", "/v1/config/settings", () => json({ settings: {}, loaded_at: "2026-12-21T08:00:00Z" }))
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
-  controller.route("GET", "/v1/config/correlation", () => json(correlation("correlation-rev-1")))
-  controller.route("GET", "/v1/config/playbooks", () => state.fail ? failure(503, "playbooks unavailable") : json(state.response))
-  controller.route("PUT", "/v1/config/playbooks", (request) => {
-    // SAFETY: the test route wrote this request body.
-    const body = JSON.parse(request.body ?? "{}") as { playbooks: ConfigPlaybook[]; revision: string }
+  documents = createDocuments()
+  confirm = vi.spyOn(window, "confirm").mockReturnValue(true)
+})
 
-    if (state.put) return state.put(body)
-
-    state.response = playbooks("playbooks-rev-saved", body.playbooks)
-
-    return json(state.response)
-  })
+function conflict(reason: string) {
+  return json({ code: "conflict_config_revision", error: "configuration changed", details: { reason } }, 409)
 }
 
-function alertingRoutes(state: AlertingState) {
-  controller.route("GET", "/v1/config/alerting", () => state.fail ? failure(503, "alerting unavailable") : json(state.response))
-  controller.route("PUT", "/v1/config/alerting", (request) => {
-    // SAFETY: the test route wrote this request body.
-    const body = JSON.parse(request.body ?? "{}") as AlertingConfigResponse
+const button = (name: string | RegExp) => screen.getByRole("button", { name })
+const saves = (path: string) => controller.calls("PUT", path).map((request) => JSON.parse(request.body ?? ""))
 
-    if (state.put) return state.put(body)
-
-    state.response = alerting("alerting-rev-saved", body.destinations, body.events)
-
-    return json(state.response)
-  })
+async function refetch({ mutate }: ReturnType<typeof renderApp>, key: string) {
+  await act(async () => { await mutate()(key) })
 }
 
-function correlationRoutes(state: CorrelationState) {
-  controller.route("GET", "/v1/config/correlation", () => state.fail ? failure(503, "correlation unavailable") : json(state.response))
-  controller.route("GET", "/v1/config/playbooks", () => json(playbooks("playbooks-rev-1")))
-  controller.route("PUT", "/v1/config/correlation", (request) => {
-    // SAFETY: the test route wrote this request body.
-    const body = JSON.parse(request.body ?? "{}") as { config: CorrelationConfig; revision: string }
+async function openReview() {
+  const details = (await screen.findByText("Review the newer version")).closest("details")!
+  details.open = true
+  fireEvent(details, new Event("toggle"))
 
-    if (state.put) return state.put(body)
-
-    state.response = correlation("correlation-rev-saved", body.config)
-
-    return json(state.response)
-  })
+  return {
+    newer: await screen.findByRole("region", { name: "Newer saved version" }),
+    mine: screen.getByRole("region", { name: "Your draft" }),
+  }
 }
 
-describe("playbook workspace drafts", () => {
-  it("keeps a dirty draft through a newer version, review, and a knowing rebase", async () => {
-    admin()
-    const state = { response: playbooks("playbooks-rev-1") }
-    playbookRoutes(state)
-    const view = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "draft-sensor" } })
+interface Editor {
+  name: string
+  path: DocumentPath
+  key: string
+  render: () => ReturnType<typeof renderApp>
+  /** Opens the editor on the current version. */
+  open: () => Promise<void>
+  field: () => HTMLElement
+  save: () => HTMLElement
+  /** A document whose edited field holds `value`. */
+  body: (value: string) => DocumentBody
+  /** The edited field in a saved document. */
+  saved: (body: ReturnType<typeof JSON.parse>) => string
+  values: { old: string; mine: string; theirs: string }
+}
 
-    state.response = playbooks("playbooks-rev-2", [{ ...playbook, name: "newer" }])
-    await refetch(view.mutate, "config-playbooks")
+const configTab = () => renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
+const inDialog = () => within(screen.getByRole("dialog"))
 
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByText(/Playbooks changed: added newer/)).toBeInTheDocument()
-    expect(screen.getByLabelText("Source")).toHaveValue("draft-sensor")
-    expect(screen.getByRole("button", { name: "Save all" })).toBeDisabled()
+const editors: Editor[] = [
+  {
+    name: "playbook form",
+    path: PLAYBOOKS,
+    key: "config-playbooks",
+    render: () => renderApp(<ConfigPage />, { url: "/config?tab=playbooks" }),
+    open: async () => { fireEvent.click(await screen.findByRole("button", { name: /^Edit playbook/ })) },
+    field: () => screen.getByLabelText("Name"),
+    save: () => button(/Save all|Saving/),
+    body: (value) => ({ playbooks: [playbook(value)] }),
+    saved: (body) => body.playbooks[0].name,
+    values: { old: "edge", mine: "mine", theirs: "theirs" },
+  },
+  {
+    name: "alerting",
+    path: ALERTING,
+    key: "alerting-config",
+    render: () => renderApp(<ConfigPage />, { url: "/config?tab=alerting" }),
+    open: async () => {
+      if (!screen.queryByRole("button", { name: "Edit Slack destination 1" })) fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+      fireEvent.click(button("Edit Slack destination 1"))
+    },
+    field: () => screen.getByLabelText("Channel (legacy only)"),
+    save: () => button(/^(Save|Saving…)$/),
+    body: (value) => ({ destinations: [slack(value)] }),
+    saved: (body) => body.destinations[0].channel,
+    values: { old: "#old", mine: "#mine", theirs: "#theirs" },
+  },
+  {
+    name: "correlation settings",
+    path: CORRELATION,
+    key: "correlation-config",
+    render: configTab,
+    open: async () => { await screen.findByLabelText("Window (seconds)") },
+    field: () => screen.getByLabelText("Window (seconds)"),
+    save: () => button("Save"),
+    body: (value) => ({ config: correlation(Number(value)) }),
+    saved: (body) => String(body.config.window_seconds),
+    values: { old: "300", mine: "111", theirs: "222" },
+  },
+  {
+    name: "signal source",
+    path: CORRELATION,
+    key: "correlation-config",
+    render: configTab,
+    open: async () => { if (!screen.queryByRole("dialog")) fireEvent.click(await screen.findByRole("button", { name: "Edit" })) },
+    field: () => inDialog().getByLabelText("Weight"),
+    save: () => inDialog().getByRole("button", { name: "Save" }),
+    body: (value) => ({ config: correlation(300, Number(value)) }),
+    saved: (body) => String(body.config.sources.fastnetmon.weight),
+    values: { old: "1", mine: "3", theirs: "2" },
+  },
+  {
+    name: "webhook adapter",
+    path: CORRELATION,
+    key: "correlation-config",
+    render: configTab,
+    open: async () => { if (!screen.queryByRole("dialog")) fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" })) },
+    field: () => inDialog().getByLabelText("Description"),
+    save: () => inDialog().getByRole("button", { name: "Save" }),
+    body: (value) => ({ config: correlation(300, 1, value) }),
+    saved: (body) => body.config.webhook_adapters[0].description,
+    values: { old: "old", mine: "mine", theirs: "theirs" },
+  },
+]
 
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    const heading = await screen.findByRole("heading", { name: "New version" })
-    expect(heading).toHaveFocus()
-    expect(screen.getByText(/name: newer/)).toBeInTheDocument()
-    expect(screen.getByLabelText("Source")).toHaveValue("draft-sensor")
+const type = (editor: Editor, value: string) => fireEvent.change(editor.field(), { target: { value } })
 
-    fireEvent.click(screen.getByRole("button", { name: "Keep my draft on top of this version" }))
-    expect(screen.queryByText(BANNER)).toBeNull()
-    fireEvent.click(screen.getByRole("button", { name: "Save all" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/playbooks")[0]!.body ?? "")
-    expect(sent.revision).toBe("playbooks-rev-2")
-    expect(sent.playbooks[0].match.source).toBe("draft-sensor")
-  })
+/** Opens an editor and types a change into it. */
+async function draftIn(editor: Editor) {
+  const app = editor.render()
+  await editor.open()
+  type(editor, editor.values.mine)
 
-  it("keeps the draft and shows a retry when a refetch fails, then notices the newer version on retry", async () => {
-    admin()
-    const state: PlaybookState = { response: playbooks("playbooks-rev-1") }
-    playbookRoutes(state)
-    const view = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "draft-sensor" } })
+  return app
+}
 
-    state.fail = true
-    await refetch(view.mutate, "config-playbooks")
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Your draft is still here/)
-    expect(screen.getByLabelText("Source")).toHaveValue("draft-sensor")
+describe.each(editors)("$name", (editor) => {
+  const { path, key, values } = editor
 
-    state.fail = false
-    state.response = playbooks("playbooks-rev-2", [{ ...playbook, name: "newer" }])
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByLabelText("Source")).toHaveValue("draft-sensor")
-  })
+  it("keeps a refused draft beside the newer version, then saves an edit of that version", async () => {
+    await draftIn(editor)
+    documents.set(path, "rev-b", editor.body(values.theirs))
+    fireEvent.click(editor.save())
 
-  it("disables save after a 409 until review and sends the rebased revision", async () => {
-    admin()
-    let calls = 0
+    expect(await screen.findByText(CHANGED)).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText("Saving is off until you load the newer version.")).toBeInTheDocument())
+    expect(editor.save()).toBeDisabled()
+    expect(editor.field()).toHaveDisplayValue(values.mine)
 
-    const state: PlaybookState = { response: playbooks("playbooks-rev-1") }
+    const review = await openReview()
+    expect(review.newer).toHaveTextContent(values.theirs)
+    expect(review.mine).toHaveTextContent(values.mine)
+    expect(screen.queryByRole("button", { name: /keep my draft/i })).not.toBeInTheDocument()
 
-    state.put = (body) => {
-      calls += 1
+    confirm.mockReturnValueOnce(false)
+    fireEvent.click(button("Load the newer version"))
+    expect(editor.field()).toHaveDisplayValue(values.mine)
 
-      if (calls === 1) {
-        state.response = playbooks("playbooks-rev-2", [{ ...playbook, name: "newer" }])
+    fireEvent.click(button("Load the newer version"))
+    await editor.open()
+    expect(editor.field()).toHaveDisplayValue(values.theirs)
+    expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
 
-        return conflict("version_changed")
-      }
-
-      state.response = playbooks("playbooks-rev-saved", body.playbooks)
-
-      return json(state.response)
-    }
-
-    playbookRoutes(state)
-    renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "draft-sensor" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save all" }))
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByLabelText("Source")).toHaveValue("draft-sensor")
-    expect(screen.getByRole("button", { name: "Save all" })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save all" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(2))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/playbooks")[1]!.body ?? "")
-    expect(sent.revision).toBe("playbooks-rev-2")
-    expect(sent.playbooks[0].match.source).toBe("draft-sensor")
-  })
-
-  it("discards a dirty draft only after confirmation and loads the newer version", async () => {
-    admin()
-    const state = { response: playbooks("playbooks-rev-1") }
-    playbookRoutes(state)
-    const view = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "draft-sensor" } })
-
-    state.response = playbooks("playbooks-rev-2", [{ ...playbook, name: "newer" }])
-    await refetch(view.mutate, "config-playbooks")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    await discardDraft()
-
-    expect(await screen.findByRole("button", { name: "Edit playbook newer" })).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
-  })
-
-  it("follows a newer version while the editor is clean", async () => {
-    admin()
-    const state = { response: playbooks("playbooks-rev-1") }
-    playbookRoutes(state)
-    const view = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    expect(await screen.findByRole("button", { name: "Edit playbook edge" })).toBeInTheDocument()
-
-    state.response = playbooks("playbooks-rev-2", [{ ...playbook, name: "newer" }])
-    await refetch(view.mutate, "config-playbooks")
-
-    expect(await screen.findByRole("button", { name: "Edit playbook newer" })).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
-  })
-
-  it("uses the revision from a save response and ignores an older refetch landed during the save", async () => {
-    admin()
-    const firstSave = deferred<Response>()
-    const staleRead = deferred<Response>()
-    const sent: Array<{ playbooks: ConfigPlaybook[]; revision: string }> = []
-
-    const state: PlaybookState = { response: playbooks("playbooks-rev-1") }
-
-    state.put = (body) => {
-      sent.push(body)
-
-      if (sent.length === 1) return firstSave.promise
-      state.response = playbooks("playbooks-rev-3", body.playbooks)
-
-      return json(state.response)
-    }
-
-    playbookRoutes(state)
-    const view = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "draft-sensor" } })
-    controller.route("GET", "/v1/config/playbooks", () => staleRead.promise)
-    fireEvent.click(screen.getByRole("button", { name: "Save all" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
-
-    let pendingRead: Promise<unknown> = Promise.resolve()
-    await act(async () => {
-      pendingRead = view.mutate()("config-playbooks").catch(() => {})
-    })
-    await act(async () => {
-      firstSave.resolve(json(playbooks("playbooks-rev-2", sent[0]!.playbooks)))
-    })
-    await waitFor(() => expect(screen.getByText(/Source: draft-sensor/)).toBeInTheDocument())
-    await act(async () => {
-      staleRead.resolve(json(playbooks("playbooks-rev-1")))
-      await pendingRead
-    })
+    type(editor, values.mine)
+    fireEvent.click(editor.save())
+    await waitFor(() => expect(saves(path)).toHaveLength(2))
+    expect(saves(path).map((body) => body.revision)).toEqual(["rev-a", "rev-b"])
+    expect(editor.saved(saves(path)[1])).toBe(values.mine)
     await settle()
-    expect(screen.getByText(/Source: draft-sensor/)).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
+  })
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "second-edit" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save all" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(2))
-    expect(sent[1]!.revision).toBe("playbooks-rev-2")
-    expect(sent[1]!.playbooks[0]!.match.source).toBe("second-edit")
+  it("locks its fields while a save runs", async () => {
+    const reply = deferred<Response>()
+    controller.route("PUT", path, () => reply.promise)
+    await draftIn(editor)
+    const field = editor.field()
+    const lockedNow = () => field.matches(":disabled, [readonly]")
+    expect(lockedNow()).toBe(false)
+    fireEvent.click(editor.save())
+    expect(lockedNow()).toBe(true)
+    await waitFor(() => expect(saves(path)).toHaveLength(1))
+    expect(lockedNow()).toBe(true)
+
+    if (screen.queryByRole("dialog")) {
+      fireEvent.keyDown(field, { key: "Escape" })
+      expect(screen.getByRole("dialog")).toBeInTheDocument()
+    }
+
+    reply.resolve(failure(500, "disk full"))
+    await waitFor(() => expect(lockedNow()).toBe(false))
+    expect(field).toHaveDisplayValue(values.mine)
+  })
+
+  it("turns Save off when the controller sends no revision", async () => {
+    documents.set(path, "", {})
+    await draftIn(editor)
+    expect(screen.getAllByText("Saving from the dashboard is off.").length).toBeGreaterThan(0)
+    expect(editor.save()).toBeDisabled()
+  })
+
+  it("keeps the draft when the newer version cannot be read, until a retry reads it", async () => {
+    await draftIn(editor)
+    controller.route("PUT", path, () => conflict("version_changed"))
+    const answer = () => json({ ...editor.body(values.theirs), loaded_at: "2026-12-21T09:00:00Z", events: [], revision: "rev-b" })
+    let down = true
+    controller.route("GET", path, () => down ? failure(503) : answer())
+    fireEvent.click(editor.save())
+
+    expect(await screen.findByText("Saving is off until the newer version can be read.")).toBeInTheDocument()
+    expect(editor.field()).toHaveDisplayValue(values.mine)
+    expect(editor.save()).toBeDisabled()
+    expect(screen.queryByText("Review the newer version")).not.toBeInTheDocument()
+
+    down = false
+    fireEvent.click(within(screen.queryByRole("dialog") ?? document.body).getByRole("button", { name: "Retry" }))
+    expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
+    expect(editor.field()).toHaveDisplayValue(values.mine)
+  })
+
+  it("follows a revision that comes back", async () => {
+    const app = editor.render()
+    await editor.open()
+
+    for (const [revision, value] of [["rev-b", values.theirs], ["rev-a", values.old]]) {
+      if (screen.queryByRole("dialog")) fireEvent.click(inDialog().getByRole("button", { name: "Cancel" }))
+      documents.set(path, revision, editor.body(value))
+      await refetch(app, key)
+      await editor.open()
+      expect(editor.field()).toHaveDisplayValue(value)
+    }
+
+    type(editor, values.mine)
+    expect(editor.save()).toBeEnabled()
+  })
+
+  it("shows what another person saved while the reply was on its way", async () => {
+    await draftIn(editor)
+    controller.route("PUT", path, () => {
+      documents.set(path, "rev-c", editor.body(values.theirs))
+
+      return json({ ...editor.body(values.mine), loaded_at: "2026-12-21T09:00:00Z", events: [], revision: "rev-b" })
+    })
+    fireEvent.click(editor.save())
+    await waitFor(() => expect(controller.calls("GET", path)).toHaveLength(2))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await settle()
+    await editor.open()
+    expect(editor.field()).toHaveDisplayValue(values.theirs)
   })
 })
 
-describe("alerting panel drafts", () => {
-  async function openSlackChannel() {
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+describe("reads and saves", () => {
+  const settings = editors[2]
 
-    return screen.getByRole("textbox", { name: "Channel (legacy only)" })
-  }
+  it("does not join a read that started before the refusal", async () => {
+    const app = await draftIn(settings)
+    const old = deferred<Response>()
+    controller.route("GET", CORRELATION, () => old.promise)
+    act(() => { void app.mutate()("correlation-config") })
+    documents.set(CORRELATION, "rev-b", settings.body("222"))
+    controller.route("GET", CORRELATION, () => json({ config: correlation(222), loaded_at: "x", revision: "rev-b" }))
+    fireEvent.click(settings.save())
+    expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
 
-  it("keeps a dirty draft through a newer version, review, and a knowing rebase", async () => {
-    admin()
-    const state = { response: alerting("alerting-rev-1") }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-
-    state.response = alerting("alerting-rev-2", [{ ...slack, channel: "#latest" }])
-    await refetch(view.mutate, "alerting-config")
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByText("Destinations changed: changed Slack.")).toBeInTheDocument()
-    expect(screen.getByRole("textbox", { name: "Channel (legacy only)" })).toHaveValue("#draft")
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    expect(await screen.findByRole("heading", { name: "New version" })).toHaveFocus()
-    expect(screen.getByText(/#latest/)).toBeInTheDocument()
-    expect(screen.getByRole("textbox", { name: "Channel (legacy only)" })).toHaveValue("#draft")
-
-    fireEvent.click(screen.getByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body ?? "")
-    expect(sent.revision).toBe("alerting-rev-2")
-    expect(sent.destinations[0].channel).toBe("#draft")
+    old.resolve(json({ config: correlation(300), loaded_at: "x", revision: "rev-a" }))
+    await settle()
+    expect(screen.getByText("Review the newer version")).toBeInTheDocument()
   })
 
-  it("keeps the draft and shows a retry when a refetch fails", async () => {
-    admin()
-    const state: AlertingState = { response: alerting("alerting-rev-1") }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
+  it("reads again when a save's outcome is unknown", async () => {
+    await draftIn(settings)
+    controller.route("PUT", CORRELATION, () => {
+      documents.set(CORRELATION, "rev-b", settings.body("111"))
 
-    state.fail = true
-    await refetch(view.mutate, "alerting-config")
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Your draft is still here/)
-    expect(screen.getByRole("textbox", { name: "Channel (legacy only)" })).toHaveValue("#draft")
-
-    state.fail = false
-    state.response = alerting("alerting-rev-2", [{ ...slack, channel: "#latest" }])
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByRole("textbox", { name: "Channel (legacy only)" })).toHaveValue("#draft")
+      return failure(504, "gateway timeout")
+    })
+    fireEvent.click(settings.save())
+    expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
+    expect(settings.save()).toBeDisabled()
   })
 
-  it("disables save after a 409 until review and sends the rebased revision", async () => {
-    admin()
-    let calls = 0
-
-    const state: AlertingState = {
-      response: alerting("alerting-rev-1"),
-    }
-
-    state.put = (body) => {
-      calls += 1
-
-      if (calls === 1) {
-        state.response = alerting("alerting-rev-2", [{ ...slack, channel: "#latest" }])
-
-        return conflict("version_changed")
-      }
-
-      state.response = alerting("alerting-rev-saved", body.destinations, body.events)
-
-      return json(state.response)
-    }
-
-    alertingRoutes(state)
-    renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(2))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/alerting")[1]!.body ?? "")
-    expect(sent.revision).toBe("alerting-rev-2")
-    expect(sent.destinations[0].channel).toBe("#draft")
+  it("saves an HMAC adapter's variable name back with a settings change", async () => {
+    await draftIn(settings)
+    fireEvent.click(settings.save())
+    await waitFor(() => expect(saves(CORRELATION)).toHaveLength(1))
+    expect(saves(CORRELATION)[0].config.webhook_adapters[0].auth.secret_env).toBe("PREFIXD_WEBHOOK_RADWARE_SECRET")
+    await settle()
   })
 
-  it("points a file_changed refusal to reload, then offers review after the reload adopts a new revision", async () => {
-    admin()
+  it("lets one correlation editor at a time change the shared document", async () => {
+    await draftIn(settings)
 
-    const state: AlertingState = {
-      response: alerting("alerting-rev-1"),
-      put: () => conflict("file_changed"),
+    for (const name of ["Add source", "Edit", "Remove", "Add adapter", "Edit adapter", "Remove adapter"]) {
+      expect(button(name)).toBeDisabled()
     }
 
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(button("Cancel"))
+    expect(button("Add source")).toBeEnabled()
+    expect(button("Add adapter")).toBeEnabled()
+  })
+})
 
+describe("a file edited on disk", () => {
+  const alerting = editors[1]
+
+  it.each([["the same", "rev-a"], ["a newer", "rev-b"]])("reloads and clears the refusal with %s revision", async (_which, revision) => {
+    await draftIn(alerting)
+    controller.route("PUT", ALERTING, () => conflict("file_changed"))
+    controller.route("POST", "/v1/config/reload", () => {
+      documents.set(ALERTING, revision, {})
+
+      return json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" })
+    })
+    fireEvent.click(alerting.save())
     expect(await screen.findByText("This configuration file was edited on disk.")).toBeInTheDocument()
-    expect(screen.getByRole("link", { name: "Reload configuration" })).toHaveAttribute("href", "/config")
-    expect(screen.queryByRole("button", { name: "Review the new version" })).toBeNull()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
+    expect(alerting.save()).toBeDisabled()
 
-    state.response = alerting("alerting-rev-2", [{ ...slack, channel: "#latest" }])
-    await refetch(view.mutate, "alerting-config")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Review the new version" })).toBeInTheDocument()
-    expect(screen.getByRole("textbox", { name: "Channel (legacy only)" })).toHaveValue("#draft")
+    fireEvent.click(button("Reload configuration"))
+    await waitFor(() => expect(screen.queryByText("This configuration file was edited on disk.")).not.toBeInTheDocument())
+    expect(alerting.field()).toHaveDisplayValue("#mine")
+    expect(screen.queryByText("Review the newer version") !== null).toBe(revision === "rev-b")
+
+    if (revision === "rev-a") expect(alerting.save()).toBeEnabled()
+    else expect(alerting.save()).toBeDisabled()
   })
 
-  it("explains restart_required without offering review and disables save", async () => {
-    admin()
+  it("keeps the refusal and the draft when the reload fails", async () => {
+    await draftIn(alerting)
+    controller.route("PUT", ALERTING, () => conflict("file_changed"))
+    controller.route("POST", "/v1/config/reload", () => json({ code: "config_invalid", error: "alerting.yaml is invalid", details: {} }, 422))
+    fireEvent.click(alerting.save())
+    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+    expect(await screen.findByText(/alerting\.yaml is invalid/)).toBeInTheDocument()
+    expect(screen.getByText("This configuration file was edited on disk.")).toBeInTheDocument()
+    expect(alerting.field()).toHaveDisplayValue("#mine")
+  })
 
-    const state: AlertingState = {
-      response: alerting("alerting-rev-1"),
-      put: () => conflict("restart_required"),
-    }
-
-    alertingRoutes(state)
-    renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-
+  it("explains a required restart", async () => {
+    await draftIn(alerting)
+    controller.route("PUT", ALERTING, () => conflict("restart_required"))
+    fireEvent.click(alerting.save())
     expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeInTheDocument()
-    expect(screen.getByText(/alerting\.yaml/)).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Review the new version" })).toBeNull()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
+    expect(alerting.save()).toBeDisabled()
+    fireEvent.click(button("Check again"))
+    await waitFor(() => expect(alerting.save()).toBeEnabled())
   })
 
-  it("treats an unknown 409 reason as version_changed and offers review", async () => {
-    admin()
-
-    const state: AlertingState = {
-      response: alerting("alerting-rev-1"),
-      put: () => conflict("surprise"),
-    }
-
-    alertingRoutes(state)
-    renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Review the new version" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-  })
-
-  it("asks for the secret again when the newer version no longer has a masked destination", async () => {
-    admin()
-    const masked: AlertingDestination = { type: "slack", webhook_url: "***", channel: "#alerts" }
-    const state = { response: alerting("alerting-rev-1", [masked]) }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
-    fireEvent.click(screen.getByRole("checkbox", { name: "Operational incidents" }))
-
-    state.response = alerting("alerting-rev-2", [{ type: "discord", webhook_url: "https://discord.example/new" }])
-    await refetch(view.mutate, "alerting-config")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-
-    expect(await screen.findByText(/Re-enter the secret for a destination that is no longer in the newer configuration/)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-    fireEvent.click(screen.getByRole("button", { name: "Re-enter secret for Slack" }))
-    const secret = screen.getByLabelText("Webhook URL")
-    expect(secret).toHaveAttribute("placeholder", "Enter the secret again")
-    fireEvent.change(secret, { target: { value: "new-secret" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body ?? "")
-    expect(sent.revision).toBe("alerting-rev-2")
-    expect(sent.destinations[0].webhook_url).toBe("new-secret")
-  })
-
-  it("keeps a masked secret when the newer version still has its destination", async () => {
-    admin()
-    const masked: AlertingDestination = { type: "slack", webhook_url: "***", channel: "#alerts" }
-    const state = { response: alerting("alerting-rev-1", [masked]) }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
-    fireEvent.click(screen.getByRole("checkbox", { name: "Operational incidents" }))
-
-    state.response = alerting("alerting-rev-2", [{ ...masked, channel: "#alerts" }], ["mitigation.created"])
-    await refetch(view.mutate, "alerting-config")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    expect(screen.queryByText(/Re-enter the secret/)).toBeNull()
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled()
-  })
-
-  it("discards a dirty draft only after confirmation and loads the newer version", async () => {
-    admin()
-    const state = { response: alerting("alerting-rev-1") }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    const channel = await openSlackChannel()
-    fireEvent.change(channel, { target: { value: "#draft" } })
-
-    state.response = alerting("alerting-rev-2", [{ ...slack, channel: "#latest" }])
-    await refetch(view.mutate, "alerting-config")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    await discardDraft()
-
-    expect(await screen.findByText("#latest")).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
-    expect(screen.queryByRole("button", { name: "Save" })).toBeNull()
-  })
-
-  it("follows a newer version while the panel is clean", async () => {
-    admin()
-    const state = { response: alerting("alerting-rev-1") }
-    alertingRoutes(state)
-    const view = renderApp(<AlertingConfigPanel />)
-    expect(await screen.findByText("Slack")).toBeInTheDocument()
-
-    state.response = alerting("alerting-rev-2", [{ type: "discord", webhook_url: "https://discord.example/new" }])
-    await refetch(view.mutate, "alerting-config")
-
-    expect(await screen.findByText("Discord")).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
+  it("rereads every configuration section from the page's Reload", async () => {
+    controller.route("POST", "/v1/config/reload", () => json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" }))
+    renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
+    await screen.findByRole("button", { name: "Edit" })
+    documents.set(ALERTING, "rev-b", alerting.body("#reloaded"))
+    fireEvent.click(button("Reload"))
+    expect(await screen.findByText("#reloaded")).toBeInTheDocument()
   })
 })
 
-describe("correlation settings drafts", () => {
-  async function openSettings() {
-    const view = renderApp(<ConfigTab />, { url: "/correlation" })
-    const input = await screen.findByLabelText("Window (seconds)")
-    await settle()
-
-    return { view, input }
-  }
-
-  it("keeps a dirty draft through a newer version, review, and a knowing rebase", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, input } = await openSettings()
-    fireEvent.change(input, { target: { value: "400" } })
-
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, window_seconds: 600, min_sources: 3 })
-    await refetch(view.mutate, "correlation-config")
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByText("Fields changed: window, min sources.")).toBeInTheDocument()
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(400)
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    expect(await screen.findByRole("heading", { name: "New version" })).toHaveFocus()
-    expect(screen.getByText("600")).toBeInTheDocument()
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(400)
-
-    fireEvent.click(screen.getByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.window_seconds).toBe(400)
+describe("the draft in the review", () => {
+  it("leaves out typed secrets and names the ones to type again", async () => {
+    const alerting = editors[1]
+    await draftIn(alerting)
+    fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://hooks.example.net/typed-secret" } })
+    documents.set(ALERTING, "rev-b", alerting.body("#theirs"))
+    fireEvent.click(alerting.save())
+    const { mine } = await openReview()
+    expect(mine).toHaveTextContent("webhook_url: (typed secret, not shown)")
+    expect(mine).not.toHaveTextContent("typed-secret")
+    expect(screen.getByText(/Type these again: Slack 1 webhook URL\./)).toBeInTheDocument()
   })
 
-  it("keeps the draft and shows a retry when a refetch fails", async () => {
-    admin()
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, input } = await openSettings()
-    fireEvent.change(input, { target: { value: "400" } })
-
-    state.fail = true
-    await refetch(view.mutate, "correlation-config")
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Your draft is still here/)
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(400)
-
-    state.fail = false
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, window_seconds: 600 })
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(400)
+  it("copies unfinished YAML exactly as typed", async () => {
+    const copied = vi.fn()
+    vi.stubGlobal("isSecureContext", true)
+    vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { clipboard: { writeText: copied } }))
+    const app = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+    fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
+    const text = "playbooks:\n  - name: half\n   broken: [\n"
+    fireEvent.change(screen.getByLabelText("Playbooks YAML"), { target: { value: text } })
+    documents.set(PLAYBOOKS, "rev-b", { playbooks: [playbook("theirs")] })
+    await refetch(app, "config-playbooks")
+    await openReview()
+    fireEvent.click(button("Copy my draft"))
+    await waitFor(() => expect(copied).toHaveBeenCalledWith(text))
   })
 
-  it("disables save after a 409 until review and sends the rebased revision", async () => {
-    admin()
-    let calls = 0
-
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
-
-    state.put = (body) => {
-      calls += 1
-
-      if (calls === 1) {
-        state.response = correlation("correlation-rev-2", { ...correlationConfig, window_seconds: 600 })
-
-        return conflict("version_changed")
-      }
-
-      state.response = correlation("correlation-rev-saved", body.config)
-
-      return json(state.response)
-    }
-
-    correlationRoutes(state)
-    const { input } = await openSettings()
-    fireEvent.change(input, { target: { value: "400" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(400)
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(2))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[1]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.window_seconds).toBe(400)
-  })
-
-  it("discards a dirty draft only after confirmation and loads the newer version", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, input } = await openSettings()
-    fireEvent.change(input, { target: { value: "400" } })
-
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, window_seconds: 600 })
-    await refetch(view.mutate, "correlation-config")
-    expect(await screen.findByText(BANNER)).toBeInTheDocument()
-    await discardDraft()
-
-    expect(await screen.findByLabelText("Window (seconds)")).toHaveValue(600)
-    expect(screen.queryByText(BANNER)).toBeNull()
-  })
-
-  it("follows a newer version while the settings are clean", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view } = await openSettings()
-    expect(screen.getByLabelText("Window (seconds)")).toHaveValue(300)
-
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, window_seconds: 600 })
-    await refetch(view.mutate, "correlation-config")
-
-    expect(await screen.findByDisplayValue(600)).toBeInTheDocument()
-    expect(screen.queryByText(BANNER)).toBeNull()
+  it("marks added and removed lines, including moved ones", () => {
+    const changes = diffLines("a\nb\nc\nd", "a\nc\nb\nx\nd").filter((line) => line.change).map((line) => `${line.change} ${line.text}`)
+    expect(changes).toEqual(["removed b", "added b", "added x"])
   })
 })
 
-describe("signal source dialog drafts", () => {
-  async function openAddSource() {
-    const view = renderApp(<ConfigTab />, { url: "/correlation" })
-    await screen.findByLabelText("Window (seconds)")
-    await settle()
-    fireEvent.click(screen.getByRole("button", { name: "Add source" }))
-    const dialog = within(await screen.findByRole("dialog", { name: "Add signal source" }))
-
-    return { view, dialog }
-  }
-
-  it("keeps a dirty source draft through a newer version, review, and a knowing rebase", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openAddSource()
-    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "new-source" } })
-
-    state.response = correlation("correlation-rev-2", {
-      ...correlationConfig,
-      sources: { ...correlationConfig.sources, other: { weight: 2, type: "detector", confidence_mapping: {} } },
-    })
-    await refetch(view.mutate, "correlation-config")
-
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    expect(dialog.getByText("Fields changed: signal sources.")).toBeInTheDocument()
-    expect(dialog.getByLabelText("Name")).toHaveValue("new-source")
-    expect(dialog.getByRole("button", { name: "Add" })).toBeDisabled()
-
-    fireEvent.click(dialog.getByRole("button", { name: "Review the new version" }))
-    expect(await screen.findByRole("heading", { name: "New version" })).toHaveFocus()
-    expect(dialog.getByText("other")).toBeInTheDocument()
-    expect(dialog.getByLabelText("Name")).toHaveValue("new-source")
-
-    fireEvent.click(dialog.getByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(dialog.getByRole("button", { name: "Add" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.sources["new-source"]).toBeDefined()
-    expect(sent.config.sources.other).toBeUndefined()
+describe("removing", () => {
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s closes when the configuration changes under it", async (name, item) => {
+    const app = configTab()
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("alertdialog")
+    documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
+    await refetch(app, "correlation-config")
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(await screen.findByText(new RegExp(`changed while you were confirming\\. Check "${item}"`))).toBeInTheDocument()
+    expect(saves(CORRELATION)).toHaveLength(0)
   })
 
-  it("keeps the source draft and shows a retry when a refetch fails", async () => {
-    admin()
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openAddSource()
-    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "new-source" } })
-
-    state.fail = true
-    await refetch(view.mutate, "correlation-config")
-    expect(await dialog.findByText(/Your draft is still here/)).toBeInTheDocument()
-    expect(dialog.getByRole("button", { name: "Retry" })).toBeInTheDocument()
-    expect(dialog.getByLabelText("Name")).toHaveValue("new-source")
-  })
-
-  it("disables save after a 409 until review and sends the rebased revision", async () => {
-    admin()
-    let calls = 0
-
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
-
-    state.put = (body) => {
-      calls += 1
-
-      if (calls === 1) {
-        state.response = correlation("correlation-rev-2", {
-          ...correlationConfig,
-          sources: { ...correlationConfig.sources, other: { weight: 2, type: "detector", confidence_mapping: {} } },
-        })
-
-        return conflict("version_changed")
-      }
-
-      state.response = correlation("correlation-rev-saved", body.config)
-
-      return json(state.response)
-    }
-
-    correlationRoutes(state)
-    const { dialog } = await openAddSource()
-    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "new-source" } })
-    fireEvent.click(dialog.getByRole("button", { name: "Add" }))
-
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    expect(dialog.getByLabelText("Name")).toHaveValue("new-source")
-    expect(dialog.getByRole("button", { name: "Add" })).toBeDisabled()
-
-    fireEvent.click(dialog.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(dialog.getByRole("button", { name: "Add" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(2))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[1]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.sources["new-source"]).toBeDefined()
-  })
-
-  it("discards a dirty source draft only after confirmation and closes with the newer version", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openAddSource()
-    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "new-source" } })
-
-    state.response = correlation("correlation-rev-2", {
-      ...correlationConfig,
-      sources: { ...correlationConfig.sources, other: { weight: 2, type: "detector", confidence_mapping: {} } },
-    })
-    await refetch(view.mutate, "correlation-config")
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    await discardDraft()
-
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add signal source" })).not.toBeInTheDocument())
-    expect(await screen.findByText("other")).toBeInTheDocument()
-  })
-
-  it("follows a newer version while an existing source dialog is clean", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const view = renderApp(<ConfigTab />, { url: "/correlation" })
-    await screen.findByLabelText("Window (seconds)")
-    await settle()
-    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]!)
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit source: fastnetmon" }))
-    expect(dialog.getByLabelText("Weight")).toHaveValue(1)
-
-    state.response = correlation("correlation-rev-2", {
-      ...correlationConfig,
-      sources: { fastnetmon: { weight: 2, type: "detector", confidence_mapping: {} } },
-    })
-    await refetch(view.mutate, "correlation-config")
-
-    await waitFor(() => expect(dialog.getByLabelText("Weight")).toHaveValue(2))
-    expect(dialog.queryByText(BANNER)).toBeNull()
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s saves against the revision it was opened with", async (name) => {
+    configTab()
+    fireEvent.click(await screen.findByRole("button", { name }))
+    documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
+    expect(await screen.findByText(/changed while you were confirming/)).toBeInTheDocument()
+    expect(saves(CORRELATION)[0].revision).toBe("rev-a")
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
   })
 })
 
-describe("webhook adapter dialog drafts", () => {
-  const otherAdapter: WebhookAdapter = { ...adapter, name: "other", description: "the other adapter" }
+it.each(["Edit", "Remove", "Edit adapter", "Remove adapter"])("returns focus to %s when its dialog closes", async (name) => {
+  configTab()
+  const opener = await screen.findByRole("button", { name })
+  opener.focus()
+  fireEvent.click(opener)
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }))
+  await waitFor(() => expect(opener).toHaveFocus())
+})
 
-  async function openNewAdapter() {
-    const view = renderApp(<WebhookAdaptersEditor />)
-    await screen.findByRole("button", { name: "Add adapter" })
-    await settle()
-    fireEvent.click(screen.getByRole("button", { name: "Add adapter" }))
-    const dialog = within(await screen.findByRole("dialog", { name: "New webhook adapter" }))
-    fireEvent.change(dialog.getByRole("textbox", { name: "Name" }), { target: { value: "radware" } })
-    fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), {
-      target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" },
-    })
+it("starts each new adapter empty", async () => {
+  configTab()
 
-    return { view, dialog }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    fireEvent.click(await screen.findByRole("button", { name: "Add adapter" }))
+    expect(inDialog().getByLabelText("Name")).toHaveDisplayValue("")
+    fireEvent.change(inDialog().getByLabelText("Name"), { target: { value: "left-over" } })
+    confirm.mockReturnValueOnce(false)
+    fireEvent.click(inDialog().getByRole("button", { name: "Cancel" }))
+    expect(inDialog().getByLabelText("Name")).toHaveDisplayValue("left-over")
+    fireEvent.click(inDialog().getByRole("button", { name: "Cancel" }))
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  }
+})
+
+describe("someone else signing in", () => {
+  const settings = editors[2]
+
+  async function draftBehindAuth() {
+    renderApp(<RequireAuth><ConfigTab /></RequireAuth>)
+    await settings.open()
+    type(settings, "111")
   }
 
-  it("keeps a dirty adapter draft through a newer version, review, and a knowing rebase", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openNewAdapter()
-
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, webhook_adapters: [otherAdapter] })
-    await refetch(view.mutate, "correlation-config")
-
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    expect(dialog.getByText("Fields changed: webhook adapters.")).toBeInTheDocument()
-    expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
-    expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(dialog.getByRole("button", { name: "Review the new version" }))
-    expect(await screen.findByRole("heading", { name: "New version" })).toHaveFocus()
-    expect(dialog.getByText("other")).toBeInTheDocument()
-    expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
-
-    fireEvent.click(dialog.getByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(dialog.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(1))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.webhook_adapters).toHaveLength(1)
-    expect(sent.config.webhook_adapters[0].name).toBe("radware")
+  it.each([["person", operatorResponse("admin", "bob")], ["role", operatorResponse("operator")]])("drops the drafts when the %s changes", async (_what, operator) => {
+    await draftBehindAuth()
+    controller.route("GET", "/v1/auth/me", () => json(operator))
+    fireEvent.focus(window)
+    await waitFor(() => expect(settings.field()).toHaveDisplayValue("300"))
   })
 
-  it("keeps the adapter draft and shows a retry when a refetch fails", async () => {
-    admin()
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openNewAdapter()
-
-    state.fail = true
-    await refetch(view.mutate, "correlation-config")
-    expect(await dialog.findByText(/Your draft is still here/)).toBeInTheDocument()
-    expect(dialog.getByRole("button", { name: "Retry" })).toBeInTheDocument()
-    expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
+  it("does not save the draft as the new person", async () => {
+    await draftBehindAuth()
+    controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
+    fireEvent.click(settings.save())
+    await waitFor(() => expect(settings.field()).toHaveDisplayValue("300"))
+    expect(saves(CORRELATION)).toHaveLength(0)
   })
 
-  it("disables save after a 409 until review and sends the rebased revision", async () => {
-    admin()
-    let calls = 0
+  it("keeps the draft for the same person", async () => {
+    await draftBehindAuth()
+    const checks = controller.calls("GET", "/v1/auth/me").length
+    fireEvent.focus(window)
+    await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
+    await settle()
+    expect(settings.field()).toHaveDisplayValue("111")
+  })
+})
 
-    const state: CorrelationState = { response: correlation("correlation-rev-1") }
+describe("leaving with unsaved changes", () => {
+  /** Lets the page's tabs switch: the app router follows replaceState, the fake router does not. */
+  function LiveSearchParams({ url, children }: { url: string; children: ReactNode }) {
+    const [params, setParams] = useState(new URL(url, "http://dashboard.test").searchParams)
+    useEffect(() => {
+      const replace = vi.spyOn(window.history, "replaceState").mockImplementation((_data, _title, next) => {
+        setParams(new URL(String(next), "http://dashboard.test").searchParams)
+      })
 
-    state.put = (body) => {
-      calls += 1
+      return () => replace.mockRestore()
+    }, [])
 
-      if (calls === 1) {
-        state.response = correlation("correlation-rev-2", { ...correlationConfig, webhook_adapters: [otherAdapter] })
+    return <SearchParamsContext.Provider value={params}>{children}</SearchParamsContext.Provider>
+  }
 
-        return conflict("version_changed")
-      }
-
-      state.response = correlation("correlation-rev-saved", body.config)
-
-      return json(state.response)
-    }
-
-    correlationRoutes(state)
-    const { dialog } = await openNewAdapter()
-    fireEvent.click(dialog.getByRole("button", { name: "Save" }))
-
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
-    expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled()
-
-    fireEvent.click(dialog.getByRole("button", { name: "Review the new version" }))
-    fireEvent.click(await screen.findByRole("button", { name: "Keep my draft on top of this version" }))
-    fireEvent.click(dialog.getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(2))
-    const sent = JSON.parse(controller.calls("PUT", "/v1/config/correlation")[1]!.body ?? "")
-    expect(sent.revision).toBe("correlation-rev-2")
-    expect(sent.config.webhook_adapters[0].name).toBe("radware")
+  it.each([
+    ["playbooks", "/config?tab=playbooks", editors[0], "Settings"],
+    ["alerting", "/config?tab=alerting", editors[1], "Settings"],
+    ["correlation settings", "/correlation?tab=config", editors[2], "Cache"],
+  ])("keeps the %s draft while another tab is open", async (_name, url, editor, other) => {
+    renderApp(<LiveSearchParams url={url}>{url.startsWith("/config") ? <ConfigPage /> : <CorrelationPage />}</LiveSearchParams>, { url })
+    await editor.open()
+    type(editor, editor.values.mine)
+    const mine = screen.getByRole("tab", { selected: true })
+    fireEvent.mouseDown(screen.getByRole("tab", { name: other }), { button: 0 })
+    expect(screen.getByRole("tab", { name: other })).toHaveAttribute("aria-selected", "true")
+    expect(editor.field()).not.toBeVisible()
+    fireEvent.mouseDown(mine, { button: 0 })
+    expect(editor.field()).toBeVisible()
+    expect(editor.field()).toHaveDisplayValue(editor.values.mine)
   })
 
-  it("discards a dirty adapter draft only after confirmation and loads the newer version", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1") }
-    correlationRoutes(state)
-    const { view, dialog } = await openNewAdapter()
+  it("asks before the dashboard's links, sign-out and closing the tab, until the draft is gone", async () => {
+    const followed = vi.fn((event: { preventDefault: () => void }) => event.preventDefault())
+    controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
+    renderApp(<><UserMenu /><a href="/events" onClick={followed}>Events</a><ConfigTab /></>)
+    await editors[2].open()
+    type(editors[2], "111")
 
-    state.response = correlation("correlation-rev-2", { ...correlationConfig, webhook_adapters: [otherAdapter] })
-    await refetch(view.mutate, "correlation-config")
-    expect(await dialog.findByText(BANNER)).toBeInTheDocument()
-    await discardDraft()
+    confirm.mockReturnValue(false)
+    fireEvent.click(screen.getByRole("link", { name: "Events" }))
+    expect(followed).not.toHaveBeenCalled()
+    expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(false)
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New webhook adapter" })).not.toBeInTheDocument())
-    expect(await screen.findByText("other")).toBeInTheDocument()
-  })
+    confirm.mockReturnValue(true)
+    fireEvent.click(screen.getByRole("link", { name: "Events" }))
+    expect(followed).toHaveBeenCalledTimes(1)
+    const asked = confirm.mock.calls.length
 
-  it("follows a newer version while an existing adapter dialog is clean", async () => {
-    admin()
-    const state = { response: correlation("correlation-rev-1", { ...correlationConfig, webhook_adapters: [adapter] }) }
-    correlationRoutes(state)
-    const view = renderApp(<WebhookAdaptersEditor />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" }))
-    const dialog = within(await screen.findByRole("dialog", { name: "Edit radware" }))
-    expect(dialog.getByRole("textbox", { name: "Description" })).toHaveValue("old description")
-
-    state.response = correlation("correlation-rev-2", {
-      ...correlationConfig,
-      webhook_adapters: [{ ...adapter, description: "new description" }],
-    })
-    await refetch(view.mutate, "correlation-config")
-
-    await waitFor(() => expect(dialog.getByRole("textbox", { name: "Description" })).toHaveValue("new description"))
-    expect(dialog.queryByText(BANNER)).toBeNull()
+    fireEvent.click(button("Cancel"))
+    fireEvent.click(screen.getByRole("link", { name: "Events" }))
+    expect(followed).toHaveBeenCalledTimes(2)
+    expect(confirm).toHaveBeenCalledTimes(asked)
+    expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true)
   })
 })

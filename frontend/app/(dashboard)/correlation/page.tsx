@@ -1,5 +1,6 @@
 "use client"
 
+import { useState } from "react"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useTabParam } from "@/hooks/use-tab-param"
 import { Badge } from "@/components/ui/badge"
@@ -15,6 +16,8 @@ const TABS = ["signals", "groups", "cache", "config"] as const
 export default function CorrelationPage() {
   const [activeTab, setActiveTab] = useTabParam(TABS)
   const openGroupCount = useOpenSignalGroupCount()
+  // Unsaved settings stay mounted while another tab is open.
+  const [configDirty, setConfigDirty] = useState(false)
 
   return (
     <div className="space-y-6">
@@ -48,8 +51,8 @@ export default function CorrelationPage() {
           <CacheTab />
         </TabsContent>
 
-        <TabsContent value="config" className="mt-4">
-          <ConfigTab />
+        <TabsContent value="config" forceMount={configDirty || undefined} hidden={activeTab !== "config"} className="mt-4">
+          <ConfigTab onDirtyChange={setConfigDirty} />
         </TabsContent>
       </Tabs>
     </div>
