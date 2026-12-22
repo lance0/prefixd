@@ -119,6 +119,9 @@ fn id(number: usize) -> String {
     row(number)["event_id"].as_str().unwrap().to_owned()
 }
 
+#[path = "cli_history/router_check.rs"]
+mod router_check;
+
 #[tokio::test]
 async fn all_reads_zero_one_and_several_pages_of_every_listing() {
     const OK: StatusCode = StatusCode::OK;
@@ -219,17 +222,26 @@ async fn one_page_reports_its_next_cursor_on_stderr_only() {
             ["limit=50", "limit=50&cursor=x1.b"],
             "{command}"
         );
-        // The new commands always report it; `mitigations list` stays silent.
         let (code, _, stderr) = run(&api, &[command, "list"]).await;
         assert_eq!(code, Some(0));
-        let silent = command == "mitigations";
-        assert_eq!(stderr.is_empty(), silent, "{command}: {stderr}");
+        if command == "mitigations" {
+            assert_notice(&stderr);
+        } else {
+            assert_eq!(stderr, "next_cursor: x1.b\n", "{command}");
+        }
     }
 }
 
-/// Exact output from before `--cursor` and `--all` existed.
+fn assert_notice(stderr: &str) {
+    assert!(
+        stderr.contains("More mitigations") && stderr.contains("--all"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1);
+}
+
 #[tokio::test]
-async fn mitigations_list_without_paging_flags_is_unchanged() {
+async fn plain_mitigations_warn_only_on_stderr_without_changing_output() {
     let mut first = row(1);
     first["origin_mode"] = json!("enforced");
     let (app, _) = script(
@@ -237,12 +249,13 @@ async fn mitigations_list_without_paging_flags_is_unchanged() {
         vec![(
             "",
             StatusCode::OK,
-            page("mitigations", &[first], Some("x1.b")),
+            page("mitigations", std::slice::from_ref(&first), Some("x1.b")),
         )],
     );
     let api = serve(app).await;
     let (code, stdout, stderr) = run(&api, &["mitigations", "list", "--limit", "1"]).await;
-    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0));
+    assert_notice(&stderr);
     let expected = format!(
         "{}\n{}\n{}\n\n* active intent; not confirmed by the router\n\nCount: 1\n",
         "ID                                    STATUS      VICTIM_IP        VECTOR      ACTION     EXPIRES              MATCH",
@@ -251,14 +264,38 @@ async fn mitigations_list_without_paging_flags_is_unchanged() {
     );
     assert_eq!(stdout, expected);
 
+    let args = ["-f", "json", "mitigations", "list", "--limit", "1"];
+    let (code, json_stdout, stderr) = run(&api, &args).await;
+    assert_eq!(code, Some(0));
+    assert_notice(&stderr);
+    assert_eq!(ids(&json_stdout), [id(1)]);
+
+    for body in [
+        page("mitigations", std::slice::from_ref(&first), None),
+        json!({"mitigations":[first], "count":1}),
+    ] {
+        let (app, _) = script("/v1/mitigations", vec![("", StatusCode::OK, body)]);
+        let api = serve(app).await;
+        for (flags, want) in [(&args[2..], &stdout), (&args[..], &json_stdout)] {
+            let (code, out, err) = run(&api, flags).await;
+            assert_eq!(code, Some(0));
+            assert_eq!(&out, want);
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+
     // A zero limit still reads as an empty list there.
     let empty = json!({ "mitigations": [], "count": 0, "next_cursor": null, "has_more": true });
     let (app, _) = script("/v1/mitigations", vec![("", StatusCode::OK, empty)]);
     let api = serve(app).await;
     let (code, stdout, stderr) = run(&api, &["mitigations", "list", "--limit", "0"]).await;
-    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(code, Some(0));
+    assert_notice(&stderr);
     assert_eq!(stdout, "No mitigations found.\n");
-    let (_, stdout, _) = run(&api, &["-f", "json", "mitigations", "list"]).await;
+    let (code, stdout, stderr) =
+        run(&api, &["-f", "json", "mitigations", "list", "--limit", "0"]).await;
+    assert_eq!(code, Some(0));
+    assert_notice(&stderr);
     assert_eq!(stdout, "[]\n");
 }
 
@@ -691,6 +728,21 @@ async fn an_unwritable_stderr_never_hides_a_failure() {
             ],
         );
         let api = serve(app).await;
+        if command == "mitigations" {
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let status = cli(&api, &[command, "list"])
+                .stdout(Stdio::null())
+                .stderr(full)
+                .status();
+            let status = tokio::time::timeout(Duration::from_secs(15), status)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.code(), Some(0), "the notice is advisory");
+        }
         // A lost next_cursor would look like the last page. A failed later
         // page keeps its own exit code instead of panicking.
         for (flags, exit) in [(&["--cursor", ""][..], 1), (&["--all"], 4)] {

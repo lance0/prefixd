@@ -13,6 +13,112 @@ fn config() -> Config {
     serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
 }
 
+#[test]
+fn live_deadlines_apply_at_read_and_completion() {
+    let start = "2026-12-22T10:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let list = LiveRules {
+        schema: router_rules::Schema::V1,
+        pop: "iad1".into(),
+        listed_at: start,
+        rules: vec![router_rules::LiveRule {
+            mitigation_id: uuid::Uuid::from_u128(1),
+            expires_at: start + Duration::from_secs(3),
+            expected: Expected::Unsupported,
+        }],
+    };
+    assert!(list.validate(start - Duration::from_secs(1)).is_err());
+    assert!(list.check_time(start + Duration::from_secs(3)).is_ok());
+    assert!(list.check_time(start + Duration::from_secs(29)).is_ok());
+    assert!(list.check_time(start + Duration::from_secs(30)).is_err());
+}
+
+#[test]
+fn expiry_masks_only_its_own_verdict_including_a_missing_path() {
+    let start = "2026-12-22T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let keys = [udp("203.0.113.31", 9100), hit(), udp("192.0.2.77", 9001)];
+    let list = LiveRules {
+        schema: router_rules::Schema::V1,
+        pop: "iad1".into(),
+        listed_at: start,
+        rules: keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| router_rules::LiveRule {
+                mitigation_id: uuid::Uuid::from_u128(i as u128 + 1),
+                expires_at: start + Duration::from_secs(3 + i as u64),
+                expected: Expected::UdpDiscard {
+                    host: k.host,
+                    port: k.port.unwrap().try_into().unwrap(),
+                },
+            })
+            .collect(),
+    };
+    let result = Ok(get("peer", &pair()));
+    let requests = keys.map(Some);
+    let at = |seconds| {
+        verdicts(
+            &requests,
+            Some(&list),
+            &result,
+            start + Duration::from_secs(seconds),
+        )
+    };
+    assert_eq!(at(0).0[0].state, State::Missing);
+    let mut rows = Vec::new();
+    let code = exit_code(report(
+        &requests,
+        Some(&list),
+        &result,
+        [start, start + Duration::from_secs(3)],
+        |r| rows = r,
+    ));
+    assert_eq!(code, ExitCode::from(2));
+    assert_eq!((rows[0].state, rows[0].reason), (State::Unknown, "expired"));
+    assert_eq!(rows[1].state, State::Installed);
+    assert_eq!(rows[2].state, State::Refused);
+    let (rows, code) = at(5);
+    assert_eq!(code, ExitCode::from(2));
+    assert_eq!(rows.len(), 3);
+    for (row, rule) in rows.iter().zip(&list.rules) {
+        assert_eq!(row.mitigation_id, Some(rule.mitigation_id));
+        assert_eq!((row.state, row.reason), (State::Unknown, "expired"));
+    }
+}
+
+#[test]
+fn a_list_that_goes_stale_during_observation_emits_nothing() {
+    let start = "2026-12-22T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let list = LiveRules {
+        schema: router_rules::Schema::V1,
+        pop: "iad1".into(),
+        listed_at: start,
+        rules: vec![router_rules::LiveRule {
+            mitigation_id: uuid::Uuid::from_u128(1),
+            expires_at: start + Duration::from_secs(60),
+            expected: Expected::UdpDiscard {
+                host: hit().host,
+                port: 9001.try_into().unwrap(),
+            },
+        }],
+    };
+    let before = start + Duration::from_secs(29);
+    list.validate(before).unwrap();
+    let mut output = Vec::new();
+    let snapshot = get("peer", &pair());
+    assert_eq!(snapshot.lookup(hit()).0, State::Installed);
+    let code = exit_code(report(
+        &[Some(hit())],
+        Some(&list),
+        &Ok(snapshot),
+        [before, start + Duration::from_secs(30)],
+        |rows| serde_json::to_writer(&mut output, &rows).unwrap(),
+    ));
+    assert_eq!(code, ExitCode::from(3));
+    assert!(output.is_empty());
+}
+
 fn pair() -> [Reply; 8] {
     [
         "rib", "firewall", "routes4", "hidden4", "filter4", "routes6", "hidden6", "filter6",

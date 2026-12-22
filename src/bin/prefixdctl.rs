@@ -16,6 +16,8 @@ mod event_preview;
 mod history;
 #[path = "prefixdctl/rollback.rs"]
 mod rollback;
+#[path = "shared/router_rules.rs"]
+mod router_rules;
 #[path = "prefixdctl/update.rs"]
 mod update;
 
@@ -52,9 +54,9 @@ struct Cli {
     #[arg(long, env = "PREFIXD_SESSION_COOKIE", hide_env_values = true)]
     session_cookie: Option<String>,
 
-    /// Output format
-    #[arg(short, long, global = true, default_value = "table")]
-    format: OutputFormat,
+    /// Output format (default: table)
+    #[arg(short, long, global = true)]
+    format: Option<OutputFormat>,
 
     #[command(subcommand)]
     command: Commands,
@@ -343,6 +345,10 @@ enum MitigationCommands {
 
     /// List mitigations, newest first, in every status unless --status is given
     List {
+        /// Pipe this controller's live rules to prefixd-router-check --rules -
+        #[arg(long, conflicts_with_all = ["status", "customer", "limit", "cursor", "all"])]
+        router_check: bool,
+
         /// Filter by status (comma-separated; withdrawing selects pending withdrawals as a union)
         #[arg(short, long)]
         status: Option<String>,
@@ -1624,7 +1630,19 @@ async fn main() -> ExitCode {
         None => cli.token,
     };
     let _ = SECRETS.set(secrets(token.as_deref(), cli.session_cookie.as_deref()));
-    let (command, format) = (cli.command, cli.format);
+    if cli.format.is_some()
+        && matches!(
+            &cli.command,
+            Commands::Mitigations(MitigationCommands::List {
+                router_check: true,
+                ..
+            })
+        )
+    {
+        eprintln!("error: --router-check cannot be combined with --format");
+        return ExitCode::from(2);
+    }
+    let (command, format) = (cli.command, cli.format.unwrap_or_default());
     // Only commands that call the API build the client.
     let verifying = matches!(command, Commands::Update(UpdateCommands::Verify(_)));
     let client = |api| {
@@ -2385,9 +2403,13 @@ async fn cmd_mitigations(
             cmd_manual_mitigation(client, rule, true, confirm_destination_any).await?;
         }
         MitigationCommands::List {
+            router_check: true, ..
+        } => history::router_check::run(client).await?,
+        MitigationCommands::List {
             status,
             customer,
             page,
+            ..
         } => {
             let listing = history::Listing {
                 path: "/v1/mitigations",
@@ -2403,8 +2425,7 @@ async fn cmd_mitigations(
                 } else {
                     history::parse_unpaged_mitigations
                 },
-                // Without --cursor or --all, the output stays as it was
-                // before either existed, and a zero limit is an empty list.
+                // A plain listing accepts zero and may still report more matches.
                 refuse_zero: page.requested(),
             };
             let filters = [("status", status), ("customer_id", customer)];
@@ -4407,8 +4428,12 @@ mod tests {
                     Cli::try_parse_from(std::iter::once("prefixdctl").chain(args.iter().copied()))
                         .unwrap_or_else(|e| panic!("{args:?}: {e}"));
                 let err = match cli.command {
-                    Commands::Mitigations(cmd) => cmd_mitigations(&client, cmd, cli.format).await,
-                    Commands::Safelist(cmd) => cmd_safelist(&client, cmd, cli.format).await,
+                    Commands::Mitigations(cmd) => {
+                        cmd_mitigations(&client, cmd, cli.format.unwrap_or_default()).await
+                    }
+                    Commands::Safelist(cmd) => {
+                        cmd_safelist(&client, cmd, cli.format.unwrap_or_default()).await
+                    }
                     _ => unreachable!(),
                 }
                 .unwrap_err()

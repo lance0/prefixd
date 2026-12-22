@@ -137,13 +137,17 @@ pub(super) enum SignalGroupCommands {
 pub(super) struct Page<T> {
     rows: Vec<T>,
     count: usize,
-    /// Absent when the listing does not report paging.
-    paging: Option<Paging>,
+    paging: Paging,
 }
 
-struct Paging {
-    next_cursor: Option<String>,
-    has_more: bool,
+enum Paging {
+    FirstPage {
+        has_more: bool,
+    },
+    Cursor {
+        next_cursor: Option<String>,
+        has_more: bool,
+    },
 }
 
 macro_rules! page_parser {
@@ -163,10 +167,10 @@ macro_rules! page_parser {
             Ok(Page {
                 rows: body.$rows,
                 count: body.count,
-                paging: Some(Paging {
+                paging: Paging::Cursor {
                     next_cursor: body.next_cursor,
                     has_more: body.has_more,
-                }),
+                },
             })
         }
     };
@@ -177,7 +181,11 @@ page_parser!(parse_audit, entries, Value);
 page_parser!(parse_signal_groups, groups, Value);
 page_parser!(parse_mitigations, mitigations, MitigationResponse);
 
-/// `mitigations list` without paging flags reads only what it always has.
+#[path = "router_check.rs"]
+pub(super) mod router_check;
+
+/// A plain listing can warn about truncation without requiring a usable cursor.
+/// Older controllers omit the flag; a zero limit can leave no row to resume from.
 pub(super) fn parse_unpaged_mitigations(
     body: &[u8],
 ) -> serde_json::Result<Page<MitigationResponse>> {
@@ -185,20 +193,30 @@ pub(super) fn parse_unpaged_mitigations(
     struct Body {
         mitigations: Vec<MitigationResponse>,
         count: usize,
+        // Only an explicit true warrants a notice. A field the old parser
+        // ignored must not introduce a new failure for a plain listing.
+        #[serde(default)]
+        has_more: Value,
     }
     let body: Body = serde_json::from_slice(body)?;
     Ok(Page {
         rows: body.mitigations,
         count: body.count,
-        paging: None,
+        paging: Paging::FirstPage {
+            has_more: body.has_more == Value::Bool(true),
+        },
     })
 }
 
 impl<T> Page<T> {
-    /// The cursor after this page, or `None` when it is the last one. Refuses
-    /// a page that contradicts itself, which may be missing rows.
+    /// Only cursor-aware listings can continue. Refuse contradictory pages
+    /// before printing them because they may be missing rows.
     fn next(&self) -> Result<Option<&str>, CliError> {
-        let Some(paging) = &self.paging else {
+        let Paging::Cursor {
+            has_more,
+            next_cursor,
+        } = &self.paging
+        else {
             return Ok(None);
         };
         if self.count != self.rows.len() {
@@ -209,7 +227,7 @@ impl<T> Page<T> {
             )
             .into());
         }
-        match (paging.has_more, paging.next_cursor.as_deref()) {
+        match (*has_more, next_cursor.as_deref()) {
             (false, None) => Ok(None),
             (true, Some(_)) if self.rows.is_empty() => {
                 Err("the controller sent an empty page but says more rows exist".into())
@@ -382,6 +400,10 @@ pub(super) async fn list<T: Serialize>(
             return Ok(());
         }
 
+        if matches!(received.paging, Paging::FirstPage { has_more: true }) {
+            // Advisory only: unlike a requested cursor, this must not change exit status.
+            let _ = diagnostic("More mitigations exist. Use --all to list every matching row.");
+        }
         if next.is_none() || !page.all {
             break next;
         }
