@@ -29,7 +29,7 @@ import { useCorrelationConfig } from "@/hooks/use-api"
 import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { getCorrelationConfigResponse, requestOutcomeUnknown, serverErrors, updateCorrelationConfig } from "@/lib/api"
 import { correlationReview } from "@/lib/config-change-review"
 import type {
   CorrelationConfig,
@@ -46,7 +46,7 @@ import {
   Copy,
 } from "lucide-react"
 import { SavedUnread } from "@/components/dashboard/config-alerts"
-import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
+import { REVIEW_REVISION_CHANGED_MESSAGE, useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { CorrelationAlerts, isSecretEnv, SECRET_ENV_PREFIX } from "./correlation-alerts"
 
 // The adapter name is its source, so it follows the token source rule without underscores.
@@ -58,6 +58,10 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
   const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const docRef = useRef(doc)
   docRef.current = doc
+  const dataRef = useRef(data)
+  dataRef.current = data
+  const currentRevision = useRef<string | undefined>(undefined)
+  currentRevision.current = doc.base?.revision ?? data?.revision
   const { isAdmin } = usePermissions()
   const [open, setOpen] = useState<{ kind: "add" | "edit"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
@@ -65,6 +69,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
   const review = useConfigSaveReview<CorrelationConfig>({
     staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}`,
     draftKey: "",
+    currentRevision: () => currentRevision.current,
   })
 
   useReloadBoundary(review.close)
@@ -98,50 +103,73 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
     ? baseAdapters.map((existing) => (existing.name === editing.name ? adapter : existing))
     : [...baseAdapters, adapter]
 
-  /** Saves the adapters; throws the controller's refusal. */
-  const persist = async (next: WebhookAdapter[], warning?: string) => {
-    const baseConfig = doc.base?.config ?? data?.config
+  type AdapterVersion = { config: CorrelationConfig; revision: string; loaded_at: string }
 
-    if (!baseConfig) return false
-    const nextConfig = { ...baseConfig, webhook_adapters: next }
-    const reviewData = correlationReview(baseConfig, nextConfig)
+  /** Saves the adapters; throws the controller's refusal. */
+  const persist = async (version: AdapterVersion, next: WebhookAdapter[], warning?: string) => {
+    if (!version.revision || doc.unsupported) return { saved: false, conflict: false }
+    const nextConfig = { ...version.config, webhook_adapters: next }
+    const reviewData = correlationReview(version.config, nextConfig)
 
     if (!reviewData.changed) {
       review.noChange()
 
-      return false
+      return { saved: false, conflict: false }
     }
 
-    return await review.request({
+    let conflict = false
+
+    const saved = await review.request({
       ...reviewData,
+      revision: version.revision,
       payload: nextConfig,
       warning,
       save: async (config) => {
-        const saved = await docRef.current.save((revision) => updateCorrelationConfig(config, revision))
+        const ok = await docRef.current.save((revision) => updateCorrelationConfig(config, revision), version)
 
-        if (!saved) return { saved: false }
+        if (!ok) {
+          conflict = true
+
+          return { saved: false }
+        }
+
         toast.success("Webhook adapters saved")
         setOpen(null)
 
         return { saved: true }
       },
     })
+
+    return { saved, conflict }
   }
 
   const handleDelete = async (name: string) => {
-    const baseConfig = doc.base?.config ?? data?.config
+    const version = data
 
-    if (!baseConfig) return
+    if (!version?.revision || doc.unsupported) return
+    const baseConfig = version.config
     opener.current = document.activeElement
-    doc.start()
 
     try {
-      await persist(
+      const outcome = await persist(
+        { config: baseConfig, revision: version.revision, loaded_at: version.loaded_at },
         (baseConfig.webhook_adapters ?? []).filter((adapter) => adapter.name !== name),
         `This will disable the /v1/signals/webhook/${name} endpoint. Existing events are unaffected. You can re-add it later.`,
       )
+
+      if (!outcome.saved && (outcome.conflict || dataRef.current?.revision !== version.revision)) {
+        toast.warning(`The configuration changed while you were confirming. Check "${name}" before you remove it.`)
+      }
     } catch (e) {
-      toast.error("Failed to save", { description: e instanceof Error ? serverErrors(e).join(" ") : undefined })
+      const error = e instanceof Error ? e : new Error("Failed to save")
+
+      if (requestOutcomeUnknown(error)) {
+        toast.warning(`The controller did not confirm the removal, but the configuration changed. Check whether "${name}" is still there.`)
+      } else if (error.message === REVIEW_REVISION_CHANGED_MESSAGE) {
+        toast.warning(`The configuration changed while you were confirming. Check "${name}" before you remove it.`)
+      } else {
+        toast.error("Failed to save", { description: serverErrors(error).join(" ") })
+      }
     }
   }
 
@@ -255,7 +283,10 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
           saveBlocked={doc.saveBlocked}
           notice={review.notice}
           onEdit={review.close}
-          onSubmit={(adapter) => persist(withAdapter(adapter))}
+          onSubmit={async (adapter) => (await persist(
+            { config: base, revision: doc.base?.revision ?? "", loaded_at: doc.base?.loaded_at ?? "" },
+            withAdapter(adapter),
+          )).saved}
           alerts={(adapter) => (
             <CorrelationAlerts draft={doc} mine={{ ...base, webhook_adapters: withAdapter(adapter) }} onLoad={handleLoad} />
           )}

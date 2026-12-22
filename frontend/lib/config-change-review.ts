@@ -1,4 +1,4 @@
-import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, JsonValue, WebhookAdapter } from "./api"
+import { isText, type AlertingDestination, type ConfigPlaybook, type CorrelationConfig, type JsonValue, type WebhookAdapter } from "./api"
 import { toYaml } from "./config-revision"
 import { playbookMode } from "./playbook-mode"
 
@@ -41,12 +41,49 @@ function orderedJson(_key: string, value: JsonValue | undefined): JsonValue | un
   return value
 }
 
+type ListPair = { leftIndex: number; rightIndex: number }
+
+type NormalizeOptions = {
+  pairLists?: (key: string, left: JsonValue[], right: JsonValue[]) => ListPair[] | undefined
+}
+
+function entryName(entry: JsonValue): string | undefined {
+  if (!isJsonRecord(entry)) return undefined
+  const name = entry.name
+
+  return isText(name) ? name : undefined
+}
+
+function namedListPairs(left: JsonValue[], right: JsonValue[]): ListPair[] {
+  const rightByName = new Map<string, number>()
+  const pairs: ListPair[] = []
+  const used = new Set<number>()
+
+  right.forEach((entry, index) => {
+    const name = entryName(entry)
+
+    if (name !== undefined && !rightByName.has(name)) rightByName.set(name, index)
+  })
+  left.forEach((entry, leftIndex) => {
+    const name = entryName(entry)
+
+    if (name === undefined) return
+    const rightIndex = rightByName.get(name)
+
+    if (rightIndex === undefined || used.has(rightIndex)) return
+    used.add(rightIndex)
+    pairs.push({ leftIndex, rightIndex })
+  })
+
+  return pairs
+}
+
 /**
  * Keep explicit draft nulls while treating a null the saved version sent as
  * equivalent to an omitted key. Normalizing only when the left side is null
  * keeps a newly added null visible in the diff and the no-op check.
  */
-function normalizeReviewPair(left: JsonValue, right: JsonValue): [JsonValue, JsonValue] {
+function normalizeReviewPair(left: JsonValue, right: JsonValue, options: NormalizeOptions = {}, key = ""): [JsonValue, JsonValue] {
   if (isJsonRecord(left) && isJsonRecord(right)) {
     const leftOut: JsonRecord = {}
     const rightOut: JsonRecord = {}
@@ -68,7 +105,7 @@ function normalizeReviewPair(left: JsonValue, right: JsonValue): [JsonValue, Jso
       }
 
       if (before !== undefined && before !== null && hasRight && after !== undefined && after !== null) {
-        const [shownLeft, shownRight] = normalizeReviewPair(before, after)
+        const [shownLeft, shownRight] = normalizeReviewPair(before, after, options, key)
 
         leftOut[key] = shownLeft
         rightOut[key] = shownRight
@@ -84,9 +121,19 @@ function normalizeReviewPair(left: JsonValue, right: JsonValue): [JsonValue, Jso
   }
 
   if (Array.isArray(left) && Array.isArray(right)) {
-    const common = Math.min(left.length, right.length)
-    const leftOut = left.map((entry, index) => index < common ? normalizeReviewPair(entry, right[index] ?? null)[0] : entry)
-    const rightOut = right.map((entry, index) => index < common ? normalizeReviewPair(left[index] ?? null, entry)[1] : entry)
+    const leftOut = [...left]
+    const rightOut = [...right]
+
+    const pairs = options.pairLists?.(key, left, right) ??
+      left.slice(0, Math.min(left.length, right.length)).map((_, index) => ({ leftIndex: index, rightIndex: index }))
+
+    for (const { leftIndex, rightIndex } of pairs) {
+      if (leftIndex < 0 || rightIndex < 0 || leftIndex >= left.length || rightIndex >= right.length) continue
+      const [shownLeft, shownRight] = normalizeReviewPair(left[leftIndex] ?? null, right[rightIndex] ?? null, options)
+
+      leftOut[leftIndex] = shownLeft
+      rightOut[rightIndex] = shownRight
+    }
 
     return [leftOut, rightOut]
   }
@@ -121,7 +168,10 @@ function stepActions(playbook: ConfigPlaybook): string {
 }
 
 export function playbookReview(before: ConfigPlaybook[], after: ConfigPlaybook[]): ReviewText {
-  const [shownBefore, shownAfter] = normalizeReviewPair(snapshotJson({ playbooks: before }), snapshotJson({ playbooks: after }))
+  const [shownBefore, shownAfter] = normalizeReviewPair(snapshotJson({ playbooks: before }), snapshotJson({ playbooks: after }), {
+    pairLists: (key, left, right) => key === "playbooks" ? namedListPairs(left, right) : undefined,
+  })
+
   const beforeText = toYaml(shownBefore, { preserveNulls: true })
   const afterText = toYaml(shownAfter, { preserveNulls: true })
   const changed = !sameConfigValue({ playbooks: before }, { playbooks: after })
@@ -283,12 +333,15 @@ function compareDestinations(before: ReviewDestination[], after: ReviewDestinati
   return { pairs, added, removed }
 }
 
-const sameEvents = (before: string[] = [], after: string[] = []) => before.slice().sort().join("\u0000") === after.slice().sort().join("\u0000")
+const sameEvents = (before: string[] | null = [], after: string[] | null = []) =>
+  (before ?? []).slice().sort().join("\u0000") === (after ?? []).slice().sort().join("\u0000")
 
 export function alertingReview(before: AlertingReview, after: AlertingReview, ids?: DestinationIds): ReviewText {
   const compared = compareDestinations(before.destinations, after.destinations, ids)
   const afterToBefore = new Map(compared.pairs.map((pair) => [pair.afterIndex, pair.beforeIndex]))
   const beforeToAfter = new Map(compared.pairs.map((pair) => [pair.beforeIndex, pair.afterIndex]))
+
+  const destinationPairs = compared.pairs.map((pair) => ({ leftIndex: pair.beforeIndex, rightIndex: pair.afterIndex }))
 
   const [shownBefore, shownAfter] = normalizeReviewPair(snapshotJson({
     destinations: before.destinations.map((dest, index) => {
@@ -304,7 +357,9 @@ export function alertingReview(before: AlertingReview, after: AlertingReview, id
       return maskDestination(dest, beforeIndex === undefined ? undefined : before.destinations[beforeIndex], "after")
     }),
     events: after.events,
-  }))
+  }), {
+    pairLists: (key) => key === "destinations" ? destinationPairs : undefined,
+  })
 
   const beforeText = toYaml(shownBefore, { preserveNulls: true })
   const afterText = toYaml(shownAfter, { preserveNulls: true })
@@ -384,6 +439,7 @@ export function correlationReview(before: CorrelationConfig, after: CorrelationC
   const [shownBefore, shownAfter] = normalizeReviewPair(
     snapshotJson(maskCorrelation(before, after, "before")),
     snapshotJson(maskCorrelation(after, before, "after")),
+    { pairLists: (key, left, right) => key === "webhook_adapters" ? namedListPairs(left, right) : undefined },
   )
 
   const beforeText = toYaml(shownBefore, { preserveNulls: true })

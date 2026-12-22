@@ -12,8 +12,11 @@ type SaveOutcome =
   | { saved: boolean }
   | { switchReports: ObserveSwitchReport[]; switchNotice: string; switchError?: string }
 
+export const REVIEW_REVISION_CHANGED_MESSAGE = "The configuration changed while you were confirming. Review the newer version before saving again."
+
 interface SaveReviewRequest<P> {
   changed: boolean
+  revision: string
   payload: P
   before: string
   after: string
@@ -111,11 +114,17 @@ export interface ConfigSaveReview<P> {
 }
 
 /** One dialog for every configuration save: the draft against its starting version, then send exactly that draft. */
-export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: string; draftKey: string }): ConfigSaveReview<P> {
+export function useConfigSaveReview<P>({ staleKey, draftKey, currentRevision }: {
+  staleKey: string
+  draftKey: string
+  currentRevision: () => string | undefined
+}): ConfigSaveReview<P> {
   const [active, setActive] = useState<ActiveReview<P> | null>(null)
   const activeRef = useRef<ActiveReview<P> | null>(null)
   const keys = useRef({ staleKey, draftKey })
+  const currentRevisionRef = useRef(currentRevision)
   keys.current = { staleKey, draftKey }
+  currentRevisionRef.current = currentRevision
   const sequence = useRef(0)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -205,6 +214,23 @@ export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: strin
     const current = activeRef.current
 
     if (!current || current.busy) return
+
+    if (!current.revision) {
+      activeRef.current = null
+      setActive(null)
+      current.reject(new Error("The controller did not report a configuration revision, so nothing was saved."))
+
+      return
+    }
+
+    if (currentRevisionRef.current() !== current.revision) {
+      activeRef.current = null
+      setActive(null)
+      current.reject(new Error(REVIEW_REVISION_CHANGED_MESSAGE))
+
+      return
+    }
+
     const working = { ...current, busy: true }
     activeRef.current = working
     setActive(working)

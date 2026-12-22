@@ -402,6 +402,92 @@ it("names source role and weight changes", () => {
     expect(review.summary).toContain('Playbook "edge" changed action: police → rules.')
   })
 
+describe("list entry pairing with null options", () => {
+  const nullablePlaybook = (name: string): ConfigPlaybook => ({ ...playbook(name), correlation: null })
+  const nullableAdapter = (name: string): WebhookAdapter => ({ ...adapter(name, "secret"), root_path: null })
+
+  function nullableDestination(channel: string): AlertingDestination {
+    // SAFETY: the controller can send null for an unset optional destination field.
+    return JSON.parse(JSON.stringify({ type: "slack", webhook_url: `${channel}-secret`, channel, events: null })) as AlertingDestination
+  }
+
+  it("removes the first playbook without showing the second playbook's null as changed", () => {
+    const first = nullablePlaybook("a")
+    const second = nullablePlaybook("b")
+    const review = playbookReview([first, second], [second])
+    // SAFETY: the review YAML has the test configuration shape.
+    const before = yaml.load(review.before) as { playbooks: Array<{ name: string; correlation?: unknown }> }
+
+    expect(before.playbooks.find((entry) => entry.name === "b")).not.toHaveProperty("correlation")
+  })
+
+  it("adds a playbook before another without showing the untouched playbook's null as changed", () => {
+    const first = nullablePlaybook("a")
+    const second = nullablePlaybook("b")
+    const review = playbookReview([second], [first, second])
+    // SAFETY: the review YAML has the test configuration shape.
+    const after = yaml.load(review.after) as { playbooks: Array<{ name: string; correlation?: unknown }> }
+
+    expect(after.playbooks.find((entry) => entry.name === "b")).not.toHaveProperty("correlation")
+  })
+
+  it("removes the first adapter without showing the second adapter's null as changed", () => {
+    const first = nullableAdapter("first")
+    const second = nullableAdapter("second")
+    const beforeConfig = { ...correlation(300), webhook_adapters: [first, second] }
+    const afterConfig = { ...beforeConfig, webhook_adapters: [second] }
+    const review = correlationReview(beforeConfig, afterConfig)
+    // SAFETY: the review YAML has the test configuration shape.
+    const before = yaml.load(review.before) as { webhook_adapters: Array<{ name: string; root_path?: unknown }> }
+
+    expect(before.webhook_adapters.find((entry) => entry.name === "second")).not.toHaveProperty("root_path")
+  })
+
+  it("adds an adapter before another without showing the untouched adapter's null as changed", () => {
+    const first = nullableAdapter("first")
+    const second = nullableAdapter("second")
+    const beforeConfig = { ...correlation(300), webhook_adapters: [second] }
+    const afterConfig = { ...beforeConfig, webhook_adapters: [first, second] }
+    const review = correlationReview(beforeConfig, afterConfig)
+    // SAFETY: the review YAML has the test configuration shape.
+    const after = yaml.load(review.after) as { webhook_adapters: Array<{ name: string; root_path?: unknown }> }
+
+    expect(after.webhook_adapters.find((entry) => entry.name === "second")).not.toHaveProperty("root_path")
+  })
+
+  it("removes the first destination without showing the second destination's null as changed", () => {
+    const first = nullableDestination("#first")
+    const second = nullableDestination("#second")
+
+    const review = alertingReview(
+      { destinations: [first, second], events: [] },
+      { destinations: [second], events: [] },
+      { before: ["saved:0", "saved:1"], after: ["saved:1"] },
+    )
+
+    // SAFETY: the review YAML has the test configuration shape.
+    const before = yaml.load(review.before) as { destinations: Array<{ channel: string; events?: unknown }> }
+
+    expect(before.destinations.find((entry) => entry.channel === "#second")).not.toHaveProperty("events")
+  })
+
+  it("adds a destination before another without showing the untouched destination's null as changed", () => {
+    const first = nullableDestination("#first")
+    const second = nullableDestination("#second")
+
+    const review = alertingReview(
+      { destinations: [second], events: [] },
+      { destinations: [first, second], events: [] },
+      { before: ["saved:1"], after: ["new:0", "saved:1"] },
+    )
+
+    // SAFETY: the review YAML has the test configuration shape.
+    const after = yaml.load(review.after) as { destinations: Array<{ channel: string; events?: unknown }> }
+
+    expect(after.destinations.find((entry) => entry.channel === "#second")).not.toHaveProperty("events")
+  })
+})
+
 describe("secrets in the review", () => {
   const oldSecret = "seeded-old-secret-value"
   const newSecret = "seeded-new-secret-value"

@@ -21,7 +21,7 @@ import { useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
 import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
-import { apiErrorMessage, getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { apiErrorMessage, getCorrelationConfigResponse, requestOutcomeUnknown, serverErrors, updateCorrelationConfig } from "@/lib/api"
 import { configSignature, correlationReview } from "@/lib/config-change-review"
 import { playbookMode } from "@/lib/playbook-mode"
 import type {
@@ -35,7 +35,7 @@ import { Plus, Pencil, Trash2, Save, Loader2, Link as LinkIcon } from "lucide-re
 import Link from "next/link"
 
 import { SavedUnread } from "@/components/dashboard/config-alerts"
-import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
+import { REVIEW_REVISION_CHANGED_MESSAGE, useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { CorrelationAlerts } from "./correlation-alerts"
 import { WebhookAdaptersEditor } from "./webhook-adapters"
 
@@ -63,10 +63,13 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
   const { isAdmin } = usePermissions()
   const [formState, setFormState] = useState<CorrelationConfig | null>(null)
   const saveButton = useRef<HTMLButtonElement>(null)
+  const baseRevision = useRef<string | undefined>(undefined)
+  baseRevision.current = doc.base?.revision
 
   const review = useConfigSaveReview<CorrelationConfig>({
     staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}\u0000${doc.base?.revision ?? ""}`,
     draftKey: configSignature(formState ?? data?.config ?? null),
+    currentRevision: () => baseRevision.current,
   })
 
   useReloadBoundary(review.close)
@@ -106,6 +109,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
     try {
       await review.request({
         ...reviewData,
+        revision: doc.base.revision,
         payload: formState,
         returnFocus: saveButton,
         save: async (config) => {
@@ -273,6 +277,10 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
   const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
   const docRef = useRef(doc)
   docRef.current = doc
+  const dataRef = useRef(response.data)
+  dataRef.current = response.data
+  const currentRevision = useRef<string | undefined>(undefined)
+  currentRevision.current = doc.base?.revision ?? response.data?.revision
   const { isAdmin } = usePermissions()
   const [open, setOpen] = useState<{ kind: "add" | "edit"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
@@ -280,6 +288,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
   const review = useConfigSaveReview<CorrelationConfig>({
     staleKey: `${response.data?.revision ?? ""}\u0000${response.data?.loaded_at ?? ""}`,
     draftKey: "",
+    currentRevision: () => currentRevision.current,
   })
 
   useReloadBoundary(review.close)
@@ -309,30 +318,36 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
   const base = doc.base?.config ?? response.data.config
   const editing = open && doc.base?.config ? open : null
 
+  type SourceVersion = { config: CorrelationConfig; revision: string; loaded_at: string }
+
   /** Saves the sources; throws the controller's refusal. */
-  const persist = async (next: Record<string, SourceConfig>, done: string, warning?: string) => {
-    if (!doc.base?.config && !response.data) return false
-
-    const baseConfig = doc.base?.config ?? response.data?.config
-
-    if (!baseConfig) return false
-    const nextConfig = { ...baseConfig, sources: next }
-    const reviewData = correlationReview(baseConfig, nextConfig)
+  const persist = async (version: SourceVersion, next: Record<string, SourceConfig>, done: string, warning?: string) => {
+    if (!version.revision || doc.unsupported) return { saved: false, conflict: false }
+    const nextConfig = { ...version.config, sources: next }
+    const reviewData = correlationReview(version.config, nextConfig)
 
     if (!reviewData.changed) {
       review.noChange()
 
-      return false
+      return { saved: false, conflict: false }
     }
+
+    let conflict = false
 
     const saved = await review.request({
       ...reviewData,
+      revision: version.revision,
       payload: nextConfig,
       warning,
       save: async (config) => {
-        const ok = await docRef.current.save((revision) => updateCorrelationConfig(config, revision))
+        const ok = await docRef.current.save((revision) => updateCorrelationConfig(config, revision), version)
 
-        if (!ok) return { saved: false }
+        if (!ok) {
+          conflict = true
+
+          return { saved: false }
+        }
+
         toast.success(done)
         setOpen(null)
 
@@ -340,24 +355,38 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
       },
     })
 
-    return saved
+    return { saved, conflict }
   }
 
   const handleDeleteSource = async (name: string) => {
-    if (!base) return
-    const next = { ...base.sources }
+    const version = response.data
+
+    if (!version?.revision || doc.unsupported) return
+    const next = { ...version.config.sources }
     delete next[name]
     opener.current = document.activeElement
-    doc.start()
 
     try {
-      await persist(
+      const outcome = await persist(
+        { config: version.config, revision: version.revision, loaded_at: version.loaded_at },
         next,
         `Removed source "${name}"`,
         `This will remove the signal source "${name}" and its weight configuration. Events from this source will still be accepted using the default weight.`,
       )
+
+      if (!outcome.saved && (outcome.conflict || dataRef.current?.revision !== version.revision)) {
+        toast.warning(`The configuration changed while you were confirming. Check "${name}" before you remove it.`)
+      }
     } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      const error = e instanceof Error ? e : new Error("Failed to update correlation configuration")
+
+      if (requestOutcomeUnknown(error)) {
+        toast.warning(`The controller did not confirm the removal, but the configuration changed. Check whether "${name}" is still there.`)
+      } else if (error.message === REVIEW_REVISION_CHANGED_MESSAGE) {
+        toast.warning(`The configuration changed while you were confirming. Check "${name}" before you remove it.`)
+      } else {
+        toast.error(serverErrors(error).join("; "))
+      }
     }
   }
 
@@ -483,10 +512,11 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
           key={`${editing.name}:${doc.base?.revision}`}
           onClose={close}
           onCloseAutoFocus={returnFocus}
-          onSave={(name, source) => persist(
+          onSave={async (name, source) => (await persist(
+            { config: base, revision: doc.base?.revision ?? "", loaded_at: doc.base?.loaded_at ?? "" },
             { ...base.sources, [name]: source },
             editing.kind === "add" ? `Added source "${name}"` : `Updated source "${name}"`,
-          )}
+          )).saved}
           initialName={editing.name}
           initialConfig={base.sources[editing.name]}
           existingNames={Object.keys(base.sources)}

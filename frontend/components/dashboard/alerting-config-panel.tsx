@@ -411,6 +411,8 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [addingType, setAddingType] = useState<DestType | null>(null)
   const saveButton = useRef<HTMLButtonElement>(null)
+  const baseRevision = useRef<string | undefined>(undefined)
+  baseRevision.current = base?.revision
 
   const draftPayload = draft !== null && draftEvents !== null
     ? { destinations: draft.map(stripDraftId), events: draftEvents }
@@ -419,6 +421,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   const review = useConfigSaveReview<{ destinations: AlertingDestination[]; events: string[] }>({
     staleKey: `${data?.revision ?? ""}\u0000${base?.revision ?? ""}`,
     draftKey: configSignature(draftPayload),
+    currentRevision: () => baseRevision.current,
   })
 
   useReloadBoundary(review.close)
@@ -491,6 +494,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
     try {
       await review.request({
         ...reviewData,
+        revision: base.revision,
         payload,
         returnFocus: saveButton,
         save: async (next) => {

@@ -61,10 +61,13 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   const revision = doc.base?.revision ?? data.revision
   const revisionRef = useRef(revision)
   revisionRef.current = revision
+  const draftRevision = useRef<string | undefined>(undefined)
+  draftRevision.current = doc.base?.revision
 
   const review = useConfigSaveReview<ConfigPlaybook[]>({
     staleKey: `${data.revision}\u0000${data.loaded_at}\u0000${doc.base?.revision ?? ""}`,
     draftKey: "",
+    currentRevision: () => draftRevision.current,
   })
 
   const invalidateCheck = useCallback(() => {
@@ -126,6 +129,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
       const reviewData = playbookReview(loaded, playbooks)
 
       if (!reviewData.changed) return review.noChange()
+      const reviewedRevision = doc.base?.revision ?? data.revision
 
       const save = async (draft: ConfigPlaybook[], confirmations: ConfirmedTakeover[]) => {
         try {
@@ -152,7 +156,6 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
       if (switching.length > 0) {
         // A second switch or another playbook change is the controller's 400
         // refusal; let that message reach the editor as sent.
-        const revision = doc.base?.revision ?? data.revision
         const token = ++checkGeneration.current
         const startedVersion = loadedVersionRef.current
 
@@ -189,6 +192,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
         return review.request({
           ...reviewData,
+          revision: reviewedRevision,
           payload: playbooks,
           switchReports: reports,
           title,
@@ -201,6 +205,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
       return review.request({
         ...reviewData,
+        revision: reviewedRevision,
         payload: playbooks,
         returnFocus: saveButton,
         fallbackFocus: selected,

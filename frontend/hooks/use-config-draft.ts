@@ -29,7 +29,7 @@ export interface ConfigDraft<T> {
   start: () => void
   end: () => void
   /** True once saved, false when refused by a conflict; throws any other failure. */
-  save: (put: (revision: string) => Promise<T>) => Promise<boolean>
+  save: (put: (revision: string) => Promise<T>, from?: T) => Promise<boolean>
   /** Records a conflict or unknown result from a check-only request that wrote nothing; true when refused by a conflict. */
   refuse: (cause: unknown) => Promise<boolean>
   retry: () => Promise<void>
@@ -153,8 +153,10 @@ export function useConfigDraft<T extends { revision: string }>(
     return reason
   }
 
-  const save = async (put: (revision: string) => Promise<T>) => {
-    if (!base?.revision || saveBlocked || saving || reading) return false
+  const save = async (put: (revision: string) => Promise<T>, from?: T) => {
+    const source = from ?? base
+
+    if (!source?.revision || saveBlocked || saving || reading) return false
     setSaving(true)
 
     try {
@@ -171,7 +173,7 @@ export function useConfigDraft<T extends { revision: string }>(
       let unread = false
 
       await mutate(async () => {
-        const saved = await put(base.revision)
+        const saved = await put(source.revision)
 
         // Someone else may have saved since, so the reply is not the latest version.
         return read().catch(() => {
@@ -240,17 +242,4 @@ export function useConfigDraft<T extends { revision: string }>(
     retry: async () => { await latest() },
     reload,
   }
-}
-
-/** Closes a delete confirmation once the configuration it was opened on is no longer the latest. */
-export function useStaleConfirmation<T>(draft: ConfigDraft<T>, name: string | null, close: () => void) {
-  const stale = name !== null && draft.newer !== null && !draft.busy
-
-  useEffect(() => {
-    if (!stale) return
-    toast.warning(draft.maybeOwn
-      ? `The controller did not confirm the removal, but the configuration changed. Check whether "${name}" is still there.`
-      : `The configuration changed while you were confirming. Check "${name}" before you remove it.`)
-    close()
-  })
 }
