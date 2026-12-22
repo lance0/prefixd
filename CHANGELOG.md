@@ -292,7 +292,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
-  Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-in-the-dashboard)
+  Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning
   playbook, its rules and why the others didn't win. Operators can test the
   loaded playbooks. Nothing is saved or sent, and ingest checks again.

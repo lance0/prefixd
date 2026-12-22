@@ -1,7 +1,6 @@
 "use client"
 
 import { useEffect, useId, useImperativeHandle, useRef, useState, type FormEvent, type ReactNode, type Ref } from "react"
-import type { SWRResponse } from "swr"
 import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -9,6 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useCorrelationConfig } from "@/hooks/use-api"
+import { useReloadBoundary } from "@/hooks/use-config-draft"
 import {
   formatRoutingScope, previewEvent, requestOutcomeUnknown, serverErrors,
   type ConfigPlaybooksResponse, type EventPreview, type PreviewAttempt, type PreviewPolicy, type PreviewRule, type SampleBan,
@@ -25,11 +25,6 @@ type Kind = PreviewPolicy["kind"]
 export interface PlaybookTestHandle {
   /** The draft changed: mark the result out of date and drop any answer still on its way. */
   invalidate: () => void
-}
-
-/** Changes with every save or reload, and when the playbooks can no longer be read. */
-export function loadedVersion({ data, error }: SWRResponse<ConfigPlaybooksResponse, Error>): string {
-  return `${data?.revision}:${data?.loaded_at}:${error ? "unread" : "read"}`
 }
 
 const TESTED = {
@@ -67,9 +62,9 @@ function toSample(text: SampleText): SampleBan {
  * Tests a sample attack against the draft or the loaded playbooks. `draft` is read only when
  * Test is pressed; leave it out for someone who cannot edit, who then tests the loaded ones.
  */
-export function PlaybookTest({ draft, loadedVersion: version, busy = false, ref }: {
+export function PlaybookTest({ draft, loaded, busy = false, ref }: {
   draft?: () => EditorDraft | null
-  loadedVersion: string
+  loaded: ConfigPlaybooksResponse
   busy?: boolean
   ref?: Ref<PlaybookTestHandle>
 }) {
@@ -94,7 +89,9 @@ export function PlaybookTest({ draft, loadedVersion: version, busy = false, ref 
   }
 
   useImperativeHandle(ref, () => ({ invalidate }), [])
-  useEffect(invalidate, [version])
+  // Another person's save or reload, once this page reads it.
+  useEffect(invalidate, [loaded.revision, loaded.loaded_at])
+  useReloadBoundary(invalidate)
 
   function edit(patch: Partial<SampleText>) {
     setText((previous) => ({ ...previous, ...patch }))
@@ -242,7 +239,14 @@ function headline({ policy, inventory }: EventPreview): ReactNode {
   const refused = policy.rules.filter((rule) => rule.check === "refused").length
   const rules = `${policy.rules.length} ${policy.rules.length === 1 ? "rule" : "rules"}`
 
-  if (policy.status === "no_match") return "No playbook matches this attack, so there is no rule."
+  if (policy.status === "no_match") {
+    // An amplification playbook can match and still have no reflector ports to act on.
+    const matched = policy.attempts.find((tried) => tried.selected)
+
+    return matched?.selected
+      ? <>No rule. <span className="font-mono">{matched.entries[matched.selected - 1].playbook}</span> matches, but {FALLBACKS.no_reflector_ports}, and no {attempt?.vector} playbook matches.</>
+      : "No playbook matches this attack, so there is no rule."
+  }
 
   if (policy.status === "not_reached") {
     if (policy.corroborating_only) return "This source only backs up other detectors. It cannot ask for a rule, so no playbook was tried."
@@ -289,7 +293,9 @@ function Report({ report }: { report: EventPreview }) {
           POP {report.pop}, {report.mode} mode, {formatTime(report.read_at)}.
         </p>
       </div>
-      {policy.attempts.map((attempt) => <Attempt key={attempt.vector} attempt={attempt} />)}
+      {policy.attempts.map((attempt, index) => (
+        <Attempt key={attempt.vector} attempt={attempt} abandoned={index < policy.attempts.length - 1} />
+      ))}
     </div>
   )
 }
@@ -342,7 +348,8 @@ const FALLBACKS = {
   no_reflector_ports: "the sample has no known reflector ports",
 } as const
 
-function Attempt({ attempt }: { attempt: PreviewAttempt }) {
+/** `abandoned`: another attempt followed, so a match here made no rule. */
+function Attempt({ attempt, abandoned }: { attempt: PreviewAttempt; abandoned: boolean }) {
   const id = useId()
 
   return (
@@ -357,8 +364,8 @@ function Attempt({ attempt }: { attempt: PreviewAttempt }) {
           return (
             <li key={index} className="grid gap-x-3 py-1.5 [overflow-wrap:anywhere] sm:grid-cols-2">
               <span className="font-mono">{index + 1}. {entry.playbook}</span>
-              <span className={entry.result === "selected" ? "font-medium" : "text-muted-foreground"}>
-                {entry.result === "selected" ? "Wins"
+              <span className={entry.result === "selected" && !abandoned ? "font-medium" : "text-muted-foreground"}>
+                {entry.result === "selected" ? abandoned ? "Matches, but makes no rule" : "Wins"
                   : entry.result === "shadowed" ? `Would match, but #${entry.shadowed_by} comes first`
                     : entry.result === "not_reached" ? `After the winner. No match either: ${failure}`
                       : `No match: ${failure}`}

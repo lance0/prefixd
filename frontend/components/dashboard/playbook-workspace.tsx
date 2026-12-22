@@ -10,7 +10,7 @@ import { getConfigPlaybooks, updatePlaybooks, type ConfigPlaybook, type ConfigPl
 import { toYaml } from "@/lib/config-revision"
 import { ConfigAlerts } from "./config-alerts"
 import { PlaybookEditor, type EditorDraft } from "./playbook-editor"
-import { loadedVersion, PlaybookTest, type PlaybookTestHandle } from "./playbook-test"
+import { PlaybookTest, type PlaybookTestHandle } from "./playbook-test"
 import { PlaybookYamlEditor } from "./playbook-yaml-editor"
 
 type View = "form" | "yaml"
@@ -81,6 +81,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     discardBlocked: doc.conflict === "version_changed",
     onDirtyChange: track,
     onSave: async (playbooks: ConfigPlaybook[]) => {
+      test.current?.invalidate()
+
       if (!(await doc.save((revision) => updatePlaybooks(playbooks, revision)))) return false
       setRound((previous) => previous + 1)
       toast.success("Playbooks saved and reloaded")
@@ -121,7 +123,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           ))}
         </div>
       </div>
-      <PlaybookTest ref={test} draft={() => current.current} loadedVersion={loadedVersion(response)} busy={doc.busy} />
+      <PlaybookTest ref={test} draft={() => current.current} loaded={data} busy={doc.busy} />
       {view === "form" ? (
         <PlaybookEditor key={version} {...props} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />
       ) : (

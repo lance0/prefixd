@@ -18,7 +18,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { RefreshCw, Loader2 } from "lucide-react"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
-import { loadedVersion, PlaybookTest } from "@/components/dashboard/playbook-test"
+import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
 
 const TABS = ["settings", "playbooks", "alerting"] as const
@@ -149,7 +149,7 @@ export default function ConfigPage() {
             />
           ) : (
             <>
-              {isOperator && <PlaybookTest loadedVersion={loadedVersion(playbooksResponse)} />}
+              {isOperator && <PlaybookTest loaded={playbooksData} />}
               {playbooksData.playbooks.length === 0 ? (
                 <div className="rounded-md border bg-card">
                   <EmptyState title="No playbooks configured" description="Without playbooks, events are recorded but no mitigation is proposed." />

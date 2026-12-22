@@ -158,6 +158,38 @@ describe("testing a sample attack", () => {
   })
 })
 
+describe("an amplification playbook without reflector ports", () => {
+  const entry = (playbook: string, result: "failed" | "selected") => ({ playbook, result, failure: result === "failed" ? "vector" : null, shadowed_by: null })
+
+  const answer = (policy: Partial<EventPreview["policy"]>, flood: "failed" | "selected") => json({
+    ...report("draft"),
+    policy: {
+      ...report("draft").policy,
+      attempts: [
+        { vector: "udp_amplification", fallback_reason: null, selected: 1, entries: [entry("amp", "selected"), entry("flood", "failed")] },
+        { vector: "udp_flood", fallback_reason: "no_reflector_ports", selected: flood === "selected" ? 2 : null, entries: [entry("amp", "failed"), entry("flood", flood)] },
+      ],
+      ...policy,
+    },
+  })
+
+  it("explains that it matched but no rule follows", async () => {
+    controller.route("POST", PREVIEW, () => answer({ status: "no_match", rules: [], code: "no_playbook" }, "failed"))
+    await open()
+    press()
+    await waitFor(() => expect(status()).toHaveTextContent("No rule. amp matches, but the sample has no known reflector ports, and no udp_flood playbook matches."))
+  })
+
+  it("names only the fallback as the winner", async () => {
+    controller.route("POST", PREVIEW, () => answer({}, "selected"))
+    await open()
+    press()
+    await waitFor(() => expect(status()).toHaveTextContent("flood wins with 1 rule."))
+    expect(screen.getByText("Matches, but makes no rule")).toBeVisible()
+    expect(screen.getAllByText("Wins")).toHaveLength(1)
+  })
+})
+
 describe("which playbooks were tested", () => {
   it("tests the loaded playbooks when asked, and says so", async () => {
     await open()
@@ -289,6 +321,46 @@ describe("a result belongs to one draft and one sample", () => {
     await settle()
     expect(screen.queryByText("late-winner")).toBeNull()
     expect(status()).toHaveTextContent(DROPPED)
+  })
+
+  it.each<[string, () => void, () => void]>([
+    ["a save starts", () => editName("mine"), () => {
+      controller.route("PUT", PLAYBOOKS, () => new Promise(() => {}))
+      fireEvent.click(button(/Save all/))
+    }],
+    ["a reload starts", () => {}, () => {
+      controller.route("POST", "/v1/config/reload", () => new Promise(() => {}))
+      fireEvent.click(button("Reload"))
+    }],
+    ["an edit leaves the same YAML error", () => {
+      fireEvent.click(button("YAML"))
+      type("Playbooks YAML", "other: 1")
+      fireEvent.click(screen.getByRole("radio", { name: "Loaded playbooks" }))
+    }, () => type("Playbooks YAML", "other: 2")],
+  ])("drops the answer of a running test as soon as %s", async (_name, prepare, change) => {
+    const late = deferred<Response>()
+    controller.route("POST", PREVIEW, () => late.promise)
+    await open()
+    prepare()
+    press()
+    expect(await screen.findByText("Testing…")).toBeVisible()
+    change()
+    expect(status()).toHaveTextContent(DROPPED)
+    await act(async () => { late.resolve(json(report("draft"))) })
+    await settle()
+    expect(status()).toHaveTextContent(DROPPED)
+  })
+
+  it("goes out of date when a test overlaps a reload that fails", async () => {
+    const reload = deferred<Response>()
+    controller.route("POST", "/v1/config/reload", () => reload.promise)
+    await open()
+    fireEvent.click(button("Reload"))
+    press()
+    await screen.findByText("Tested your draft")
+    expect(status()).not.toHaveTextContent(STALE)
+    await act(async () => { reload.resolve(failure(500)) })
+    await waitFor(() => expect(status()).toHaveTextContent(STALE))
   })
 
   it("keeps the newer answer when the older one arrives last", async () => {

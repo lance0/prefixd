@@ -1809,11 +1809,28 @@ first event already reports the size that should decide.
 
 #### Test playbooks before you save them
 
-`prefixdctl events preview` runs one sample ban through a playbook list that you
-haven't saved. It shows which playbook wins, why the others didn't match, and
-the rules, rates and TTLs that would follow. It needs the Operator role. Nothing
-is saved, and nothing is sent to the speaker or a router.
+Run one sample ban through a playbook list that you haven't saved. The result
+names the winning playbook, says why the others didn't win, and lists the rules,
+rates and TTLs that would follow. Nothing is saved, and nothing is sent to the
+speaker or a router. **Policy and current checks only. Ingest checks again:**
+quotas, the safelist, existing rules, correlation and the router aren't checked.
 
+A draft gets the same checks as a save, so a draft that a save would refuse is
+refused here with the same errors. Try a sample just below each floor as well,
+and one for every playbook you moved.
+
+**In the dashboard**, open **Configuration → Playbooks → Test a sample attack**.
+
+1. Choose **Your draft**, which is exactly what **Save all** or **Apply** would
+   send, or **Loaded playbooks**. Operators can't save playbooks, so they test
+   the loaded ones. Viewers don't see the panel.
+2. Enter the source, victim and vector. Add rates, ports or confidence only if
+   the detector reports them: `0` is a measured value, and an empty field is a
+   missing one.
+3. Press **Test**. The result says which playbooks it tested. It goes out of
+   date when you change the draft or the sample, switch views, save or reload.
+
+**From the command line**, use `prefixdctl events preview` with the Operator role.
 Put the sample and the complete list in one file, `request.json`. The playbooks
 are JSON, in the shape `GET /v1/config/playbooks` returns:
 
@@ -1843,13 +1860,9 @@ are JSON, in the shape `GET /v1/config/playbooks` returns:
 prefixdctl events preview --file request.json
 ```
 
-Try a sample just below each floor as well, and one for every playbook you moved.
 To test the playbooks the controller is running, use `"policy": {"kind": "loaded"}`.
-The draft gets the same checks as a save, so a draft that a save would refuse is
-refused here with the same errors. **Policy and current checks only. Ingest
-checks again:** quotas, the safelist, existing rules, correlation and the router
-aren't checked. See the [CLI](cli.md#preview-an-event) and
-[API](api.md#preview-an-attack-event) references.
+See the [CLI](cli.md#preview-an-event) and [API](api.md#preview-an-attack-event)
+references.
 
 #### Playbooks that can never be selected
 
@@ -2123,30 +2136,6 @@ here. A `rules` step never multiplies source and destination chunks.
 
 There is no `default_playbook` key; it is refused as an unknown key. Events of
 an unknown vector use the playbook that matches `vector: unknown`.
-
-### Test playbooks in the dashboard
-
-Open **Configuration → Playbooks → Test a sample attack** to see what a change
-would do before you save it.
-
-1. Choose **Your draft** or **Loaded playbooks**. The draft is exactly what
-   **Save all** or **Apply** would send. A draft with errors isn't tested; the
-   panel lists the errors.
-2. Enter the source, the victim and the vector. Add rates, ports or confidence
-   only if the detector reports them. A `0` is a measured value, and an empty
-   field is a missing one.
-3. Press **Test**. The panel names the winning playbook and shows its rules,
-   any ports left out, what wasn't checked, and why each other playbook didn't
-   win.
-
-The result says which playbooks were tested. It goes out of date when you
-change the draft or the sample, switch views, save or reload. Press **Test**
-again.
-
-Nothing is saved or sent. **Policy and current checks only. Ingest checks
-again.** Admins can test a draft or the loaded playbooks. Operators can't save
-playbooks, so they test the loaded ones. Viewers don't see the panel. See
-[what the preview checks](api.md#preview-an-attack-event).
 
 ### Example Playbooks
 

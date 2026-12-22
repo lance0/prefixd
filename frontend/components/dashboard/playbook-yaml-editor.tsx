@@ -172,7 +172,8 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
 
   useLayoutEffect(() => {
     onDraft?.({ save: !allErrors.length && parsed ? parsed : null, errors: allErrors, transfer: transferable })
-  }, [allErrors, onDraft, parsed, transferable])
+    // Every edit counts, even one that leaves the same error.
+  }, [allErrors, onDraft, parsed, text, transferable])
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const handleDiscard = useCallback(() => {
