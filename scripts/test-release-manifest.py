@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -717,6 +718,29 @@ class QualifyTests(ManifestFixture):
                 self.assert_refused(self.qualify(policy), "503" if ":" in name else "HTTP 503")
                 self.state["broken"] = []
                 self.save()
+
+
+class SpeakerPinTests(unittest.TestCase):
+    """Every qualified rustbgpd release is tested, and the newest one ships."""
+
+    def test_pins_agree(self):
+        root = SCRIPT.parents[1]
+        releases = json.loads((root / "tests/fixtures/rustbgpd/releases.json").read_text())
+        policy = json.loads((root / "release/upgrades.json").read_text())
+        qualified = policy["rustbgpd"]["qualified"]
+        self.assertEqual(list(releases), qualified)
+        workflow = (root / ".github/workflows/ci.yml").read_text()
+        matrix = re.findall(r"^        version: (\[.*\])$", workflow, re.MULTILINE)
+        self.assertEqual([json.loads(versions) for versions in matrix], [qualified])
+        shipped = releases[qualified[-1]]["image"]
+        for path in (
+            "docker-compose.yml",
+            ".env.example",
+            "lab/interop/frr-rustbgpd.clab.yml",
+            "lab/interop/fastnetmon-rustbgpd.clab.yml",
+        ):
+            pins = re.findall(r"ghcr\.io/lance0/rustbgpd:[\w.@:-]+", (root / path).read_text())
+            self.assertEqual(pins, [shipped], path)
 
 
 class CheckPolicyTests(ManifestFixture):

@@ -16,7 +16,7 @@ prefixd ── loopback gRPC ── speaker (AS 65010, 10.0.0.1) ── eBGP ─
 
 | Leg | Topology | Speaker image |
 |-----|----------|---------------|
-| rustbgpd | `interop/frr-rustbgpd.clab.yml` | `ghcr.io/lance0/rustbgpd:0.88.0`, digest-pinned |
+| rustbgpd | `interop/frr-rustbgpd.clab.yml` | `ghcr.io/lance0/rustbgpd:0.89.1`, digest-pinned |
 | GoBGP | `interop/frr-gobgp.clab.yml` | `jauderho/gobgp` digest that CI pins as 4.10.0 |
 
 CI runs `flowspec` and `amplification` with both speakers, plus `blackhole` with
@@ -255,7 +255,7 @@ To stop, run `docker compose down -v`, then
 **SR Linux.** `interop/srlinux-probe.clab.yml` peers SR Linux 25.10.1 with
 the digest-pinned rustbgpd 0.88.0 image. It is a manual probe, not a CI leg.
 SR Linux does not support BGP FlowSpec. The dated 2026-10-18 result used
-rustbgpd 0.77.0 and has not been rerun on the current pin. The
+rustbgpd 0.77.0 and has not been rerun on a later version. The
 [vendor matrix](../docs/reference/vendors.md#nokia-sr-linux--not-supported)
 records the commands and output.
 

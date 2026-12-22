@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the receiver, then switch clients and reload dashboard tabs. The new
   `prefixdctl speaker list-routes` needs `read_at` from the new controller.
   An older dashboard cannot save configuration.
+- **[Move rustbgpd to 0.89.1](docs/how-to/upgrading.md#move-rustbgpd-to-0891)
+  after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
+  the next plain `docker compose up -d` replaces the speaker. The minimum stays
+  0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
 - **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
@@ -567,6 +571,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Compose ships rustbgpd 0.89.1.** After a planned speaker restart with
+  Graceful Restart on, a removed FlowSpec rule or blackhole no longer stays at a
+  slow or reconnecting router until the restart wait ends. prefixd still starts
+  on 0.88.0, and CI tests both versions.
 - **A corroborated signal group admits only the playbook it passed under.** An
   event that selects another playbook must pass that playbook's own
   [thresholds](docs/reference/configuration.md#match-criteria).

@@ -107,7 +107,7 @@ version, so a fresh install runs the release rather than a main build.
 `PREFIXD_IMAGE` overrides both the controller and its initializer;
 `PREFIXD_DASHBOARD_IMAGE` overrides the frontend. `PREFIXD_RUSTBGPD_IMAGE`
 overrides the pinned speaker image; leave it unset to use the tested rustbgpd
-0.88.0 digest. Supply already-published matching references when pinning a
+0.89.1 digest. Supply already-published matching references when pinning a
 deployment.
 
 `main` and `latest` are the development channel: CI publishes them from main
