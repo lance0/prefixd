@@ -3,10 +3,10 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use super::{
-    AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, ExportDisposition,
-    ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter,
-    InjectionLeases, LeaseGeneration, LeaseObservation, PeerExport, PeerObserver, PeerStatus,
-    SessionState,
+    AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeRouteRead, BlackholeSpeaker,
+    ExportDisposition, ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader,
+    FlowSpecWriter, InjectionLeases, LeaseGeneration, LeaseObservation, PeerExport, PeerObserver,
+    PeerStatus, SessionState,
 };
 use crate::domain::FlowSpecRule;
 use crate::error::{InjectionRefusalReason, PrefixdError, Result};
@@ -444,6 +444,21 @@ impl BlackholeSpeaker for MockAnnouncer {
             ..Default::default()
         })
     }
+    async fn read_blackhole(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+        super::require_host_route(&route.prefix())?;
+        let routes = self.blackholes.read().await;
+        let matching: Vec<_> = routes
+            .iter()
+            .filter(|found| found.prefix() == route.prefix())
+            .collect();
+        Ok(match matching.as_slice() {
+            [] => BlackholeRouteRead::Absent,
+            [found] if *found == route => BlackholeRouteRead::Same,
+            [found] if found.owner() != route.owner() => BlackholeRouteRead::Foreign,
+            [_] => BlackholeRouteRead::Changed,
+            _ => BlackholeRouteRead::Ambiguous,
+        })
+    }
 }
 #[async_trait]
 impl InjectionLeases for MockAnnouncer {
@@ -691,6 +706,23 @@ pub struct FaultyBlackholes {
     pub before_flowspec_read: ReadHook,
     /// Runs once before the next blackhole inventory snapshot.
     pub before_blackhole_read: ReadHook,
+    /// Pause the next blackhole inventory read after its snapshot is built.
+    pub block_blackhole_read: std::sync::atomic::AtomicBool,
+    pub blackhole_read_entered: tokio::sync::Notify,
+    pub release_blackhole_read: tokio::sync::Notify,
+    /// Every exact-prefix local blackhole read fails.
+    pub fail_key_read: std::sync::atomic::AtomicBool,
+    /// The next exact-prefix read waits for `release_key_read`.
+    pub block_key_read: std::sync::atomic::AtomicBool,
+    pub key_read_entered: tokio::sync::Notify,
+    pub release_key_read: tokio::sync::Notify,
+    /// Runs once before the next exact-prefix read.
+    pub before_key_read: ReadHook,
+    /// Exact-prefix reads attempted and their prefixes.
+    pub key_reads: std::sync::atomic::AtomicUsize,
+    pub key_read_prefixes: std::sync::Mutex<Vec<String>>,
+    /// Force the next exact-prefix read result instead of consulting the RIB.
+    pub key_read_result: std::sync::Mutex<Option<BlackholeRouteRead>>,
 }
 
 #[cfg(test)]
@@ -1024,7 +1056,55 @@ impl BlackholeSpeaker for FaultyBlackholes {
         let mut inventory = self.inner.list_blackholes().await?;
         inventory.unrecognized = self.unrecognized.lock().unwrap().clone();
         inventory.expired = self.expired.lock().unwrap().clone();
+        if self
+            .block_blackhole_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.blackhole_read_entered.notify_one();
+            self.release_blackhole_read.notified().await;
+        }
         Ok(inventory)
+    }
+
+    async fn read_blackhole(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.key_reads.fetch_add(1, SeqCst);
+        self.key_read_prefixes
+            .lock()
+            .unwrap()
+            .push(route.prefix().to_string());
+        self.before_key_read.run();
+        if self.block_key_read.swap(false, SeqCst) {
+            self.key_read_entered.notify_one();
+            self.release_key_read.notified().await;
+        }
+        if self.fail_key_read.load(SeqCst) {
+            return Err(crate::error::PrefixdError::BgpAnnouncementFailed(
+                "exact local route read failed".into(),
+            ));
+        }
+        if let Some(result) = self.key_read_result.lock().unwrap().take() {
+            return Ok(result);
+        }
+        if self
+            .expired
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|found| found.prefix() == route.prefix())
+        {
+            return Ok(BlackholeRouteRead::Expired);
+        }
+        if self
+            .unrecognized
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|found| found.prefix == route.prefix())
+        {
+            return Ok(BlackholeRouteRead::Changed);
+        }
+        self.inner.read_blackhole(route).await
     }
 }
 

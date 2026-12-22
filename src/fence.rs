@@ -18,7 +18,7 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use tokio::sync::watch;
 
 use crate::bgp::{
-    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker,
+    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeRouteRead, BlackholeSpeaker,
     DaemonHealthObserver, ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader,
     FlowSpecWriter, InjectionLeases, LeaseGeneration, LeaseObservation, PeerObserver,
 };
@@ -642,6 +642,10 @@ impl BlackholeSpeaker for FencedAnnouncer {
     async fn list_blackholes(&self) -> Result<BlackholeInventory> {
         self.inner_blackhole()?.list_blackholes().await
     }
+
+    async fn read_blackhole(&self, route: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+        self.inner_blackhole()?.read_blackhole(route).await
+    }
 }
 
 #[cfg(test)]
@@ -961,6 +965,9 @@ mod tests {
         }
         async fn list_blackholes(&self) -> Result<BlackholeInventory> {
             Ok(BlackholeInventory::default())
+        }
+        async fn read_blackhole(&self, _: &BlackholeRoute) -> Result<BlackholeRouteRead> {
+            Ok(BlackholeRouteRead::Absent)
         }
     }
 
