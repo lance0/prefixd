@@ -331,9 +331,14 @@ async fn late_add_rejects_insufficient_proof() {
         }
         // Exercise observation alone so pending work is not dispatched by expiry.
         let mut snapshot = None;
-        let result = scheduler
-            .sync_announcements_with(false, &mut false, &mut snapshot)
-            .await;
+        let result = match scheduler.fence.begin_turn() {
+            Ok(turn) => {
+                scheduler
+                    .sync_announcements_with(&turn, false, &mut false, &mut snapshot, None)
+                    .await
+            }
+            Err(error) => Err(error.into()),
+        };
         assert_eq!(result.is_err(), case == "standby", "{case}: {result:?}");
         if let Some(snapshot) = snapshot {
             scheduler
@@ -414,7 +419,7 @@ async fn late_add_rechecks_ownership_after_the_speaker_read() {
         let pass = || async {
             let mut snapshot = None;
             scheduler
-                .sync_announcements_with(false, &mut false, &mut snapshot)
+                .sync_announcements_with(&turn, false, &mut false, &mut snapshot, None)
                 .await
                 .unwrap();
             scheduler.report_late_adds(&turn, snapshot.unwrap()).await;
@@ -512,12 +517,12 @@ async fn late_add_incomplete_history_only_warns_for_unmatched_rules() {
         }
         speaker.announce_leased(&rule, 60, auth()).await.unwrap();
         let mut snapshot = None;
+        let turn = scheduler.fence.begin_turn().unwrap();
         scheduler
-            .sync_announcements_with(false, &mut false, &mut snapshot)
+            .sync_announcements_with(&turn, false, &mut false, &mut snapshot, None)
             .await
             .unwrap();
         let before = repo.lifecycle_read_counts().1;
-        let turn = scheduler.fence.begin_turn().unwrap();
         scheduler.report_late_adds(&turn, snapshot.unwrap()).await;
         assert_eq!(logs.text().contains("history incomplete"), !matched);
         assert_eq!(logs.text().contains("possible late add"), matched);
