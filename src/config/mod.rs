@@ -1728,6 +1728,37 @@ mod tests {
         assert!(error.contains("window_seconds must be > 0"), "{error}");
     }
 
+    #[test]
+    fn load_and_check_refuse_nul_in_playbook_name_without_echo() {
+        let marker = "seed-nul-config";
+        let directory = fixture();
+        let path = directory.path().join("playbooks.yaml");
+        let mut books: Playbooks =
+            crate::config::parse_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
+        books.playbooks[0].name = format!("bad\0{marker}");
+        std::fs::write(&path, serde_json::to_string(&books).unwrap()).unwrap();
+
+        let check = AppConfig::check(directory.path());
+        assert!(
+            check.errors.iter().any(|error| {
+                error.contains("playbook[0]: name must not contain a NUL character")
+            }),
+            "{:?}",
+            check.errors
+        );
+        assert!(
+            !check.errors.join("\n").contains(marker),
+            "{:?}",
+            check.errors
+        );
+        let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
+        assert!(
+            error.contains("playbook[0]: name must not contain a NUL character"),
+            "{error}"
+        );
+        assert!(!error.contains(marker), "{error}");
+    }
+
     /// A startup error names the file and the unknown key.
     #[test]
     fn startup_error_names_file_and_unknown_key() {

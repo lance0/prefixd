@@ -139,7 +139,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
         (status = 200, description = "Login successful", body = LoginResponse),
         (status = 400, description = "`validation_failed`: the username is malformed or reserved, or the password is empty or longer than 256 bytes. Retrying the same input fails the same way.", body = ErrorResponse),
         (status = 401, description = "Invalid credentials"),
-        (status = 403, description = "Login is disabled when authentication mode is none"),
+        (status = 403, description = "Login is disabled when authentication mode is none (`login_disabled`) or mtls (`login_disabled_mtls`); a password session does not authorize API requests in mtls mode"),
         (status = 500, description = "The operator record is corrupt, such as an unknown role"),
         (status = 503, description = "Session or operator lookup unavailable, or session write unconfirmed. No new cookie.")
     )
@@ -153,11 +153,20 @@ pub async fn login(
 ) -> Result<Json<LoginResponse>, AppError> {
     use crate::auth::Credentials;
 
-    if matches!(state.settings.http.auth.mode, crate::config::AuthMode::None) {
-        return Err(AppError(PrefixdError::forbidden(
-            ForbiddenCause::LoginDisabled,
-            "login is disabled when authentication mode is none",
-        )));
+    match state.settings.http.auth.mode {
+        crate::config::AuthMode::None => {
+            return Err(AppError(PrefixdError::forbidden(
+                ForbiddenCause::LoginDisabled,
+                "login is disabled when authentication mode is none",
+            )));
+        }
+        crate::config::AuthMode::Mtls => {
+            return Err(AppError(PrefixdError::forbidden(
+                ForbiddenCause::LoginDisabledMtls,
+                "login is disabled when authentication mode is mtls; use a client certificate",
+            )));
+        }
+        crate::config::AuthMode::Credentials => {}
     }
 
     // Validate input lengths and username format

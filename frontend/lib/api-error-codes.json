@@ -46,6 +46,7 @@
   "invalid_token": 401,
   "lifetime_cap_exceeded": 422,
   "login_disabled": 403,
+  "login_disabled_mtls": 403,
   "lookup_unavailable": 503,
   "malformed_json": 400,
   "method_not_allowed": 405,

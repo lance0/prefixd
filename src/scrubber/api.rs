@@ -7,7 +7,7 @@ use crate::{
         detached,
         handlers::{DiversionWithdrawalError, ErrorResponse},
     },
-    domain::OperatorRole,
+    domain::{MAX_STRING_LEN, OperatorRole, validate_string_len},
     error::{ApiErrorCode, PrefixdError, Result, WithdrawalOutcome},
 };
 use axum::{
@@ -24,6 +24,7 @@ pub struct CreateDiversion {
     pub profile: String,
     pub scope: crate::domain::FlowSpecNlri,
     pub ttl_seconds: u32,
+    /// Nonblank explanation, at most 1,024 UTF-8 bytes without NUL
     pub reason: String,
     pub confirmation: Option<String>,
 }
@@ -36,6 +37,7 @@ pub struct VpnDiversionRequest {
 
 impl VpnDiversionRequest {
     fn into_diversion(mut self, state: &AppState) -> Result<CreateDiversion> {
+        validate_string_len(&self.scope, "scope", MAX_STRING_LEN)?;
         let scope = state
             .settings
             .bgp
@@ -77,7 +79,8 @@ pub struct ArmProfile {
 #[serde(deny_unknown_fields)]
 pub struct WithdrawDiversion {
     /// Recorded with the first withdrawal request; nonblank, at most 1,024
-    /// UTF-8 bytes. A later request's reason is checked but not recorded.
+    /// UTF-8 bytes without NUL. A later request's reason is checked but not
+    /// recorded.
     pub reason: String,
 }
 #[derive(Serialize, utoipa::ToSchema)]
@@ -424,7 +427,7 @@ pub async fn get(
 }
 #[utoipa::path(post,path="/v1/diversions/{id}/withdraw",tag="scrubbers",params(("id"=Uuid,Path)),request_body=WithdrawDiversion,responses(
     (status=202,body=Diversion,description="Withdrawal retained until authorization expiry, final fenced delete and complete local absence"),
-    (status=400,body=DiversionWithdrawalError,description="Blank or oversized reason, empty body or malformed JSON; withdrawal not saved"),
+        (status = 400,body=DiversionWithdrawalError,description="Blank, oversized or NUL reason, empty body or malformed JSON; withdrawal not saved"),
     (status=401,body=DiversionWithdrawalError,description="Authentication required; withdrawal not saved"),
     (status=403,body=DiversionWithdrawalError,description="Administrator role required; withdrawal not saved"),
     (status=404,body=DiversionWithdrawalError,description="Unknown diversion; withdrawal not saved"),

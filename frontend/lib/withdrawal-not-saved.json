@@ -17,6 +17,7 @@
   "token_pop_mismatch": 403,
   "source_not_bound": 403,
   "login_disabled": 403,
+  "login_disabled_mtls": 403,
   "not_found": 404,
   "route_not_found": 404,
   "method_not_allowed": 405,
