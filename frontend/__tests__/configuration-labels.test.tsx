@@ -6,6 +6,7 @@ import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
+import ConfigPage from "@/app/(dashboard)/config/page"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig } from "@/lib/api"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
@@ -165,6 +166,40 @@ describe("operator configuration accessible names", () => {
     fireEvent.change(prefix, { target: { value: "192.0.2.0/24" } })
     expect(screen.getByRole("textbox", { name: "Safelist prefix" })).toHaveValue("192.0.2.0/24")
     expect(screen.getByRole("textbox", { name: "Safelist reason (optional)" })).toBeVisible()
+  })
+
+  it("keeps unsaved matchers and inventory choices across form and YAML switches", async () => {
+    const customers = [
+      { customer_id: "east", services: [{ service_id: "dns" }] },
+      { customer_id: "west", services: [{ service_id: "web" }] },
+    ]
+
+    controller.route("GET", "/v1/config/inventory", () => json({ customers }))
+    const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood", customer_id: "east", service_id: "dns" }, steps: [{ action: "discard", ttl_seconds: 300 }] }]
+    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z" }))
+    controller.route("PUT", "/v1/config/playbooks", () => json({ playbooks }))
+    renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook udp" }))
+    await waitFor(() => expect(screen.queryAllByText(/Loading inventory/)).toHaveLength(0))
+    fireEvent.click(screen.getByLabelText("Service"))
+    expect(screen.getByRole("option", { name: "dns" })).toBeVisible()
+    expect(screen.queryByRole("option", { name: "web" })).toBeNull()
+    fireEvent.click(screen.getByRole("option", { name: "Any service" }))
+    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "custom" } })
+    fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
+    fireEvent.click(screen.getByRole("button", { name: "YAML" }))
+    const yaml = screen.getByLabelText("Playbooks YAML")
+
+    if (!(yaml instanceof HTMLTextAreaElement)) throw new Error("expected YAML")
+    expect(yaml.value).toContain("min_pps: 0")
+    expect(yaml.value).not.toContain("service_id")
+    fireEvent.change(yaml, { target: { value: yaml.value.replace("min_pps: 0", "min_pps: 0\n      min_bps: 5000000000") } })
+    fireEvent.click(screen.getByRole("button", { name: "Form" }))
+    expect(screen.getByText(/Source: custom.*Customer: east.*≥ 0 pps.*≥ 5,000,000,000 bps/)).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
+    const saved = JSON.parse(controller.calls("PUT", "/v1/config/playbooks")[0].body ?? "")
+    expect(saved.playbooks[0].match).toStrictEqual({ vector: "udp_flood", customer_id: "east", source: "custom", min_pps: 0, min_bps: 5000000000 })
   })
 
   it("associates playbook metadata and every editable step parameter", () => {

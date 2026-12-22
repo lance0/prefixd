@@ -25,11 +25,10 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { useApiTokens, useCorrelationConfig } from "@/hooks/use-api"
 import { ApiError, apiErrorMessage, createApiToken, isText, revokeApiToken, rotateApiToken, type ApiToken, type TokenScope } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
+import { detectorSources, SOURCE_PATTERN } from "@/lib/detector-sources"
 import { MISSING, formatRelative } from "@/lib/format"
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,57}$/
-const SOURCE_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
-const BUILT_IN_SOURCES = ["fastnetmon", "fastnetmon-hostgroup", "alertmanager"]
 const EXPIRY_DAYS = ["never", "30", "90", "365"] as const
 
 // Not a valid username (`^[A-Za-z0-9_-]{1,64}$`), so it never collides with a creator.
@@ -261,12 +260,7 @@ export function ApiTokensPanel() {
   const creatorFilter = useRef<HTMLButtonElement | null>(null)
   const revoked = useRef(false)
 
-  const bearerAdapters = (correlation?.webhook_adapters ?? [])
-    .filter((adapter) => adapter.enabled && adapter.auth.type === "bearer")
-    .map((adapter) => adapter.name)
-
-  const sourceSuggestions = [...new Set([...BUILT_IN_SOURCES, ...bearerAdapters, ...Object.keys(correlation?.sources ?? {})])]
-    .filter((source) => SOURCE_PATTERN.test(source))
+  const { bearerAdapters, sourceSuggestions } = detectorSources(correlation)
 
   const creators = [...new Set((tokens ?? []).map((token) => token.created_by))].sort()
   const allRows = (tokens ?? []).map((token): TokenRow => ({ token, ...tokenExpiry(token, now) })).sort(compareRows)
