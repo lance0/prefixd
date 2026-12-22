@@ -2635,6 +2635,31 @@ impl RepositoryTrait for Repository {
         Ok(events)
     }
 
+    async fn reported_rates(
+        &self,
+        first: DateTime<Utc>,
+        now: DateTime<Utc>,
+        step: chrono::TimeDelta,
+    ) -> Result<Vec<crate::domain::StepRates>> {
+        let mut connection = self.bounded_read_connection().await?;
+        Ok(sqlx::query_as(
+            "SELECT source, victim_ip, vector, date_bin($3, ingested_at, $1) AS step,
+                    max(bps) FILTER (WHERE action = 'ban') AS bps,
+                    max(pps) FILTER (WHERE action = 'ban') AS pps,
+                    max(ingested_at) FILTER (WHERE action = 'ban') AS reported_at,
+                    max(ingested_at) FILTER (WHERE action = 'unban') AS unban_at
+             FROM events
+             WHERE ingested_at >= $1 AND ingested_at < $2
+               AND (action = 'unban' OR (action = 'ban' AND coalesce(bps, pps) IS NOT NULL))
+             GROUP BY 1, 2, 3, 4",
+        )
+        .bind(first)
+        .bind(now)
+        .bind(step)
+        .fetch_all(&mut *connection)
+        .await?)
+    }
+
     async fn record_event_outcome(
         &self,
         event_id: Uuid,
