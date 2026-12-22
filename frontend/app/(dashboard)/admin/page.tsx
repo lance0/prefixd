@@ -328,6 +328,17 @@ export default function AdminPage() {
                       <Row label="Build"><span className="font-mono">{formatControllerBuild(health.build)}</span></Row>
                       <Row label="POP"><span className="font-mono">{health.pop}</span></Row>
                       <Row label="Uptime"><span className="tabular-nums">{formatUptime(health.uptime_seconds)}</span></Row>
+                      <Row label="Observing playbooks">
+                        {health.observing_playbooks && health.observing_playbooks.length > 0 ? (
+                          <ul aria-label="Observing playbooks" className="flex max-w-64 flex-wrap justify-end gap-1">
+                            {health.observing_playbooks.map((name) => (
+                              <li key={name} className="break-all font-mono text-xs">{name}</li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <span className="text-muted-foreground">None</span>
+                        )}
+                      </Row>
                     </dl>
                     {health.version ? (
                       <UpdateCheck currentVersion={health.version} />

@@ -315,6 +315,17 @@ describe("ConfigTab", () => {
     expect(screen.getByText("Edit in playbooks")).toBeInTheDocument()
   })
 
+  it("labels overrides of observing playbooks", async () => {
+    controller.route("GET", "/v1/config/playbooks", () => json({
+      ...samplePlaybooks,
+      playbooks: [{ ...samplePlaybooks.playbooks[0], name: "udp_observe_only", mode: "observe" }],
+    }))
+
+    await show(<ConfigTab />, "/v1/config/playbooks")
+
+    expect(screen.getByText("udp_observe_only").parentElement).toHaveTextContent("Observe")
+  })
+
   it("renders source CRUD cards for admin", async () => {
     await show(<ConfigTab />, "/v1/config/correlation")
 
