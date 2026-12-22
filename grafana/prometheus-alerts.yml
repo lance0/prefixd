@@ -623,6 +623,20 @@ groups:
             destination; a full destination does not delay other destinations
             or mitigation handling.
 
+  - name: prefixd-inventory
+    rules:
+      - alert: PrefixdBanNotOwned
+        expr: increase(prefixd_events_not_owned_total{job="prefixd"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ban outside customer inventory"
+          description: >-
+            {{ $labels.instance }} recorded a ban from {{ $labels.source }}
+            without a matching customer in the last 10 minutes. No rule was
+            created. Check not_owned events and compare announced prefixes
+            with prefixdctl inventory coverage.
+
   # Local-replacement evidence from the last hour. Startup exports the
   # configured POP's series at zero, so increase() sees the first replacement.
   - name: prefixd-blackhole-conflicts
