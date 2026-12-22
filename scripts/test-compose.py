@@ -2,6 +2,7 @@
 """Check profile isolation and missing-only initialization using the built image.
 
 PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project.
+PREFIXD_TEST_FASTNETMON=1 also runs the FastNetMon starter kit's demo in another.
 PREFIXD_TEST_ROUTER=1 also peers that stack with a directly connected FRR router,
 inside a disposable Docker host (privileged Docker-in-Docker).
 """
@@ -346,6 +347,47 @@ class Profiles(unittest.TestCase):
                     {"192.0.2.0/24": "192.0.2.254", "2001:db8:1::/64": "2001:db8:1::ffff"},
                 )
 
+    def test_fastnetmon_overlay_adds_one_service_and_forces_dry_run(self):
+        base = self.model("rustbgpd")["services"]
+        services = self.model("rustbgpd", overlay="docker-compose.fastnetmon.yml")["services"]
+        self.assertNotIn("fastnetmon", base)
+        kit = services.pop("fastnetmon")
+        self.assertEqual(
+            kit["environment"],
+            {
+                "PREFIXD_API": "http://prefixd:8080",
+                "PREFIXD_TOKEN_FILE": "/etc/prefixd/fastnetmon.token",
+            },
+        )
+        self.assertEqual({port["host_ip"] for port in kit["ports"]}, {"127.0.0.1"})
+        self.assertTrue(all(volume["read_only"] for volume in kit["volumes"]))
+        token = next(v for v in kit["volumes"] if v["source"].endswith("fastnetmon.token"))
+        self.assertFalse(token["bind"].get("create_host_path", False))
+
+        # The controller differs only in its main config, and that only in mode.
+        def settings(path):
+            lines = (re.sub(r"(^|\s+)#.*", "", line) for line in path.read_text().splitlines())
+            return [line for line in lines if line.strip()]
+
+        mounts = {v["target"]: v for v in services["prefixd-rustbgpd"]["volumes"]}
+        config = Path(mounts["/etc/prefixd/prefixd.yaml"]["source"])
+        shipped = settings(ROOT / "configs/prefixd.yaml")
+        self.assertIn("mode: enforced", shipped)
+        self.assertEqual(
+            settings(config),
+            ["mode: dry-run" if line == "mode: enforced" else line for line in shipped],
+        )
+        services["prefixd-rustbgpd"].pop("volumes")
+        base["prefixd-rustbgpd"].pop("volumes")
+        self.assertFalse(services["rustbgpd"].pop("ports", None))
+        base["rustbgpd"].pop("ports")
+        self.assertEqual(services, base)
+
+        # prefixd stays the only BGP writer.
+        conf = (ROOT / "lab/interop/configs/fastnetmon.conf").read_text().splitlines()
+        self.assertIn("exabgp = off", conf)
+        self.assertIn("gobgp = off", conf)
+
     def test_every_service_has_bounded_logging(self):
         seen = set()
         for profile in ("rustbgpd", "gobgp"):
@@ -566,38 +608,22 @@ done
                     docker(*base, "--profile", profile, "down", "--volumes", check=False)
 
 
-@unittest.skipUnless(os.environ.get("PREFIXD_TEST_QUICKSTART") == "1", "starts a Compose stack")
-class Quickstart(unittest.TestCase):
-    """docs/tutorials/quickstart.md on the rustbgpd profile, with the built images."""
-
-    def get(self, path, request=None):
-        with urllib.request.urlopen(request or self.url + path, timeout=5) as response:
-            return response.read().decode()
-
-    def wait(self, path):
-        deadline = time.monotonic() + 120
-        while True:
-            try:
-                return self.get(path)
-            except (urllib.error.URLError, OSError):
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(2)
-
-    def test_rustbgpd_stack_announces_a_detector_event(self):
-        # Bootstrap and teardown must never use an operator's checkout, project or volumes.
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        tokens = root / ".prefixd"
-        env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
-        env.pop("PREFIXD_TOKEN_DIR", None)
-        env["COMPOSE_PROJECT_NAME"] = f"prefixd-quickstart-{uuid.uuid4().hex}"
-        shutil.copy(ROOT / "docker-compose.yml", root)
-        (root / "scripts").mkdir()
-        shutil.copy(ROOT / "scripts/compose-bootstrap.sh", root / "scripts")
-        for directory in ("configs", "grafana"):
-            (root / directory).symlink_to(ROOT / directory)
-        (root / "docker-compose.override.yml").write_text(
-            """services:
+def disposable_checkout(case):
+    """A checkout and environment with a project name of their own, for one live stack."""
+    # Bootstrap and teardown must never use an operator's checkout, project or volumes.
+    root = Path(case.enterContext(tempfile.TemporaryDirectory()))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    env.pop("PREFIXD_TOKEN_DIR", None)
+    env["COMPOSE_PROJECT_NAME"] = f"prefixd-quickstart-{uuid.uuid4().hex}"
+    shutil.copy(ROOT / "docker-compose.yml", root)
+    shutil.copy(ROOT / "docker-compose.fastnetmon.yml", root)
+    (root / "scripts").mkdir()
+    for script in ("compose-bootstrap.sh", "fastnetmon-demo.sh", "prefixd-fastnetmon.sh"):
+        shutil.copy(ROOT / "scripts" / script, root / "scripts")
+    for directory in ("configs", "grafana", "lab"):
+        (root / directory).symlink_to(ROOT / directory)
+    (root / "docker-compose.override.yml").write_text(
+        """services:
   nginx:
     container_name: !reset null
     ports: !override ["127.0.0.1::80"]
@@ -617,7 +643,31 @@ class Quickstart(unittest.TestCase):
     container_name: !reset null
     ports: !reset []
 """
-        )
+    )
+    return root, env
+
+
+@unittest.skipUnless(os.environ.get("PREFIXD_TEST_QUICKSTART") == "1", "starts a Compose stack")
+class Quickstart(unittest.TestCase):
+    """docs/tutorials/quickstart.md on the rustbgpd profile, with the built images."""
+
+    def get(self, path, request=None):
+        with urllib.request.urlopen(request or self.url + path, timeout=5) as response:
+            return response.read().decode()
+
+    def wait(self, path):
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                return self.get(path)
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(2)
+
+    def test_rustbgpd_stack_announces_a_detector_event(self):
+        root, env = disposable_checkout(self)
+        tokens = root / ".prefixd"
 
         def bootstrap(*args):
             subprocess.run(["scripts/compose-bootstrap.sh", *args], cwd=root, env=env, check=True)
@@ -700,6 +750,54 @@ class Quickstart(unittest.TestCase):
             raise
         finally:
             compose("down", "--volumes")
+
+
+@unittest.skipUnless(
+    os.environ.get("PREFIXD_TEST_FASTNETMON") == "1", "starts a Compose stack with FastNetMon"
+)
+class FastNetMonKit(unittest.TestCase):
+    """docs/tutorials/fastnetmon-starter.md. Uses host UDP ports 2055 and 6343 on loopback."""
+
+    def test_demo_needs_dry_run_and_follows_a_flood_to_its_withdrawal(self):
+        root, env = disposable_checkout(self)
+        plain = "docker-compose.yml:docker-compose.override.yml"
+        kit = f"{plain}:docker-compose.fastnetmon.yml"
+
+        def run(*command, files=kit, check=True, **options):
+            env["COMPOSE_FILE"] = files
+            result = subprocess.run(
+                command, cwd=root, env=env, text=True, capture_output=True, timeout=600, **options
+            )
+            if check:
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result
+
+        up = ("docker", "compose", "up", "-d", "--no-build", "--wait")
+        run("scripts/compose-bootstrap.sh", "env", "rustbgpd")
+        try:
+            run(*up, "prefixd-rustbgpd", files=plain)
+            # The bootstrap would ask for this password on a terminal.
+            run(
+                *("docker", "compose", "exec", "-T", "prefixd-rustbgpd", "sh", "-ec"),
+                'read -r pw; prefixdctl operators create --username admin --role admin --password "$pw"',
+                input=uuid.uuid4().hex + "\n",
+            )
+            run("scripts/compose-bootstrap.sh", "rustbgpd")
+            run("docker", "compose", "up", "-d", "--no-deps", "fastnetmon")
+            refused = run("scripts/fastnetmon-demo.sh", check=False)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("'enforced' mode, not dry-run", refused.stderr)
+            self.assertNotIn("Sending", refused.stdout)
+
+            run(*up, "prefixd-rustbgpd")
+            demo = run("scripts/fastnetmon-demo.sh")
+            self.assertIn("It covers the flood", demo.stdout)
+            self.assertIn("Detector unban: fastnetmon", demo.stdout)
+        except BaseException:
+            print(run("docker", "compose", "logs", "--tail", "50", check=False).stdout)
+            raise
+        finally:
+            run("docker", "compose", "down", "--volumes", "--rmi", "local", check=False)
 
 
 # A Docker host of its own, so that host networking and port 179 never touch the

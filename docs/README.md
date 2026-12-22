@@ -25,6 +25,7 @@ covers the daemon.
 | Keep an existing FlowSpec rule for longer | [Extend a mitigation](how-to/extending-mitigations.md) |
 | See what policy would do before it announces | [Dry-run rollout](cookbook/dry-run-rollout.md) |
 | Set up a Juniper MX router and block a first test address | [Juniper](how-to/juniper.md) |
+| Try prefixd with FastNetMon Community, with no router | [FastNetMon starter kit](tutorials/fastnetmon-starter.md) |
 | Connect FastNetMon | [FastNetMon](how-to/detectors/fastnetmon.md) |
 | Connect a detector without a native adapter | [Generic webhooks](how-to/detectors/generic-webhook.md) |
 | Add supporting telemetry to correlation | [Corroborating signals](how-to/detectors/corroborating-signals.md) |
@@ -45,6 +46,7 @@ Learn by running the local stack.
 | Page | Scope |
 |------|-------|
 | [Quickstart](tutorials/quickstart.md) | Start the rustbgpd profile, or select GoBGP, sign in and verify the API. |
+| [FastNetMon starter kit](tutorials/fastnetmon-starter.md) | Send FastNetMon Community a synthetic flood and follow the dry-run rule to its withdrawal. |
 
 ## Cookbook
 
@@ -109,6 +111,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 |------|-------|
 | [Speaker profile qualification](reference/qualification/speaker-profiles-2026-10-18.md) | Dated shared-image rustbgpd/GoBGP runtime, security, persistence and local-rule evidence. |
 | [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
+| [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
 | [Junos import recipe](reference/qualification/junos-import-recipe-2026-12-20.md) | Dated router-side test of the guarded Junos configuration, with rustbgpd driven directly. |
 | [Compose onboarding](reference/qualification/compose-onboarding-2026-11-16.md) | Dated fresh-stack quickstart for both profiles: bootstrap, scoped tokens, a dry-run event and its withdrawal, secret file modes, and missing-token failures. |
