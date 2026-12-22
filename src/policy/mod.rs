@@ -9,6 +9,26 @@ use crate::domain::{
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 
+mod preparation;
+pub(crate) use preparation::*;
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct Attempt {
+    vector: AttackVector,
+    fallback_reason: Option<PolicyFallback>,
+    entries: Vec<MatchEntry>,
+    pub selected: Option<usize>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct MatchEntry {
+    playbook: String,
+    result: &'static str,
+    failure: Option<&'static str>,
+    /// One-based position in file order.
+    shadowed_by: Option<usize>,
+}
+
 /// One selected rule intent and the policy path that chose it.
 #[derive(Debug, Clone)]
 pub struct SelectedIntent {
@@ -95,13 +115,30 @@ impl PolicyEngine {
         event: &AttackEvent,
         context: Option<&IpContext>,
     ) -> Result<PolicyDecision> {
+        self.evaluate_with_trace(event, context, None)
+    }
+
+    pub(crate) fn evaluate_with_trace(
+        &self,
+        event: &AttackEvent,
+        context: Option<&IpContext>,
+        mut trace: Option<&mut Vec<Attempt>>,
+    ) -> Result<PolicyDecision> {
         let destination =
             crate::domain::parse_flowspec_destination(&event.victim_ip).map_err(|error| {
                 PrefixdError::InvalidPrefix(format!("{}: {error}", event.victim_ip))
             })?;
         let scope = EventScope::for_destination(&destination);
         let vector = event.attack_vector();
-        let why = match self.evaluate_as(event, context, destination, vector, scope, None) {
+        let why = match self.evaluate_as(
+            event,
+            context,
+            destination,
+            vector,
+            scope,
+            None,
+            trace.as_deref_mut(),
+        ) {
             Ok(Some(decision)) => return Ok(decision),
             Ok(None) => PolicyFallback::NoReflectorPorts,
             Err(PrefixdError::NoPlaybookFound(_)) if vector == AttackVector::UdpAmplification => {
@@ -112,7 +149,15 @@ impl PolicyEngine {
         // An amplification event is never less mitigated than a UDP flood (ADR 028).
         let fallback = AttackVector::UdpFlood;
         let mut decision = self
-            .evaluate_as(event, context, destination, fallback, scope, Some(why))?
+            .evaluate_as(
+                event,
+                context,
+                destination,
+                fallback,
+                scope,
+                Some(why),
+                trace,
+            )?
             .ok_or_else(|| PrefixdError::NoPlaybookFound(fallback.to_string()))?;
         for selected in &mut decision.intents {
             selected
@@ -136,25 +181,60 @@ impl PolicyEngine {
         vector: AttackVector,
         scope: EventScope,
         fallback_reason: Option<PolicyFallback>,
+        trace: Option<&mut Vec<Attempt>>,
     ) -> Result<Option<PolicyDecision>> {
         let dst_prefix = destination.to_string();
         let ports = event.top_dst_ports();
         let has_ports = !ports.is_empty();
 
-        // Find matching playbook
-        let playbook = self
-            .playbooks
-            .find_playbook(&PlaybookQuery {
+        let query = PlaybookQuery {
+            vector,
+            scope,
+            has_ports,
+            source: &event.source,
+            customer_id: context.map(|c| c.customer_id.as_str()),
+            service_id: context.and_then(|c| c.service_id.as_deref()),
+            pps: event.pps,
+            bps: event.bps,
+        };
+        let preview = trace.is_some();
+        let playbook = if let Some(trace) = trace {
+            let mut selected = None;
+            let entries = self
+                .playbooks
+                .playbooks
+                .iter()
+                .enumerate()
+                .map(|(i, book)| {
+                    let failure = book.match_criteria.first_failure(&query);
+                    let (result, shadowed_by) = match (selected, failure) {
+                        (None, Some(_)) => ("failed", None),
+                        (None, None) => {
+                            selected = Some(i + 1);
+                            ("selected", None)
+                        }
+                        (Some(n), None) => ("shadowed", Some(n)),
+                        (Some(_), Some(_)) => ("not_reached", None),
+                    };
+                    MatchEntry {
+                        playbook: book.name.clone(),
+                        result,
+                        failure,
+                        shadowed_by,
+                    }
+                })
+                .collect();
+            trace.push(Attempt {
                 vector,
-                scope,
-                has_ports,
-                source: &event.source,
-                customer_id: context.map(|c| c.customer_id.as_str()),
-                service_id: context.and_then(|c| c.service_id.as_deref()),
-                pps: event.pps,
-                bps: event.bps,
-            })
-            .ok_or_else(|| PrefixdError::NoPlaybookFound(vector.to_string()))?;
+                fallback_reason,
+                entries,
+                selected,
+            });
+            selected.map(|n| &self.playbooks.playbooks[n - 1])
+        } else {
+            self.playbooks.find_playbook(&query)
+        }
+        .ok_or_else(|| PrefixdError::NoPlaybookFound(vector.to_string()))?;
 
         // Get initial step
         let step = self
@@ -176,6 +256,7 @@ impl PolicyEngine {
                 step,
                 service,
                 fallback_reason,
+                preview,
             )?;
             // Load refuses other prefix rules; this keeps a bypassed file from
             // producing a prefix discard or fragment rule (ADR 033).
@@ -352,8 +433,9 @@ impl PolicyEngine {
         step: &PlaybookStep,
         service: &str,
         fallback_reason: Option<PolicyFallback>,
+        preview: bool,
     ) -> Result<Option<Vec<SelectedIntent>>> {
-        let event_ports = self.library_ports(event);
+        let event_ports = self.library_ports(event, preview);
         let ranked_ports = event.top_src_ports();
         let mut intents = Vec::new();
         for (k, rule) in step.rules.iter().enumerate() {
@@ -377,6 +459,11 @@ impl PolicyEngine {
                     .map(|(chunk, group)| (chunk, group.to_vec()))
                     .collect(),
             };
+            if preview && intents.len() + port_sets.len() > 256 {
+                return Err(PrefixdError::InvalidRequest(
+                    "preview exceeds 256 rules".into(),
+                ));
+            }
             for (chunk_index, ports) in port_sets {
                 let reason = format!(
                     "{} to {} (playbook: {}, rule {})",
@@ -449,12 +536,12 @@ impl PolicyEngine {
     /// The event's source ports in the reflector-port library, sorted and
     /// deduplicated. Ports outside it are dropped: the library is the operator's
     /// statement of which source ports are safe to match.
-    fn library_ports(&self, event: &AttackEvent) -> Vec<u16> {
+    fn library_ports(&self, event: &AttackEvent, preview: bool) -> Vec<u16> {
         let (kept, dropped): (Vec<u16>, Vec<u16>) = event
             .top_src_ports()
             .into_iter()
             .partition(|port| self.reflector_ports.contains(port));
-        if !dropped.is_empty() {
+        if !preview && !dropped.is_empty() {
             tracing::info!(event_id = %event.event_id, dropped = ?canonical_ports(&dropped),
                 "source ports outside the reflector-port library dropped");
         }

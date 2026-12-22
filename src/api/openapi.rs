@@ -53,6 +53,7 @@ use crate::error::ApiErrorCode;
         super::handlers::ready,
         super::handlers::list_speaker_routes,
         super::handlers::ingest_event,
+        super::handlers::event_preview::preview_event,
         super::handlers::ingest_events_batch,
         super::handlers::list_mitigations,
         super::handlers::create_mitigation,

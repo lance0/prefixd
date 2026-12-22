@@ -150,6 +150,9 @@ pub struct MockRepository {
     /// Due-expiry reads made by the on-time tick, for controlled tests.
     #[cfg(test)]
     pub expiry_reads: std::sync::atomic::AtomicUsize,
+    /// Count ban-path writes at entry, before any seeded failure or fence check.
+    #[cfg(test)]
+    ban_writes: std::sync::atomic::AtomicUsize,
     /// Withdrawal intent write attempts, including seeded failures.
     #[cfg(test)]
     pub withdrawal_begin_attempts: std::sync::atomic::AtomicUsize,
@@ -324,6 +327,18 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 }
 
 impl MockRepository {
+    #[cfg(test)]
+    pub fn write_attempts(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.ban_writes.load(Relaxed) + self.withdrawal_begin_attempts.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    fn attempted_write(&self) {
+        self.ban_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Outstanding diversion rules, a return-leg pair counting two, as the
     /// repository's quota SQL counts them.
     fn diversion_rules(&self, keep: impl Fn(&crate::scrubber::Diversion) -> bool) -> u32 {
@@ -511,6 +526,8 @@ impl MockRepository {
             expiry_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             withdrawal_begin_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            ban_writes: Default::default(),
             #[cfg(test)]
             fail_expiry_reads: Default::default(),
             #[cfg(test)]
@@ -1200,6 +1217,8 @@ impl RepositoryTrait for MockRepository {
         event: &AttackEvent,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -1488,6 +1507,8 @@ impl RepositoryTrait for MockRepository {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         // Stands in for PostgreSQL's limit on preparing this write.
         #[cfg(test)]
         if tokio::time::timeout(
@@ -1579,6 +1600,8 @@ impl RepositoryTrait for MockRepository {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         use crate::domain::{EventOutcome, EventOutcomeRecord};
+        #[cfg(test)]
+        self.attempted_write();
         let pop = event
             .ban_admission_pop
             .as_deref()
@@ -1768,6 +1791,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         #[cfg(test)]
         run_once(&self.on_audit);
         self.audit.lock().unwrap().push(entry.clone());
@@ -2306,6 +2331,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_mitigation(&self, m: &Mitigation) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         self.mitigations.lock().unwrap().push(m.clone());
         Ok(())
     }
@@ -2343,6 +2370,8 @@ impl RepositoryTrait for MockRepository {
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         if !m.is_active() {
             return Err(crate::error::PrefixdError::Internal(format!(
                 "admission requires live intent; mitigation status is {}",
@@ -2694,6 +2723,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         let mut mitigations = self.mitigations.lock().unwrap();
         if let Some(existing) = mitigations
             .iter_mut()
@@ -2718,6 +2749,8 @@ impl RepositoryTrait for MockRepository {
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         self.hold_automation_for(&expected.pop, actor)?;
         let ended = waiting_event.is_some()
             && (expected.expires_at <= Utc::now()
@@ -3761,6 +3794,8 @@ impl RepositoryTrait for MockRepository {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<SignalGroup> {
+        #[cfg(test)]
+        self.attempted_write();
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -3794,6 +3829,8 @@ impl RepositoryTrait for MockRepository {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -3841,6 +3878,8 @@ impl RepositoryTrait for MockRepository {
         whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         self.hold_automation(gates)?;
         let uncovered = |stored: &SignalGroup| {
             stored.status == SignalGroupStatus::Open
@@ -3888,6 +3927,8 @@ impl RepositoryTrait for MockRepository {
         source_weight: f32,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.attempted_write();
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -4015,6 +4056,8 @@ impl RepositoryTrait for MockRepository {
         group_id: Uuid,
         signal: &CorroboratingSignal,
     ) -> Result<bool> {
+        #[cfg(test)]
+        self.attempted_write();
         let mut links = self.signal_group_events.lock().unwrap();
         if links
             .iter()
@@ -4040,6 +4083,8 @@ impl RepositoryTrait for MockRepository {
         signals: &[CorroboratingSignal],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Vec<String>> {
+        #[cfg(test)]
+        self.attempted_write();
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -4069,6 +4114,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_corroborating_signal(&self, signal: &CorroboratingSignal) -> Result<()> {
+        #[cfg(test)]
+        self.attempted_write();
         self.corroborating_signals
             .lock()
             .unwrap()
