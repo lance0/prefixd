@@ -282,8 +282,8 @@ Such an event answers `extended` with a `reason`, not `awaiting_corroboration`,
 so a client must not treat `reason` as a sign that nothing is mitigated. Any
 other rule can expire during the attack. Before you add a playbook for one
 customer or for larger attacks, make sure its `correlation` is no stricter than
-the general playbook's if one source may be all you get. A larger event also does not change the action or rate of an active
-rule with the same match; see
+the general playbook's if one source may be all you get. A larger event also
+does not change the action or rate of an active rule with the same match; see
 [match criteria](../reference/configuration.md#match-criteria).
 
 `--check` also warns about a `customer_id` or `service_id` that `inventory.yaml`

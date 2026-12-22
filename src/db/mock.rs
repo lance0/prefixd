@@ -2769,6 +2769,7 @@ impl RepositoryTrait for MockRepository {
         victim_ip: &str,
         pop: &str,
         source: &str,
+        extended_last: bool,
     ) -> Result<Vec<Mitigation>> {
         if self
             .fail_unban_reads
@@ -2793,6 +2794,7 @@ impl RepositoryTrait for MockRepository {
                     && m.pop == pop
                     && m.is_active()
                     && from_source.contains(&m.triggering_event_id)
+                    && (!extended_last || from_source.contains(&m.last_event_id))
             })
             .cloned()
             .collect();

@@ -1036,7 +1036,7 @@ pub struct WithdrawRequest {
     tag = "events",
     request_body = AttackEventInput,
     responses(
-        (status = 202, description = "Event processed. awaiting_corroboration includes a reason and creates or extends no mitigation", body = EventResponse),
+        (status = 202, description = "Event processed. awaiting_corroboration includes a reason and creates or extends no mitigation. extended includes one when the event only renewed an earned rule while its playbook waits", body = EventResponse),
         (status = 400, description = "Invalid input, including non-finite or out-of-range confidence"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to the body `source`: an ingest token bound to another source, an Operator or a Viewer"),
@@ -1715,7 +1715,7 @@ async fn plan_unban(
         )
     };
     let mitigations: Vec<_> = repo
-        .list_live_by_victim_and_source(victim, pop, grant.source())
+        .list_live_by_victim_and_source(victim, pop, grant.source(), false)
         .await?
         .into_iter()
         .filter(|mitigation| match selection {
@@ -2902,13 +2902,6 @@ async fn admit_ban(
             .observe(derived_confidence as f64);
 
         if !corroboration_met {
-            // Signal recorded but corroboration not met — no mitigation
-            tracing::info!(
-                group_id = %group.group_id,
-                source_count = source_count,
-                derived_confidence = derived_confidence,
-                "signal recorded, corroboration not met — no mitigation"
-            );
             // Retries must describe the stored event, even if the resend changed.
             let score = if event.confidence.is_some() {
                 ConfidenceInput::Present
@@ -2927,7 +2920,13 @@ async fn admit_ban(
                 source_count as u32,
                 correlation_config.effective_min_sources(playbook_override),
             );
-            if !is_prefix
+            // Without a size floor, no smaller size selects another playbook.
+            let sized = playbooks.playbooks.iter().any(|playbook| {
+                let wanted = &playbook.match_criteria;
+                wanted.min_pps.or(wanted.min_bps).is_some()
+            });
+            if sized
+                && !is_prefix
                 && let Some(waiting) = selected_name
                 && owners.iter().all(Result::is_ok)
             {
@@ -2936,9 +2935,11 @@ async fn admit_ban(
                     let mut decision = policy.evaluate(copy, context.as_ref()).ok()?;
                     let mut selected = decision.intents.pop()?;
                     selected.intent.match_criteria.scope = default_scope.clone();
-                    decision.intents.is_empty().then_some(selected)
+                    let omitted = decision.omitted_dst_ports;
+                    decision.intents.is_empty().then_some((selected, omitted))
                 };
                 // Fresh on the group's evidence: no sticky pass, nothing stored.
+                // The waiting playbook just failed and gets no second reading.
                 let passes = |playbook: &crate::config::Playbook| {
                     let gate = playbook.correlation.as_ref();
                     let confidence = CorrelationEngine::compute_derived_confidence_decayed(
@@ -2946,12 +2947,13 @@ async fn admit_ban(
                         chrono::Utc::now(),
                         correlation_config.effective_decay_half_life(gate),
                     );
-                    CorrelationEngine::check_corroboration(
-                        source_count,
-                        confidence,
-                        &correlation_config,
-                        gate,
-                    )
+                    playbook.name != waiting
+                        && CorrelationEngine::check_corroboration(
+                            source_count,
+                            confidence,
+                            &correlation_config,
+                            gate,
+                        )
                 };
                 let actor = grant.creation_actor(automation.revision);
                 match renew_while_waiting(
@@ -2967,7 +2969,7 @@ async fn admit_ban(
                 )
                 .await
                 {
-                    Ok(Some((rule, earned))) => {
+                    Ok(Some((rule, earned, omitted))) => {
                         let unmet = reason.trim_start_matches("No mitigation: ");
                         let reason = format!(
                             "playbook {} is waiting for corroboration: {unmet} Renewed {} under playbook {}.",
@@ -2975,7 +2977,9 @@ async fn admit_ban(
                             rule.mitigation_id,
                             earned.escape_debug()
                         );
-                        return Ok(finish_renewed_ban(&state, &event, &rule, reason, trace));
+                        return Ok(finish_renewed_ban(
+                            &state, &event, &rule, reason, omitted, trace,
+                        ));
                     }
                     Ok(None) => {}
                     Err(PrefixdError::AutomationPaused) => {
@@ -2984,6 +2988,12 @@ async fn admit_ban(
                     Err(error) => return Err(AppError(turn.refuse(error))),
                 }
             }
+            tracing::info!(
+                group_id = %group.group_id,
+                source_count = source_count,
+                derived_confidence = derived_confidence,
+                "signal recorded, corroboration not met — no mitigation"
+            );
             let outcome = EventOutcome::AwaitingCorroboration;
             let mut response = EventResponse::new(
                 event.event_id,
@@ -3560,7 +3570,8 @@ fn observe_extension(state: &AppState, extended: &Mitigation, turn: &Turn) {
 /// While the selected playbook waits for corroboration, renew at most one live
 /// police rule that this source created for the same attack, if current policy
 /// would extend it for the same report with only a smaller size. Never creates
-/// a rule. `None` wrote nothing; the name is the playbook that earned the rule.
+/// a rule. `None` wrote nothing; the name is the playbook that earned the rule,
+/// and the ports are the ones it omitted.
 #[allow(
     clippy::too_many_arguments,
     reason = "private helper sharing admit_ban's resolved inputs"
@@ -3570,14 +3581,16 @@ async fn renew_while_waiting(
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
     playbooks: &crate::config::Playbooks,
-    select: impl Fn(&AttackEvent) -> Option<crate::policy::SelectedIntent>,
+    select: impl Fn(&AttackEvent) -> Option<(crate::policy::SelectedIntent, Vec<u16>)>,
     passes: impl Fn(&crate::config::Playbook) -> bool,
     guardrails: &Guardrails,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
-) -> crate::error::Result<Option<(Mitigation, String)>> {
+) -> crate::error::Result<Option<(Mitigation, String, Vec<u16>)>> {
+    // Not after another source extended the rule last: its resolution no longer
+    // withdraws this rule, so a renewal could outlive every alert.
     let candidates = repo
-        .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source)
+        .list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
         .await?;
     let now = state.clock.now();
     let renewable = |rule: &Mitigation| {
@@ -3596,15 +3609,16 @@ async fn renew_while_waiting(
             .playbooks
             .iter()
             .find(|playbook| playbook.name == record.selection.playbook)?;
-        // Sizes only drop, to the floors at most, so a copy that selects this
-        // playbook proves that the event itself matches it.
+        // The smallest sizes that still reach the floors, or zero without one.
+        // Sizes only drop, so a copy that selects this playbook proves that the
+        // event itself matches it. A size that was not sent stays absent.
         let lower = |actual: Option<i64>, floor: Option<u64>| {
-            Some(actual?.min(i64::try_from(floor?).ok()?))
+            Some(actual?.min(i64::try_from(floor.unwrap_or(0)).ok()?))
         };
         let mut smaller = event.clone();
         smaller.pps = lower(event.pps, earned.match_criteria.min_pps);
         smaller.bps = lower(event.bps, earned.match_criteria.min_bps);
-        let crate::policy::SelectedIntent { intent, selection } = select(&smaller)?;
+        let (crate::policy::SelectedIntent { intent, selection }, omitted) = select(&smaller)?;
         (selection.playbook == earned.name
             && selection.rule_index.is_none()
             && selection.effective_vector == rule.vector
@@ -3616,9 +3630,9 @@ async fn renew_while_waiting(
             && rule.customer_id == intent.customer_id
             && rule.service_id == intent.service_id
             && passes(earned))
-        .then(|| (intent, earned.name.clone()))
+        .then(|| (intent, earned.name.clone(), omitted))
     };
-    let Some((rule, (intent, earned))) = candidates
+    let Some((rule, (intent, earned, omitted))) = candidates
         .into_iter()
         .find_map(|rule| renewable(&rule).map(|found| (rule, found)))
     else {
@@ -3665,7 +3679,7 @@ async fn renew_while_waiting(
         playbook = %earned,
         "renewed an earned rule while the selected playbook waits for corroboration"
     );
-    Ok(Some((renewed, earned)))
+    Ok(Some((renewed, earned, omitted)))
 }
 
 /// Answer and record a ban that only renewed an earned rule.
@@ -3674,6 +3688,7 @@ fn finish_renewed_ban(
     event: &AttackEvent,
     rule: &Mitigation,
     reason: String,
+    omitted: Vec<u16>,
     trace: &mut BanTrace,
 ) -> (StatusCode, Json<EventResponse>) {
     let outcome = if state.is_dry_run() {
@@ -3681,18 +3696,12 @@ fn finish_renewed_ban(
     } else {
         EventOutcome::Extended
     };
-    trace.outcome = Some(EventOutcomeRecord::new(
-        outcome,
-        Some(reason.clone()),
-        vec![rule.mitigation_id],
-    ));
     let mut response = EventResponse::new(
         event.event_id,
         event.external_event_id.clone(),
         "extended",
         Some(rule.mitigation_id),
     );
-    response.reason = Some(reason);
     response.rules.push(EventRuleOutcome {
         outcome: RuleOutcome::Extended,
         scope_hash: rule.scope_hash.clone(),
@@ -3705,6 +3714,17 @@ fn finish_renewed_ban(
         reason: None,
         announcement_outcome: None,
     });
+    let (coverage, notice) = destination_coverage(&response.rules, &[], &[], omitted, true);
+    let mut record =
+        EventOutcomeRecord::new(outcome, Some(reason.clone()), vec![rule.mitigation_id]);
+    if let (Some(mut notice), Some(gaps)) = (notice, &coverage) {
+        append_omitted_ports(&mut notice, &gaps.omitted);
+        record.outcome_reason = Some(format!("{reason} {notice}"));
+        response.warning = Some(notice);
+    }
+    record.port_coverage = coverage;
+    trace.outcome = Some(record);
+    response.reason = Some(reason);
     (StatusCode::ACCEPTED, Json(response))
 }
 
@@ -4845,7 +4865,8 @@ pub struct BatchEventResult {
     index: usize,
     event_id: Uuid,
     status: String,
-    /// Unmet thresholds for `awaiting_corroboration` only.
+    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4897,7 +4918,7 @@ pub struct BatchEventResponse {
     request_body = BatchEventRequest,
     responses(
         (status = 207, description = "Batch results (partial success)", body = BatchEventResponse),
-        (status = 202, description = "All events processed. Items awaiting_corroboration count as accepted and include a reason", body = BatchEventResponse),
+        (status = 202, description = "All events processed. Items awaiting_corroboration count as accepted and include a reason, as does an extended item that only renewed an earned rule", body = BatchEventResponse),
         (status = 400, description = "Empty batch or exceeds limit"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "An item's `source` is not bound to the credential; the whole batch is refused and nothing is stored"),

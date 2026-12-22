@@ -289,7 +289,8 @@ pub struct AlertmanagerAlertResult {
     /// Stable machine-readable error code when this alert failed; omitted on success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
-    /// Unmet thresholds for `awaiting_corroboration` only.
+    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present when a ban created or extended at least one rule and another one
@@ -385,7 +386,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason", body = AlertmanagerWebhookResponse),
+        (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
         (status = 503, description = "A ban or unban encountered a server error; per-alert results identify it and a resend is safe", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload"),
         (status = 401, description = "Authentication required"),
@@ -859,7 +860,7 @@ fn classify_fastnetmon(
     tag = "signals",
     request_body = FastNetMonPayload,
     responses(
-        (status = 202, description = "Event processed. A ban awaiting_corroboration includes a reason. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
+        (status = 202, description = "Event processed. A ban awaiting_corroboration includes a reason, as does an extended ban that only renewed an earned rule. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
         (status = 400, description = "Malformed payload, an unsupported `alert_scope`, or a total-hostgroup ban without exactly one network or with malformed counters"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
@@ -1182,7 +1183,8 @@ pub struct WebhookEventResult {
     /// Stable machine-readable error code when this event failed; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
-    /// Unmet thresholds for `awaiting_corroboration` only.
+    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Partial destination coverage, policy omissions or unconfirmed admissions.
@@ -1232,7 +1234,7 @@ fn mapping_failure(error: &crate::correlation::MapError) -> (ApiErrorCode, Strin
     params(("name" = String, Path, description = "Adapter name as configured in correlation.yaml")),
     request_body(content = serde_json::Value, description = "Arbitrary JSON payload mapped via the adapter's JSONPath fields"),
     responses(
-        (status = 200, description = "Events processed. Items awaiting_corroboration include a reason", body = WebhookResponse),
+        (status = 200, description = "Events processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = WebhookResponse),
         (status = 503, description = "A ban or unban encountered a server error; per-event results identify it. Stable source IDs preserve retry identity", body = WebhookResponse),
         (status = 400, description = "Malformed payload or no mappable events"),
         (status = 401, description = "HMAC/bearer verification failed"),

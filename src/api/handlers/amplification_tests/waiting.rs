@@ -174,6 +174,8 @@ async fn other_configurations_answer_as_before() {
     let (f, _) = waiting(&books, |_| {});
     earn(&f, "s1", "a").await;
     let before = rows(&f).await;
+    // Nor is there a new read that could fail.
+    f.repo.fail_unban_reads.store(true, SeqCst);
     let mut ported = sized_event("p1", "a", Some(5000));
     ported.top_dst_ports = Some(vec![53]);
     let response = ban(&f, ported).await.unwrap();
@@ -271,6 +273,77 @@ async fn current_policy_must_still_reach_the_exact_rule() {
     let response = ban(&f, ported).await.unwrap();
     assert_eq!(response.status, "awaiting_corroboration");
     assert_eq!(rows(&f).await, before);
+}
+
+/// A playbook without a floor takes every smaller size, but only those no
+/// earlier entry takes. A size that was not sent is not a smaller one.
+#[tokio::test]
+async fn an_earlier_zero_floor_takes_every_smaller_size() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let any = "  - name: any\n    match: {vector: udp_flood, min_bps: 0}\n    correlation: {min_sources: 3}\n    steps: [{action: discard, ttl_seconds: 60}]\n  - name: small\n";
+    let books = blackhole_books().replace(", min_bps: 1}", "}");
+    for (books, status) in [
+        (books.clone(), "extended"),
+        (
+            books.replace("  - name: small\n", any),
+            "awaiting_corroboration",
+        ),
+    ] {
+        let (f, _) = waiting(&books, |_| {});
+        let earned = ban(&f, sized_event("s1", "a", None)).await.unwrap();
+        assert_eq!(earned.status, "accepted");
+        assert_eq!(grow(&f, "l1", "a").await.status, status);
+    }
+
+    // Only `pps` was sent, so the entry for any `bps` never applied.
+    let books = books
+        .replace("min_bps: 1000", "min_pps: 1000")
+        .replace("  - name: small\n", any);
+    let (f, _) = waiting(&books, |_| {});
+    ban(&f, sized_event("s1", "a", None)).await.unwrap();
+    let mut input = sized_event("l1", "a", None);
+    input.pps = Some(5000);
+    assert_eq!(ban(&f, input).await.unwrap().status, "extended");
+}
+
+/// The renewed rule covers eight of nine reported ports, and the event says so
+/// as an ordinary extension does.
+#[tokio::test]
+async fn a_renewal_reports_the_ports_it_omits() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for books in [BOOKS.to_string(), blackhole_books()] {
+        let (f, _) = waiting(&books, |s| s.guardrails.max_ports = 8);
+        let ported = |id: &str, bps, last| {
+            let mut input = sized_event(id, "a", Some(bps));
+            // An address without a service, so every port is eligible.
+            input.victim_ip = "203.0.113.30".into();
+            input.top_dst_ports = Some((1..=last).collect());
+            input
+        };
+        let earned = ban(&f, ported("s1", 5, 8)).await.unwrap();
+        assert_eq!(outcomes(&earned), [RuleOutcome::Created]);
+        let ordinary = ban(&f, ported("s2", 5, 9)).await.unwrap();
+        assert!(ordinary.warning.is_some());
+        for (id, last, warning, omitted) in [
+            ("l1", 8, None, vec![]),
+            ("l2", 9, ordinary.warning.clone(), vec![9]),
+        ] {
+            let renewed = ban(&f, ported(id, 5000, last)).await.unwrap();
+            assert_eq!(renewed.status, "extended", "{id}");
+            assert_eq!(renewed.mitigation_ids, earned.mitigation_ids);
+            assert_eq!(renewed.warning, warning, "{id}");
+            let mut reason = renewed.reason.unwrap();
+            assert!(reason.ends_with("under playbook small."), "{reason}");
+            if let Some(warning) = warning {
+                reason = format!("{reason} {warning}");
+            }
+            let outcome = stored(&f, "a", id).await.outcome;
+            assert_eq!(outcome.outcome_reason, Some(reason));
+            let coverage = outcome.port_coverage.unwrap();
+            assert_eq!(coverage.omitted, omitted, "{id}");
+            assert!(coverage.refused.is_empty() && coverage.unknown.is_empty());
+        }
+    }
 }
 
 /// Each row differs from a renewable one in one respect.
@@ -635,6 +708,31 @@ async fn one_decision_reads_one_configuration() {
     assert_eq!(grown.await.status, "awaiting_corroboration");
 }
 
+/// Settings that change after the snapshot belong to the next decision.
+#[tokio::test]
+async fn a_later_correlation_edit_does_not_change_the_gate() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, _) = waiting(&blackhole_books(), |_| {});
+    earn(&f, "s1", "a").await;
+    let pause = Arc::new(crate::db::MockPause::default());
+    *f.repo.after_active_read.lock().unwrap() = Some(pause.clone());
+    let edit = async {
+        pause.entered.notified().await;
+        f.state
+            .correlation_config
+            .write()
+            .await
+            .confidence_threshold = 0.95;
+        pause.release.notify_one();
+    };
+    let both = async { tokio::join!(grow(&f, "l1", "a"), edit) };
+    let (grown, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+        .await
+        .expect("the owner read is held and released");
+    assert_eq!(grown.status, "extended");
+    assert_waits(&f, "l2", "the next decision").await;
+}
+
 async fn post(f: &Fixture, path: &str, body: Value) -> Value {
     use tower::ServiceExt;
     let request = axum::http::Request::post(path)
@@ -743,6 +841,53 @@ async fn a_waiting_alert_leaves_the_episode_alone() {
         assert_eq!(answer["results"][0]["status"], expected, "{id}: {answer}");
     }
     assert_eq!(rows(&f).await[0].status, MitigationStatus::Withdrawn);
+}
+
+/// Once another source extended the rule last, no alert of the source that
+/// created it withdraws it any more, so its waiting alerts do not prolong it.
+#[tokio::test]
+async fn a_rule_another_source_extended_last_is_not_renewed() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let books = BOOKS
+        .replace("unban_hold_seconds: 60", "unban_hold_seconds: 0")
+        .replace("unban_hold_seconds: 30", "unban_hold_seconds: 0");
+    let (f, clock) = waiting(&books, |_| {});
+    let (alerts, events) = ("/v1/signals/alertmanager", "/v1/events");
+    let other = |action: &str| {
+        json!({"event_id": "b1", "timestamp": Utc::now(), "source": "b", "victim_ip": VICTIM,
+            "vector": "udp_flood", "bps": 5, "confidence": 0.9, "action": action})
+    };
+    let mut before = Vec::new();
+    for (path, body, expected) in [
+        (alerts, alert("first", "firing", 5), "accepted"),
+        (events, other("ban"), "extended"),
+        (
+            alerts,
+            alert("first", "resolved", 5),
+            "no_active_mitigation",
+        ),
+        (events, other("unban"), "no_active_mitigation"),
+        (
+            alerts,
+            alert("second", "firing", 5000),
+            "awaiting_corroboration",
+        ),
+        (
+            alerts,
+            alert("second", "resolved", 5000),
+            "no_active_mitigation",
+        ),
+    ] {
+        if expected == "awaiting_corroboration" {
+            before = rows(&f).await;
+            advance(&clock, 60);
+        }
+        let answer = post(&f, path, body).await;
+        let result = answer.get("results").map_or(&answer, |all| &all[0]);
+        assert_eq!(result["status"], expected, "{answer}");
+    }
+    assert_eq!(rows(&f).await, before);
+    assert_eq!(before[0].status, MitigationStatus::Active);
 }
 
 #[cfg(feature = "test-utils")]

@@ -528,9 +528,10 @@ includes `warning` when present.
 
 `reason` is present when `status` is `awaiting_corroboration`, and when a ban
 is `extended` only because an [earned rule was renewed](configuration.md#match-criteria)
-while the selected playbook waits. It is omitted otherwise. It says which corroboration comparisons failed
-for the signal group after this event was included, with no source names,
-weights, group IDs or configuration values beyond the effective minimum. The
+while the selected playbook waits. It is omitted otherwise. It says which
+corroboration comparisons failed for the signal group after this event was
+included, with no source names, weights, group IDs or configuration values
+beyond the effective minimum. The
 group confidence is the weighted, time-decay-adjusted value, and the minimum is
 the effective playbook override when one exists. Numbers use the shortest form
 that round-trips the stored `f32`, not two-decimal rounding. When this event
@@ -550,8 +551,14 @@ both playbooks, such as `playbook large is waiting for corroboration: 1 distinct
 source; minimum 2. Renewed 550e8400-e29b-41d4-a716-446655440000 under playbook
 small.` The larger playbook is still waiting; the rule keeps its action, rate and
 `last_event_id`, so an Alertmanager resolution of the waiting alert does not
-withdraw it. If the rule changes or a read or write fails during the attempt,
-the answer is `5xx` and the same event ID can be sent again.
+withdraw it. Destination ports that `small` omits are listed in `warning`, as
+for any [split report](#destination-ports-and-splitting).
+
+A rule that had already changed, ended or gained a pending withdrawal when
+prefixd read it is not renewed, and the event answers `awaiting_corroboration`.
+If the rule changes between that read and the write, or a read or write fails,
+the answer is `5xx` and the same event ID can be sent again. A row deleted from
+the database by hand in that interval answers `404`.
 
 `awaiting_corroboration` records the event without creating or extending a
 rule. It has no `announcement_outcome`, `error` or `warning`. The single-event
@@ -1027,7 +1034,7 @@ This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
 withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
-earned rule, it matches the response `reason`.
+earned rule, it matches the response `reason`; a renewal's `warning` follows it.
 For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
 `warning`. When a different playbook extends a recorded owner, the extended
@@ -2497,7 +2504,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `extended` | Existing mitigation TTL extended |
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
-| `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation, and `reason` names the failed comparisons |
+| `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation created or extended, and `reason` names the failed comparisons |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
@@ -5223,7 +5230,8 @@ to the mitigation's `withdrawn_at`). Entries written before
 
 A repeat event that extends an existing mitigation's TTL is not a creation and
 writes no audit entry; the mitigation's `last_event_id` and `expires_at` record
-it. Rejected admissions, including guardrail, quota and
+it. A renewal while the event's own playbook waits keeps `last_event_id`, so
+look for the mitigation in that event's `outcome_mitigation_ids`. Rejected admissions, including guardrail, quota and
 `max_new_per_minute` rejections, write no `create` entry. Event rules refused
 by an active quota write `reject_rule` entries targeting their event, with
 `scope`, `scope_hash`, `action_type`, `quota_type`, `current`, `max` and

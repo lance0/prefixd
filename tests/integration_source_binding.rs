@@ -2342,7 +2342,7 @@ playbooks:
 "#;
 
 async fn live_for(repo: &MockRepository, victim: &str) -> Vec<prefixd::domain::Mitigation> {
-    repo.list_live_by_victim_and_source(victim, "test-pop", "fastnetmon")
+    repo.list_live_by_victim_and_source(victim, "test-pop", "fastnetmon", false)
         .await
         .unwrap()
 }
@@ -3184,7 +3184,7 @@ async fn an_unrecorded_intent_rolls_back_the_entire_unban() {
     assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
     assert_eq!(
         f.repo
-            .list_live_by_victim_and_source(victim, "atomic-unban-pop", "fastnetmon")
+            .list_live_by_victim_and_source(victim, "atomic-unban-pop", "fastnetmon", false)
             .await
             .unwrap()
             .len(),
@@ -3198,7 +3198,7 @@ async fn an_unrecorded_intent_rolls_back_the_entire_unban() {
     assert_eq!(body["mitigation_ids"], json!(ids), "{body}");
     assert!(
         f.repo
-            .list_live_by_victim_and_source(victim, "atomic-unban-pop", "fastnetmon")
+            .list_live_by_victim_and_source(victim, "atomic-unban-pop", "fastnetmon", false)
             .await
             .unwrap()
             .is_empty()

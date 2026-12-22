@@ -339,6 +339,33 @@ async fn a_lost_commit_is_never_a_decision() {
     assert_eq!(row(&state, earned).await, after);
 }
 
+/// Another source's later extension ends the renewals, in SQL as in the mock.
+#[tokio::test]
+async fn the_last_event_must_be_from_the_same_source() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let state = controller(&pool, None, &blackhole_books());
+    send(&state, "s1", 5, "ban").await.unwrap();
+    let extended = send(&state, "s2", 5, "ban").await.unwrap();
+    assert_eq!(extended.status, "extended");
+    let grown = send(&state, "l1", 5000, "ban").await.unwrap();
+    assert_eq!(grown.status, "extended");
+    sqlx::query("UPDATE events SET source = 'b' WHERE external_event_id = 's2'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let grown = send(&state, "l2", 5000, "ban").await.unwrap();
+    assert_eq!(grown.status, "awaiting_corroboration");
+    // An unban still finds it.
+    let pop = &state.settings.pop;
+    let live = state
+        .repo
+        .list_live_by_victim_and_source(VICTIM, pop, "a", false)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+}
+
 /// The candidate read counts against the ban's database budget, so a locked
 /// table cannot hold the lifecycle mutex.
 #[tokio::test]
@@ -355,7 +382,7 @@ async fn the_candidate_read_ends_with_the_budget() {
     let repo = Arc::new(Repository::new(pool.clone()))
         .for_lifecycle(budget)
         .unwrap();
-    let read = repo.list_live_by_victim_and_source(VICTIM, "pop", "a");
+    let read = repo.list_live_by_victim_and_source(VICTIM, "pop", "a", false);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), read)
         .await
         .expect("the read is bounded");

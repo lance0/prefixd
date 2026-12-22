@@ -1717,21 +1717,29 @@ a floor into a playbook with stricter thresholds, the police rule it already
 earned is renewed while the larger playbook waits, if all of these hold:
 
 - The same source created the rule for the same host and vector at this POP,
-  with correlation enabled. The rule is still live, with no unban or
-  withdrawal waiting.
-- With only `pps` and `bps` lowered to the floors of the playbook that created
-  the rule, the current playbooks still select that playbook first and produce
-  exactly that rule. Other ports, a changed rate or a renamed playbook do not.
+  with correlation enabled, and no other source extended it last. The rule is
+  still live, with no unban or withdrawal waiting.
+- With only `pps` and `bps` lowered, to the floors of the playbook that created
+  the rule or to 0 where it has none, the current playbooks still select that
+  playbook first and produce exactly that rule. Other ports, a changed rate or a
+  renamed playbook do not.
 - That playbook's own gate passes on the evidence in the current signal group.
 - The host is not on the safelist.
 
 The renewal uses the TTL, hold and lifetime cap of the rule's own playbook. It
 keeps the action and rate, and the [event's reason](api.md#ingest-attack-event)
-names both playbooks. A `discard`, a blackhole, a prefix rule or a multi-rule
-playbook is never renewed this way, and neither is a rule another source
-created. Those rules can expire during the attack. If one source may be all you
-get, do not give a playbook for one customer or for larger attacks a higher
-`min_sources` or `confidence_threshold` than the general playbook below it.
+names both playbooks. Only the playbook that created the rule must be a single
+`police` action; the waiting playbook can have any action. A `discard`, a
+blackhole, a prefix rule or a multi-rule playbook is never renewed this way, and
+neither is a rule another source created or a report that needs more than one
+rule because it has more than `guardrails.max_ports` eligible ports. Those rules
+can expire during the attack. If one source may be all you get, do not give a
+playbook for one customer or for larger attacks a higher `min_sources` or
+`confidence_threshold` than the general playbook below it.
+
+The rule still belongs to the alert that last extended it at the smaller size.
+If that alert resolves first, its rule is withdrawn, after any unban hold, even
+while the larger alert still waits.
 
 A safelist entry that a controller of another POP is adding at the same moment
 can miss one renewal.
