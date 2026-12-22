@@ -44,7 +44,8 @@ export function MatchSummary({ match }: { match: Match }) {
   return details.length ? <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{details.join(" · ")}</p> : null
 }
 
-function InventoryField({ label, value, options, disabled, loading, onChange }: {
+function InventoryField({ label, value, options, disabled, loading, saving, onChange }: {
+  saving: boolean
   loading?: boolean
   label: string
   value?: string
@@ -59,7 +60,7 @@ function InventoryField({ label, value, options, disabled, loading, onChange }: 
   return (
     <div className="min-w-0 space-y-1">
       <Label htmlFor={id} className="text-muted-foreground">{label}</Label>
-      <Select disabled={disabled} value={value === undefined ? "any" : `id:${value}`} onValueChange={(v) => onChange(v === "any" ? "" : v.slice(3))}>
+      <Select disabled={saving || disabled} value={value === undefined ? "any" : `id:${value}`} onValueChange={(v) => onChange(v === "any" ? "" : v.slice(3))}>
         <SelectTrigger id={id} className="w-full min-w-0 h-8" aria-describedby={`${id}-hint`}><SelectValue /></SelectTrigger>
         <SelectContent>
           <SelectItem value="any">Any {label.toLowerCase()}</SelectItem>
@@ -74,7 +75,8 @@ function InventoryField({ label, value, options, disabled, loading, onChange }: 
   )
 }
 
-export function MatchFields({ match, text, customers, loading, sources, onChange }: {
+export function MatchFields({ match, text, customers, loading, saving, sources, onChange }: {
+  saving: boolean
   loading?: boolean
   match: Match
   text: FloorText
@@ -101,12 +103,12 @@ export function MatchFields({ match, text, customers, loading, sources, onChange
       <div className="grid gap-2 sm:grid-cols-3">
         <div className="min-w-0 space-y-1">
           <Label htmlFor={`${id}-source`} className="text-muted-foreground">Source</Label>
-          <Input id={`${id}-source`} list={`${id}-sources`} value={match.source ?? ""} placeholder="Any source" className="h-8 text-xs"
+          <Input readOnly={saving} id={`${id}-source`} list={`${id}-sources`} value={match.source ?? ""} placeholder="Any source" className="h-8 text-xs"
             onChange={(event) => setField("source", event.target.value)} />
           <datalist id={`${id}-sources`}>{sources.map((source) => <option key={source} value={source} />)}</datalist>
         </div>
-        <InventoryField label="Customer" loading={loading} value={match.customer_id} options={customers?.map((customer) => customer.customer_id)} onChange={(v) => setField("customer_id", v)} />
-        <InventoryField label="Service" loading={loading} value={match.service_id} options={services && [...new Set(services)]} disabled={match.scope === "prefix"} onChange={(v) => setField("service_id", v)} />
+        <InventoryField saving={saving} label="Customer" loading={loading} value={match.customer_id} options={customers?.map((customer) => customer.customer_id)} onChange={(v) => setField("customer_id", v)} />
+        <InventoryField saving={saving} label="Service" loading={loading} value={match.service_id} options={services && [...new Set(services)]} disabled={match.scope === "prefix"} onChange={(v) => setField("service_id", v)} />
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
         {floors.map((key) => {
@@ -118,7 +120,7 @@ export function MatchFields({ match, text, customers, loading, sources, onChange
           return (
             <div key={key} className="min-w-0 space-y-1">
               <Label htmlFor={inputId} className="text-muted-foreground">{packets ? "Minimum packets/s (pps)" : "Minimum bits/s (bps)"}</Label>
-              <Input id={inputId} className="h-8 font-mono text-xs" inputMode="numeric" placeholder="No minimum" value={value}
+              <Input readOnly={saving} id={inputId} className="h-8 font-mono text-xs" inputMode="numeric" placeholder="No minimum" value={value}
                 aria-invalid={!valid} aria-describedby={`${inputId}-hint`}
                 onChange={(event) => {
                   const raw = event.target.value

@@ -5,9 +5,9 @@ import * as yaml from "js-yaml"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { StatusPill } from "@/components/dashboard/status-pill"
-import { AlertCircle, Save, Undo2 } from "lucide-react"
+import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
-import { SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -204,10 +204,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
           <Undo2 className="h-3.5 w-3.5 mr-1.5" />
           Discard
         </Button>
-        <Button size="sm" onClick={handleSave} disabled={!hasChanges || allErrors.length > 0 || saving} className="text-xs">
-          <Save className="h-3.5 w-3.5 mr-1.5" />
-          {saving ? "Applying…" : "Apply"}
-        </Button>
+        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0} onSave={handleSave} />
       </div>
 
       <SaveErrors errors={saveErrors} />
@@ -231,7 +228,8 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
       {/* YAML textarea */}
       <textarea
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        readOnly={saving}
+        onChange={saving ? undefined : (e) => setText(e.target.value)}
         spellCheck={false}
         aria-label="Playbooks YAML"
         className={

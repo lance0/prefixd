@@ -69,6 +69,97 @@ it.each([
   expect(editor).toHaveValue(value)
 })
 
+function holdSave() {
+  const pending = deferred<Response>()
+  let file = { playbooks: [base, { ...base, name: "second" }], loaded_at: "2026-12-21T08:00:00Z" }
+  controller.route("GET", path, () => json(file))
+  controller.route("PUT", path, async (request) => {
+    const reply = await pending.promise
+
+    if (reply.ok) file = { ...JSON.parse(request.body ?? ""), loaded_at: "2026-12-21T09:00:00Z" }
+
+    return reply
+  })
+
+  return pending
+}
+
+it("locks the order and form fields during a pending save", async () => {
+  const pending = holdSave()
+  renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+  fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
+  const source = screen.getByLabelText("Source")
+
+  if (!(source instanceof HTMLInputElement)) throw new Error("expected source input")
+  fireEvent.change(source, { target: { value: "sensor" } })
+  source.focus()
+  source.setSelectionRange(2, 4)
+  fireEvent.click(button("Save all"))
+  expect(source).toHaveFocus()
+  expect([source.selectionStart, source.selectionEnd]).toEqual([2, 4])
+  fireEvent.click(button("Move second up"))
+  expect(button("Move second up").compareDocumentPosition(source) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
+  fireEvent.change(source, { target: { value: "late" } })
+  expect(source).toHaveValue("sensor")
+  expect(source).toHaveAttribute("readonly")
+  expect(screen.getByLabelText("Step 1 TTL (seconds)")).toHaveAttribute("readonly")
+
+  for (const name of ["Add playbook", "Remove playbook second", "Add step", "Remove step 1", "Done", "YAML"]) {
+    expect(button(name)).toBeDisabled()
+  }
+
+  fireEvent.click(button("Saving…"))
+  expect(controller.calls("PUT", path)).toHaveLength(1)
+  pending.resolve(json({}))
+  await waitFor(() => expect(source).not.toBeInTheDocument())
+  expect(screen.getByText(/Source: sensor/)).toBeVisible()
+  expect(button("Save all")).toBeDisabled()
+})
+
+it("locks YAML during a pending save and reloads the submitted draft", async () => {
+  const pending = holdSave()
+  const editor = await openYaml()
+
+  if (!(editor instanceof HTMLTextAreaElement)) throw new Error("expected YAML")
+  const value = editor.value.replace("name: edge", "name: renamed")
+  fireEvent.change(editor, { target: { value } })
+  editor.focus()
+  editor.setSelectionRange(7, 7)
+  fireEvent.click(button("Apply"))
+  expect(editor).toHaveFocus()
+  expect(editor.selectionStart).toBe(7)
+  fireEvent.change(editor, { target: { value: "playbooks: []" } })
+  expect(editor).toHaveValue(value)
+  expect(editor).toHaveAttribute("readonly")
+  expect(button("Form")).toBeDisabled()
+  pending.resolve(json({}))
+  await waitFor(() => expect(editor).not.toBeInTheDocument())
+  expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/name: renamed/)
+})
+
+it.each(["form", "yaml"])("unlocks %s after a refused pending save", async (view) => {
+  const pending = holdSave()
+  const yaml = view === "yaml"
+  const editor = await openYaml()
+
+  if (!yaml) {
+    fireEvent.click(button("Form"))
+    fireEvent.click(button("Edit playbook edge"))
+  }
+
+  const field = yaml ? editor : screen.getByLabelText("Source")
+  const value = (name: string) => yaml ? JSON.stringify({ playbooks: [{ ...base, name }] }) : name
+  fireEvent.change(field, { target: { value: value("submitted") } })
+  fireEvent.click(button(yaml ? "Apply" : "Save all"))
+  expect(field).toHaveAttribute("readonly")
+  pending.resolve(json({ code: "validation_failed", error: "Refused" }, 400))
+  await waitFor(() => expect(field).not.toHaveAttribute("readonly"))
+  expect(field).toHaveValue(value("submitted"))
+  fireEvent.change(field, { target: { value: value("corrected") } })
+  expect(field).toHaveValue(value("corrected"))
+  expect(button(yaml ? "Apply" : "Save all")).toBeEnabled()
+})
+
 it("keeps keyboard focus on each selected view", async () => {
   await openYaml()
 

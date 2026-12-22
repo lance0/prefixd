@@ -247,9 +247,11 @@ function StepEditor({
   step,
   index,
   isFirst,
+  saving,
   onChange,
   onRemove,
 }: {
+  saving: boolean
   step: DraftStep
   index: number
   isFirst: boolean
@@ -275,6 +277,7 @@ function StepEditor({
         <div className="space-y-1">
           <Label htmlFor={`${id}-action`} className="text-muted-foreground">Action</Label>
           <Select
+            disabled={saving}
             value={step.action ?? undefined}
             onValueChange={(v) => {
               if (v === "police") onChange({ ...step, action: v, rate_bps: step.rate_bps ?? 5_000_000 })
@@ -298,6 +301,7 @@ function StepEditor({
         <div className="space-y-1">
           <Label htmlFor={`${id}-rate`} className="text-muted-foreground">Rate (bps)</Label>
           <Input
+            readOnly={saving}
             id={`${id}-rate`}
             type="number"
             min={1}
@@ -311,6 +315,7 @@ function StepEditor({
       <div className="space-y-1">
         <Label htmlFor={`${id}-ttl`} className="text-muted-foreground">TTL (seconds)</Label>
         <Input
+          readOnly={saving}
           id={`${id}-ttl`}
           type="number"
           min={1}
@@ -327,6 +332,7 @@ function StepEditor({
           <div className="space-y-1">
             <Label htmlFor={`${id}-confidence`} className="text-muted-foreground">Min confidence</Label>
             <Input
+              readOnly={saving}
               id={`${id}-confidence`}
               type="number"
               min={0}
@@ -343,6 +349,7 @@ function StepEditor({
           <div className="space-y-1">
             <Label htmlFor={`${id}-persistence`} className="text-muted-foreground">Min persist (s)</Label>
             <Input
+              readOnly={saving}
               id={`${id}-persistence`}
               type="number"
               min={0}
@@ -357,7 +364,7 @@ function StepEditor({
       )}
 
       <div className="pt-5">
-        <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={onRemove} aria-label={`Remove step ${index + 1}`}>
+        <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" disabled={saving} onClick={onRemove} aria-label={`Remove step ${index + 1}`}>
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
         </Button>
       </div>
@@ -428,8 +435,8 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
   useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
 
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
-    setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
-  }, [])
+    if (!saving) setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
+  }, [saving])
 
   const removePlaybook = useCallback((index: number) => {
     setDraft((prev) => prev.filter((_, i) => i !== index))
@@ -448,7 +455,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
   }, [initialPlaybooks])
 
   function move(index: number, target: number) {
-    if (target < 0 || target >= draft.length) return
+    if (saving || target < 0 || target >= draft.length) return
     const next = draft.slice()
     next[index] = draft[target]
     next[target] = draft[index]
@@ -483,10 +490,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
-          <Button size="sm" onClick={handleSave} disabled={!hasChanges || invalidFloor || errors.length > 0 || saving} className="text-xs">
-            <Save className="h-3.5 w-3.5 mr-1.5" />
-            {saving ? "Saving…" : "Save all"}
-          </Button>
+          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0} onSave={handleSave} />
         </div>
       </div>
 
@@ -526,16 +530,16 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
             return (
               <ReadOnlyPlaybookCard key={playbook._id} playbook={playbook} customers={customers} errors={errorsHere} actions={
                 <div className="ml-auto flex items-center gap-1 [&_[aria-disabled=true]]:opacity-40">
-                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={index === 0} onClick={() => move(index, index - 1)} aria-label={`Move ${label} up`}>
+                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={saving || index === 0} onClick={() => move(index, index - 1)} aria-label={`Move ${label} up`}>
                     <ArrowUp aria-hidden="true" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={index === draft.length - 1} onClick={() => move(index, index + 1)} aria-label={`Move ${label} down`}>
+                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={saving || index === draft.length - 1} onClick={() => move(index, index + 1)} aria-label={`Move ${label} down`}>
                     <ArrowDown aria-hidden="true" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="size-8" disabled={invalidFloor} onClick={() => setEditingIndex(index)} aria-label={`Edit playbook ${label}`}>
+                  <Button variant="ghost" size="icon" className="size-8" disabled={invalidFloor || saving} onClick={() => setEditingIndex(index)} aria-label={`Edit playbook ${label}`}>
                     <Pencil aria-hidden="true" />
                   </Button>
-                  <Button variant="ghost" size="icon" className="size-8 text-destructive hover:text-destructive" disabled={invalidFloor} onClick={() => removePlaybook(index)} aria-label={`Remove playbook ${label}`}>
+                  <Button variant="ghost" size="icon" className="size-8 text-destructive hover:text-destructive" disabled={invalidFloor || saving} onClick={() => removePlaybook(index)} aria-label={`Remove playbook ${label}`}>
                     <Trash2 aria-hidden="true" />
                   </Button>
                 </div>
@@ -549,7 +553,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
               <CardHeader>
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-muted-foreground">Editing {playbook.match.scope === "prefix" ? "prefix" : "host"} playbook</span>
-                  <Button variant="ghost" size="sm" disabled={invalidFloor} onClick={() => setEditingIndex(null)}>
+                  <Button variant="ghost" size="sm" disabled={invalidFloor || saving} onClick={() => setEditingIndex(null)}>
                     Done
                   </Button>
                 </div>
@@ -557,6 +561,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-name`} className="text-muted-foreground">Name</Label>
                     <Input
+                      readOnly={saving}
                       id={`${id}-${playbook._id}-name`}
                       value={playbook.name}
                       onChange={(e) => updatePlaybook(index, { ...playbook, name: e.target.value })}
@@ -566,7 +571,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-vector`} className="text-muted-foreground">Vector</Label>
-                    <Select value={playbook.match.vector} onValueChange={(v) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: v } })}>
+                    <Select disabled={saving} value={playbook.match.vector} onValueChange={(v) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: v } })}>
                       <SelectTrigger id={`${id}-${playbook._id}-vector`} className="h-8">
                         <SelectValue />
                       </SelectTrigger>
@@ -579,6 +584,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                   </div>
                   <div className="flex items-end gap-2 pb-0.5">
                     <Checkbox
+                      disabled={saving}
                       checked={playbook.match.require_top_ports ?? false}
                       onCheckedChange={(checked) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, require_top_ports: checked === true } })}
                       id={`ports-${playbook._id}`}
@@ -586,7 +592,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                     <Label htmlFor={`ports-${playbook._id}`} className="text-muted-foreground cursor-pointer">Require top ports</Label>
                   </div>
                 </div>
-                <MatchFields match={playbook.match} text={playbook._floors} customers={customers} loading={inventoryLoading} sources={sources}
+                <MatchFields saving={saving} match={playbook.match} text={playbook._floors} customers={customers} loading={inventoryLoading} sources={sources}
                   onChange={(match, _floors) => updatePlaybook(index, { ...playbook, match, _floors })} />
                 <SaveErrors errors={errorsHere} />
               </CardHeader>
@@ -597,6 +603,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                     variant="ghost"
                     size="sm"
                     className="h-7"
+                    disabled={saving}
                     onClick={() => updatePlaybook(index, { ...playbook, steps: [...playbook.steps, emptyStep()] })}
                   >
                     <Plus className="h-3 w-3 mr-1" /> Add step
@@ -608,6 +615,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
                     step={step}
                     index={stepIdx}
                     isFirst={stepIdx === 0}
+                    saving={saving}
                     onChange={(updated) => {
                       const newSteps = playbook.steps.map((s, si) => (si === stepIdx ? updated : s))
                       updatePlaybook(index, { ...playbook, steps: newSteps })
@@ -625,6 +633,25 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
         })
       )}
     </div>
+  )
+}
+
+// Keep the focused button mounted and reserve space for both labels.
+export function PlaybookSaveButton({ saving, disabled, onSave, yaml = false }: {
+  saving: boolean
+  disabled: boolean
+  onSave: () => void
+  yaml?: boolean
+}) {
+  return (
+    <Button size="sm" onClick={saving ? undefined : onSave} disabled={disabled}
+      aria-disabled={saving || undefined} className="text-xs aria-disabled:opacity-50">
+      <Save className="h-3.5 w-3.5 mr-1.5" />
+      <span className="grid" aria-live="polite">
+        <span aria-hidden={saving} className={`col-start-1 row-start-1 ${saving ? "invisible" : ""}`}>{yaml ? "Apply" : "Save all"}</span>
+        <span aria-hidden={!saving} className={`col-start-1 row-start-1 ${saving ? "" : "invisible"}`}>{yaml ? "Applying…" : "Saving…"}</span>
+      </span>
+    </Button>
   )
 }
 

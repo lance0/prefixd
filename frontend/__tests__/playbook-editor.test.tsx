@@ -161,16 +161,13 @@ describe("match fields", () => {
     expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
   })
 
-  it("retains a noncoverage refusal even when an edit precedes the reply", async () => {
-    const pending = Promise.withResolvers<void>()
-    const onSave = vi.fn(() => pending.promise)
+  it("retains a noncoverage refusal on edit until discard", async () => {
+    const onSave = vi.fn().mockRejectedValue(new Error("Playbook storage unavailable"))
     render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
     const source = screen.getByLabelText("Source")
     fireEvent.change(source, { target: { value: "first" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    fireEvent.change(source, { target: { value: "second" } })
-    pending.reject(new Error("Playbook storage unavailable"))
     expect(await screen.findByText("Playbook storage unavailable")).toBeVisible()
     fireEvent.change(source, { target: { value: "third" } })
     expect(screen.getByText("Playbook storage unavailable")).toBeVisible()
