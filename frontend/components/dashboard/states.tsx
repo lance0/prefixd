@@ -6,8 +6,8 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 // Shared list states. A failed read must never look like an empty list, so
 // "no data", "could not load" and "loaded earlier" are separate components.
 
-/** On the page edge; pages that have not moved yet still put these inside a card. */
-const BLOCK = "py-6 [[data-slot=card]_&]:px-6"
+/** On the page edge; pages that have not moved yet still put these inside a box with a border. */
+const BLOCK = "py-6 in-[.border]:px-6"
 
 interface EmptyStateProps {
   title: string

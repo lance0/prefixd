@@ -379,6 +379,9 @@ export function useNotificationPreferences() {
 
 // Signal Groups (Correlation Engine)
 
+/** The open groups, which the shell and the Groups page share. More than this many are not counted. */
+export const OPEN_GROUPS = { status: "open", limit: 1000 }
+
 export function useSignalGroups(params?: {
   status?: string
   vector?: string
@@ -457,12 +460,6 @@ export function useCorrelationConfig() {
       revalidateOnFocus: true,
     }
   )
-}
-
-export function useOpenSignalGroupCount() {
-  const { data } = useSignalGroups({ status: "open", limit: 1 })
-
-  return data?.count ?? 0
 }
 
 /** Admin only; `null` skips the request for other roles. */

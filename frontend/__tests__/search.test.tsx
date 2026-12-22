@@ -156,6 +156,16 @@ describe("search", () => {
     expect(screen.getByRole("option", { name: new RegExp(`^${page}`) })).toBeInTheDocument()
   })
 
+  it("drops the results of the last text at once when more is typed", async () => {
+    serve()
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: "203.0.113" } })
+    await screen.findByText(/Drop UDP port 53/)
+    fireEvent.change(field(), { target: { value: "203.0.113.99" } })
+    expect(lines()).toEqual(["Everything about 203.0.113.99"])
+    expect(screen.getByText("Searching…")).toBeInTheDocument()
+  })
+
   it("does not say that nothing was found when a list could not be searched", async () => {
     serve()
     controller.route("GET", "/v1/mitigations", () => failure(503))

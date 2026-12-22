@@ -763,8 +763,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       )}
 
       <section aria-label="Mitigations" className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center gap-2 border-b p-3">
-          <div className="relative min-w-0 flex-1">
+        <div className="flex items-center gap-2 border-b p-3 phone:flex-wrap">
+          <div className="relative min-w-0 flex-1 phone:basis-full">
             <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             <Input
               ref={searchInput}

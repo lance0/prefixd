@@ -150,7 +150,7 @@ function measure(width: number) {
     const ownText = [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())
     const size = parseFloat(getComputedStyle(element).fontSize)
 
-    if (ownText && size < 14 && shown(element) && !element.matches("script, style, noscript")) defects.add(`small type ${name(element)}: ${size} px`)
+    if (ownText && size < 14 && shown(element) && !element.matches("script, style, noscript, #recharts_measurement_span")) defects.add(`small type ${name(element)}: ${size} px`)
   }
 
   return { defects: [...defects], rows: rows.length }

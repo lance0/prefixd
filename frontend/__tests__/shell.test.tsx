@@ -200,6 +200,23 @@ describe("Add rule on the phone's bar", () => {
   })
 })
 
+describe("Add rule from any page", () => {
+  it("loads what the form needs only once somebody opens it", async () => {
+    await open("/events", "operator")
+    expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(0)
+    fireEvent.keyDown(window, { key: "n" })
+    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/settings").length).toBeGreaterThan(0))
+  })
+
+  it("leaves n alone for a viewer", async () => {
+    await open("/events", "viewer")
+    expect(fireEvent.keyDown(window, { key: "n" })).toBe(true)
+    await settle()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+})
+
 describe("shortcuts", () => {
   it.each([["o", "/"], ["m", "/mitigations"], ["e", "/events"], ["r", "/correlation"], ["a", "/audit-log"], ["i", "/inventory"], ["h", "/ip-history"], ["c", "/config"], ["s", "/scrubbers"], ["y", "/admin"]])("g %s opens %s", async (key, href) => {
     const { router } = await open("/events")

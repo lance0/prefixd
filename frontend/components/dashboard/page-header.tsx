@@ -33,7 +33,7 @@ export function PageHeader({ title, note, description, back, actions, meta }: Pa
           <h1 tabIndex={-1} className="text-[34px]/10 font-semibold tracking-[-0.015em] text-balance wrap-anywhere phone:text-[28px]/[34px]">{title}</h1>
           {sentence ? <p className="mt-2 max-w-[68ch] text-pretty text-muted-foreground">{sentence}</p> : null}
         </div>
-        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2 phone:shrink">{actions}</div> : null}
       </div>
       {meta ? <div className="mt-2 flex flex-wrap items-center gap-2">{meta}</div> : null}
     </header>

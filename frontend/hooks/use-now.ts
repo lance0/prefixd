@@ -3,7 +3,7 @@
 import useSWR from "swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { useConfigPlaybooks, useCorrelationConfig, useEvents, useHealthDetail, useSignalGroups } from "@/hooks/use-api"
+import { useConfigPlaybooks, useCorrelationConfig, useEvents, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useFreshnessState } from "@/hooks/use-data-freshness"
 import { useWebSocket } from "@/hooks/use-websocket"
@@ -66,9 +66,6 @@ export interface NowView {
   attacks: "loading" | "known" | "unknown"
 }
 
-/** More open groups than this are not counted. */
-const GROUP_LIMIT = 1000
-
 /** Every live rule with its state, and the attacks that wait for one. Recomputed every second. */
 export function useNow(): NowView {
   const list = useSWR("live-rules", fetchLiveRules, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
@@ -78,7 +75,7 @@ export function useNow(): NowView {
   const page = useFreshnessState(connectionState)
   const { formatMoment } = useTimeFormat()
   const now = useEverySecond((time) => time)
-  const groups = useSignalGroups({ status: "open", limit: GROUP_LIMIT })
+  const groups = useSignalGroups(OPEN_GROUPS)
   const correlation = useCorrelationConfig()
   const playbooks = useConfigPlaybooks()
 

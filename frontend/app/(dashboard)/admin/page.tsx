@@ -739,7 +739,7 @@ export default function AdminPage() {
                 ) : operatorsError ? (
                   <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutateOperators() }} />
                 ) : operators && operators.length > 0 ? (
-                  <div className="overflow-x-auto">
+                  <div className="relative overflow-x-auto">
                     <table className="w-full text-sm" aria-label="Operator accounts">
                       <thead>
                         <tr className="border-b border-border">
