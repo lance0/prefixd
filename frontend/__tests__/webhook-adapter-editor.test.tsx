@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
 import type { CorrelationConfig } from "@/lib/api"
 import { act } from "react"
-import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -48,6 +48,7 @@ describe("webhook adapter editor", () => {
     const dialog = await draft()
     fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), { target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
     fireEvent.click(dialog.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
 
     expect(await dialog.findByRole("alert")).toHaveTextContent(refusal)
     expect(dialog.getByRole("alert")).not.toHaveTextContent("API error")
@@ -61,12 +62,13 @@ describe("webhook adapter editor", () => {
     const dialog = await draft()
     fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), { target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
     fireEvent.click(dialog.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/correlation")).toHaveLength(1))
 
-    expect(dialog.getByRole("button", { name: "Cancel" })).toBeDisabled()
-    fireEvent.keyDown(dialog.getByRole("textbox", { name: "Name" }), { key: "Escape" })
-    expect(screen.getByRole("dialog", { name: "New webhook adapter" })).toBeInTheDocument()
-    expect(dialog.getByRole("textbox", { name: "Name" })).toHaveValue("radware")
+    expect(dialog.getByRole("button", { name: "Cancel", hidden: true })).toBeDisabled()
+    fireEvent.keyDown(dialog.getByRole("textbox", { name: "Name", hidden: true }), { key: "Escape" })
+    expect(screen.getAllByRole("dialog", { hidden: true })).toHaveLength(2)
+    expect(dialog.getByRole("textbox", { name: "Name", hidden: true })).toHaveValue("radware")
 
     await act(async () => { save.resolve(json({ config: correlation, loaded_at: "2026-11-16T00:00:00Z", revision: "correlation-rev-2" })) })
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New webhook adapter" })).not.toBeInTheDocument())
@@ -77,6 +79,7 @@ describe("webhook adapter editor", () => {
     const dialog = await draft()
     fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), { target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
     fireEvent.click(dialog.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New webhook adapter" })).not.toBeInTheDocument())
     expect(JSON.parse(controller.calls("PUT", "/v1/config/correlation")[0].body ?? "").config.webhook_adapters[0]).toMatchObject({ name: "radware", auth: { secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
   })

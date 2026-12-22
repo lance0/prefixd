@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { RequireAuth } from "@/components/require-auth"
 import type { ConfigPlaybook, EventPreview } from "@/lib/api"
-import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -243,6 +243,7 @@ describe("which playbooks were tested", () => {
     press()
     await screen.findByText("Tested your draft")
     fireEvent.click(button(/Save all/))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
     const saved = JSON.parse(controller.calls("PUT", PLAYBOOKS)[0].body ?? "").playbooks
     expect(saved[0]).toEqual({ ...playbook("edge"), name: "mine" })
@@ -256,6 +257,7 @@ describe("which playbooks were tested", () => {
     press()
     await screen.findByText("Tested your draft")
     fireEvent.click(button(/Apply/))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
     const saved = JSON.parse(controller.calls("PUT", PLAYBOOKS)[0].body ?? "").playbooks
     expect(saved[0].future).toBeNull()
