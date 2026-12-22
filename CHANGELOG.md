@@ -289,6 +289,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change other playbooks at the same time. The event
   preview shows what an observing playbook would send. This version does not
   record what it would have done with real events.
+- **Choose observe or enforce for a playbook in the dashboard.** In
+  **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
+  playbooks start at `observe` and every save sends `mode`. Operators and
+  Viewers see the mode and an **Observe** badge but cannot change it. The page
+  counts observing playbooks and notes that live reports are not recorded yet.
+  Switching to observe moves one playbook at a time; a save with several
+  switches is refused. The switch checks the takeover list first, shows what may take over,
+  whether nothing may match, and the active rules that stay with their expiry,
+  and asks for a confirmation for each discard or blackhole takeover. A
+  `takeover_unconfirmed` reply shows the new list and asks again; edits and new
+  revisions clear the confirmation. Switching to enforce explains that new
+  reports only apply and shows the controller's coverage refusal. The sample
+  preview lists observing playbooks separately after the real result and marks
+  trials over the rule limit as too large. The Administration **Status** tab
+  lists observing playbooks.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning

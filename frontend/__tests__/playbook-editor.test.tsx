@@ -8,6 +8,7 @@ import type { ConfigPlaybook } from "@/lib/api"
 const fromApi = [
   {
     name: "udp_flood_police_first",
+    mode: "enforce",
     match: { vector: "udp_flood", require_top_ports: false },
     correlation: null,
     steps: [
@@ -17,6 +18,7 @@ const fromApi = [
   },
   {
     name: "syn_flood_police",
+    mode: "enforce",
     match: { vector: "syn_flood", require_top_ports: false },
     correlation: { min_sources: 2, confidence_threshold: null, confidence_decay_half_life_seconds: null },
     steps: [{ action: "police", rate_bps: 10000000, ttl_seconds: 1800, require_confidence_at_least: null, require_persistence_seconds: null }],
@@ -254,6 +256,7 @@ describe("prefix playbooks", () => {
   const prefix = [
     {
       name: "carpet_udp",
+      mode: "enforce",
       match: { vector: "udp_flood", require_top_ports: false, scope: "prefix" },
       correlation: null,
       steps: [{ action: "police", rate_bps: 50000000, ttl_seconds: 120, require_confidence_at_least: null, require_persistence_seconds: null }],

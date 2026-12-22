@@ -1825,6 +1825,33 @@ still extend it.
 Changing or removing `mode` needs a reload, not a restart. Without `mode`, a
 playbook enforces.
 
+**In the dashboard**, **Configuration → Playbooks** has a **Mode** choice for
+each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
+and an existing one keeps its mode. Every save sends `mode` for every playbook.
+Admins see the choice; Operators and Viewers see the mode and the **Observe**
+badge but cannot change it. The page counts the playbooks that observe only
+and says that prefixd does not yet record what an observing playbook would have
+done with live reports. The Administration **Status** tab lists observing
+playbooks from health detail.
+
+Switching an enforced playbook to **Observe** is its own save and moves one
+playbook at a time; the dashboard refuses several switches in one save. If the
+draft has other edits, the dashboard keeps the draft and says to save those
+changes first. Before saving, the dashboard asks the controller to check the switch
+(`check_only`) and shows a confirmation dialog with the playbooks that may
+take over and their actions, whether nothing may match, and the active rules
+that stay up with their expiry. A null rule result says the controller could
+not check, not zero. When a discard or blackhole playbook may take over, the
+operator must tick a confirmation naming that pair; the save sends exactly the
+checked pairs in `confirm_takeover`. If the controller answers `409
+takeover_unconfirmed`, the dashboard shows the new list and asks again. Any
+edit or a new configuration revision clears the confirmation.
+
+Switching an observing playbook to **Enforce** applies to new reports. An
+attack already running gets no rule if its detector keeps sending the same
+event ID. If the enforced playbook now covers an existing one, the controller
+refuses the save and the dashboard shows its message.
+
 This example gives one customer a higher police rate, adds a blackhole when
 FastNetMon reports a very large attack on that customer, and polices everything
 else:
@@ -1891,7 +1918,10 @@ and one for every playbook you moved.
 3. Press **Test**. The result says which playbooks it tested, and lists any
    sample ports that the service's [allowed ports](#allowed-ports) leave out. It
    goes out of date when you change the draft or the sample, switch views, save
-   or reload.
+   or reload. Observing playbooks appear in their own section after the real
+   result, headed **Would have answered if enforced**. A trial whose rules
+   would take the answer past the 256-rule preview limit is marked **Too
+   large**, and the real result stays visible.
 
 **From the command line**, use `prefixdctl events preview` with the Operator role.
 Put the sample and the complete list in one file, `request.json`. The playbooks

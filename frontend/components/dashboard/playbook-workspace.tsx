@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { SWRResponse } from "swr"
 import { toast } from "sonner"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -6,14 +6,27 @@ import { useConfigInventory, useCorrelationConfig } from "@/hooks/use-api"
 import { detectorSources } from "@/lib/detector-sources"
 import { useConfigDraft } from "@/hooks/use-config-draft"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
-import { getConfigPlaybooks, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse } from "@/lib/api"
-import { toYaml } from "@/lib/config-revision"
+import { ApiError, getConfigPlaybooks, serverErrors, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type ObserveSwitchReport } from "@/lib/api"
+import { conflictReasonOf, toYaml } from "@/lib/config-revision"
+import { hasOtherChangesForObserveSwitch, mixesObserveSave, ONE_OBSERVE_SWITCH, OBSERVE_SWITCH_OWN_SAVE, playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
 import { ConfigAlerts } from "./config-alerts"
+import { ObservingPlaybooksSummary } from "./playbook-observe-summary"
 import { PlaybookEditor, type EditorDraft } from "./playbook-editor"
+import { PlaybookSwitchDialog } from "./playbook-switch-dialog"
 import { PlaybookTest, type PlaybookTestHandle } from "./playbook-test"
 import { PlaybookYamlEditor } from "./playbook-yaml-editor"
 
 type View = "form" | "yaml"
+
+interface SwitchState {
+  reports: ObserveSwitchReport[]
+  draft: ConfigPlaybook[]
+  baseRevision: string
+  loadedRevision: string
+  attempt: number
+  notice?: string
+  error?: string[]
+}
 
 interface WorkspaceProps {
   /** The loaded playbooks. */
@@ -46,16 +59,35 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   const current = useRef<EditorDraft | null>(null)
   const test = useRef<PlaybookTestHandle>(null)
   const [blocked, setBlocked] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [switchDialog, setSwitchDialog] = useState<SwitchState | null>(null)
+  const [switchBusy, setSwitchBusy] = useState(false)
+  const switchOpen = useRef(false)
   const selected = useRef<HTMLButtonElement>(null)
+  const saveButton = useRef<HTMLButtonElement>(null)
   const { data: inventory, isLoading } = useConfigInventory()
   const { data: correlation } = useCorrelationConfig()
+
+  const closeSwitch = useCallback(() => {
+    switchOpen.current = false
+    setSwitchDialog(null)
+  }, [])
 
   // Don't copy the entire draft into parent state on every keystroke.
   const receive = useCallback((draft: EditorDraft) => {
     current.current = draft
     setBlocked(draft.transfer === null)
     test.current?.invalidate()
-  }, [])
+
+    // An edit supersedes the takeover report and its confirmation.
+    if (switchOpen.current) closeSwitch()
+  }, [closeSwitch])
+
+  useEffect(() => {
+    if (!switchDialog) return
+
+    if (data.revision !== switchDialog.loadedRevision || (doc.base?.revision ?? "") !== switchDialog.baseRevision) closeSwitch()
+  }, [data.revision, doc.base?.revision, switchDialog, closeSwitch])
 
   function switchView(target: View) {
     const seed = current.current?.transfer
@@ -75,13 +107,49 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
   const props = {
     playbooks: shown.playbooks,
-    saving: doc.busy,
+    saving: doc.busy || checking || switchBusy,
+    saveButtonRef: saveButton,
     saveBlocked: doc.saveBlocked,
     // Discarding would only bring back the version the controller just refused.
     discardBlocked: doc.conflict === "version_changed",
     onDirtyChange: track,
     onSave: async (playbooks: ConfigPlaybook[]) => {
       test.current?.invalidate()
+      const loaded = withExplicitModes(shown.playbooks)
+      const switching = playbooksSwitchingToObserve(loaded, playbooks)
+
+      if (switching.length > 1) throw new Error(ONE_OBSERVE_SWITCH)
+
+      if (switching.length > 0) {
+        if (hasOtherChangesForObserveSwitch(loaded, playbooks, switching)) throw new Error(OBSERVE_SWITCH_OWN_SAVE)
+        const revision = doc.base?.revision ?? data.revision
+        setChecking(true)
+        let checked: ConfigPlaybooksResponse
+
+        try {
+          checked = await updatePlaybooks(playbooks, revision, { checkOnly: true })
+        } catch (cause) {
+          if (cause instanceof Error && conflictReasonOf(cause)) {
+            await doc.retry()
+
+            return false
+          }
+
+          throw cause
+        } finally {
+          setChecking(false)
+        }
+
+        const reports = checked.observe_switches ?? []
+
+        if (reports.length === 0) throw new Error("The controller did not report which playbooks may take over; nothing was saved.")
+        switchOpen.current = true
+        setSwitchDialog({ reports, draft: playbooks, baseRevision: revision, loadedRevision: data.revision, attempt: 1 })
+
+        return false
+      }
+
+      if (mixesObserveSave(loaded, playbooks)) throw new Error(OBSERVE_SWITCH_OWN_SAVE)
 
       if (!(await doc.save((revision) => updatePlaybooks(playbooks, revision)))) return false
       setRound((previous) => previous + 1)
@@ -100,12 +168,53 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
   const seed = handoff?.version === version ? handoff.seed : undefined
 
+  async function confirmSwitch(confirmations: ConfirmedTakeover[]) {
+    const active = switchDialog
+
+    if (!active || switchBusy) return
+    setSwitchBusy(true)
+    setSwitchDialog((previous) => previous ? { ...previous, error: undefined } : previous)
+
+    try {
+      const saved = await doc.save((revision) => updatePlaybooks(active.draft, revision, { confirmTakeover: confirmations }))
+
+      if (!saved) {
+        closeSwitch()
+
+        return
+      }
+
+      closeSwitch()
+      setRound((previous) => previous + 1)
+      toast.success("Playbooks saved and reloaded")
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.code === "takeover_unconfirmed" && cause.observeSwitches) {
+        const reports = cause.observeSwitches
+        setSwitchDialog((previous) => previous ? {
+          ...previous,
+          reports,
+          attempt: previous.attempt + 1,
+          notice: "What may take over changed before the save. Review the new list and confirm again.",
+          error: undefined,
+        } : previous)
+
+        return
+      }
+
+      const message = cause instanceof Error ? serverErrors(cause) : ["Failed to save playbooks"]
+      setSwitchDialog((previous) => previous ? { ...previous, error: message } : previous)
+    } finally {
+      setSwitchBusy(false)
+    }
+  }
+
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-xs text-muted-foreground">
           <p>First match wins. Put specific playbooks first.</p>
           <span className="tabular-nums">Loaded {formatTime(shown.loaded_at)}</span>
+          <ObservingPlaybooksSummary playbooks={shown.playbooks} />
         </div>
         <div role="group" aria-label="Playbook editor view" className="flex items-center gap-1 rounded-md border p-0.5">
           {(["form", "yaml"] as const).map((target) => (
@@ -123,12 +232,24 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           ))}
         </div>
       </div>
-      <PlaybookTest ref={test} draft={() => current.current} loaded={data} busy={doc.busy} />
+      <PlaybookTest ref={test} draft={() => current.current} loaded={data} busy={doc.busy || checking || switchBusy} />
       {view === "form" ? (
         <PlaybookEditor key={version} {...props} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />
       ) : (
         <PlaybookYamlEditor key={version} {...props} seed={seed} onDraft={receive} />
       )}
+      {switchDialog ? (
+        <PlaybookSwitchDialog
+          key={switchDialog.attempt}
+          reports={switchDialog.reports}
+          busy={switchBusy || doc.busy}
+          notice={switchDialog.notice}
+          error={switchDialog.error}
+          onCancel={closeSwitch}
+          onConfirm={(confirmations) => { void confirmSwitch(confirmations) }}
+          returnFocus={saveButton}
+        />
+      ) : null}
     </div>
   )
 }

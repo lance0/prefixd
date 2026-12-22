@@ -5,6 +5,7 @@ import type { ConfigPlaybook } from "@/lib/api"
 
 const playbooks: ConfigPlaybook[] = [{
   name: "udp-policy",
+  mode: "enforce",
   match: { vector: "udp_flood", require_top_ports: true },
   steps: [
     { action: "police", rate_bps: 8000000, ttl_seconds: 120 },
@@ -89,6 +90,7 @@ describe("playbook YAML editing", () => {
 
     await waitFor(() => expect(onSave).toHaveBeenCalledWith([{
       name: "merged-policy",
+      mode: "enforce",
       match: { vector: "udp_flood" },
       steps: [
         { action: "discard", ttl_seconds: 60 },

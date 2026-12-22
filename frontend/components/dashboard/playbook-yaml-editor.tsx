@@ -9,6 +9,7 @@ import { AlertCircle, Undo2 } from "lucide-react"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
 import { PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { withExplicitMode, withExplicitModes } from "@/lib/playbook-mode"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -46,7 +47,7 @@ function isMapping(value: JsonValue | undefined): value is YamlMapping {
 // Every field the API sent is written out, including `rules` steps and keys this editor
 // does not know, so applying an untouched or edited document never drops one. Null
 // fields, which the API sends for unset options, are left out.
-const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks })
+const playbooksToYaml = (playbooks: ConfigPlaybook[]) => toYaml({ playbooks: withExplicitModes(playbooks) })
 
 interface ParsedPlaybooks {
   playbooks?: ConfigPlaybook[]
@@ -95,7 +96,8 @@ function parseYaml(text: string): ParsedPlaybooks {
   // Each entry was checked above for the fields the form validation reads. A JSON copy
   // passes the rest through unchanged (CORE_SCHEMA values are all JSON values), and the
   // controller validates it on save.
-  const playbooks: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
+  const parsed: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
+  const playbooks = parsed.map(withExplicitMode)
 
   return { playbooks, fitsForm: entries.every(fitsForm) }
 }
@@ -132,6 +134,7 @@ function fitsRule(rule: JsonValue) {
 function fitsForm(entry: JsonValue) {
   return fields(entry, {
     name: isText,
+    mode: (v) => v === "enforce" || v === "observe",
     unban_hold_seconds: integer,
     match: (match) => isMapping(match) && !(match.scope === "prefix" && match.service_id !== undefined) && fields(match, {
       vector: isText,
@@ -159,7 +162,7 @@ function fitsForm(entry: JsonValue) {
   })
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts }: EditorProps) {
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
@@ -205,7 +208,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
           <Undo2 className="h-3.5 w-3.5 mr-1.5" />
           Discard
         </Button>
-        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} />
+        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} buttonRef={saveButtonRef} />
       </div>
 
       {alerts?.(() => text)}

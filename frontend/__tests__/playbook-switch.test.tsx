@@ -5,7 +5,7 @@ import { deferred, json, operatorResponse, renderApp, signIn, useFakeController 
 
 const controller = useFakeController()
 const path = "/v1/config/playbooks"
-const base = { name: "edge", match: { vector: "udp_flood", scope: "prefix" }, steps: [{ action: "police", rate_bps: 8000000, ttl_seconds: 120 }] }
+const base = { name: "edge", mode: "enforce", match: { vector: "udp_flood", scope: "prefix" }, steps: [{ action: "police", rate_bps: 8000000, ttl_seconds: 120 }] }
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
@@ -200,7 +200,7 @@ it("stays in YAML after Apply refreshes the file", async () => {
 
 it("sends the same Apply payload with or without a form round trip", async () => {
   const value = JSON.stringify({ playbooks: [base, {
-    name: "amp", match: { vector: "udp_amplification", require_top_ports: false, source: "x", min_bps: 0, min_pps: 9007199254740991 },
+    name: "amp", mode: "enforce", match: { vector: "udp_amplification", require_top_ports: false, source: "x", min_bps: 0, min_pps: 9007199254740991 },
     correlation: { min_sources: 2, confidence_threshold: 0.75 }, steps: [step],
   }] })
 

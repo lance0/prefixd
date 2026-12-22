@@ -15,6 +15,7 @@ const DROPPED = "Something changed while this test ran, so its answer was droppe
 // Nulls as the controller sends them, which Save sends back.
 const playbook = (name: string): ConfigPlaybook => ({
   name,
+  mode: "enforce",
   match: { vector: "udp_flood" },
   correlation: null,
   steps: [{ action: "police", rate_bps: 8_000_000, ttl_seconds: 120, require_confidence_at_least: null }],

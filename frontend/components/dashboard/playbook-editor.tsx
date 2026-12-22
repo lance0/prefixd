@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useState, useId, type ReactNode } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState, useId, type ReactNode, type Ref } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -15,9 +15,17 @@ import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, Al
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
 import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
+import { playbookMode, samePlaybook, withExplicitModes } from "@/lib/playbook-mode"
 
 export const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
+
+export const PLAYBOOK_MODES = ["observe", "enforce"] as const
+
+export const MODE_SENTENCES = {
+  observe: "Observe skips this playbook for real decisions; it creates, extends and renews no rules.",
+  enforce: "Enforce applies this playbook to new reports; an attack already running gets no rule if its detector keeps sending the same event ID.",
+} as const
 
 export interface EditorDraft {
   /** Exactly what Save would send, or null while the draft is invalid. */
@@ -40,6 +48,7 @@ export interface EditorProps {
   /** Conflict notices for the draft, given as YAML. */
   alerts?: (draft: () => string) => ReactNode
   saving: boolean
+  saveButtonRef?: Ref<HTMLButtonElement>
 }
 
 type DraftStep = PlaybookStep & { _id: string }
@@ -64,6 +73,7 @@ function emptyPlaybook(): DraftPlaybook {
     _id: createId(),
     _floors: {},
     name: "",
+    mode: "observe",
     match: { vector: "udp_flood" },
     steps: [emptyStep()],
   }
@@ -74,6 +84,7 @@ function emptyPlaybook(): DraftPlaybook {
 function toDraft(playbooks: ConfigPlaybook[]): DraftPlaybook[] {
   return playbooks.map((playbook) => ({
     ...playbook,
+    mode: playbook.mode ?? "enforce",
     _id: createId(),
     _floors: {},
     steps: playbook.steps.map((step) => ({ ...step, _id: createId() })),
@@ -82,12 +93,19 @@ function toDraft(playbooks: ConfigPlaybook[]): DraftPlaybook[] {
 
 // null and an absent key mean the same thing to the API; compare them as equal.
 function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
-  return JSON.stringify(a, (_key, value) => value ?? undefined) === JSON.stringify(b, (_key, value) => value ?? undefined)
+  if (a.length !== b.length) return false
+
+  for (let index = 0; index < a.length; index++) {
+    if (!samePlaybook(a[index], b[index])) return false
+  }
+
+  return true
 }
 
 function toApiPlaybooks(playbooks: DraftPlaybook[]): ConfigPlaybook[] {
   return playbooks.map(({ _id: _playbookId, _floors, steps, ...rest }) => ({
     ...rest,
+    mode: rest.mode === undefined ? "enforce" : rest.mode,
     steps: steps.map(({ _id: _stepId, ...step }) => step),
   }))
 }
@@ -117,6 +135,10 @@ function validatePlaybooks(playbooks: ConfigPlaybook[]): string[] {
     }
 
     names.add(name)
+
+    if (pb.mode !== undefined && pb.mode !== "enforce" && pb.mode !== "observe") {
+      errors.push(`${ctx}: mode must be enforce or observe`)
+    }
 
     if (!VECTORS.some((vector) => vector === pb.match.vector)) {
       errors.push(`${ctx}: vector must be one of ${VECTORS.join(", ")}`)
@@ -401,11 +423,16 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
   errors?: string[]
   customers?: ConfigCustomer[]
 }) {
+  const observing = playbookMode(playbook) === "observe"
+
   return (
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle className="min-w-0 [overflow-wrap:anywhere]">{playbook.name || "unnamed"}</CardTitle>
+          <Badge variant={observing ? "outline" : "secondary"} className={observing ? "border-warning/50 text-warning" : undefined}>
+            {observing ? "Observe" : "Enforce"}
+          </Badge>
           <Badge variant="outline">{playbook.match.vector}</Badge>
           {playbook.match.scope === "prefix" && <Badge variant="secondary">prefix</Badge>}
           {playbook.match.require_top_ports && (
@@ -413,6 +440,7 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
           )}
           {actions}
         </div>
+        {observing ? <p className="text-xs text-muted-foreground">Observes only. Installs no rules.</p> : null}
         <MatchSummary match={playbook.match} />
         {customers && inventoryMismatch(playbook.match, customers) && (
           <p className="text-xs text-warning">No inventory match. This playbook matches nothing until inventory changes.</p>
@@ -430,13 +458,14 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, customers, inventoryLoading, sources = [] }: EditorProps & {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef, customers, inventoryLoading, sources = [] }: EditorProps & {
   customers?: ConfigCustomer[]
   inventoryLoading?: boolean
   sources?: string[]
 }) {
   const id = useId()
-  const [draft, setDraft] = useState<DraftPlaybook[]>(() => toDraft(seed ?? initialPlaybooks))
+  const initial = useMemo(() => withExplicitModes(initialPlaybooks), [initialPlaybooks])
+  const [draft, setDraft] = useState<DraftPlaybook[]>(() => toDraft(seed ?? initial))
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [refusal, setRefusal] = useState<{ draft: DraftPlaybook[]; errors: string[] }>()
   // Only indexed coverage errors become misleading after the draft changes.
@@ -444,7 +473,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
   const invalidFloor = draft.some((item) => Object.values(item._floors).some((raw) => !validFloor(raw)))
 
   const apiDraft = useMemo(() => toApiPlaybooks(draft), [draft])
-  const hasChanges = invalidFloor || !samePlaybooks(apiDraft, initialPlaybooks)
+  const hasChanges = invalidFloor || !samePlaybooks(apiDraft, initial)
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
 
@@ -469,10 +498,10 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
   }, [draft.length])
 
   const handleDiscard = useCallback(() => {
-    setDraft(toDraft(initialPlaybooks))
+    setDraft(toDraft(initial))
     setRefusal(undefined)
     setEditingIndex(null)
-  }, [initialPlaybooks])
+  }, [initial])
 
   function move(index: number, target: number) {
     if (saving || target < 0 || target >= draft.length) return
@@ -509,7 +538,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
-          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0 || saveBlocked} onSave={handleSave} />
+          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0 || saveBlocked} onSave={handleSave} buttonRef={saveButtonRef} />
         </div>
       </div>
 
@@ -578,6 +607,34 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
                     Done
                   </Button>
                 </div>
+                <fieldset className="mt-2 space-y-2 rounded-md border p-3">
+                  <legend className="text-xs font-medium text-muted-foreground">Mode</legend>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {PLAYBOOK_MODES.map((option) => {
+                      const modeId = `${id}-${playbook._id}-mode-${option}`
+                      const sentenceId = `${modeId}-sentence`
+
+                      return (
+                        <label key={option} htmlFor={modeId} className="flex cursor-pointer items-start gap-2 rounded-sm p-1 text-xs hover:bg-muted/40">
+                          <input
+                            id={modeId}
+                            type="radio"
+                            name={`${id}-${playbook._id}-mode`}
+                            checked={playbookMode(playbook) === option}
+                            disabled={saving}
+                            aria-describedby={sentenceId}
+                            onChange={() => updatePlaybook(index, { ...playbook, mode: option })}
+                            className="mt-0.5 size-4 accent-primary"
+                          />
+                          <span className="min-w-0 space-y-0.5">
+                            <span className="block font-medium">{option === "observe" ? "Observe" : "Enforce"}</span>
+                            <span id={sentenceId} className="block text-muted-foreground">{MODE_SENTENCES[option]}</span>
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </fieldset>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-2">
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-name`} className="text-muted-foreground">Name</Label>
@@ -658,14 +715,15 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
 }
 
 // Keep the focused button mounted and reserve space for both labels.
-export function PlaybookSaveButton({ saving, disabled, onSave, yaml = false }: {
+export function PlaybookSaveButton({ saving, disabled, onSave, yaml = false, buttonRef }: {
   saving: boolean
   disabled: boolean
   onSave: () => void
   yaml?: boolean
+  buttonRef?: Ref<HTMLButtonElement>
 }) {
   return (
-    <Button size="sm" onClick={saving ? undefined : onSave} disabled={disabled}
+    <Button ref={buttonRef} size="sm" onClick={saving ? undefined : onSave} disabled={disabled}
       aria-disabled={saving || undefined} className="text-xs aria-disabled:opacity-50">
       <Save className="h-3.5 w-3.5 mr-1.5" />
       <span className="grid" aria-live="polite">

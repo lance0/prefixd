@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { RefreshCw, Loader2 } from "lucide-react"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
+import { ObservingPlaybooksSummary } from "@/components/dashboard/playbook-observe-summary"
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
 
@@ -149,6 +150,7 @@ export default function ConfigPage() {
             />
           ) : (
             <>
+              <ObservingPlaybooksSummary playbooks={playbooksData.playbooks} />
               {isOperator && <PlaybookTest loaded={playbooksData} />}
               {playbooksData.playbooks.length === 0 ? (
                 <div className="rounded-md border bg-card">

@@ -539,9 +539,9 @@ const ampStep = {
 }
 
 const loaded: ConfigPlaybook[] = [
-  { name: "amp_reflection", match: { vector: "udp_amplification", require_top_ports: false }, correlation: null, steps: [ampStep] },
+  { name: "amp_reflection", mode: "enforce", match: { vector: "udp_amplification", require_top_ports: false }, correlation: null, steps: [ampStep] },
   {
-    name: "volumetric_blackhole", match: { vector: "udp_flood", require_top_ports: false }, correlation: null,
+    name: "volumetric_blackhole", mode: "enforce", match: { vector: "udp_flood", require_top_ports: false }, correlation: null,
     steps: [{ action: "blackhole", rate_bps: null, ttl_seconds: 600, require_confidence_at_least: null, require_persistence_seconds: null }],
   },
 ]
