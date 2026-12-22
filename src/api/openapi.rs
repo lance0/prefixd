@@ -546,6 +546,35 @@ mod tests {
     }
 
     #[test]
+    fn openapi_documents_nul_refusals_for_list_filters() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for (path, name) in [
+            ("/v1/mitigations", "customer_id"),
+            ("/v1/mitigations", "victim_ip"),
+            ("/v1/signal-groups", "vector"),
+            ("/v1/signals/corroborator/cache", "source"),
+        ] {
+            let operation = &doc["paths"][path]["get"];
+            assert_eq!(
+                operation["responses"]["400"]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/ErrorResponse",
+                "{path} {name}"
+            );
+            let parameter = operation["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|parameter| parameter["name"] == name)
+                .unwrap_or_else(|| panic!("{path} has no {name} parameter"));
+            let description = parameter["description"].as_str().unwrap();
+            assert!(
+                description.contains("without NUL"),
+                "{path} {name}: {description}"
+            );
+        }
+    }
+
+    #[test]
     fn openapi_documents_every_v1_route() {
         let routed = routed_operations();
         // Anchor: the parser sees the real route table.

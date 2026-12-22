@@ -483,7 +483,16 @@ impl CorrelationConfig {
         }
 
         let mut seen_names = std::collections::HashSet::new();
-        for adapter in &self.webhook_adapters {
+        for (index, adapter) in self.webhook_adapters.iter().enumerate() {
+            if adapter
+                .source_id_prefix
+                .as_deref()
+                .is_some_and(|prefix| prefix.contains('\0'))
+            {
+                errors.push(format!(
+                    "webhook_adapter[{index}]: source_id_prefix must not contain a NUL character"
+                ));
+            }
             // The name is the adapter's source, so it must be one a token
             // can be bound to as well as a URL path segment.
             if !super::webhook::is_valid_name(&adapter.name)
@@ -1565,5 +1574,21 @@ match_dimensions: [customer_id, bogus_dimension]
 "#;
         let res: Result<SourceConfig, _> = crate::config::parse_yaml(yaml);
         assert!(res.is_err(), "expected deserialize error");
+    }
+
+    #[test]
+    fn validate_rejects_nul_in_source_id_prefix_without_echo() {
+        let marker = "seed-nul-prefix";
+        let mut config = CorrelationConfig::default();
+        let mut adapter = webhook_adapter_for_tests();
+        adapter.source_id_prefix = Some(format!("prefix\0{marker}"));
+        config.webhook_adapters.push(adapter);
+        let errors = config.validate_fields();
+        assert!(
+            errors.iter().any(|error| error
+                == "webhook_adapter[0]: source_id_prefix must not contain a NUL character"),
+            "{errors:?}"
+        );
+        assert!(!errors.join("\n").contains(marker), "{errors:?}");
     }
 }

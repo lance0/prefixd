@@ -952,7 +952,7 @@ const refusalStatus = {
   authentication_required: 401, invalid_credentials: 401, invalid_token: 401, token_revoked: 401,
   token_expired: 401, ambiguous_authorization: 401, webhook_signature_invalid: 401, session_ended: 401,
   forbidden: 403, session_required: 403, ingest_token_forbidden: 403,
-  token_pop_mismatch: 403, source_not_bound: 403, login_disabled: 403,
+  token_pop_mismatch: 403, source_not_bound: 403, login_disabled: 403, login_disabled_mtls: 403,
   route_not_found: 404, not_found: 404, method_not_allowed: 405, request_body_timeout: 408,
   conflict: 409, conflict_active_mitigation: 409, conflict_pending_withdrawal: 409,
   conflict_wrong_pop: 409, conflict_ownership_changed: 409, conflict_speaker_target: 409,

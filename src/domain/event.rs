@@ -144,7 +144,8 @@ fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
 }
 
 /// Longest source, event ID or reason. A longer ID can exceed PostgreSQL's
-/// index entry limit, which a resend can't change.
+/// index entry limit, which a resend can't change. PostgreSQL text and JSONB
+/// also refuse NUL, so a resend would fail the same way.
 pub(crate) const MAX_STRING_LEN: usize = 1024;
 
 pub(crate) fn validate_string_len(
@@ -152,7 +153,9 @@ pub(crate) fn validate_string_len(
     field: &str,
     max: usize,
 ) -> crate::error::Result<()> {
-    if value.len() > max {
+    if value.contains('\0') {
+        Err(nul_error(field))
+    } else if value.len() > max {
         Err(crate::error::PrefixdError::InvalidRequest(format!(
             "{} exceeds maximum length of {} bytes",
             field, max

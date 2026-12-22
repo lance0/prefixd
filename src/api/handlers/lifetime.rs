@@ -21,7 +21,7 @@ pub struct ExtendMitigationRequest {
     /// Requested remaining lifetime at the update, bounded by current TTL policy.
     #[schema(minimum = 1, example = 600)]
     pub ttl_seconds: u32,
-    /// Nonblank operator explanation, at most 1,024 UTF-8 bytes.
+    /// Nonblank operator explanation, at most 1,024 UTF-8 bytes without NUL.
     pub reason: String,
 }
 
@@ -42,7 +42,7 @@ pub struct ExtendMitigationResponse {
     request_body = ExtendMitigationRequest,
     responses(
         (status = 200, description = "Saved lifetime extended, or explicit unchanged horizon", body = ExtendMitigationResponse),
-        (status = 400, description = "Blank or overlong reason, or invalid request"),
+        (status = 400, description = "Blank, overlong or NUL reason, or invalid request"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Operator role required"),
         (status = 404, description = "Mitigation not found"),

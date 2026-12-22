@@ -72,6 +72,7 @@ pub enum ApiErrorCode {
     TokenPopMismatch,
     SourceNotBound,
     LoginDisabled,
+    LoginDisabledMtls,
     NotFound,
     SpeakerObservationUnsupported,
     SpeakerObservationFailed,
@@ -188,6 +189,7 @@ impl ApiErrorCode {
         Self::TokenPopMismatch,
         Self::SourceNotBound,
         Self::LoginDisabled,
+        Self::LoginDisabledMtls,
         Self::NotFound,
         Self::SpeakerObservationUnsupported,
         Self::SpeakerObservationFailed,
@@ -283,6 +285,7 @@ impl ApiErrorCode {
         Self::TokenPopMismatch,
         Self::SourceNotBound,
         Self::LoginDisabled,
+        Self::LoginDisabledMtls,
         Self::NotFound,
         Self::RouteNotFound,
         Self::MethodNotAllowed,
@@ -393,7 +396,8 @@ impl ApiErrorCode {
             | Self::IngestTokenForbidden
             | Self::TokenPopMismatch
             | Self::SourceNotBound
-            | Self::LoginDisabled => StatusCode::FORBIDDEN,
+            | Self::LoginDisabled
+            | Self::LoginDisabledMtls => StatusCode::FORBIDDEN,
             Self::SpeakerObservationUnsupported => StatusCode::NOT_IMPLEMENTED,
             Self::SpeakerObservationFailed | Self::UpstreamUnreachable => StatusCode::BAD_GATEWAY,
             Self::InternalError | Self::MutationOutcomeUnknown => StatusCode::INTERNAL_SERVER_ERROR,
@@ -554,6 +558,7 @@ pub enum ForbiddenCause {
     IngestTokenForbidden,
     TokenPopMismatch,
     LoginDisabled,
+    LoginDisabledMtls,
 }
 
 impl ForbiddenCause {
@@ -563,6 +568,7 @@ impl ForbiddenCause {
         Self::IngestTokenForbidden,
         Self::TokenPopMismatch,
         Self::LoginDisabled,
+        Self::LoginDisabledMtls,
     ];
 
     pub const fn code(self) -> ApiErrorCode {
@@ -572,6 +578,7 @@ impl ForbiddenCause {
             Self::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
             Self::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
             Self::LoginDisabled => ApiErrorCode::LoginDisabled,
+            Self::LoginDisabledMtls => ApiErrorCode::LoginDisabledMtls,
         }
     }
 }
@@ -1146,6 +1153,7 @@ mod tests {
                 ApiErrorCode::TokenPopMismatch => ("token_pop_mismatch", StatusCode::FORBIDDEN),
                 ApiErrorCode::SourceNotBound => ("source_not_bound", StatusCode::FORBIDDEN),
                 ApiErrorCode::LoginDisabled => ("login_disabled", StatusCode::FORBIDDEN),
+                ApiErrorCode::LoginDisabledMtls => ("login_disabled_mtls", StatusCode::FORBIDDEN),
                 ApiErrorCode::NotFound => ("not_found", StatusCode::NOT_FOUND),
                 ApiErrorCode::SpeakerObservationUnsupported => (
                     "speaker_observation_unsupported",
@@ -1440,6 +1448,7 @@ mod tests {
                 ForbiddenCause::IngestTokenForbidden => ApiErrorCode::IngestTokenForbidden,
                 ForbiddenCause::TokenPopMismatch => ApiErrorCode::TokenPopMismatch,
                 ForbiddenCause::LoginDisabled => ApiErrorCode::LoginDisabled,
+                ForbiddenCause::LoginDisabledMtls => ApiErrorCode::LoginDisabledMtls,
             };
             assert_eq!(cause.code(), expected, "{cause:?}");
             assert_eq!(error.code(), expected, "{cause:?}");

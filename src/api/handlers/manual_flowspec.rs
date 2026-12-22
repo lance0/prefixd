@@ -185,6 +185,7 @@ pub(super) async fn prepare_manual_flowspec(
         .vpn_scope
         .as_deref()
         .map(|name| {
+            validate_string_len(name, "scope", MAX_STRING_LEN)?;
             state
                 .settings
                 .bgp
@@ -241,14 +242,14 @@ pub(super) async fn prepare_manual_flowspec(
             Some("icmpv6") if address.is_ipv6() => Some(58),
             Some(protocol @ ("icmp" | "icmpv6")) => {
                 return Err(PrefixdError::InvalidRequest(format!(
-                    "protocol '{protocol}' does not match victim IP address family"
+                    "protocol {protocol} does not match victim IP address family"
                 )));
             }
             Some("any" | "") => None,
-            Some(protocol) => {
-                return Err(PrefixdError::InvalidRequest(format!(
-                    "invalid protocol '{protocol}', expected: udp, tcp, icmp, icmpv6, any"
-                )));
+            Some(_) => {
+                return Err(PrefixdError::InvalidRequest(
+                    "invalid protocol, expected: udp, tcp, icmp, icmpv6, any".into(),
+                ));
             }
             None => {
                 return Err(PrefixdError::InvalidRequest(
@@ -265,10 +266,9 @@ pub(super) async fn prepare_manual_flowspec(
                     .into(),
             )),
             _ => {
-                return Err(PrefixdError::InvalidRequest(format!(
-                    "invalid action '{}', expected: discard, police, scoped mark, blackhole",
-                    req.action
-                )));
+                return Err(PrefixdError::InvalidRequest(
+                    "invalid action, expected: discard, police, scoped mark, blackhole".into(),
+                ));
             }
         };
         FlowSpecAction {
