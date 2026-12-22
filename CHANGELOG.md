@@ -312,7 +312,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
   `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
 - **Choose observe or enforce for a playbook in the dashboard.** In
-  **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
+  **Settings → Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
   counts observing playbooks and notes that their records are only in the API.
@@ -337,7 +337,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists observing playbooks; reload status reports observe switches and an
   incomplete switch list, and the correlation settings label observing
   overrides.
-- **Test playbooks before you save them.** In **Configuration → Playbooks**,
+- **Test playbooks before you save them.** In **Settings → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning
   playbook, its rules and why the others didn't win. Operators can test the
@@ -386,7 +386,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination ports that the service's allowed UDP or TCP ports in the inventory
   leave out. The dashboard and `prefixdctl` explain a sample refused because none
   are allowed.
-- In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
+- In **Settings → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
 - **Choose playbooks by detector, customer and attack size.** `match` accepts
@@ -441,7 +441,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Rotate an API token](docs/reference/api.md#rotate-api-token)** with an
   Admin session. The replacement keeps the same scope, source and POP. Save
   its secret when issued and revoke the original after switching clients.
-  The original expiry still applies. In **Administration → API tokens**,
+  The original expiry still applies. In **Settings → Access → API tokens**,
   choose **Rotate** to review the bindings, name and replacement expiry.
   The dialog shows the new secret once and never revokes the original.
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
@@ -567,6 +567,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The dashboard has a new layout and menu.** A bar at the top replaces the
+  sidebar, with **Now**, **History** and **Settings**; on a phone it is at the
+  bottom. **Now** counts the addresses that need a person and shows `?` when
+  that count could not be read. One line under the bar shows the most serious
+  controller warning and how many more there are. It now also says that
+  automation is paused, who paused it and why, or that the state is unknown.
+  The connection status opens the state of the speaker, routers, database and
+  automation. Old links keep working. Signal groups moved to **History →
+  Groups**, alerting to **Settings → Alerts**, and the running settings to
+  **Settings → System**.
+- **Dashboard shortcuts.** `/` opens the search as well as `Ctrl K`, `n` opens
+  the rule form on the page you are on, and `g s` and `g y` open Scrubbers and
+  System. `Ctrl B` is gone with the sidebar.
+- **The withdrawal dialog names the address and says what withdrawing does.**
+  Its buttons are now **Withdraw rule** and **Keep rule**. Dashboard errors and
+  warnings stay on screen until you dismiss them.
 - **A corroborated signal group admits only the playbook it passed under.** An
   event that selects another playbook must pass that playbook's own
   [thresholds](docs/reference/configuration.md#match-criteria).

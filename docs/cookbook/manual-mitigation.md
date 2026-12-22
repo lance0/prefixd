@@ -103,7 +103,7 @@ Expect one of these outcomes:
 - **`409`:** an active mitigation already owns this rule. Find it with
   `GET /v1/mitigations?victim_ip=203.0.113.10`.
 
-The dashboard's **Mitigations** page shows the same rule with its expiry.
+In the dashboard, **History → Rules** shows the same rule with its expiry.
 
 ### Subnet destination
 

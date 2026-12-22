@@ -1926,7 +1926,7 @@ still extend it.
 Changing or removing `mode` needs a reload, not a restart. Without `mode`, a
 playbook enforces.
 
-**In the dashboard**, **Configuration → Playbooks** has a **Mode** choice for
+**In the dashboard**, **Settings → Playbooks** has a **Mode** choice for
 each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
 and an existing one keeps its mode. Every save sends `mode` for every playbook.
 Admins see the choice; Operators and Viewers see the mode and the **Observe**
@@ -2075,7 +2075,7 @@ A draft gets the same checks as a save, so a draft that a save would refuse is
 refused here with the same errors. Try a sample just below each floor as well,
 and one for every playbook you moved.
 
-**In the dashboard**, open **Configuration → Playbooks → Test a sample attack**.
+**In the dashboard**, open **Settings → Playbooks → Test a sample attack**.
 
 1. Choose **Your draft**, which is exactly what **Save all** or **Apply** would
    send, or **Loaded playbooks**. Operators can't save playbooks, so they test

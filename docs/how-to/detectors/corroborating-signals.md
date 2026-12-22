@@ -41,7 +41,7 @@ sources:
       - customer_id    # Or any group for this customer
 ```
 
-Apply the change under **Correlation → Configuration** in the dashboard, or
+Apply the change under **Settings → Detectors → Configuration** in the dashboard, or
 through the API, which takes JSON. The API needs an admin API token in
 `PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Fetch the
 running configuration with its `revision`:
@@ -170,8 +170,8 @@ def post_cpu_alert(pop: str, utilization: float):
 
 ## 5. Verify
 
-- Dashboard ▸ Correlation ▸ Signals — shows incoming signals.
-- Dashboard ▸ Correlation ▸ Groups ▸ *<group>* — contributing events
+- Dashboard ▸ Settings ▸ Detectors ▸ Signals — shows incoming signals.
+- Dashboard ▸ History ▸ Groups ▸ *<group>* — contributing events
   now render with a `corroborating` badge when sourced from a
   corroborating signal.
 - Metrics: `prefixd_corroborator_ingested_total{source="router-cpu"}`,

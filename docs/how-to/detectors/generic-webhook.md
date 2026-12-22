@@ -115,7 +115,7 @@ webhook_adapters:
 
 In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; editing `configs/correlation.yaml` in the checkout has
-no effect. Add the adapter under **Correlation → Configuration** in the
+no effect. Add the adapter under **Settings → Detectors → Configuration** in the
 dashboard, or through the API, which takes JSON. The API needs an admin API
 token in `PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line.
 Fetch the running configuration with its `revision`:
@@ -219,7 +219,7 @@ Tail the logs and look for `ingest_webhook` entries:
 docker compose logs -f prefixd-rustbgpd | grep webhook
 ```
 
-Check the dashboard → Correlation → Signals tab. Events should appear with `source: radware`. If you've configured correlation weights, the adapter contributes at weight 1.2 per the `sources.radware` entry.
+In the dashboard, open **Settings → Detectors → Signals**. Events should appear with `source: radware`. If you've configured correlation weights, the adapter contributes at weight 1.2 per the `sources.radware` entry.
 
 ## Schema reference
 
