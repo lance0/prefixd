@@ -140,12 +140,20 @@ describe("what is going on now", () => {
     await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
   })
 
-  it("says that health is old when it cannot be read again", async () => {
+  it("says that health is old when it cannot be read again, and that an export problem is from then", async () => {
+    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", kind: "no_matching_family" }
+    const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "none", speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: true }, flowspec_exports: exports } }))
     const { result, handles } = show()
-    await waitFor(() => expect(result.current.healthIsCurrent).toBe(true))
+    const state = () => result.current.rules.find(({ mitigation }) => mitigation.mitigation_id === "held")?.state
+    await waitFor(() => expect(state()?.id).toBe("not_exported"))
+    expect(state()?.detail).not.toMatch(/earlier read/)
+    expect(result.current.healthIsCurrent).toBe(true)
     controller.route("GET", "/v1/health/detail", () => failure(500))
     await act(() => handles.mutate()("health-detail"))
     await waitFor(() => expect(result.current.healthIsCurrent).toBe(false))
+    // A problem that was known does not turn into "active".
+    expect(state()).toMatchObject({ id: "not_exported", detail: expect.stringMatching(/from an earlier read/) })
   })
 
   it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation", "/v1/events"])("never counts zero when %s cannot be read", async (path) => {

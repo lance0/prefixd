@@ -33,6 +33,8 @@ export interface RuleStateContext {
   speakerEvidence: LadderSpeakerEvidence
   /** The last health detail, also when its refresh failed; undefined before the first. */
   health: HealthResponse | undefined
+  /** `health` could not be read again. A problem it named stays, because no news is not good news, but it says that it is old. */
+  healthIsOld?: boolean
   /**
    * `page` alone is not enough: it counts any answer from the controller, so a
    * rule list that keeps failing beside a working health read still looks live.
@@ -194,7 +196,11 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     found.push({
       id: "not_exported", group: "needs_you", line: "broken",
       problem: "Not exported to any peer.",
-      detail: sentences(seen === "confirmed" ? "The speaker holds it." : null, ASSUME_ARRIVING),
+      detail: sentences(
+        seen === "confirmed" ? "The speaker holds it." : null,
+        context.healthIsOld ? "This is from an earlier read; the export state could not be read again." : null,
+        ASSUME_ARRIVING,
+      ),
     })
   }
 

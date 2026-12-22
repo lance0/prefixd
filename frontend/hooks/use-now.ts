@@ -117,8 +117,10 @@ export function useNow(): NowView {
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null }
 
+  const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
+
   const context: RuleStateContext = {
-    speakerEvidence, health: health.data, freshness, now, formatTime: (value) => formatMoment(value, now),
+    speakerEvidence, health: health.data, healthIsOld: health.data !== undefined && !healthIsCurrent, freshness, now, formatTime: (value) => formatMoment(value, now),
   }
 
   const waiting = candidates.flatMap(({ group, requirement }) => {
@@ -134,7 +136,7 @@ export function useNow(): NowView {
     refused,
     attacks: !settled ? "loading" : isComplete ? "known" : "unknown",
     context,
-    healthIsCurrent: health.data !== undefined && !health.error && !health.isStale,
+    healthIsCurrent,
   }
 }
 
