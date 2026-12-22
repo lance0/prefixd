@@ -43,6 +43,15 @@ fn record_group_timeout(group: &crate::correlation::SignalGroup) {
         .observe(f64::from(group.source_count));
 }
 
+/// Image tag for disposable PostgreSQL fixtures. An empty value counts as unset.
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) fn test_postgres_tag() -> String {
+    std::env::var("PREFIXD_TEST_POSTGRES_TAG")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "16-alpine".to_string())
+}
+
 pub async fn init_postgres_pool(connection_string: &str) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(connection_string)?;
 

@@ -61,11 +61,19 @@ pub struct TestContext {
     _container: Option<ContainerAsync<Postgres>>,
 }
 
+/// Image tag for disposable PostgreSQL fixtures. An empty value counts as unset.
+pub fn postgres_tag() -> String {
+    std::env::var("PREFIXD_TEST_POSTGRES_TAG")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "16-alpine".to_string())
+}
+
 /// Start PostgreSQL and return its container and URL. Dropping the container
 /// removes it, so whoever holds it must outlive everything that uses it.
 pub async fn start_postgres() -> (ContainerAsync<Postgres>, String) {
     let container = Postgres::default()
-        .with_tag("16-alpine")
+        .with_tag(postgres_tag())
         .with_host_config_modifier(|config| {
             config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
         })
@@ -356,7 +364,7 @@ impl E2ETestContext {
     pub async fn new() -> Self {
         // Start Postgres container
         let postgres = Postgres::default()
-            .with_tag("16-alpine")
+            .with_tag(postgres_tag())
             .with_host_config_modifier(|config| {
                 config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
             })
@@ -441,7 +449,7 @@ impl E2ETestContext {
     pub async fn with_correlation(min_sources: u32, confidence_threshold: f32) -> Self {
         // Start Postgres container
         let postgres = Postgres::default()
-            .with_tag("16-alpine")
+            .with_tag(postgres_tag())
             .with_host_config_modifier(|config| {
                 config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
             })
