@@ -39,6 +39,25 @@ This is evidence at observation time. It cannot establish packet delivery,
 physical forwarding, filter coverage on every interface or continuous ownership
 across a same-key replacement. Do not carry evidence into a new rule incarnation.
 
+### Amendment 2026-12-22: mixed tables
+
+Reconcile peer counts, named tables, all and hidden paths and both filter
+views before classifying any rule. Include unrelated paths in both stable
+observations. Count each disjoint selector once, without printing its name.
+A host rule without a port covers every port of its protocol. A rule without
+a protocol covers the entire host. An overlapping active rule makes the
+answer unknown regardless of term order. Counter order cannot prove which
+action a packet encounters first.
+
+On the same direct peer and virtual build, allow the observed TCP and UDP
+host selectors with one destination port or none, and host-only selectors.
+For the shipped 1, 5 and 10 Mbit/s police actions, require the matching
+rate community, settled `dfwd` action, counter and named policer before
+treating a settled rule as unrelated. A queued change can retain an older
+filter at the same key. An unbound entry invalidates the table. Policer names
+do not prove the effective rate. Do not report police installation or extend
+these observations to physical MX routers.
+
 ## Alternatives and consequences
 
 Peer health, export and active routes each gave false confidence in the lab.

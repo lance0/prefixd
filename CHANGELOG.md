@@ -247,7 +247,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
   with the standalone `prefixd-router-check` binary. It compares exact UDP
   host discard rules with read-only route and filter observations on
-  vJunos-router 25.4R1.12.
+  vJunos-router 25.4R1.12. It [counts disjoint rules](docs/reference/cli.md#prefixd-router-check)
+  from the same peer, including shipped police rates, without reporting
+  police installation. Overlapping active rules give `unknown`.
 - **[Try prefixd with FastNetMon Community on one machine](docs/tutorials/fastnetmon-starter.md).**
   `docker-compose.fastnetmon.yml` adds FastNetMon Community to the local stack
   in dry-run, with no router. `scripts/fastnetmon-demo.sh` sends a synthetic

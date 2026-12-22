@@ -2,6 +2,28 @@
 
 `prefixdctl` is the command-line tool for interacting with prefixd.
 
+## prefixd-router-check
+
+`prefixd-router-check --config router.json --rules rules.json [--json]`
+checks UDP host discards with one destination port on vJunos-router
+25.4R1.12, not physical MX. See [setup, input and exit codes](../how-to/juniper.md#check-udp-discard-with-prefixd-router-check).
+
+Each table must come from one direct peer. The reader checks all paths and
+filter entries twice, including other hosts, before reporting results.
+Other rules can match a host alone, TCP or UDP on that host, or one TCP or
+UDP destination port. It recognizes discard and the shipped 1, 5 and
+10 Mbit/s police actions. Asking for a police verdict returns `unsupported`.
+
+A police action on the requested key or an overlapping active rule gives
+`unknown`, regardless of filter order. A portless rule covers all ports of
+its protocol. An unreadable selector, inconsistent counts or an unmatched
+filter entry makes the whole table `unknown`.
+
+For each requested family with supported rules, stderr reports disjoint
+paths once per selector, for example `IPv4 skipped: discard=0 police=5`.
+A failed table check reports `unknown` instead of counts. No other router
+addresses appear in the summary. `--json` keeps the result array on stdout.
+
 ## Installation
 
 The CLI is built alongside the daemon:

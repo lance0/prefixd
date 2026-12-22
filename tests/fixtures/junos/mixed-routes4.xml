@@ -1,0 +1,126 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <route-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
+    <route-table>
+      <table-name>inetflow.0</table-name>
+      <destination-count>6</destination-count>
+      <total-route-count>6</total-route-count>
+      <active-route-count>6</active-route-count>
+      <holddown-route-count>0</holddown-route-count>
+      <hidden-route-count>0</hidden-route-count>
+      <rt>
+        <rt-destination>203.0.113.31,*,proto=17,dstport=9001</rt-destination>
+        <rt-prefix-length>term:2</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): discard,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:0</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.31,*,proto=17,dstport=9002</rt-destination>
+        <rt-prefix-length>term:3</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): rate-limit 5000kbps,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:625000</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.32,*,proto=17</rt-destination>
+        <rt-prefix-length>term:4</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): rate-limit 5000kbps,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:625000</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.33,*</rt-destination>
+        <rt-prefix-length>term:5</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): rate-limit 1000kbps,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:125000</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.34,*,proto=6,dstport=443</rt-destination>
+        <rt-prefix-length>term:6</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): rate-limit 10000kbps,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:1250000</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.35,*,proto=6</rt-destination>
+        <rt-prefix-length>term:7</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT in dfwd;
+Action(s): rate-limit 10000kbps,count</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:1250000</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>192.0.2.42</peer-id>
+        </rt-entry>
+      </rt>
+    </route-table>
+  </route-information>
+</rpc-reply>

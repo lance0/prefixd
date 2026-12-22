@@ -1,0 +1,28 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <bgp-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
+    <bgp-peer>
+      <peer-address>198.51.100.10+53082</peer-address>
+      <local-address>198.51.100.9+179</local-address>
+      <peer-cfg-rti>master</peer-cfg-rti>
+      <peer-fwd-rti>master</peer-fwd-rti>
+      <peer-type>External</peer-type>
+      <peer-state>Established</peer-state>
+      <flap-count>0</flap-count>
+      <peer-id>192.0.2.42</peer-id>
+      <nlri-type-session>inet-unicast inet6-unicast inet-flow inet6-flow</nlri-type-session>
+      <bgp-rib>
+        <name>inetflow.0</name>
+        <bgp-rib-state>BGP restart is complete</bgp-rib-state>
+        <active-prefix-count>6</active-prefix-count>
+        <received-prefix-count>6</received-prefix-count>
+      </bgp-rib>
+      <bgp-rib>
+        <name>inet6flow.0</name>
+        <bgp-rib-state>BGP restart is complete</bgp-rib-state>
+        <active-prefix-count>6</active-prefix-count>
+        <received-prefix-count>6</received-prefix-count>
+      </bgp-rib>
+      <peer-end-of-rib-received>inet-unicast inet6-unicast inet-flow inet6-flow</peer-end-of-rib-received>
+    </bgp-peer>
+  </bgp-information>
+</rpc-reply>
