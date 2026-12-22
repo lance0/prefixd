@@ -148,7 +148,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
 
   return (
     <Card className="@container gap-0 py-0" role="region" aria-label="Rules">
-      <div className="flex h-14 items-center justify-between gap-2 px-4">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 max-[23rem]:py-2">
         <Tabs value={tab} onValueChange={(value) => { setTab(value === "ended" ? "ended" : "active"); setSort(null) }}>
           <TabsList aria-label="Rules shown">
             <TabsTrigger value="active" className="px-2.5">Active <span className="text-muted-foreground tabular-nums">{rules.length}</span></TabsTrigger>

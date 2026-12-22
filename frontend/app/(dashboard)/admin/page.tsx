@@ -516,7 +516,7 @@ export default function AdminPage() {
             </CardHeader>
             <CardContent className="space-y-4">
               {/* Add new entry */}
-              <div className="flex gap-2">
+              <div className="flex gap-2 max-sm:flex-wrap">
                 <Input
                   aria-label="Safelist prefix"
                   placeholder="Prefix (e.g., 10.0.0.1/32)"
@@ -586,7 +586,7 @@ export default function AdminPage() {
               ) : safelistError ? (
                 <ErrorState title="Unable to load the safelist" detail="Safelist entries still apply; this view could not be refreshed. Retry before adding or removing prefixes." onRetry={() => { void mutateSafelist() }} />
               ) : safelist && safelist.length > 0 ? (
-                <div className="overflow-x-auto">
+                <div className="relative overflow-x-auto">
                   <table className="w-full text-sm">
                     <thead>
                       <tr className="border-b border-border">

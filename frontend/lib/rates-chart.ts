@@ -103,11 +103,13 @@ export interface Marker {
  */
 export function markersOf(rows: RuleRow[], [start, end]: readonly [number, number], gap: number): Marker[] {
   const groups = new Map<number, RuleRow[]>()
+  // The newest rules join the marker before them until there is room for their own.
+  const latest = Math.floor((end - gap / 3) / gap - 0.5)
 
   // Not at the very edges, where a marker would be cut off.
   for (const row of rows.toSorted((a, b) => a.start - b.start)) {
     if (row.start < start + gap / 3 || row.start > end) continue
-    const place = Math.floor(row.start / gap)
+    const place = Math.min(latest, Math.floor(row.start / gap))
     const same = groups.get(place)
 
     if (same) same.push(row)

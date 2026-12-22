@@ -668,9 +668,6 @@ export function EvidenceLadder({
   const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop, refreshFailed })
 
   if (compact) {
-    // The same words as on the screen, for voice control.
-    const name = `Evidence for ${mitigation.victim_ip}: ${rungs.map((rung) => `${rung.shortLabel}: ${displayState(rung)}`).join(" ")}`
-
     // One tab stop per ladder. The list row navigates on click, so the trigger keeps
     // its own clicks and activation keys from reaching the row.
     return (
@@ -680,7 +677,6 @@ export function EvidenceLadder({
             render={
               <button
                 type="button"
-                aria-label={name}
                 onClick={(event) => event.stopPropagation()}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") event.stopPropagation()
@@ -689,10 +685,11 @@ export function EvidenceLadder({
               />
             }
           >
+            <span className="sr-only">Evidence for {mitigation.victim_ip}: </span>
             {rungs.map((rung) => (
               <span key={rung.id} data-rung={rung.id} data-state={rung.state} className="inline-flex items-center gap-1">
-                <span className="text-muted-foreground">{rung.shortLabel}:</span>
-                <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
+                <span className="text-muted-foreground">{rung.shortLabel}: </span>
+                <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>{" "}
               </span>
             ))}
           </TooltipTrigger>

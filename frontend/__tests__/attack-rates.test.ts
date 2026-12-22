@@ -99,10 +99,17 @@ describe("the markers of added rules", () => {
 
     expect(Math.min(...times.slice(1).map((t, index) => t - times[index]))).toBeGreaterThanOrEqual(gap * 0.6)
     expect(times.length).toBeLessThanOrEqual(21)
-    expect(markers.every((marker) => marker.rows.every((row) => Math.abs(row.start - marker.t) <= gap))).toBe(true)
+    expect(markers.every((marker) => marker.rows.every((row) => Math.abs(row.start - marker.t) <= gap * 1.6))).toBe(true)
     // Only the edge, where a marker would be cut off, has none.
     expect(markers.flatMap((marker) => marker.rows).length).toBeGreaterThanOrEqual(58)
     expect(Math.max(...times)).toBeLessThanOrEqual(end - gap / 3)
+  })
+
+  it("stay apart at the edge, wherever the clock stands", () => {
+    for (let now = end; now < end + gap; now += 10_000) {
+      const times = markersOf([...rows, rule("new", (end - now) / MINUTE + 0.1)], [now - HOUR, now], gap).map(({ t }) => t)
+      expect(Math.min(...times.slice(1).map((t, index) => t - times[index]))).toBeGreaterThanOrEqual(gap * 0.6)
+    }
   })
 
   it("do not move while the chart does", () => {
