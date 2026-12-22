@@ -397,6 +397,7 @@ struct Fake {
     peers: Vec<ListPeerResponse>,
     stream_error: bool,
     refuse_mutations: bool,
+    unavailable_once: Arc<std::sync::atomic::AtomicBool>,
     tail: Tail,
     delay_ipv4: bool,
     polled: Arc<tokio::sync::Notify>,
@@ -511,6 +512,9 @@ impl tonic::server::UnaryService<AddPathRequest> for Fake {
     type Future = BoxFuture<Response<Self::Response>, Status>;
     fn call(&mut self, request: Request<AddPathRequest>) -> Self::Future {
         self.adds.lock().unwrap().push(request.into_inner());
+        if self.unavailable_once.swap(false, SeqCst) {
+            return Box::pin(async { Err(Status::unavailable("retry")) });
+        }
         if self.refuse_mutations {
             return Box::pin(async { Err(Status::unknown("private-add-secret")) });
         }
@@ -518,7 +522,7 @@ impl tonic::server::UnaryService<AddPathRequest> for Fake {
         self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                std::future::pending::<()>().await;
             }
             Ok(Response::new(AddPathResponse::default()))
         })
@@ -537,7 +541,7 @@ impl tonic::server::UnaryService<DeletePathRequest> for Fake {
         self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                std::future::pending::<()>().await;
             }
             Ok(Response::new(DeletePathResponse::default()))
         })
@@ -1499,7 +1503,7 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
         "{bounded:?}"
     );
     assert_eq!(adds.lock().unwrap().len(), 1, "one attempt under the mutex");
-    // Negative control: the same mute daemon spends one attempt budget per try.
+    // A mute first attempt leaves no time for a second one.
     let started = tokio::time::Instant::now();
     assert!(
         speaker
@@ -1508,11 +1512,8 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
             .is_err()
     );
     let retried = started.elapsed();
-    assert_eq!(adds.lock().unwrap().len(), 4, "the reconciler path retries");
-    assert!(
-        retried >= 3 * Duration::from_secs(30),
-        "the retrying path spends its whole budget: {retried:?}"
-    );
+    assert_eq!(adds.lock().unwrap().len(), 2);
+    assert!((Duration::from_secs(30)..=Duration::from_millis(30_001)).contains(&retried));
     // The delete path spends the same budget.
     let started = tokio::time::Instant::now();
     assert!(
@@ -1537,12 +1538,115 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
             .await
             .is_err()
     );
-    assert_eq!(
-        deletes.lock().unwrap().len(),
-        4,
-        "the reconciler path retries"
-    );
+    assert_eq!(deletes.lock().unwrap().len(), 2);
     tokio::time::resume();
+}
+
+#[tokio::test]
+async fn background_budget_releases_queued_withdrawal_on_mute_gobgp() {
+    let _guard = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let fake = Fake::default();
+    fake.mute.store(true, SeqCst);
+    let (speaker, _server) = serve(fake.clone()).await;
+    tokio::time::pause();
+    crate::api::handlers::wedged_speaker_tests::queued_withdrawal(
+        Arc::new(speaker),
+        &fake.entered,
+        std::future::ready(()),
+    )
+    .await;
+    assert_eq!(fake.deletes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn background_budget_retries_fast_gobgp_unavailable() {
+    let fake = Fake::default();
+    fake.unavailable_once.store(true, SeqCst);
+    let (speaker, _server) = serve(fake.clone()).await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    within(Scene::new().run(&speaker, true, false))
+        .await
+        .unwrap();
+    assert_eq!(fake.adds.lock().unwrap().len(), 2);
+    assert!((Duration::from_millis(100)..=Duration::from_millis(102)).contains(&start.elapsed()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_budget_only_logs_gobgp_retries_that_fit() {
+    let speaker = connected().await;
+    let scene = Scene::new();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _capture =
+        crate::test_support::capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
+    // First failure is fast. The second leaves 50 ms for a 200 ms backoff.
+    let start = tokio::time::Instant::now();
+    let mut attempts = 0;
+    let error = scene
+        .attempt(&speaker, false, RetryPolicy::Durable, |_| {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt == 2 {
+                    tokio::time::advance(Duration::from_millis(29_850)).await;
+                }
+                Err(first_failure())
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("first failure"));
+    assert_eq!(attempts, 2);
+    assert_eq!(logs.text().matches("gRPC call failed, retrying").count(), 1);
+    assert_eq!(start.elapsed(), Duration::from_millis(29_950));
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_budget_includes_gobgp_backoff_and_client_wait() {
+    let speaker = connected().await;
+    let scene = Scene::new();
+    for seconds in [5, 15, 25] {
+        let delay = Duration::from_secs(seconds);
+        let start = tokio::time::Instant::now();
+        scene
+            .attempt(&speaker, true, RetryPolicy::Durable, |_| async {
+                tokio::time::advance(delay).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), delay);
+    }
+
+    let start = tokio::time::Instant::now();
+    let client = speaker.client.write().await;
+    let mut budgets = Vec::new();
+    let mut call = Box::pin(
+        scene.attempt(&speaker, false, RetryPolicy::Durable, |left| {
+            budgets.push(left);
+            let first = budgets.len() == 1;
+            async move {
+                if first {
+                    tokio::time::advance(Duration::from_secs(20)).await;
+                    Err(first_failure())
+                } else {
+                    std::future::pending().await
+                }
+            }
+        }),
+    );
+    assert!(futures_util::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(client);
+    let error = call.await.unwrap_err();
+    assert!(error.to_string().contains("first failure"), "{error}");
+    assert_eq!(
+        budgets,
+        [Duration::from_secs(29), Duration::from_millis(8900)]
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
 }
 
 /// Virtual time when the test has paused it, so it costs nothing to wait.

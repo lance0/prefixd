@@ -657,7 +657,7 @@ impl ReconciliationLoop {
     }
 
     #[cfg(test)]
-    async fn expire_mitigations(&self) -> anyhow::Result<()> {
+    pub(crate) async fn expire_mitigations(&self) -> anyhow::Result<()> {
         self.expire_mitigations_with(None).await
     }
 

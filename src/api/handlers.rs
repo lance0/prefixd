@@ -10014,13 +10014,11 @@ mod global_manual_scope_tests {
     }
 }
 
-/// A speaker that accepts the connection and never answers. Each attempt runs
-/// into its own deadline, so a caller holding the lifecycle mutex can be
-/// measured on the virtual clock alone.
+/// Time the actual lifecycle guard, not just the RPC it protects.
 #[cfg(test)]
-mod wedged_speaker_tests {
+pub(crate) mod wedged_speaker_tests {
     use super::*;
-    use crate::bgp::{GUARDED_RPC_DEADLINE, MuteFlowSpec, RetryPolicy};
+    use crate::bgp::{FlowSpecAnnouncer, GUARDED_RPC_DEADLINE, MuteFlowSpec};
     use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
     use crate::db::{MockRepository, RepositoryTrait};
     use crate::domain::{
@@ -10028,9 +10026,6 @@ mod wedged_speaker_tests {
     };
     use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
-
-    /// What one attempt against a mute daemon costs: the backend's own deadline.
-    const ATTEMPT_BUDGET: Duration = MuteFlowSpec::ATTEMPT;
 
     fn settings(mode: OperationMode) -> Settings {
         let mut settings: Settings =
@@ -10124,53 +10119,94 @@ mod wedged_speaker_tests {
         );
     }
 
-    /// The negative control: the same mute speaker on the retrying path spends
-    /// one attempt budget per try, which is what held the mutex for minutes.
-    #[tokio::test(start_paused = true)]
-    async fn the_retrying_path_is_what_makes_a_mute_speaker_expensive() {
-        let speaker = MuteFlowSpec::default();
-        let rule = crate::domain::mitigation_rule(&intent("test", "192.0.2.1/32")).unwrap();
-        let started = tokio::time::Instant::now();
-        let error = crate::domain::announce_flowspec(
-            &speaker,
-            &rule,
-            None,
-            RetryPolicy::Durable,
-            crate::fence::fixture::auth(),
+    /// Both adapters exercise the same expiry queue. The second due row is a
+    /// simulation so its operator withdrawal completes without another RPC.
+    pub(crate) async fn queued_withdrawal(
+        speaker: Arc<dyn FlowSpecAnnouncer>,
+        entered: &tokio::sync::Notify,
+        after_queue: impl Future<Output = ()>,
+    ) {
+        let mut config: Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        config.mode = OperationMode::Enforced;
+        if speaker.backend() == "gobgp" {
+            config.bgp.mode = BgpMode::Gobgp;
+            config.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+            config.bgp.rustbgpd = None;
+        }
+        let repo = Arc::new(MockRepository::new());
+        let target = crate::domain::SpeakerTarget::from_config(&config.bgp).unwrap();
+        let binding = repo
+            .register_speaker_target(&config.pop, &target, false)
+            .await
+            .unwrap();
+        let fence = crate::fence::fixture::fence();
+        let speaker = Arc::new(crate::fence::FencedAnnouncer::new(speaker, fence.clone()));
+        let state = AppState::new(
+            config,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
         )
-        .await
-        .unwrap_err();
-        let retried = started.elapsed();
-        assert!(matches!(
-            error,
-            crate::error::PrefixdError::BgpAnnouncementFailed(_)
-        ));
-        assert_eq!(speaker.adds.load(SeqCst), 3, "the reconciler path retries");
-        assert!(
-            retried >= 3 * ATTEMPT_BUDGET,
-            "the retrying path spends a whole budget: {retried:?}"
-        );
-
-        let started = tokio::time::Instant::now();
-        let error = crate::domain::announce_flowspec(
-            &speaker,
-            &rule,
-            None,
-            RetryPolicy::Bounded,
-            crate::fence::fixture::auth(),
+        .unwrap()
+        .with_fence(fence.clone())
+        .unwrap()
+        .with_speaker_binding(binding)
+        .unwrap();
+        let mut first = intent(&state.settings.pop, "192.0.2.1/32");
+        let mut next = intent(&state.settings.pop, "192.0.2.2/32");
+        for row in [&mut first, &mut next] {
+            row.activate();
+            row.expires_at = Utc::now() - chrono::Duration::seconds(1);
+        }
+        first.origin_mode = Some(OperationMode::Enforced);
+        next.origin_mode = Some(OperationMode::DryRun);
+        repo.insert_mitigation(&first).await.unwrap();
+        repo.insert_mitigation(&next).await.unwrap();
+        let pass = crate::scheduler::ReconciliationLoop::new(
+            repo.clone(),
+            speaker,
+            30,
+            false,
+            fence.clone(),
         )
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            crate::error::PrefixdError::BgpAnnouncementFailed(_)
-        ));
-        assert_eq!(speaker.adds.load(SeqCst), 4, "one bounded attempt");
-        assert!(
-            started.elapsed() <= GUARDED_RPC_DEADLINE + Duration::from_millis(10),
-            "{:?}",
-            started.elapsed()
-        );
+        .with_app_state(state.clone());
+        let start = tokio::time::Instant::now();
+        let operator = async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("first expiry reached the speaker");
+            let turn = fence.begin_turn().unwrap();
+            let reads = repo.lifecycle_read_counts().0;
+            let mut call = std::pin::pin!(withdraw_one(
+                &state,
+                next.mitigation_id,
+                "admin",
+                "resolved",
+                &turn
+            ));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(repo.lifecycle_read_counts().0, reads);
+            after_queue.await;
+            let (done, pending) = call.await.unwrap();
+            assert!(repo.lifecycle_read_counts().0 > reads);
+            assert!(
+                start.elapsed() <= Duration::from_millis(30_001),
+                "{:?}",
+                start.elapsed()
+            );
+            assert!(pending.is_none());
+            assert_eq!(done.status, crate::domain::MitigationStatus::Withdrawn);
+        };
+        // Poll expiry first on every wake. FIFO must still let the queued
+        // operator win the second key, rather than expiring it.
+        let (result, ()) = tokio::join!(biased; pass.expire_mitigations(), operator);
+        assert!(result.is_err());
+        let pending = repo.pending_withdrawals(None).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mitigation_id, first.mitigation_id);
     }
 }
 

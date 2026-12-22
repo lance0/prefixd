@@ -80,11 +80,8 @@ impl GoBgpAnnouncer {
         Ok(())
     }
 
-    /// Spends `policy` on one logical add or delete: `attempts` dispatches, each
-    /// bounded by `policy.attempt_deadline()` including the wait for the client.
-    /// A caller holding the lifecycle mutex uses `RetryPolicy::Bounded`, so a
-    /// mute speaker costs one interactive deadline. The turn, and an add's
-    /// expiry, are checked before any work and again right before each send.
+    /// One deadline covers client waits, sends and backoff for this add or
+    /// delete. Recheck the turn and an add's expiry before each send.
     async fn with_retry_policy<F, Fut, T>(
         &self,
         operation: &str,
@@ -112,12 +109,12 @@ impl GoBgpAnnouncer {
         let mut ambiguous = None;
         let mut last_error = None;
         let mut backoff = INITIAL_BACKOFF;
+        let end = mutation.attempt_end(policy);
 
         for attempt in 1..=policy.attempts() {
-            let end = mutation.attempt_end(policy);
             let client = match attempts.prepare(end, self.get_client()).await {
                 Ok(client) => client,
-                Err(Stop::Budget) => Err(deadline_exceeded()),
+                Err(Stop::Budget) => return Err(ambiguous.unwrap_or_else(deadline_exceeded)),
                 Err(stop) => {
                     return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
                 }
@@ -126,7 +123,7 @@ impl GoBgpAnnouncer {
                 Ok(client) => match attempts.send(end, |left| f(client, left)).await {
                     Ok(Ok(result)) => return Ok(result),
                     Ok(Err(error)) => ambiguous = Some(error),
-                    Err(Stop::Budget) => ambiguous = Some(deadline_exceeded()),
+                    Err(Stop::Budget) => return Err(ambiguous.unwrap_or_else(deadline_exceeded)),
                     Err(stop) => {
                         return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
                     }
@@ -134,6 +131,12 @@ impl GoBgpAnnouncer {
                 Err(error) => last_error = Some(error),
             }
             if attempt < policy.attempts() {
+                let wait = match attempts.backoff(end, backoff) {
+                    Ok(wait) => wait,
+                    Err(stop) => {
+                        return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
+                    }
+                };
                 tracing::warn!(
                     operation = %operation,
                     attempt = attempt,
@@ -141,8 +144,6 @@ impl GoBgpAnnouncer {
                     backoff_ms = backoff.as_millis(),
                     "gRPC call failed, retrying"
                 );
-                let end = tokio::time::Instant::now() + policy.attempt_deadline();
-                let wait = tokio::time::sleep(backoff);
                 if let Err(stop) = attempts.prepare(end, wait).await {
                     return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
                 }
@@ -1170,7 +1171,7 @@ mod tests {
         let mut attempts = 0;
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
-            Duration::from_secs(95),
+            Duration::from_secs(31),
             announcer.with_retry_policy(
                 "AddPath",
                 RetryPolicy::Durable,
@@ -1182,15 +1183,15 @@ mod tests {
             ),
         )
         .await
-        .expect("pending RPC completion must be bounded across retries");
+        .expect("a pending RPC consumes the whole mutation budget");
 
         assert!(matches!(
             result,
             Err(PrefixdError::BgpSessionError { peer, error })
                 if peer == "gobgp" && error == "AddPath RPC deadline exceeded"
         ));
-        assert_eq!(attempts, 3);
-        assert_eq!(start.elapsed(), Duration::from_millis(90_300));
+        assert_eq!(attempts, 1);
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
     }
 
     // ==========================================================================

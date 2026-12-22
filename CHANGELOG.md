@@ -756,6 +756,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A background add or delete now spends at most 30 seconds waiting on the
+  speaker, including retries. A queued withdrawal no longer waits through
+  three separate 30-second timeouts for one change.
 - **Unknown keys in `inventory.yaml` are reported instead of silently ignored.**
   Startup, reload and `prefixd --check` name the full key path by position,
   such as `customers[0].services[0].allowed_port`, and never the value. A typo

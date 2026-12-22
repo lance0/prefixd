@@ -192,7 +192,7 @@ impl RustBgpdAnnouncer {
         F: FnMut(Duration) -> Fut,
         Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        let end = || mutation.attempt_end(policy);
+        let end = mutation.attempt_end(policy);
         let mut attempts = Attempts::new(mutation);
         // The last reply or timeout that left the speaker's state unknown.
         // Nothing later in this call may hide it behind a cleaner error.
@@ -202,10 +202,12 @@ impl RustBgpdAnnouncer {
             None => error,
         };
         for attempt in 0..policy.attempts() {
-            let status = match attempts.send(end(), &mut call).await {
+            let status = match attempts.send(end, &mut call).await {
                 Ok(Ok(response)) => return Ok(response.into_inner()),
                 Ok(Err(status)) => status,
-                Err(Stop::Budget) => tonic::Status::deadline_exceeded("RPC deadline elapsed"),
+                Err(Stop::Budget) => ambiguous
+                    .take()
+                    .unwrap_or_else(|| tonic::Status::deadline_exceeded("RPC deadline elapsed")),
                 Err(stop) => return Err(failed_by(ambiguous, attempts.stopped(stop, operation))),
             };
             if policy == RetryPolicy::Bounded
@@ -223,20 +225,19 @@ impl RustBgpdAnnouncer {
                     None => self.mutation_error(operation, &status),
                 });
             }
-            let last = attempt + 1 == policy.attempts();
-            if !last {
-                warn_retry(operation, attempt, &status);
+            if attempt + 1 == policy.attempts() {
+                return Err(self.mutation_error(operation, &status));
             }
+            let Ok(backoff) = attempts.backoff(end, Duration::from_millis(100 << attempt)) else {
+                return Err(self.mutation_error(operation, &status));
+            };
+            warn_retry(operation, attempt, &status);
             ambiguous = Some(status);
-            if last {
-                break;
-            }
-            let backoff = tokio::time::sleep(Duration::from_millis(100 << attempt));
-            if let Err(stop) = attempts.prepare(end(), backoff).await {
+            if let Err(stop) = attempts.prepare(end, backoff).await {
                 return Err(failed_by(ambiguous, attempts.stopped(stop, operation)));
             }
         }
-        Err(failed_by(ambiguous, invalid("no attempt was made")))
+        unreachable!()
     }
 
     fn inventory_families(&self) -> Vec<i32> {

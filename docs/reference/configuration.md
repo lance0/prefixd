@@ -358,10 +358,11 @@ Existing YAML may omit the client identity fields. Rust callers constructing
 `RustBgpdConfig` literals must add the optional fields, including
 `leased_flowspec`, or use `..Default::default()` for omitted options.
 
-Speaker mutation budgets are fixed and have no configuration key. Requests that
-hold the lifecycle mutex, such as admission, manual creation, withdrawal, unban
-and safelist additions, make one attempt bounded by three seconds; the
-scheduler keeps three 30-second attempts. See the
+Speaker mutation budgets are fixed and have no configuration key. Admission,
+manual creation, withdrawal, unban and safelist additions get one attempt of
+up to three seconds per mutation. For a detector ban, all FlowSpec adds also
+share a six-second window. Each background add or delete gets 30 seconds
+across up to three attempts, including backoff. See the
 [interactive speaker deadline](speaker-backends.md#interactive-speaker-deadline).
 
 #### Leased FlowSpec
