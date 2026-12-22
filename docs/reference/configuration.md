@@ -1714,9 +1714,11 @@ customer. Such a playbook matches nothing until the inventory has the entry. It
 is a warning because you can update the inventory later.
 
 If the selected playbook's action is refused by a guardrail, the event is
-refused. prefixd does not try the next playbook. The only fallback is from
-`udp_amplification` to [`udp_flood`](#multi-rule-steps-udp-amplification), and
-the `udp_flood` playbooks apply their own matchers to the event.
+refused. prefixd does not try the next playbook, but a
+[smaller rule that already works](#keep-a-working-rule-after-a-refusal) can be
+renewed. The only fallback is from `udp_amplification` to
+[`udp_flood`](#multi-rule-steps-udp-amplification), and the `udp_flood`
+playbooks apply their own matchers to the event.
 
 With correlation enabled, the selected playbook's
 [overrides](#per-playbook-correlation-overrides) gate the event. If a signal
@@ -1810,6 +1812,40 @@ A blackhole is a separate rule, so the example works for an attack that ramps
 up: the large event creates the blackhole next to the police rule. Use a floor
 to choose between `police` and `discard`, or between two rates, only when the
 first event already reports the size that should decide.
+
+#### Keep a working rule after a refusal
+
+The selected playbook's rule can also be refused outright, such as a portless
+`discard`, or a blackhole over its quota. The refusal stays the answer, and no
+other playbook is tried. If the ban created and extended nothing, prefixd renews
+the smaller police rule that the attack already earned, so it doesn't expire
+while the attack goes on. The [conditions for a waiting
+playbook](#match-criteria) all apply, with these
+differences:
+
+- The refusal must be about the larger rule itself: its action, TTL, lifetime,
+  ports, match, quota or creation rate, or a blackhole that is disabled, invalid
+  or that the speaker or lease can't carry. A safelisted or unowned destination,
+  a denied source or prefix, a pause, a conflict with another rule, a shutdown,
+  a lost fence and a database error renew nothing. In an event with several
+  rules, every refusal must qualify.
+- With correlation on, the smaller playbook's gate counts the open signal group,
+  the cached corroborating signals and this event. An event refused before
+  correlation isn't stored and joins no group.
+- With correlation off there is no gate, and the rule may have been created
+  without one. The other conditions hold. The rule's last event must still be
+  from the same source and not resolved, because that event's unban is what ends
+  the rule.
+- The rule must match the ports the event reports. If none of them are allowed,
+  or the smaller playbook would now produce a rule for other ports, nothing is
+  renewed.
+
+The rule keeps its last event, so the end of the larger alert does not withdraw
+it. If the renewal would pass `max_lifetime_seconds`, or fails for any reason,
+the rule keeps its expiry and the event gets the plain refusal. The answer and
+the `reject` audit entry name the renewed rule in
+[`details.renewed`](api.md#rule-renewed-after-a-refusal). A blackhole that the
+speaker or lease can't carry answers `500` and, as before, writes no audit entry.
 
 #### Test playbooks before you save them
 

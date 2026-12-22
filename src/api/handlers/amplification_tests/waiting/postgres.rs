@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::turn_tests::{lock_waiter, postgres, while_waiting};
 use crate::db::{DbBudget, Repository, RepositoryTrait};
+use crate::error::ApiErrorCode;
 use sqlx::PgPool;
 
 /// One controller process on the shared database.
@@ -64,6 +65,50 @@ async fn reset(pool: &PgPool) {
     .unwrap();
 }
 
+/// Another controller process commits this change.
+async fn change(case: &str, other: &Arc<AppState>, before: &Mitigation) {
+    match case {
+        "operator withdrawal" => {
+            let request = crate::domain::WithdrawalRequest::new(
+                before,
+                false,
+                "operator",
+                "admin",
+                "done".into(),
+                true,
+            )
+            .unwrap();
+            other.repo.begin_withdrawal(&request, None).await.unwrap();
+        }
+        "unban" => {
+            let answer = send(other, "u1", 5, "unban").await.unwrap();
+            assert_eq!(answer.status, "withdrawn");
+        }
+        "deferred unban" => {
+            let answer = send(other, "u1", 5, "unban").await.unwrap();
+            assert_eq!(answer.status, "unban_deferred");
+        }
+        "pause" => {
+            let paused =
+                other
+                    .repo
+                    .set_automation(&before.pop, true, "admin", Some("maintenance"), None);
+            paused.await.unwrap();
+        }
+        "safelist" => {
+            let entry = format!("{VICTIM}/32");
+            let added = other.repo.insert_safelist(&entry, "admin", None);
+            added.await.unwrap();
+        }
+        "operator extension" => {
+            let mut longer = before.clone();
+            longer.expires_at += Duration::seconds(3600);
+            other.repo.update_mitigation(&longer).await.unwrap();
+        }
+        _ => {}
+    }
+}
+
 /// Each writer is another controller process that commits while the renewal
 /// waits for its first lock, after all of its reads.
 #[tokio::test]
@@ -118,46 +163,7 @@ async fn a_change_committed_between_read_and_write_wins() {
         sqlx::query(lock).execute(&mut *barrier).await.unwrap();
         let changed = std::cell::Cell::new(None);
         let meanwhile = async {
-            match case {
-                "operator withdrawal" => {
-                    let request = crate::domain::WithdrawalRequest::new(
-                        &before,
-                        false,
-                        "operator",
-                        "admin",
-                        "done".into(),
-                        true,
-                    )
-                    .unwrap();
-                    other.repo.begin_withdrawal(&request, None).await.unwrap();
-                }
-                "unban" => {
-                    let answer = send(&other, "u1", 5, "unban").await.unwrap();
-                    assert_eq!(answer.status, "withdrawn");
-                }
-                "deferred unban" => {
-                    let answer = send(&other, "u1", 5, "unban").await.unwrap();
-                    assert_eq!(answer.status, "unban_deferred");
-                }
-                "pause" => {
-                    let paused =
-                        other
-                            .repo
-                            .set_automation(&pop, true, "admin", Some("maintenance"), None);
-                    paused.await.unwrap();
-                }
-                "safelist" => {
-                    let entry = format!("{VICTIM}/32");
-                    let added = other.repo.insert_safelist(&entry, "admin", None);
-                    added.await.unwrap();
-                }
-                "operator extension" => {
-                    let mut longer = before.clone();
-                    longer.expires_at += Duration::seconds(3600);
-                    other.repo.update_mitigation(&longer).await.unwrap();
-                }
-                _ => {}
-            }
+            change(case, &other, &before).await;
             changed.set(Some(row(&state, earned).await));
             barrier.commit().await.unwrap();
         };
@@ -437,4 +443,113 @@ async fn the_candidate_read_ends_with_the_budget() {
         "{result:?}"
     );
     barrier.rollback().await.unwrap();
+}
+
+/// So does the group read of a renewal after a refusal.
+#[tokio::test]
+async fn the_group_read_ends_with_the_budget() {
+    let (_container, pool) = postgres().await;
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE signal_groups IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let now = tokio::time::Instant::now();
+    let limit = std::time::Duration::from_millis(500);
+    let budget = DbBudget::new(Some(now..now + limit), std::time::Duration::ZERO);
+    let repo = Arc::new(Repository::new(pool.clone()))
+        .for_lifecycle(budget)
+        .unwrap();
+    let read = repo.find_open_group(VICTIM, "udp_flood");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("the read is bounded");
+    assert!(
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+        "{result:?}"
+    );
+    barrier.rollback().await.unwrap();
+}
+
+/// The renewal after a refusal has the same barrier: what commits between its
+/// reads and its write wins, and the refusal is answered as if nothing was tried.
+#[tokio::test]
+async fn a_change_committed_during_a_refusal_wins() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let books = refused::discard_books();
+    for case in [
+        "pause",
+        "control",
+        "operator withdrawal",
+        "unban",
+        "deferred unban",
+        "expiry",
+        "safelist",
+        "operator extension",
+    ] {
+        reset(&pool).await;
+        let clock = (case == "expiry").then(|| Utc::now() - Duration::seconds(1000));
+        let books = match case {
+            "unban" => books.replace("unban_hold_seconds: 30", "unban_hold_seconds: 0"),
+            _ => books.clone(),
+        };
+        let state = controller(&pool, clock, &books);
+        let other = controller(&pool, None, &books);
+        for paused in [true, false] {
+            let pop = &state.settings.pop;
+            let set = state
+                .repo
+                .set_automation(pop, paused, "admin", Some("test"), None);
+            set.await.unwrap();
+        }
+        let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
+        let before = row(&state, earned).await;
+        let mut barrier = pool.begin().await.unwrap();
+        let (lock, waits) = if case == "pause" {
+            (
+                "LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE",
+                "%FROM safelist%",
+            )
+        } else {
+            (
+                "SELECT 1 FROM automation_controls FOR UPDATE",
+                "%FROM automation_controls%",
+            )
+        };
+        sqlx::query(lock).execute(&mut *barrier).await.unwrap();
+        let changed = std::cell::Cell::new(None);
+        let meanwhile = async {
+            change(case, &other, &before).await;
+            changed.set(Some(row(&state, earned).await));
+            barrier.commit().await.unwrap();
+        };
+        let answer = while_waiting(&pool, waits, send(&state, "l1", 5000, "ban"), meanwhile).await;
+        let error = answer.unwrap_err();
+        assert_eq!(
+            error.code(),
+            ApiErrorCode::DestinationPortsRequired,
+            "{case}"
+        );
+        let renewed = matches!(error, PrefixdError::RefusedAndRenewed { .. });
+        let after = row(&state, earned).await;
+        assert_eq!(renewed, case == "control", "{case}");
+        if renewed {
+            assert!(after.expires_at > before.expires_at);
+            assert_eq!(after.last_event_id, before.last_event_id);
+        } else {
+            assert_eq!(Some(after), changed.take(), "{case}");
+        }
+        let stored = state.repo.find_ban_event_by_external_id("a", "l1").await;
+        assert!(stored.unwrap().is_none(), "{case}");
+    }
+}
+
+/// With correlation on, the gate is read from the open group and the cached
+/// signals in SQL, and neither changes.
+#[tokio::test]
+async fn a_refusal_reads_the_group_and_leaves_it() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    refused::assert_evidence_is_read_and_not_changed(|books| controller(&pool, None, books)).await;
 }

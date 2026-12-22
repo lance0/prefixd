@@ -5085,8 +5085,10 @@ impl RepositoryTrait for Repository {
     }
 
     async fn find_open_group(&self, victim_ip: &str, vector: &str) -> Result<Option<SignalGroup>> {
-        let row = sqlx::query_as::<_, SignalGroupRow>(
-            r#"
+        self.read_phase("find_open_group", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, SignalGroupRow>(
+                r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
                    primary_dimensions, playbook_name
@@ -5095,12 +5097,14 @@ impl RepositoryTrait for Repository {
               AND window_expires_at > NOW()
             LIMIT 1
             "#,
-        )
-        .bind(victim_ip)
-        .bind(vector)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+            )
+            .bind(victim_ip)
+            .bind(vector)
+            .fetch_optional(&mut *connection)
+            .await?;
+            row.map(TryInto::try_into).transpose()
+        })
+        .await
     }
 
     async fn add_event_to_group(

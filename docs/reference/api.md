@@ -400,6 +400,41 @@ confidence normalization. Generic webhook adapters
 retain their configured scaling and clamping to 0–1. Rejected confidence does not consume the external event ID; corrected
 retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
+### Rule renewed after a refusal
+
+When a ban's rule is refused but the
+[smaller rule that already works was renewed](configuration.md#keep-a-working-rule-after-a-refusal),
+the status, `code` and `error` stay those of the refusal and `details.renewed`
+names the rule:
+
+```json
+{
+  "code": "destination_ports_required",
+  "error": "guardrail violation: UDP/TCP detector discard requires destination ports",
+  "details": {
+    "renewed": {
+      "mitigation_id": "550e8400-e29b-41d4-a716-446655440000",
+      "action_type": "police",
+      "rate_bps": 2000000,
+      "expires_at": "2026-12-22T14:05:00+00:00",
+      "playbook": "small"
+    }
+  }
+}
+```
+
+`expires_at` is the rule's expiry after the renewal, and `playbook` is the one
+that created it. Batch, Alertmanager and generic webhook results carry the same
+`details` on the refused item, which still counts as rejected or failed. Without
+a renewal the field is absent. The answer is usually `422`; a blackhole that the
+speaker or lease can't carry answers `500`.
+
+An event that was stored before the refusal keeps the outcome
+`guardrail_rejected`, or `failed` after a `500`. Its `outcome_reason` ends with
+`renewed <mitigation_id> instead`, and `outcome_mitigation_ids` stays empty. If
+the refusal came before storage, the same event ID can be sent again and can
+renew the rule again.
+
 ### Interrupted ban retries
 
 Ban deduplication is per source and external `event_id`. A final outcome or
@@ -5551,7 +5586,8 @@ with `actor_type: "detector"`, `actor_id` set to the event `source`,
 `prefixd_guardrail_rejections_total` reason, such as `Safelisted`,
 `QuotaExceeded` or `DetectorPrefixNotAllowed`, or `Conflict`), `reason` (the error the
 detector received) and `stored`. When `stored` is `false` the refusal came
-before storage and `target_id` names no event row. This entry is written in
+before storage and `target_id` names no event row. `renewed` is present when a
+[smaller rule was renewed](#rule-renewed-after-a-refusal). This entry is written in
 addition to any `reject_rule` entries for the same event.
 
 Every blackhole add the speaker accepts, at admission and on repair or leased
