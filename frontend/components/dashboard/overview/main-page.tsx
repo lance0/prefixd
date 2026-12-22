@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation"
 import { LiveView } from "@/components/dashboard/overview/live-view"
 import { OverviewView } from "@/components/dashboard/overview/overview-view"
 import { Needs, type Selection } from "@/components/dashboard/overview/parts"
-import { AttackPanel, RulePanel } from "@/components/dashboard/rule-details"
+import { attackHref, AttackPanel, RulePanel } from "@/components/dashboard/rule-details"
 import { useView, type View } from "@/components/dashboard/view-switch"
 import { useWithdraw, WithdrawProvider } from "@/components/dashboard/withdraw-provider"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -105,7 +105,11 @@ function Content() {
   const [selected, setSelected] = useState<string | null>(null)
   const subject = useSubject(selected, data)
   const popup = useRef<HTMLDivElement>(null)
+  /** What the sheet showed last; nothing is selected any more when it gives the focus back. */
+  const shown = useRef<string | null>(null)
   const selection = useMemo((): Selection => ({ id: selected, select: setSelected }), [selected])
+
+  useEffect(() => { if (selected !== null) shown.current = selected }, [selected])
 
   function close() {
     const from = selected
@@ -140,9 +144,9 @@ function Content() {
     } else if (key === "w" && subject.rule && canWithdraw && canEnd(subject.rule)) {
       event.preventDefault()
       withdraw(subject.rule.mitigation, elementOf(subject.id))
-    } else if (key === "Enter" && subject.rule && (target.dataset.item === subject.id || !target.closest("a, button, [role=button], [role=link]"))) {
+    } else if (key === "Enter" && (target.dataset.item === subject.id || !target.closest("a, button, [role=button], [role=link]"))) {
       event.preventDefault()
-      router.push(`/mitigations/${subject.rule.id}`)
+      router.push(subject.rule ? `/mitigations/${subject.rule.id}` : attackHref(subject.address, subject.need))
     }
   })
 
@@ -157,7 +161,7 @@ function Content() {
 
   const details = subject && (subject.rule
     ? <RulePanel key={subject.rule.id} row={subject.rule} attack={subject.attack} Title={isWide ? "h2" : SheetTitle} onClose={close} />
-    : <AttackPanel key={subject.id} address={subject.address} vector={subject.vector} service={data.namesOf(subject.address)?.service ?? null} attack={subject.attack} need={subject.need} groupId={subject.need?.id ?? null} Title={isWide ? "h2" : SheetTitle} onClose={close} />)
+    : <AttackPanel key={subject.id} address={subject.address} vector={subject.vector} service={data.namesOf(subject.address)?.service ?? null} attack={subject.attack} need={subject.need} Title={isWide ? "h2" : SheetTitle} onClose={close} />)
 
   const panel = details && <div className="contents" style={color}>{details}</div>
 
@@ -184,7 +188,7 @@ function Content() {
             ref={popup}
             data-details
             initialFocus={popup}
-            finalFocus={() => (selected ? elementOf(selected) : null) ?? main()}
+            finalFocus={() => (shown.current ? elementOf(shown.current) : null) ?? main()}
             side={isPhone ? "bottom" : "right"}
             showCloseButton={false}
             className="gap-0 outline-none data-[side=bottom]:h-[88dvh] data-[side=bottom]:rounded-t-xl data-[side=right]:w-105 data-[side=right]:sm:max-w-none"

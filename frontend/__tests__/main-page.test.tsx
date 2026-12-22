@@ -211,6 +211,25 @@ describe.each(views)("the %s", (view) => {
     expect(await screen.findByRole("dialog", { name: "203.0.113.2" })).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Close details" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector('[data-item="two"]')))
+  })
+
+  it("lists an attack whose rule could not be added, and opens its history with Enter", async () => {
+    events.push(report("198.51.100.50", { outcome: "failed" }))
+    const { router } = await open(view)
+    const needs = await screen.findByRole("region", { name: "Needs you" })
+    expect(needs).toHaveTextContent(/198\.51\.100\.50.*No rule\. The rule could not be added\./)
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("One needs you.")
+    press("j")
+    expect(within(await details()).getByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/ip-history?ip=198.51.100.50")
+    press("Enter")
+    expect(router.push).toHaveBeenCalledWith("/ip-history?ip=198.51.100.50")
+  })
+
+  it("says when a part of the rates is missing", async () => {
+    events = [report("203.0.113.1", { bps: null }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
+    await open(view)
+    expect(await screen.findByText(/1 attack was reported without a rate for a time, so the chart is too low there\./)).toBeInTheDocument()
   })
 
   it("says that the chart is shorter when the older reports are not loaded", async () => {
@@ -246,6 +265,16 @@ describe.each(views)("the %s", (view) => {
     await waitFor(() => expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent("This rule has ended"))
     expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent(gone.victim_ip)
   })
+})
+
+it("does not call routers connected from an old answer", async () => {
+  const health = { status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", automation: { state: "active" }, speaker: { capabilities: { peer_observer: true } }, router_sessions: { status: "observed", configured: 2, established: 2 } }
+  controller.route("GET", "/v1/health/detail", () => json(health))
+  const { mutate } = await open()
+  expect(await screen.findByText("Automation is on")).toBeInTheDocument()
+  controller.route("GET", "/v1/health/detail", () => failure(500))
+  await act(() => mutate()("health-detail"))
+  await waitFor(() => expect(screen.queryByText("Automation is on")).not.toBeInTheDocument())
 })
 
 describe("the rules table", () => {

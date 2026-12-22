@@ -164,6 +164,7 @@ describe("the title of the Now page", () => {
     ["Attacks reported on 8 addresses. One needs you.", current([...rows(7), row(8, need), row(8, need)])],
     ["All 24 need you.", current(rows(24, need)).replace("Attacks reported on 24 addresses. ", "")],
     ["Attacks reported on 2 addresses. Two need you.", current([row(1), row(2, need), row(3, { ...need, ...manual })])],
+    ["Both need you.", current(rows(2, need)).replace("Attacks reported on 2 addresses. ", "")],
     ["No attacks reported. 2 rules added by hand are active.", current(rows(2, manual))],
     ["No attacks reported. One rule needs you.", current([row(1, { ...need, ...manual })])],
     ["No attacks reported. One rule needs you.", current([row(1, { ...need, ...manual }), row(2, manual)])],

@@ -29,6 +29,19 @@ describe("the reported rate of each attack", () => {
     expect(attack.peak).toBe(8e9)
   })
 
+  it("does not take a report without a rate for a rate of zero", () => {
+    const { attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.5, null), report("203.0.113.1", 10, 5e9)]), end, HOUR)
+    expect(attack).toMatchObject({ peak: 5e9, isUnrated: true })
+    expect([attack.unrated.at(-1), attack.unrated[attack.times.indexOf(end - 9 * MINUTE)], attack.unrated[0]]).toEqual([true, false, false])
+    expect(stack([attack], () => 0).at(-1)).toMatchObject({ total: 0, unrated: true })
+  })
+
+  it("has no time before now when the loaded reports do not reach back far enough", () => {
+    const { span, attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.1, 5e9), report("203.0.113.1", 0.2, 5e9)], true), end, HOUR)
+    expect(span).toEqual([end, end])
+    expect(attack.bps).toEqual([5e9])
+  })
+
   it("adds up each window of the same reports", () => {
     const reports = page([report("203.0.113.1", 1, 5e9)])
     expect(attackRates(reports, end, HOUR).span).toEqual([end - HOUR, end])

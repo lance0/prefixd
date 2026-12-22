@@ -104,10 +104,10 @@ function isLiveKey(key: Arguments): boolean {
 
   return k !== null && (
     k.startsWith("mitigations") ||
+    k === "live-rules" ||
     k.startsWith("events") ||
     k.startsWith("scrubber-") ||
     k === "stats" ||
-    k === "dashboard" ||
     k === "health-detail" ||
     k.startsWith("signal-groups")
   )
@@ -274,7 +274,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
             }
 
             // Invalidate all mitigation-related keys (including those with params)
-            mutate((key) => swrResource(key)?.startsWith("mitigations") ?? false)
+            mutate((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
             mutate("stats")
           }
 

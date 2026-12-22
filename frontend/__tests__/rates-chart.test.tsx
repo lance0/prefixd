@@ -1,12 +1,13 @@
 import { fireEvent, render, screen } from "@testing-library/react"
 import { beforeEach, expect, it, vi } from "vitest"
 import RatesChart, { AttackChart } from "@/components/dashboard/rates-chart"
+import { Spark } from "@/components/dashboard/rule-parts"
 import type { Event } from "@/lib/api"
 import { attackRates, MINUTE } from "@/lib/attack-rates"
 
 const end = Date.parse("2026-12-22T12:00:00Z")
 
-function report(victim_ip: string, ago: number, bps: number): Event {
+function report(victim_ip: string, ago: number, bps: number | null): Event {
   const at = new Date(end - ago * MINUTE).toISOString()
 
   return {
@@ -45,6 +46,17 @@ it("reads the time under the pointer", () => {
   expect(screen.getByText("6 Gbps", { selector: ".font-medium" })).toBeInTheDocument()
   fireEvent.pointerLeave(chart())
   expect(screen.queryByText("6 Gbps", { selector: ".font-medium" })).not.toBeInTheDocument()
+})
+
+it("draws a gap, and not a rate of zero, where an attack was reported without a rate", () => {
+  const { attacks: [attack] } = attackRates({ events: [report("203.0.113.1", 0.5, 1e9), report("203.0.113.1", 10, null), report("203.0.113.1", 20, 1e9)], has_more: false }, end, 60 * MINUTE)
+  const chartOf = render(<AttackChart attack={attack} color="red" />).container
+  const sparkOf = render(<Spark attack={attack} color="red" />).container
+
+  for (const container of [chartOf, sparkOf]) {
+    const paths = [...container.querySelectorAll('[data-slot="chart"] > div > svg path, :scope > svg path')]
+    expect(paths.map((path) => path.getAttribute("d")?.match(/M/g)?.length)).toEqual([2, 2])
+  }
 })
 
 it("draws no broken path when there is one point in time or no traffic", () => {

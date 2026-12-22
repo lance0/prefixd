@@ -168,6 +168,22 @@ export function reportedAddresses(events: Event[], now: number): Set<string> {
   return new Set(openReports(events, now).map((ban) => ban.victim_ip))
 }
 
+/** A rule was due and did not come. What the configuration leaves out on purpose needs nobody. */
+const REFUSED: ReadonlySet<string> = new Set(["failed", "guardrail_rejected", "conflict", "paused"])
+
+/** Outcomes to ask the controller for: those, and what makes one of them old news. */
+export const REFUSED_OR_OVER = [...REFUSED, "safelisted", "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
+
+/** The latest report of each open attack that was refused a rule and has none. */
+export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
+  // The oldest come first, so the latest one stays.
+  const latest = new Map(openReports(events, now).map((report) => [`${report.victim_ip} ${report.vector}`, report]))
+
+  return [...latest.values()].filter((report) => REFUSED.has(report.outcome ?? "")
+    // In a conflict another rule for the address can have the traffic already.
+    && !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip : sameAttack(rule, report))))
+}
+
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
 export interface NowRow {
   address: string
@@ -199,7 +215,7 @@ function needWords(rows: NowRow[], attacked: ReadonlySet<string>): string | null
   if (needing.size === 0) return null
 
   if (needing.size > 1 && needing.size === attacked.size && [...needing].every((address) => attacked.has(address))) {
-    return `All ${needing.size} need you.`
+    return needing.size === 2 ? "Both need you." : `All ${needing.size} need you.`
   }
 
   return `${countWords(needing.size)} need${needing.size === 1 ? "s" : ""} you.`

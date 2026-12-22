@@ -4,7 +4,7 @@ import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigRate, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, NothingDrawn, RatesChart, Ready, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -46,8 +46,8 @@ function Hero({ data, selection }: { data: OverviewData; selection: Selection })
         <Figure label="Active rules" aside={<RouterNote />}>{hasRules ? rules.length : unknown(status === "loading")}</Figure>
         <Figure label="Highest this hour">{hasReports ? (highest > 0 ? formatBps(highest) : "None") : unknown(rates.status === "loading")}</Figure>
       </dl>
-      <div className={cn("mt-3 h-52", (series.length > 0 || rates.status === "loading") && "-mx-4 lg:-mx-6")}>
-        {series.length > 0 ? <RatesChart kind="wall" rates={rates} slotOf={slotOf} rules={both} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
+      <div className={cn("mt-3 h-52", (canDraw(rates) || rates.status === "loading") && "-mx-4 lg:-mx-6")}>
+        {canDraw(rates) ? <RatesChart kind="wall" rates={rates} slotOf={slotOf} rules={both} onSelect={selection.select} className="h-52" /> : <NothingDrawn rates={rates} />}
       </div>
       <div className="mt-2 flex min-h-4 flex-wrap justify-between gap-x-8 gap-y-1 text-xs text-muted-foreground"><Legend series={series} className="text-foreground" />{coverage ? <p>{coverage}</p> : null}</div>
     </section>

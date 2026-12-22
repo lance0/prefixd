@@ -2353,8 +2353,6 @@ export function serverErrors(input: Error): string[] {
   return [apiErrorMessage(input)]
 }
 
-// Parallel fetch for dashboard data (async-parallel pattern)
-
 // Operator management (admin only)
 
 export interface OperatorInfo {

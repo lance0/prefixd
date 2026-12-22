@@ -11,7 +11,7 @@ import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/a
 import { nowTitle, reportedAddresses, reportsCover, RECENT_REPORT_MS, ruleOrigin, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
-import { byUrgency, ENDED, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
+import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
 
 /** Something that waits for a person: a rule in trouble, or an attack that has no rule yet. */
 export interface Need {
@@ -22,6 +22,8 @@ export interface Need {
   problem: string
   detail: string | null
   rule: RuleRow | null
+  /** The signal group of an attack that waits for more detectors. */
+  group: string | null
 }
 
 /** Everything that the Overview and the Live view show. */
@@ -49,6 +51,7 @@ export interface OverviewData {
   total: number | null
   /** The highest sum of the last hour. */
   highest: number
+  /** Undefined also while the last answer is old. */
   health: HealthResponse | undefined
 }
 
@@ -132,7 +135,7 @@ export function useOverview(): OverviewData {
   const past = useMitigations({ status: ["expired", "withdrawn"], limit: 100 }).data?.mitigations ?? NO_ROWS
   const names = useNames()
   const { formatClock } = useTimeFormat()
-  const { status, waiting, context: { speakerEvidence: { speaker }, health: detail } } = view
+  const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker }, health: detail } } = view
   const { attacks: found, page, span: [, end] } = rates
 
   const rows = useSteady(view.rules.map(({ mitigation, state }) => ruleRow(mitigation, state, names)))
@@ -162,25 +165,30 @@ export function useOverview(): OverviewData {
       slotOf: ({ key }: Pick<Attack, "key">): Slot => colors.get(key) ?? null,
       attacks: found.toSorted((a, b) => Number(b.open) - Number(a.open) || place(a) - place(b) || (b.peak ?? 0) - (a.peak ?? 0) || a.key.localeCompare(b.key)),
       attackOf: (rule: Pick<Mitigation, "victim_ip" | "vector">) => byKey.get(attackKey(rule)) ?? null,
-      total: open.length === 0 || open.some(({ peak }) => peak !== null) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
+      total: open.length === 0 || open.some(({ isUnrated }) => !isUnrated) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
       highest: highestTotal(found),
     }
   }, [found])
 
   const needs = useSteady<Need>([
     ...rules.flatMap((rule): Need[] => (rule.tone === "bad"
-      ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule }]
+      ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule, group: null }]
       : [])),
     ...waiting.map(({ group, attack }): Need => ({
-      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `No rule yet. ${attack.problem}`, detail: attack.detail, rule: null,
+      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `No rule yet. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
     })),
-  ])
+    ...refused.map((last): Need => ({
+      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `No rule. ${noRuleWords({ last })}.`,
+      detail: `Reported by ${last.source}.`, rule: null, group: null,
+    })),
+  ].toSorted((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad")))
 
   const reported = useMemo(() => reportedAddresses(page?.events ?? [], end), [page, end])
 
   const lines: NowRow[] = [
     ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, origin: originOf(mitigation, page), group: state.group })),
     ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, origin: "detector", group: "needs_you" })),
+    ...refused.map(({ victim_ip }): NowRow => ({ address: victim_ip, origin: "detector", group: "needs_you" })),
   ]
 
   const title = nowTitle(status === "stale"
@@ -193,7 +201,7 @@ export function useOverview(): OverviewData {
       : { state: status })
 
   const needsUnknown = view.attacks === "unknown" && status === "current"
-  const health = status === "current" ? view.context.health : undefined
+  const health = status === "current" && healthIsCurrent ? detail : undefined
   const namesOf = useMemo(() => (address: string) => names.byAddress.get(address) ?? null, [names])
 
   const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))

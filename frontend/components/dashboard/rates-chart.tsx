@@ -53,7 +53,7 @@ function RateTooltip({ point, series }: { point: Point | undefined; series: Seri
 
   return (
     <div className="grid min-w-52 gap-2 rounded-lg bg-popover px-3 py-2.5 text-xs text-popover-foreground shadow-lg ring-1 ring-foreground/10">
-      <div className="flex justify-between gap-6 tabular-nums"><span className="text-muted-foreground">{formatClock(point.t)}</span><span className="font-medium">{shown.length > 0 ? formatBps(point.total) : "No reports"}</span></div>
+      <div className="flex justify-between gap-6 tabular-nums"><span className="text-muted-foreground">{formatClock(point.t)}</span><span className="font-medium">{shown.length > 0 ? formatBps(point.total) : point.unrated ? "No rate" : "No reports"}</span></div>
       {shown.length > 0 ? (
         <ul className="grid gap-1.5 border-t pt-2">
           {shown.map(({ key, label, color }) => (
@@ -126,6 +126,8 @@ function Reader({ times, words, children }: { times: number[]; words: (index: nu
 interface PlotProps {
   times: number[]
   layers: Layer[]
+  /** Which of the `times` have no known rate. The areas leave them out. */
+  gaps?: boolean[]
   /** Minutes between the words of the time scale. */
   every?: number
   isWall?: boolean
@@ -137,7 +139,7 @@ interface PlotProps {
 }
 
 /** Areas over time with their scales. */
-function Plot({ times, layers, every, isWall = false, words, tip, children, className }: PlotProps) {
+function Plot({ times, layers, gaps, every, isWall = false, words, tip, children, className }: PlotProps) {
   const { formatTick } = useTimeFormat()
   const id = useId().replaceAll(":", "")
   const start = times[0]
@@ -147,12 +149,13 @@ function Plot({ times, layers, every, isWall = false, words, tip, children, clas
 
   const paths = useMemo(() => layers.map(({ key, color, low, high }) => {
     const band = area<number>().curve(curveMonotoneX).digits(1)
+      .defined((_, index) => !gaps?.[index])
       .x((t) => ((t - start) / whole) * 1000)
       .y0((_, index) => 1000 - (low[index] / top) * 1000)
       .y1((_, index) => 1000 - (high[index] / top) * 1000)
 
     return { key, color, fill: band(times) ?? "", line: band.lineY1()(times) ?? "" }
-  }), [layers, times, start, whole, top])
+  }), [layers, gaps, times, start, whole, top])
 
   return (
     <div data-slot="chart" className={cn("relative isolate w-full min-w-0 text-xs text-muted-foreground tabular-nums contain-[layout]", className)}>
@@ -217,7 +220,7 @@ export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind
       times={times}
       layers={layers}
       isWall={isWall}
-      words={(index) => (points[index].total > 0 ? formatBps(points[index].total) : "no reports")}
+      words={(index) => (points[index].total > 0 ? formatBps(points[index].total) : points[index].unrated ? "no rate" : "no reports")}
       tip={(index) => <RateTooltip point={points[index]} series={series} />}
       className={className}
     >
@@ -227,16 +230,17 @@ export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind
 })
 
 /** One attack alone, for the panel and the page of a rule. */
-export function AttackChart({ attack: { times, bps }, color, className }: { attack: Attack; color: string; className?: string }) {
+export function AttackChart({ attack: { times, bps, unrated }, color, className }: { attack: Attack; color: string; className?: string }) {
   const { formatClock } = useTimeFormat()
 
   const layers = useMemo(() => [{ key: "rate", color, low: bps.map(() => 0), high: bps }], [bps, color])
-  const words = (index: number) => (bps[index] > 0 ? formatBps(bps[index]) : "No reports")
+  const words = (index: number) => (bps[index] > 0 ? formatBps(bps[index]) : unrated[index] ? "No rate" : "No reports")
 
   return (
     <Plot
       times={times}
       layers={layers}
+      gaps={unrated}
       every={20}
       words={words}
       tip={(index) => (

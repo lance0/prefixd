@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowDown, ArrowUp, ShieldCheck, TriangleAlert } from "lucide-react"
-import { BigRate, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, NothingDrawn, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, RouterNote, RuleAction, RuleEnd, RuleRate, Spark, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -33,7 +33,7 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
 function Stats({ data }: { data: OverviewData }) {
   const { attacks, rates, rules, ended, ruleOf, health, status, total, highest } = data
   const open = attacks.filter((attack) => attack.open)
-  const silent = open.filter(({ peak }) => peak === null).length
+  const silent = open.filter(({ isUnrated }) => isUnrated).length
   const covered = open.filter((attack) => ruleOf(attack)).length
   const troubled = rules.filter(({ tone }) => tone === "bad" || tone === "warn").length
   const routers = routersOf(health)
@@ -73,7 +73,7 @@ const Traffic = memo(function Traffic({ slotOf }: Pick<OverviewData, "slotOf">) 
         </CardAction>
       </CardHeader>
       <CardContent>
-        <div className="h-60">{series.length > 0 ? <RatesChart rates={rates} slotOf={slotOf} className="h-60" /> : <NothingDrawn rates={rates} />}</div>
+        <div className="h-60">{canDraw(rates) ? <RatesChart rates={rates} slotOf={slotOf} className="h-60" /> : <NothingDrawn rates={rates} />}</div>
         <Legend series={series} className="mt-3 min-h-4 pl-1" />
       </CardContent>
     </Card>

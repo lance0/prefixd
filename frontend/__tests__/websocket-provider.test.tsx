@@ -60,7 +60,7 @@ const cacheKeys: Key[] = [
   "events",
   ["events", { source: "detector" }],
   "stats",
-  "dashboard",
+  "live-rules",
   ["signal-groups", { status: "open" }],
   "scrubber-profiles",
   "scrubber-diversions",
@@ -414,7 +414,7 @@ describe("WebSocketProvider server frames", () => {
     await settle()
 
     expect(result.current.lastMessage).toEqual(frame)
-    expect(invalidatedKeys(preferenceReads)).toEqual([cacheKeys[0], cacheKeys[1], "stats"])
+    expect(invalidatedKeys(preferenceReads)).toEqual([cacheKeys[0], cacheKeys[1], "stats", "live-rules"])
     const toast = await screen.findByText(title)
     expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", toastKind)
   })

@@ -68,13 +68,48 @@ describe("what is going on now", () => {
     expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
   })
 
-  it("reads the reports only when an attack may be waiting", async () => {
+  it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
-    expect(controller.calls("GET", "/v1/events")).toHaveLength(0)
+    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome"))).toHaveLength(0)
   })
 
-  it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation"])("never counts zero when %s cannot be read", async (path) => {
+  it.each(["failed", "guardrail_rejected", "conflict", "paused"] as const)("counts an attack without a rule whose report was %s", async (outcome) => {
+    events = [report("198.51.100.40", outcome)]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+  })
+
+  it("leaves out what is meant to have no rule, what is over, and what a later report settled", async () => {
+    events = [
+      { ...report("198.51.100.43", "safelisted"), event_id: "later", ingested_at: at(-3) },
+      { ...report("198.51.100.42", "no_active_mitigation"), event_id: "over", action: "unban", vector: "unknown", ingested_at: at(-3) },
+      report("198.51.100.40", "no_playbook"), report("198.51.100.42", "failed"), report("198.51.100.43", "failed"),
+      report("203.0.113.1", "failed"), { ...report("203.0.113.1", "conflict"), event_id: "other", vector: "syn_flood" },
+      { ...report("198.51.100.44", "failed"), ingested_at: at(-1000) },
+    ]
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not count from old reports when they cannot be read again", async () => {
+    const { result, handles } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    controller.route("GET", "/v1/events", () => failure(500))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+  })
+
+  it("says that health is old when it cannot be read again", async () => {
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.healthIsCurrent).toBe(true))
+    controller.route("GET", "/v1/health/detail", () => failure(500))
+    await act(() => handles.mutate()("health-detail"))
+    await waitFor(() => expect(result.current.healthIsCurrent).toBe(false))
+  })
+
+  it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation", "/v1/events"])("never counts zero when %s cannot be read", async (path) => {
     mitigations = []
     const seen: ApiRequest[] = []
     controller.route("GET", path, (request) => {

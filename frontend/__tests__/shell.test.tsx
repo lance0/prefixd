@@ -38,6 +38,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: [] }))
   controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: mitigations.length, next_cursor: null, has_more: false }))
   controller.route("GET", "/v1/signal-groups", () => json({ groups: [], count: 0, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/events", () => json({ events: [], count: 0, next_cursor: null, has_more: false }))
   controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
   controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [], total_playbooks: 0, loaded_at: at(0) }))
   controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: at(0) }))

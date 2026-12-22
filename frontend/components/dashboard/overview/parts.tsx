@@ -18,6 +18,9 @@ import { cn } from "@/lib/utils"
 
 // What the Overview and the Live view have in common.
 
+/** Whether there is a time to draw, and a rate in it. */
+export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
+
 export const RatesChart = dynamic(() => import("@/components/dashboard/rates-chart"), {
   ssr: false,
   loading: () => <Skeleton className="size-full" />,
@@ -91,11 +94,13 @@ export function useCoverage({ status, shortened, span, attacks }: AttackRatesVie
   const { formatTick } = useTimeFormat()
 
   const missing = attacks.filter(({ peak }) => peak === null).length
+  const partly = attacks.filter(({ peak, unrated }) => peak !== null && unrated.includes(true)).length
 
   return [
     status === "stale" ? `No new reports since ${formatTick(span[1])}.` : "",
     shortened && status !== "failed" && status !== "loading" ? `Older reports are not loaded, so this begins at ${formatTick(span[0])}.` : "",
     missing > 0 ? `${missing} ${missing === 1 ? "attack is" : "attacks are"} not drawn: the detectors sent no rate.` : "",
+    partly > 0 ? `${partly} ${partly === 1 ? "attack was" : "attacks were"} reported without a rate for a time, so the chart is too low there.` : "",
   ].filter(Boolean).join(" ")
 }
 
@@ -156,9 +161,11 @@ export function NothingDrawn({ rates }: { rates: AttackRatesView }): ReactNode {
 
   const [lead, rest] = rates.status === "failed"
     ? ["The reports could not be loaded", "The page keeps trying."]
-    : rates.attacks.length > 0
-      ? ["No rates to draw", "The detectors reported attacks, but sent no rate with them."]
-      : ["No attacks reported", `Detectors have reported nothing since ${formatTick(rates.span[0])}.`]
+    : rates.span[0] === rates.span[1]
+      ? ["Too many reports to draw", "The loaded ones do not reach back far enough."]
+      : rates.attacks.length > 0
+        ? ["No rates to draw", "The detectors reported attacks, but sent no rate with them."]
+        : ["No attacks reported", `Detectors have reported nothing since ${formatTick(rates.span[0])}.`]
 
   return (
     <div className="flex size-full flex-col items-center justify-center rounded-lg border border-dashed px-6 text-center text-balance">

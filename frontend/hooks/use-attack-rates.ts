@@ -30,8 +30,10 @@ const KEY = ["events", "rates"]
 
 interface Loaded {
   page: ReportPage
-  /** Controller time of the last answer. */
+  /** Controller time when the last answer arrived. */
   readAt: number
+  /** The same moment on the monotonic clock of the browser, for its age. */
+  receivedAt: number
 }
 
 function same(a: Event, b: Event): boolean {
@@ -46,18 +48,21 @@ function same(a: Event, b: Event): boolean {
  * controller here once it has an endpoint for them; nothing else knows of the pages.
  */
 async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
-  const readAt = controllerNow()
   const [newest] = known?.events ?? []
   const held = new Map(known?.events.map((event) => [event.event_id, event]))
   const again = newest ? Date.parse(newest.ingested_at) - READ_AGAIN_MS : null
   const from = again === null ? undefined : new Date(again).toISOString()
   const read: Event[] = []
-  const wanted = readAt - HOUR - REPORT_HOLDS_MS
+  let readAt = controllerNow()
+  let wanted = readAt
   let cursor: string | undefined
   let more = true
 
   for (let count = 0; count < MOST_PAGES; count++) {
     const answer = await getEvents({ limit: PAGE, start: from, cursor })
+    // The first answer also sets the clock.
+    readAt = controllerNow()
+    wanted = readAt - HOUR - REPORT_HOLDS_MS
     read.push(...answer.events.map((event) => {
       const last = held.get(event.event_id)
 
@@ -81,7 +86,7 @@ async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
   // The same object when nothing changed, so that nothing is added up again.
   const unchanged = known && known.has_more === page.has_more && known.events.length === page.events.length && page.events.every((event, index) => event === known.events[index])
 
-  return { page: unchanged ? known : page, readAt }
+  return { page: unchanged ? known : page, readAt, receivedAt: performance.now() }
 }
 
 export interface AttackRatesView extends AttackRates {
@@ -107,7 +112,7 @@ export function useAttackRates(windowMs: number): AttackRatesView {
   const data = useDeferredValue(latest)
   const readAt = data?.readAt ?? null
   // Between two answers the end moves with the clock; without answers it stays.
-  const isStale = useEverySecond((now) => (readAt !== null && now - readAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
+  const isStale = useEverySecond(() => (data && performance.now() - data.receivedAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
   const tick = useDeferredValue(useEverySecond((now) => Math.floor(now / 10_000) * 10_000))
   const end = isStale && readAt !== null ? readAt : tick
   const page = data?.page

@@ -87,17 +87,27 @@ export function RuleRate({ row, attack }: { row: RuleRow; attack: Attack | null 
   return <span className="text-muted-foreground">{attack ? <Ago at={attack.last.ingested_at} /> : "No reports"}</span>
 }
 
-/** A line without axes; the number beside it says what it is. Plain SVG, since there can be many. */
+/** A line without axes, with a gap where no rate is known; the number beside it says what it is. Plain SVG, since there can be many. */
 export function Spark({ attack, color, className }: { attack: Attack; color: string; className?: string }) {
-  const { times, bps } = attack
+  const { times, bps, unrated } = attack
   const top = Math.max(1, ...bps)
   const whole = Math.max(1, times[times.length - 1] - times[0])
-  const line = bps.map((rate, index) => `${(((times[index] - times[0]) / whole) * 100).toFixed(1)},${(31 - (rate / top) * 29).toFixed(1)}`).join(" ")
+  let line = ""
+  let fill = ""
+
+  bps.forEach((rate, index) => {
+    if (unrated[index]) return
+    const x = (((times[index] - times[0]) / whole) * 100).toFixed(1)
+    const point = `${x},${(31 - (rate / top) * 29).toFixed(1)}`
+    const begins = index === 0 || unrated[index - 1]
+    line += `${begins ? "M" : "L"}${point}`
+    fill += `${begins ? `M${x},32` : ""}L${point}${index === bps.length - 1 || unrated[index + 1] ? `L${x},32Z` : ""}`
+  })
 
   return (
     <svg viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true" className={cn("overflow-visible", className)}>
-      <polygon points={`0,32 ${line} 100,32`} fill={color} fillOpacity={0.14} />
-      <polyline points={line} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+      <path d={fill} fill={color} fillOpacity={0.14} />
+      <path d={line} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
     </svg>
   )
 }

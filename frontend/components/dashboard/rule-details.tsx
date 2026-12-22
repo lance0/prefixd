@@ -49,10 +49,11 @@ export function useRuleRow(mitigation: Mitigation): RuleRow {
 
 /** The state in words. "Active" says what is known, and what routers leave out. */
 function StateText({ row }: { row: RuleRow }) {
+  const { healthIsCurrent } = useNowView()
   const { state, tone, label, mitigation } = row
 
   const [lead, rest] = state.id === "held"
-    ? ["The speaker holds this rule", "No export problem is reported. Routers do not report whether they apply it."]
+    ? ["The speaker holds this rule", `${healthIsCurrent ? "No export problem is reported." : "Its export is not known now."} Routers do not report whether they apply it.`]
     : state.id === "ended"
       ? ["This rule has ended", mitigation.status === "withdrawn" ? "It was withdrawn." : "Its time ran out."]
       : [state.problem ?? label, state.detail]
@@ -121,6 +122,7 @@ function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
         <Heading level={level} aside={attack.peak === null ? null : `Highest ${formatBps(attack.peak)}`}>Reported rate, last hour</Heading>
         {attack.peak === null
           ? <p className="text-muted-foreground">The detectors sent no rate with their reports.</p>
+          : attack.times.length < 2 ? <p className="text-muted-foreground">Too many reports to draw.</p>
           : <AttackChart attack={attack} color={COLOR} className="h-33" />}
       </section>
       <section aria-label="Latest reports">
@@ -284,14 +286,18 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
   )
 }
 
+/** Where an attack without a rule has more: its signal group, or the history of its address. */
+export function attackHref(address: string, need: Need | null): string {
+  return need?.group ? `/correlation/groups/${need.group}` : `/ip-history?ip=${encodeURIComponent(address)}`
+}
+
 /** An attack that has no rule. `need` says what it waits for. */
-export function AttackPanel({ address, vector, service, attack, need, groupId, Title, onClose }: PanelProps & {
+export function AttackPanel({ address, vector, service, attack, need, Title, onClose }: PanelProps & {
   address: string
   vector: string
   service: string | null
   attack: Attack | null
   need: Need | null
-  groupId: string | null
 }) {
   const { canWithdraw } = usePermissions()
   const history = `/ip-history?ip=${encodeURIComponent(address)}`
@@ -301,7 +307,7 @@ export function AttackPanel({ address, vector, service, attack, need, groupId, T
       Title={Title}
       onClose={onClose}
       address={address}
-      href={groupId ? `/correlation/groups/${groupId}` : history}
+      href={attackHref(address, need)}
       note={[vectorName(vector), service].filter(Boolean).join(" on ")}
       actions={canWithdraw ? <Button size="sm" onClick={() => openAddRule()}>Add rule</Button> : null}
     >

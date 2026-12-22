@@ -5,7 +5,7 @@ import { useNow, type NowView } from "@/hooks/use-now"
 
 /** What is known before anything was read. */
 const NOTHING_READ: NowView = {
-  status: "loading", rules: [], waiting: [], attacks: "loading",
+  status: "loading", rules: [], waiting: [], refused: [], attacks: "loading", healthIsCurrent: false,
   context: {
     speakerEvidence: { speaker: { state: "loading" }, controllerPop: null, coversRule: () => false },
     health: undefined, freshness: { page: "connecting", rowsAgeMs: null }, now: 0, formatTime: () => "",

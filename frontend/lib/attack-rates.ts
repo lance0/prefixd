@@ -13,8 +13,12 @@ export interface Attack {
   vector: string
   /** The same list for all attacks of an answer. */
   times: number[]
-  /** The rate at each of the `times`, 0 where nothing was reported. A report without a rate adds nothing here. */
+  /** The rate at each of the `times`, 0 where no rate was reported. */
   bps: number[]
+  /** Which of the `times` have only reports without a rate. The 0 there is not a rate. */
+  unrated: boolean[]
+  /** There is no rate for now, although the attack is reported. */
+  isUnrated: boolean
   /** The latest report that is not a call-off. */
   last: Event
   /** The latest reports, newest first. */
@@ -28,7 +32,7 @@ export interface Attack {
 }
 
 export interface AttackRates {
-  /** The first and the last point. */
+  /** The first and the last point. They are the same when too little is loaded to know a time before now. */
   span: [number, number]
   /** The loaded reports do not reach back over the whole window, so the span is shorter than it. */
   shortened: boolean
@@ -39,6 +43,7 @@ export const attackKey = (item: { victim_ip: string; vector: string }) => `${ite
 
 /** A point for every whole minute, and one for each end. */
 function timesOf(start: number, end: number): number[] {
+  if (start === end) return [end]
   const times = [start]
 
   for (let t = Math.floor(start / MINUTE) * MINUTE + MINUTE; t < end; t += MINUTE) times.push(t)
@@ -46,24 +51,35 @@ function timesOf(start: number, end: number): number[] {
   return [...times, end]
 }
 
-function ratesOf(bans: Event[], times: number[]): number[] {
+function ratesOf(bans: Event[], times: number[]): Pick<Attack, "bps" | "unrated"> {
   const rates = times.map(() => 0)
+  const unrated = times.map(() => false)
 
   for (const { bps, ingested_at } of bans) {
     const at = Date.parse(ingested_at)
 
-    if (bps === null) continue
-
     for (let index = times.findLastIndex((t) => t < at) + 1; index < times.length && times[index] < at + REPORT_HOLDS_MS; index++) {
-      rates[index] = Math.max(rates[index], bps)
+      if (bps === null) unrated[index] = true
+      else rates[index] = Math.max(rates[index], bps)
     }
   }
 
-  return rates
+  return { bps: rates, unrated: unrated.map((is, index) => is && rates[index] === 0) }
 }
 
-/** By the latest report. An attack without news keeps its object, so nothing about it is drawn again. */
-const built = new WeakMap<Event, { start: number; end: number; reports: Event[]; attack: Attack }>()
+interface Built {
+  start: number
+  end: number
+  reports: Event[]
+  attack: Attack
+}
+
+/**
+ * The last attacks of each window, by key. An attack without news keeps its
+ * object, so nothing about it is drawn again. Only the last ones, because an
+ * open page adds up for days.
+ */
+const built = new Map<number, Map<string, Built>>()
 
 /** The last result for each window, since more than one part of a page asks for the same. */
 const results = new WeakMap<ReportPage, Map<number, AttackRates>>()
@@ -90,7 +106,7 @@ function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
   const shortened = !reportsCover(page, wanted)
   const oldest = page.events.at(-1)
   // A point looks back, so the first one that is known comes a little after the oldest report.
-  const start = shortened && oldest ? Math.min(end - MINUTE, Date.parse(oldest.ingested_at) + REPORT_HOLDS_MS) : wanted
+  const start = shortened && oldest ? Math.min(end, Date.parse(oldest.ingested_at) + REPORT_HOLDS_MS) : wanted
   const times = timesOf(start, end)
   const groups = new Map<string, Event[]>()
 
@@ -103,6 +119,9 @@ function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
   }
 
   const open = new Set(openReports(page.events, end).map(attackKey))
+  const before = built.get(windowMs)
+  const now = new Map<string, Built>()
+  built.set(windowMs, now)
 
   const attacks = Array.from(groups).flatMap(([key, group]): Attack[] => {
     // The first point looks back too.
@@ -110,13 +129,19 @@ function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
     const [last] = bans
 
     if (!last) return []
-    const earlier = built.get(last)
+    const earlier = before?.get(key)
 
-    if (earlier && earlier.start === start && earlier.end === end && earlier.attack.open === open.has(key) && sameList(earlier.reports, group)) return [earlier.attack]
+    if (earlier && earlier.start === start && earlier.end === end && earlier.attack.open === open.has(key) && sameList(earlier.reports, group)) {
+      now.set(key, earlier)
+
+      return [earlier.attack]
+    }
+
     const rates = bans.flatMap(({ bps }) => (bps === null ? [] : [bps]))
+    const { bps, unrated } = ratesOf(bans, times)
 
     const attack: Attack = {
-      key, address: last.victim_ip, vector: last.vector, times, bps: ratesOf(bans, times), last,
+      key, address: last.victim_ip, vector: last.vector, times, bps, unrated, isUnrated: rates.length === 0 || (unrated.at(-1) ?? false), last,
       recent: group.slice(0, 6),
       detectors: [...new Set(bans.map(({ source }) => source))].toSorted(),
       peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,
@@ -124,7 +149,7 @@ function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
       open: open.has(key),
     }
 
-    built.set(last, { start, end, reports: group, attack })
+    now.set(key, { start, end, reports: group, attack })
 
     return [attack]
   })

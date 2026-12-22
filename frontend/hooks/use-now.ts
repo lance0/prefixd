@@ -7,8 +7,8 @@ import { useConfigPlaybooks, useCorrelationConfig, useEvents, useHealthDetail, u
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useFreshnessState } from "@/hooks/use-data-freshness"
 import { useWebSocket } from "@/hooks/use-websocket"
-import { getAllMitigations, type Mitigation, type SignalGroup } from "@/lib/api"
-import { waitingAttack, type WaitingAttack } from "@/lib/attacks"
+import { getAllMitigations, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
+import { RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
 
@@ -62,10 +62,14 @@ export interface NowView {
   rules: LiveRule[]
   /** Attacks that have no rule because the controller waits for more detectors. */
   waiting: { group: SignalGroup; attack: WaitingAttack }[]
-  /** `unknown` when `waiting` can be too short: the groups or what they need could not be read. */
+  /** The latest report of each attack that has no rule because the controller refused or failed to add one. */
+  refused: Event[]
+  /** `unknown` when `waiting` or `refused` can be too short: the groups, what they need, or the reports could not be read. */
   attacks: "loading" | "known" | "unknown"
   /** What the states were worked out from. */
   context: RuleStateContext
+  /** False when the last health detail is old: what it says of routers, exports and automation is not about now. */
+  healthIsCurrent: boolean
 }
 
 /** Every live rule with its state, and the attacks that wait for one. Recomputed every second. */
@@ -93,11 +97,17 @@ export function useNow(): NowView {
     return waitingAttack(group, { requirement, events: [], liveRules: rows, now }) ? [{ group, requirement }] : []
   })
 
-  // The reports only say why an attack has no rule, so most of the time nobody needs them.
-  const reports = useEvents(candidates.length > 0 ? { limit: 100 } : null)
+  const refusals = useEvents({ outcome: REFUSED_OR_OVER, limit: 1000 })
+  const refusalEvents = refusals.data?.events ?? []
+  // The latest reports only say why an attack has no rule, so most of the time nobody needs them.
+  const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
+  const reports = useEvents(needsReports ? { limit: 100 } : null)
+  const refused = refusedAttacks([...reports.data?.events ?? [], ...refusalEvents], rows, now)
 
-  const settled = [groups, correlation, playbooks, ...(candidates.length > 0 ? [reports] : [])].every(({ data, error }) => data || error)
+  const settled = [groups, correlation, playbooks, refusals, ...(needsReports ? [reports] : [])].every(({ data, error }) => data || error)
+
   const known = groups.data !== undefined && !groups.error && !groups.data.has_more && correlation.data !== undefined
+    && refusals.data !== undefined && !refusals.error && reportsCover(refusals.data, now - RECENT_REPORT_MS)
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null }
 
@@ -115,19 +125,22 @@ export function useNow(): NowView {
     status: !list.data ? (list.error ? "failed" : "loading") : rowsAreStale(freshness) ? "stale" : "current",
     rules: rows.map((mitigation) => ({ mitigation, state: steadyState(mitigation, context) })),
     waiting,
+    refused,
     attacks: !settled ? "loading" : known ? "known" : "unknown",
     context,
+    healthIsCurrent: health.data !== undefined && !health.error && !health.isStale,
   }
 }
 
 /** Addresses that need a person; `undefined` while loading and `null` when that is not known. */
-export function addressesInNeed({ status, rules, waiting, attacks }: Omit<NowView, "context">): string[] | null | undefined {
+export function addressesInNeed({ status, rules, waiting, refused, attacks }: Pick<NowView, "status" | "rules" | "waiting" | "refused" | "attacks">): string[] | null | undefined {
   if (status === "failed" || status === "stale" || attacks === "unknown") return null
 
   if (status === "loading" || attacks === "loading") return undefined
 
   return [...new Set([
     ...waiting.map(({ group }) => group.victim_ip),
+    ...refused.map(({ victim_ip }) => victim_ip),
     ...rules.flatMap(({ mitigation, state }) => (state.group === "needs_you" ? [mitigation.victim_ip] : [])),
   ])]
 }

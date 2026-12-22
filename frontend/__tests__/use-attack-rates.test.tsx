@@ -40,6 +40,17 @@ describe("loading the reports", () => {
     expect(rateNow(result.current.attacks[0])).toBe(9e9)
   })
 
+  it("measures the age of an answer with the clock of the controller", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    // The clock of this browser is an hour ahead.
+    controller.route("GET", "/v1/events", () => new Response(JSON.stringify({ events: [], count: 0, next_cursor: null, has_more: false }), { headers: { date: new Date(Date.now() - HOUR).toUTCString() } }))
+    const { result } = show()
+    await waitFor(() => expect(result.current.status).toBe("current"))
+    controller.route("GET", "/v1/events", () => failure(503))
+    await act(() => vi.advanceTimersByTimeAsync(20_000))
+    expect(result.current.status).toBe("stale")
+  })
+
   it("gives up after three pages and says how far back the reports go", async () => {
     let page = 0
     controller.route("GET", "/v1/events", () => answer([report(`event-${page}`, 60 + page++ * 300)], `page-${page}`))

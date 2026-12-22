@@ -586,8 +586,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   main page has two views, **Overview** and **Live**; the browser remembers the
   last one, and `/?view=live` opens Live directly.
   - Both views list what needs a person first: rules that are missing in the
-    speaker or not removed, and attacks that have no rule. If that could not be
-    read, the page says so.
+    speaker or not removed, attacks that wait for another detector, and attacks
+    whose rule failed, was refused by a limit, had a conflict or came while
+    automation was paused. If that could not be read, the page says so.
   - **Overview** has the reported traffic, the attacks, the active rules and
     the connected routers as numbers, a chart by attack, and a table of rules.
     **Live** is for a screen on a wall: the traffic from edge to edge with a
