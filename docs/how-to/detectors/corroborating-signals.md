@@ -43,35 +43,53 @@ Apply the change through the dashboard's **Config → Correlation** editor, or
 send the complete configuration as JSON (the API does not accept YAML). The
 route needs an Admin session or an admin API token; the header is read from a
 file descriptor (`-H @<(...)`, bash), so the token stays off the command line.
-Keep the base file in a private temporary directory and fetch its revision
-before editing:
+Prepare the edit in two separate blocks: the first fetches the revision before
+copying the live base into a private temporary directory; the second sends the
+file after you edit it:
 
 ```bash
-umask 077
-temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT
-# Start from the live configuration, not a checkout copy. Keep it before editing.
-# In Compose, stream the live file from the volume into this private copy instead.
-cp /etc/prefixd/correlation.yaml "$temporary/correlation.yaml"
-curl -fsS https://prefixd.example.com/v1/config/correlation \
-    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-    -o "$temporary/live.json"
-revision=$(jq -er '.revision' "$temporary/live.json")
-python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-  < "$temporary/correlation.yaml" > "$temporary/correlation.json"
-# Edit $temporary/correlation.json, then build the wrapper.
-jq -n --slurpfile config "$temporary/correlation.json" --arg revision "$revision" \
-    '{config: $config[0], revision: $revision}' > "$temporary/put.json"
-status=$(curl -sS -o "$temporary/reply.json" -w '%{http_code}' \
-    -X PUT https://prefixd.example.com/v1/config/correlation \
-    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-    -H 'Content-Type: application/json' \
-    --data-binary @"$temporary/put.json")
-case "$status" in
-  200) ;;
-  409) echo "Configuration changed; follow details.reason, then review and retry." >&2; exit 1 ;;
-  *) cat "$temporary/reply.json" >&2; exit 1 ;;
-esac
+(
+  umask 077
+  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
+  rm -rf -- "$edit_dir"
+  mkdir -p -m 700 -- "$edit_dir"
+  # Fetch the revision first, then copy the file that revision belongs to.
+  curl -fsS https://prefixd.example.com/v1/config/correlation \
+      -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+      -o "$edit_dir/live.json"
+  revision=$(jq -er '.revision' "$edit_dir/live.json")
+  # In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
+  cp /etc/prefixd/correlation.yaml "$edit_dir/correlation.yaml"
+  python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
+    < "$edit_dir/correlation.yaml" > "$edit_dir/correlation.json"
+  cp "$edit_dir/correlation.json" "$edit_dir/original.json"
+  printf 'Edit %s/correlation.json, then run the send block (revision %s).\n' \
+    "$edit_dir" "$revision"
+)
+```
+
+```bash
+(
+  umask 077
+  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
+  if cmp -s "$edit_dir/correlation.json" "$edit_dir/original.json"; then
+    echo "Edit $edit_dir/correlation.json before running the send block." >&2
+  else
+    revision=$(jq -er '.revision' "$edit_dir/live.json")
+    jq -n --slurpfile config "$edit_dir/correlation.json" --arg revision "$revision" \
+        '{config: $config[0], revision: $revision}' > "$edit_dir/put.json"
+    status=$(curl -sS -o "$edit_dir/reply.json" -w '%{http_code}' \
+        -X PUT https://prefixd.example.com/v1/config/correlation \
+        -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+        -H 'Content-Type: application/json' \
+        --data-binary @"$edit_dir/put.json")
+    case "$status" in
+      200) echo "Configuration saved." ;;
+      409) echo "Configuration changed; follow details.reason, then review and retry." >&2 ;;
+      *) cat "$edit_dir/reply.json" >&2 ;;
+    esac
+  fi
+)
 ```
 
 The PUT replaces the entire file, so start from the live configuration rather
@@ -85,8 +103,6 @@ back as the PUT body because it omits HMAC adapter `secret_env` fields. Stop on
   against it, and use its revision.
 - `file_changed`: the file on disk changed. Run `POST /v1/config/reload`, then
   fetch the reloaded configuration and use its revision.
-- `restart_required`: inline alerting differs from the running copy. Restart
-  the controller, or put the alerting you want in `alerting.yaml` and reload.
 
 The validator rejects:
 

@@ -19,7 +19,6 @@ pub(crate) const MAX_CONFIG_CHECK_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) enum ConfigSourceKind {
     Inline,
     Standalone,
-    #[cfg(any(test, feature = "test-utils"))]
     None,
 }
 
@@ -28,7 +27,6 @@ impl ConfigSourceKind {
         match self {
             Self::Inline => b"inline",
             Self::Standalone => b"standalone",
-            #[cfg(any(test, feature = "test-utils"))]
             Self::None => b"none",
         }
     }

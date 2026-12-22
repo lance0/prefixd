@@ -385,8 +385,10 @@ secrets shown as `***`. Editing and sending a test alert need the admin role.
    destinations, validates the whole configuration, writes `alerting.yaml` at
    mode `0600` (or preserves the existing file's mode), keeps the previous
    file as `alerting.yaml.bak` without widening its mode, and applies it at
-   once. A save makes the controller's user the owner. The audit log records
-   the change and who made it.
+   once. A save makes the controller's user the file owner and its primary
+   group the group owner unless the directory is setgid; see
+   [keeping configuration file access](upgrading.md#keep-configuration-file-access-after-upgrading).
+   The audit log records the change and who made it.
 
 An existing secret stays `***` in the form; leave it to keep the stored value.
 The editor cannot add a `*_env` key or point one at a new destination, because
