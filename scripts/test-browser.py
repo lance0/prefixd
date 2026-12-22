@@ -177,6 +177,7 @@ def run(binary_dir, output):
                 if os.environ.get("PREFIXD_TEST_CPUSET")
                 else []
             )
+            postgres_tag = os.environ.get("PREFIXD_TEST_POSTGRES_TAG") or "16-alpine"
             stage = "start PostgreSQL"
             postgres = stack.container(
                 f"{identity}-postgres",
@@ -189,7 +190,7 @@ def run(binary_dir, output):
                 "POSTGRES_USER=prefixd",
                 "--env",
                 f"POSTGRES_PASSWORD={db_password}",
-                "postgres:16-alpine",
+                f"postgres:{postgres_tag}",
             )
             wait_ready(
                 lambda: (

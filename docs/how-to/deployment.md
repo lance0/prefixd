@@ -7,7 +7,7 @@ prefixd requires:
 - **prefixd** daemon
 - **rustbgpd** as the primary speaker, or the GoBGP profile
   described in [speaker backends](../reference/speaker-backends.md)
-- **PostgreSQL 14+**
+- **PostgreSQL 16+** (tested on 16 and 18)
 - **Routers** with FlowSpec support
 
 ```

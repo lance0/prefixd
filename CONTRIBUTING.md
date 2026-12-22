@@ -8,7 +8,7 @@ Thanks for your interest in contributing!
 
 - Rust 1.94+ (`rustup update stable`)
 - Docker and Docker Compose
-- PostgreSQL 14+ (or use Docker)
+- PostgreSQL 16+ (tested on 16 and 18; or use Docker)
 - protobuf compiler (`protoc`)
 - `curl`, `jq` and Python 3.11+ for verification and integration helpers
 - [just](https://just.systems/), `cargo-audit` and `cargo-deny`

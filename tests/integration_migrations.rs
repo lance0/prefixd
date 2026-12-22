@@ -18,7 +18,7 @@ struct Fixture {
 
 async fn start_postgres() -> Fixture {
     let container = Postgres::default()
-        .with_tag("16-alpine")
+        .with_tag(common::postgres_tag())
         .with_host_config_modifier(|config| {
             config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
         })
@@ -1191,13 +1191,11 @@ async fn force_parallel(connection: &mut sqlx::PgConnection) {
     .unwrap();
 }
 
-/// `prefixd_victim_inet` starts a subtransaction for its EXCEPTION block, which
-/// a parallel worker cannot. Marked PARALLEL SAFE, a query the planner runs in
-/// a worker fails with "cannot start subtransactions during a parallel
-/// operation", as a parallel build of the events index on a large history did
-/// and the migration rolled back. PARALLEL RESTRICTED keeps it in the leader.
-/// Negative control: the same query with the function redeclared PARALLEL
-/// SAFE fails.
+/// `prefixd_victim_inet` starts a subtransaction for its EXCEPTION block.
+/// PostgreSQL 16 cannot start one in a parallel worker; PostgreSQL 18 can.
+/// Marked PARALLEL RESTRICTED, the function stays in the leader on both, so a
+/// parallel query or index build cannot change its behavior. The catalog check
+/// pins that declaration.
 #[tokio::test]
 async fn victim_inet_function_runs_under_forced_parallelism() {
     let fixture = start_postgres().await;
@@ -1234,18 +1232,15 @@ async fn victim_inet_function_runs_under_forced_parallelism() {
     .await
     .expect("rebuild the index with parallel workers allowed");
 
-    // Control: declared PARALLEL SAFE, the same query fails in a worker.
-    sqlx::raw_sql("ALTER FUNCTION prefixd_victim_inet(text) PARALLEL SAFE")
-        .execute(&mut *connection)
-        .await
-        .unwrap();
-    let error = sqlx::query_scalar::<_, i64>(query)
-        .fetch_one(&mut *connection)
-        .await
-        .expect_err("a PARALLEL SAFE function with an EXCEPTION block fails in a worker");
-    assert!(
-        error.to_string().contains("cannot start subtransactions"),
-        "{error}"
+    let parallel: String = sqlx::query_scalar(
+        "SELECT proparallel::text FROM pg_proc WHERE proname = 'prefixd_victim_inet'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .unwrap();
+    assert_eq!(
+        parallel, "r",
+        "prefixd_victim_inet must stay PARALLEL RESTRICTED"
     );
 }
 

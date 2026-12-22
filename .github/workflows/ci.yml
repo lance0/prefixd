@@ -93,6 +93,22 @@ jobs:
       - name: ${{ matrix.suite.step }}
         run: just ${{ matrix.suite.recipe }}
 
+      # Reuse the compiled all-features tests for PostgreSQL 18 on amd64; the
+      # GoBGP-only suite keeps the default PostgreSQL 16 tag.
+      - name: Test database and integration suites on PostgreSQL 18
+        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        env:
+          PREFIXD_TEST_POSTGRES_TAG: 18-alpine
+        run: |
+          cargo test --locked --all-features --lib -- \
+            db:: \
+            api::handlers::health:: \
+            doctor::tests:: \
+            scheduler::operations::incident_evaluator_tests:: \
+            scheduler::reconcile::tests:: \
+            scrubber::controller::tests::turns::
+          cargo test --locked --all-features --test 'integration*' --test fastnetmon_vector
+
       - name: Install cosign for recorded release checks
         if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
