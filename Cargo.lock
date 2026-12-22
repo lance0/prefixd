@@ -2822,6 +2822,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rmp-serde",
+ "roxmltree",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -3394,6 +3395,15 @@ checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
 dependencies = [
  "rmp",
  "serde",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

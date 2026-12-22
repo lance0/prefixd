@@ -1,0 +1,15 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <authorization-information>
+    <user-permission-list>
+      <user-permission-entry>
+        <permission-type>view</permission-type>
+      </user-permission-entry>
+    </user-permission-list>
+    <command-authorization>
+      <allow-command>^show firewall$</allow-command>
+      <deny-command>^(request|show configuration|clear|configure|start shell|restart)( .*)?$</deny-command>
+      <allow-config>none</allow-config>
+      <deny-config>.*</deny-config>
+    </command-authorization>
+  </authorization-information>
+</rpc-reply>
