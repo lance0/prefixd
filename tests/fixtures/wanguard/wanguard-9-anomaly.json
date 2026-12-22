@@ -1,0 +1,31 @@
+{
+  "event": "anomaly",
+  "time": 1796550075,
+  "message": "NTP attack on 203.0.113.10",
+  "anomaly": {
+    "anomaly_id": 4711,
+    "prefix": "203.0.113.10",
+    "ip_group": "Customer-A",
+    "anomaly": "NTP pkts/s > 100000",
+    "direction": "incoming",
+    "domain": "internal IP",
+    "class": "threshold",
+    "unit": "pkts/s",
+    "rule_value": 100000,
+    "sensor": "Edge-1 [et-0/0/1]",
+    "ipzone": "Main IP Zone",
+    "response": "Mitigation",
+    "anomaly_pps": 1843200,
+    "anomaly_bps": 9437184000,
+    "value": 1843200,
+    "severity": 18.43,
+    "link_severity": 9,
+    "from_unixtime": 1796550065,
+    "until_unixtime": 1796550075,
+    "duration": 10,
+    "total_pps": 1851000,
+    "total_bps": 9480000000,
+    "filters": 0,
+    "filtering_rules": 0
+  }
+}

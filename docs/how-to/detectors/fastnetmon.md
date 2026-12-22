@@ -7,7 +7,8 @@ callback to the [native JSON endpoint](#native-json-endpoint), which also
 maps Advanced total-hostgroup alerts to prefix events (see below).
 
 To see the Community path work on one machine first, with no router, run the
-[FastNetMon starter kit](../../tutorials/fastnetmon-starter.md).
+[FastNetMon starter kit](../../tutorials/fastnetmon-starter.md). For the
+generic signed-webhook recipe, see [Wanguard 9](wanguard.md).
 
 ## Carpet bombing and prefix events
 

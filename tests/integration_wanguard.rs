@@ -1,0 +1,256 @@
+#![forbid(unsafe_code)]
+
+//! The Wanguard 9 recipe's published-sample fixture through the real signed
+//! generic webhook route, using the adapter configuration from the docs page.
+
+mod common;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use prefixd::AppState;
+use prefixd::api::create_test_router;
+use prefixd::bgp::{FlowSpecReader, MockAnnouncer};
+use prefixd::config::{Inventory, OperationMode, Playbooks};
+use prefixd::correlation::CorrelationConfig;
+use prefixd::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
+use prefixd::domain::{ActionType, AttackVector, EventOutcome, MitigationStatus};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+const TEST_NAME: &str = "wanguard_published_sample_builds_a_dry_run_rule";
+const CHILD_ENV: &str = "PREFIXD_WANGUARD_TEST_CHILD";
+const SECRET_ENV: &str = "PREFIXD_WEBHOOK_WANGUARD_SECRET";
+const SECRET: &str = "wanguard-integration-secret-0123456789abcdef";
+const COMPLETION: &str = "prefixd-wanguard-completed";
+const FIXTURE: &str = include_str!("fixtures/wanguard/wanguard-9-anomaly.json");
+const PAGE: &str = include_str!("../docs/how-to/detectors/wanguard.md");
+
+fn adapter_config_from_page() -> String {
+    let start = PAGE
+        .find("<!-- wanguard-adapter-config -->")
+        .expect("the page has the adapter config marker");
+    let after_start = &PAGE[start..];
+    let fence = "```yaml\n";
+    let body_start = after_start.find(fence).expect("the adapter block is YAML") + fence.len();
+    let body = &after_start[body_start..];
+    let body_end = body
+        .find("\n```")
+        .expect("the adapter YAML block is closed");
+    body[..body_end].to_string()
+}
+
+fn signature(secret: &str, body: &[u8]) -> String {
+    use hmac::{KeyInit, Mac};
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn post_signed(app: &Router, body: &[u8], signature: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/signals/webhook/wanguard")
+                .header("content-type", "application/json")
+                .header("X-Wanguard-Signature", signature)
+                .body(Body::from(body.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+async fn spawn_child() -> bool {
+    if std::env::var(CHILD_ENV).ok().as_deref() == Some(TEST_NAME) {
+        assert_eq!(
+            std::env::var(SECRET_ENV).ok().as_deref(),
+            Some(SECRET),
+            "the HMAC child must receive the recipe secret"
+        );
+        return true;
+    }
+
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", TEST_NAME, "--test-threads=1", "--nocapture"])
+        .env(CHILD_ENV, TEST_NAME)
+        .env(SECRET_ENV, SECRET)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("the Wanguard child exceeded fifteen seconds")
+        .expect("the Wanguard child ran");
+    let stdout = String::from_utf8_lossy(&output.stdout).replace(SECRET, "[redacted]");
+    let stderr = String::from_utf8_lossy(&output.stderr).replace(SECRET, "[redacted]");
+    assert!(
+        output.status.success(),
+        "Wanguard child failed ({:?})\n{stdout}\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.lines().any(|line| line == COMPLETION),
+        "Wanguard child did not complete its assertions\n{stdout}\n{stderr}"
+    );
+    false
+}
+
+#[tokio::test]
+async fn wanguard_published_sample_builds_a_dry_run_rule() {
+    if !spawn_child().await {
+        return;
+    }
+
+    let page_config = adapter_config_from_page();
+    let (correlation, unknown_keys) =
+        CorrelationConfig::from_yaml(&page_config).expect("the page's adapter config parses");
+    assert!(
+        unknown_keys.is_empty(),
+        "unknown keys in the page config: {unknown_keys:?}"
+    );
+
+    let mut settings = common::test_settings();
+    settings.mode = OperationMode::DryRun;
+    settings.correlation = correlation;
+    let errors = settings
+        .correlation
+        .validate(&settings.ingest_authorization());
+    assert!(
+        errors.is_empty(),
+        "the page's adapter config is invalid: {errors:?}"
+    );
+
+    let inventory =
+        Inventory::from_yaml(include_str!("../configs/inventory.yaml")).expect("inventory");
+    let playbooks =
+        Playbooks::from_yaml(include_str!("../configs/playbooks.yaml")).expect("playbooks");
+    let repo = Arc::new(MockRepository::new());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        settings,
+        inventory,
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        PathBuf::from("."),
+    )
+    .expect("test app state");
+    let app = create_test_router(state);
+
+    let list_events = || ListParams {
+        limit: 10,
+        ..Default::default()
+    };
+    let list_params = MitigationListParams {
+        limit: 10,
+        ..Default::default()
+    };
+
+    // Control: a wrong signature stores nothing.
+    let (status, body) = post_signed(
+        &app,
+        FIXTURE.as_bytes(),
+        &signature("wrong-secret", FIXTURE.as_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "webhook_signature_invalid", "{body}");
+    assert!(repo.list_events(&list_events()).await.unwrap().is_empty());
+    assert!(
+        repo.list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Control: a signed payload without the victim field is a per-event
+    // validation error and stores nothing.
+    let mut missing_victim: Value = serde_json::from_str(FIXTURE).unwrap();
+    missing_victim["anomaly"]
+        .as_object_mut()
+        .unwrap()
+        .remove("prefix");
+    let missing_body = serde_json::to_vec(&missing_victim).unwrap();
+    let (status, body) = post_signed(&app, &missing_body, &signature(SECRET, &missing_body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 0, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "error", "{body}");
+    assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+    assert!(
+        body["results"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("required field 'victim_ip' missing from payload")),
+        "{body}"
+    );
+    assert!(repo.list_events(&list_events()).await.unwrap().is_empty());
+    assert!(
+        repo.list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // The published sample, signed the way Wanguard signs it.
+    let (status, body) = post_signed(
+        &app,
+        FIXTURE.as_bytes(),
+        &signature(SECRET, FIXTURE.as_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    assert!(body["results"][0]["mitigation_id"].is_string(), "{body}");
+
+    let events = repo.list_events(&list_events()).await.unwrap();
+    assert_eq!(events.len(), 1, "one stored event");
+    let event = &events[0];
+    assert_eq!(event.source, "wanguard");
+    assert_eq!(event.external_event_id.as_deref(), Some("wanguard-4711"));
+    assert_eq!(event.victim_ip, "203.0.113.10");
+    assert_eq!(event.vector, "unknown");
+    assert_eq!(event.bps, Some(9_437_184_000));
+    assert_eq!(event.pps, Some(1_843_200));
+    assert_eq!(event.confidence, None);
+    assert_eq!(event.action, "ban");
+    assert_eq!(
+        event.raw_details,
+        Some(serde_json::from_str(FIXTURE).unwrap()),
+        "the fixture is stored as raw_details"
+    );
+    assert_eq!(event.outcome.outcome, EventOutcome::DryRun);
+
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 1, "one dry-run mitigation");
+    let mitigation = &mitigations[0];
+    assert_eq!(mitigation.victim_ip, "203.0.113.10");
+    assert_eq!(mitigation.vector, AttackVector::Unknown);
+    assert_eq!(mitigation.action_type, ActionType::Police);
+    assert_eq!(mitigation.action_params.rate_bps, Some(1_000_000));
+    assert_eq!(mitigation.status, MitigationStatus::Active);
+    assert_eq!(mitigation.origin_mode, Some(OperationMode::DryRun));
+    assert_eq!(
+        mitigation.expires_at - mitigation.created_at,
+        chrono::Duration::seconds(60),
+        "the shipped unknown_conservative playbook TTL"
+    );
+    assert_eq!(speaker.announced_count().await, 0);
+    assert!(speaker.list_active().await.unwrap().is_empty());
+
+    println!("\n{COMPLETION}");
+}
