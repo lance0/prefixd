@@ -93,6 +93,17 @@ describe("what is going on now", () => {
     expect(result.current.refused).toEqual([])
   })
 
+  it("takes the later report when the two answers disagree", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const found = query.has("outcome") ? [report("198.51.100.40", "failed")] : [{ ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }]
+
+      return json({ events: found, count: 1, next_cursor: null, has_more: false })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
   it("does not count from old reports when they cannot be read again", async () => {
     const { result, handles } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))

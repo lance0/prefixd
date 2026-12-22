@@ -100,9 +100,9 @@ export function useNow(): NowView {
   const refusals = useEvents({ outcome: REFUSED_OR_OVER, limit: 1000 })
   const refusalEvents = refusals.data?.events ?? []
   // The latest reports only say why an attack has no rule, so most of the time nobody needs them.
-  const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
+  const needsReports = candidates.length > 0 || refusedAttacks([refusalEvents], rows, now).length > 0
   const reports = useEvents(needsReports ? { limit: 100 } : null)
-  const refused = refusedAttacks([...reports.data?.events ?? [], ...refusalEvents], rows, now)
+  const refused = refusedAttacks([refusalEvents, reports.data?.events ?? []], rows, now)
 
   const settled = [groups, correlation, playbooks, refusals, ...(needsReports ? [reports] : [])].every(({ data, error }) => data || error)
 
