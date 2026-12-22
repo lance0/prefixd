@@ -3011,10 +3011,10 @@ impl RepositoryTrait for Repository {
               AND ($9::text IS NULL OR actor_type = $9)
               AND ($10::text IS NULL OR actor_id = $10)
               AND ($11::text IS NULL OR details_json::json ->> 'operation_id' = $11)
-              AND ($12::text IS NULL OR details_json::json ->> 'victim_ip' = $12
+              AND ($12::inet[] IS NULL OR prefixd_victim_inet(details_json::json ->> 'victim_ip') = ANY($12::inet[])
                    OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
                            THEN target_id::uuid END IN
-                       (SELECT mitigation_id FROM mitigations WHERE victim_ip = $12))
+                       (SELECT mitigation_id FROM mitigations WHERE prefixd_victim_inet(victim_ip) = ANY($12::inet[])))
               AND ($13::text IS NULL OR strpos(audit_id::text, $13) > 0
                    OR strpos(lower(action COLLATE "C"), $13) > 0
                    OR strpos(actor_type, $13) > 0
@@ -3035,7 +3035,7 @@ impl RepositoryTrait for Repository {
         .bind(filters.actor_type.as_deref())
         .bind(filters.actor_id.as_deref())
         .bind(filters.operation_id.as_deref())
-        .bind(filters.victim_ip.as_deref())
+        .bind(filters.victim_ip.as_deref().map(crate::domain::victim_lookup_keys))
         .bind(filters.query.as_ref().map(|q| q.to_ascii_lowercase()))
         .fetch_all(&mut *db.bounded_read_connection().await?)
         .await?;

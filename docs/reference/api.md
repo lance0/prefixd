@@ -5760,8 +5760,9 @@ types, `limit=0` and `start >= end` return `400`.
 other action targeting a mitigation for that address, even when the audit
 details omit the address. Each entry returns `victim_ip` from the recorded
 details first, then from the matching mitigation ID when `target_type` is
-`mitigation`. If neither is available, `victim_ip` is null. The stored
-details do not change.
+`mitigation`. If neither is available, `victim_ip` is null. Searches match
+equivalent IPv6 spellings and IPv4-mapped hosts. The response preserves
+the recorded spelling and the original details.
 
 `target_type` and `target_id` apply independently; pass both to list one
 target's history, for example

@@ -5979,6 +5979,7 @@ async fn audit_filters_follow_mitigation_history_without_changing_details() {
     let pg = ctx.router().await;
     let at = "2026-12-01T00:00:00Z".parse().unwrap();
     let actions = [
+        "ingest",
         "create",
         "announce",
         "extend",
@@ -5991,6 +5992,9 @@ async fn audit_filters_follow_mitigation_history_without_changing_details() {
     for (network, address) in [
         ("203.0.113.10/32", "203.0.113.10"),
         ("2001:db8::/64", "2001:db8::/64"),
+        // Migration 023 preserves the original spellings in history.
+        ("2001:db8:113::10/128", "2001:0db8:0113::0010"),
+        ("203.0.113.11/32", "::ffff:203.0.113.11"),
     ] {
         let mut rule =
             inventory_mitigation(network, "another-pop", at, MitigationStatus::Withdrawn);
@@ -6003,13 +6007,13 @@ async fn audit_filters_follow_mitigation_history_without_changing_details() {
                 ActorType::Operator,
                 Some("alice".into()),
                 action,
-                Some(if action == "unrelated" {
+                Some(if matches!(action, "ingest" | "unrelated") {
                     "event"
                 } else {
                     "mitigation"
                 }),
                 Some(target.clone()),
-                if action == "create" {
+                if matches!(action, "create" | "ingest") {
                     json!({"victim_ip":address})
                 } else {
                     json!({})
@@ -6029,7 +6033,9 @@ async fn audit_filters_follow_mitigation_history_without_changing_details() {
                 for e in page["entries"].as_array().unwrap() {
                     assert_eq!(e["victim_ip"], address);
                     assert_eq!(e["actor_id"], "alice");
-                    if e["action"] != "create" {
+                    if e["action"] == "create" || e["action"] == "ingest" {
+                        assert_eq!(e["details"]["victim_ip"], address);
+                    } else {
                         assert_eq!(e["details"], json!({}));
                     }
                     found.push(e["action"].as_str().unwrap().to_owned());

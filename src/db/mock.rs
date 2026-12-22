@@ -2068,10 +2068,11 @@ impl RepositoryTrait for MockRepository {
                     .is_none_or(|v| e.details["operation_id"] == v)
             })
             .filter(|e| {
-                filters
-                    .victim_ip
-                    .as_deref()
-                    .is_none_or(|v| e.details["victim_ip"] == v || mitigation_ip(e) == Some(v))
+                filters.victim_ip.as_deref().is_none_or(|v| {
+                    let matches = |stored: &str| crate::domain::same_victim(stored, v);
+                    e.details["victim_ip"].as_str().is_some_and(matches)
+                        || mitigation_ip(e).is_some_and(matches)
+                })
             })
             .filter(|e| {
                 filters.query.as_deref().is_none_or(|q| {
