@@ -12,8 +12,8 @@ Typical use cases:
 - SNMP traps that don't carry a victim `/32`.
 
 See [ADR 021](../../adr/021-corroborating-signals.md) for the full design. To
-connect a primary detector first, see the [Wanguard 9](wanguard.md) signed
-webhook recipe.
+connect a primary detector first, see the [Kentik](kentik.md) custom webhook
+recipe or the [Wanguard 9](wanguard.md) signed webhook recipe.
 
 ---
 
