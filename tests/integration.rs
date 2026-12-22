@@ -16393,7 +16393,15 @@ mod anonymous_auth {
             .await
             .unwrap();
         let spec: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(spec["paths"]["/v1/auth/login"]["post"]["responses"]["403"].is_object());
+        let description =
+            spec["paths"]["/v1/auth/login"]["post"]["responses"]["403"]["description"]
+                .as_str()
+                .unwrap();
+        assert!(description.contains("login_disabled_mtls"), "{description}");
+        assert!(
+            description.contains("password session does not authorize"),
+            "{description}"
+        );
     }
 
     // PHC strings produced by argon2 0.5.3, embedded so stored operator hashes stay valid.

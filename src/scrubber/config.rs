@@ -291,7 +291,32 @@ impl ScrubberConfig {
         }
         let mut names = std::collections::HashSet::new();
         let mut communities = std::collections::HashSet::new();
-        for profile in &self.profiles {
+        for (index, profile) in self.profiles.iter().enumerate() {
+            for (field, value) in [
+                ("id", profile.id.as_str()),
+                ("revision", profile.revision.as_str()),
+                ("scope", profile.scope.as_str()),
+                ("policy_binding", profile.policy_binding.as_str()),
+                (
+                    "qualification_receipt",
+                    profile.qualification_receipt.as_str(),
+                ),
+            ] {
+                if value.contains('\0') {
+                    return Err(PrefixdError::Config(format!(
+                        "scrubber.profiles[{index}].{field} must not contain a NUL character"
+                    )));
+                }
+            }
+            if profile
+                .return_leg
+                .as_ref()
+                .is_some_and(|leg| leg.policy_binding.contains('\0'))
+            {
+                return Err(PrefixdError::Config(format!(
+                    "scrubber.profiles[{index}].return_leg.policy_binding must not contain a NUL character"
+                )));
+            }
             let url = reqwest::Url::parse(&profile.readiness_url)
                 .map_err(|_| PrefixdError::Config("invalid scrubber readiness URL".into()))?;
             if !names.insert(&profile.id)
@@ -397,4 +422,84 @@ fn validate_peers(router_peers: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> ScrubberProfile {
+        ScrubberProfile {
+            id: "scrub".into(),
+            revision: "v1".into(),
+            scope: "global".into(),
+            ipv4_target: Some("192.0.2.99".parse().unwrap()),
+            ipv6_target: None,
+            redirect_route_target: None,
+            destinations: vec!["203.0.113.0/24".parse().unwrap()],
+            router_peers: vec!["192.0.2.2".into()],
+            policy_binding: "policy-v1".into(),
+            qualification_receipt: "receipt-v1".into(),
+            readiness_url: "https://127.0.0.1:1/ready".into(),
+            readiness_token_env: "PREFIXD_SCRUBBER_TOKEN".into(),
+            max_ttl_seconds: 300,
+            max_active: 10,
+            max_new_per_minute: 20,
+            reserved_targets: vec![],
+            return_leg: None,
+        }
+    }
+
+    #[test]
+    fn nul_in_stored_profile_text_is_refused_without_echo() {
+        let marker = "seed-nul-scrubber";
+        let bad = format!("bad\0{marker}");
+        let base = profile();
+        let valid_leg = ReturnLeg {
+            router_peers: vec!["192.0.2.3".into()],
+            policy_binding: "return-policy".into(),
+            export_community: "64500:100".into(),
+            tcp_flags: None,
+        };
+        let mut cases: Vec<(ScrubberProfile, &str)> = Vec::new();
+        for field in [
+            "id",
+            "revision",
+            "scope",
+            "policy_binding",
+            "qualification_receipt",
+        ] {
+            let mut candidate = base.clone();
+            match field {
+                "id" => candidate.id = bad.clone(),
+                "revision" => candidate.revision = bad.clone(),
+                "scope" => candidate.scope = bad.clone(),
+                "policy_binding" => candidate.policy_binding = bad.clone(),
+                "qualification_receipt" => candidate.qualification_receipt = bad.clone(),
+                _ => unreachable!(),
+            }
+            cases.push((candidate, field));
+        }
+        let mut return_leg = base;
+        let mut leg = valid_leg;
+        leg.policy_binding = bad;
+        return_leg.return_leg = Some(leg);
+        cases.push((return_leg, "return_leg.policy_binding"));
+
+        for (candidate, field) in cases {
+            let config = ScrubberConfig {
+                enabled: true,
+                profiles: vec![candidate],
+                readiness_ca_cert: None,
+            };
+            let error = config.validate().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "scrubber.profiles[0].{field} must not contain a NUL character"
+                )),
+                "{field}: {error}"
+            );
+            assert!(!error.contains(marker), "{field}: {error}");
+        }
+    }
 }

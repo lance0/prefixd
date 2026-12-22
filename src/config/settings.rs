@@ -278,7 +278,9 @@ impl OidcConfig {
         let variable = |name: &str| {
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         };
-        if !https(&self.issuer) || self.issuer.len() > 1024 {
+        if self.issuer.contains('\0') {
+            Some("http.auth.oidc.issuer must not contain a NUL character")
+        } else if !https(&self.issuer) || self.issuer.len() > 1024 {
             Some(
                 "http.auth.oidc.issuer must be an HTTPS URL of at most 1024 bytes, without credentials, a query or a fragment",
             )
@@ -1155,6 +1157,9 @@ impl Settings {
         inline_correlation: bool,
     ) -> Vec<String> {
         let mut errors = Vec::new();
+        if self.pop.contains('\0') {
+            errors.push("pop must not contain a NUL character".to_string());
+        }
         // Alerting reports in the alerting editor's form, under its section.
         match serde_json::to_value(self) {
             Ok(mut document) => {
@@ -1574,6 +1579,47 @@ observability:
         let path = directory.path().join("prefixd.yaml");
         std::fs::write(&path, yaml).unwrap();
         Settings::load(&path)
+    }
+
+    #[test]
+    fn nul_in_pop_or_oidc_issuer_is_refused_before_use() {
+        let marker = "seed-nul-settings";
+        let bad = format!("bad\0{marker}");
+        let mut settings = crate::config::parse_yaml::<Settings>(MINIMAL_SETTINGS_YAML).unwrap();
+        settings.pop = bad.clone();
+        let errors = settings.validate_errors();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error == "pop must not contain a NUL character"),
+            "{errors:?}"
+        );
+        assert!(!errors.join("\n").contains(marker), "{errors:?}");
+
+        settings.pop = "iad1".into();
+        settings.http.auth.mode = AuthMode::Credentials;
+        settings.http.auth.oidc = Some(OidcConfig {
+            issuer: format!("https://issuer.example/{bad}"),
+            client_id: "prefixd".into(),
+            client_secret_env: "PREFIXD_OIDC_CLIENT_SECRET".into(),
+            redirect_uri: format!(
+                "https://prefixd.example{}",
+                crate::auth::oidc::CALLBACK_PATH
+            ),
+            extra_scopes: vec![],
+            role_claim: "groups".into(),
+            role_mappings: std::collections::BTreeMap::new(),
+            max_session_seconds: 3600,
+        });
+        let errors = settings.validate_errors();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("http.auth.oidc.issuer must not contain a NUL character")),
+            "{errors:?}"
+        );
+        assert!(!errors.join("\n").contains(marker), "{errors:?}");
     }
 
     #[test]

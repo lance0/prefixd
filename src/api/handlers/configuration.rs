@@ -315,6 +315,17 @@ pub async fn get_config_playbooks(
 /// preview: the validator, the rule opt-ins and speaker capability (ADR 028) and
 /// the blackhole enablement, TTL cap and lease gate (ADR 027). Empty = valid.
 pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks) -> Vec<String> {
+    // A NUL name is refused before any error can copy the name into a context.
+    let nul_names: Vec<String> = books
+        .playbooks
+        .iter()
+        .enumerate()
+        .filter(|(_, book)| book.name.contains('\0'))
+        .map(|(i, _)| format!("playbook[{i}]: name must not contain a NUL character"))
+        .collect();
+    if !nul_names.is_empty() {
+        return nul_names;
+    }
     // Other errors repeat the name, once per step or later playbook, so a huge
     // one would multiply. Report it alone, without the name.
     let long_names: Vec<String> = books
