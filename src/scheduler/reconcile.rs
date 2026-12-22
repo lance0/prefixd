@@ -765,7 +765,7 @@ impl ReconciliationLoop {
                 .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
                 .inc();
         }
-        self.notify_withdrawn(&withdrawn, turn).await;
+        self.notify_withdrawn(&withdrawn, &request, turn).await;
         turn.ensure()
     }
 
@@ -1101,11 +1101,7 @@ impl ReconciliationLoop {
                 let _ = tx.send(message);
             }
             if let Some(alerting) = &self.alerting {
-                let alert = if request.is_expiry() {
-                    crate::alerting::Alert::mitigation_expired(&mitigation)
-                } else {
-                    crate::alerting::Alert::mitigation_withdrawn(&mitigation)
-                };
+                let alert = crate::alerting::Alert::mitigation_ended(&mitigation, &request);
                 let alerting = alerting.read().await;
                 turn.ensure()?;
                 alerting.notify(alert);
@@ -2183,7 +2179,12 @@ impl ReconciliationLoop {
         }
     }
 
-    async fn notify_withdrawn(&self, withdrawn: &crate::domain::Mitigation, turn: &Turn) {
+    async fn notify_withdrawn(
+        &self,
+        withdrawn: &Mitigation,
+        request: &WithdrawalRequest,
+        turn: &Turn,
+    ) {
         if turn.ensure().is_err() {
             return;
         }
@@ -2195,7 +2196,7 @@ impl ReconciliationLoop {
         if let Some(alerting) = &self.alerting {
             let alerting = alerting.read().await;
             if turn.ensure().is_ok() {
-                alerting.notify(crate::alerting::Alert::mitigation_withdrawn(withdrawn));
+                alerting.notify(crate::alerting::Alert::mitigation_ended(withdrawn, request));
             }
         }
     }
@@ -2547,6 +2548,7 @@ mod tests {
         // The speaker answers again: reconciliation completes the original
         // operation, never a fresh one.
         let answering = Arc::new(MockAnnouncer::new());
+        let alerts = AlertingService::new(Default::default());
         ReconciliationLoop::new(
             repo.clone(),
             answering.clone(),
@@ -2554,6 +2556,11 @@ mod tests {
             false,
             crate::fence::fixture::fence(),
         )
+        .with_alerting(Arc::new(RwLock::new(ConfigVersion::new(
+            alerts.clone(),
+            String::new(),
+            None,
+        ))))
         .expire_mitigations()
         .await
         .unwrap();
@@ -2587,6 +2594,12 @@ mod tests {
         ));
         assert_eq!(entry.actor_id.as_deref(), Some("alice"));
         assert_eq!(entry.details["reason"], "investigated");
+        let delivered = alerts.lock_notified();
+        assert_eq!(delivered.len(), 1);
+        let alert = &delivered[0];
+        assert_eq!(alert.mitigation_id, entry.target_id);
+        assert_eq!(alert.actor_type.as_deref(), Some(entry.actor_type.as_str()));
+        assert_eq!(alert.actor_id, entry.actor_id);
         assert_eq!(
             entry.details["operation_id"],
             request.operation_id.to_string()
@@ -5049,7 +5062,9 @@ mod tests {
             false,
             crate::fence::fixture::fence(),
         )
-        .with_app_state(state);
+        .with_alerting(state.alerting.clone())
+        .with_app_state(state.clone());
+        let alerts = Arc::clone(&*state.alerting.read().await);
         for (prefix, actor_type, actor, reason, other) in [
             (
                 "192.0.2.73/32",
@@ -5103,6 +5118,13 @@ mod tests {
             );
             assert_eq!(counter(reason), before + 1.0, "{actor_type}");
             assert_eq!(counter(other), untouched, "{actor_type}");
+            let audit = audits_for(&repo, &mitigation).await;
+            let alert = alerts.lock_notified().pop().unwrap();
+            assert_eq!(
+                alert.actor_type.as_deref(),
+                Some(audit[0].actor_type.as_str())
+            );
+            assert_eq!(alert.actor_id, audit[0].actor_id);
         }
         // A recheck that finds another actor's saved request, after a lost commit
         // reply, reports that request and not its own reason. An operator or a
@@ -5156,6 +5178,13 @@ mod tests {
                 .text()
                 .contains("destination safelisted after admission");
             reported.push((prefix, counter("safelisted") - before, warned));
+            let audit = audits_for(&repo, &mitigation).await;
+            let alert = alerts.lock_notified().pop().unwrap();
+            assert_eq!(
+                alert.actor_type.as_deref(),
+                Some(audit[0].actor_type.as_str())
+            );
+            assert_eq!(alert.actor_id, audit[0].actor_id);
         }
         assert_eq!(
             reported,

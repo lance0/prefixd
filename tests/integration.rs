@@ -10362,24 +10362,76 @@ async fn test_webhook_single_event_happy_path() {
 
 #[tokio::test]
 async fn test_detector_adapters_audit_mitigation_creation() {
-    let alertmanager = setup_app_correlation(true, 1, 0.5).await;
+    async fn app() -> (axum::Router, tokio::sync::mpsc::Receiver<serde_json::Value>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let sink = axum::Router::new().route(
+            "/",
+            axum::routing::post(move |axum::Json(alert)| async move {
+                tx.send(alert).await.unwrap();
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, sink).await });
+        let mut settings = test_settings_with_correlation(true, 1, 0.5);
+        settings.alerting = serde_json::from_value(serde_json::json!({
+            "destinations": [{"type": "generic", "url": url}]
+        }))
+        .unwrap();
+        let state = AppState::new(
+            settings,
+            test_inventory(),
+            test_playbooks(),
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        state.correlation_config.write().await.webhook_adapters =
+            vec![basic_webhook_adapter("radware")];
+        (create_test_router(state), rx)
+    }
+
+    let (single, single_rx) = app().await;
+    let event = make_event_json("detector_a", "203.0.113.10", 0.9);
+    let (_, single_result) = post_event(&single, &event).await;
+    let (batch, batch_rx) = app().await;
+    let response = batch
+        .clone()
+        .oneshot(
+            Request::post("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"events":[{event}]}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let batch_result =
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["results"][0].clone();
+
+    let (alertmanager, am_rx) = app().await;
     let alert = make_alert("firing", "203.0.113.10", "udp_flood", "critical", "fp-1");
     let (_, json) = post_alertmanager(&alertmanager, &make_alertmanager_payload(&[alert])).await;
     let alertmanager_result = json["results"][0].clone();
 
-    let fastnetmon = setup_app_correlation(true, 1, 0.5).await;
+    let (fastnetmon, fnm_rx) = app().await;
     let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("attack-1"));
     let (_, fastnetmon_result) = post_fastnetmon(&fastnetmon, &payload).await;
 
-    let webhook = setup_app_with_webhooks(vec![basic_webhook_adapter("radware")]).await;
+    let (webhook, webhook_rx) = app().await;
     let body = r#"{"id":"alert-1","ip":"203.0.113.10","vector":"udp_flood","bps":100000,"pps":500,"score":0.9}"#;
     let (_, json) = post_webhook(&webhook, "radware", body, &[]).await;
     let webhook_result = json["results"][0].clone();
 
-    for (app, result, source) in [
-        (&alertmanager, alertmanager_result, "alertmanager"),
-        (&fastnetmon, fastnetmon_result, "fastnetmon"),
-        (&webhook, webhook_result, "radware"),
+    for (app, result, source, mut rx) in [
+        (&single, single_result, "detector_a", single_rx),
+        (&batch, batch_result, "detector_a", batch_rx),
+        (&alertmanager, alertmanager_result, "alertmanager", am_rx),
+        (&fastnetmon, fastnetmon_result, "fastnetmon", fnm_rx),
+        (&webhook, webhook_result, "radware", webhook_rx),
     ] {
         assert!(result["mitigation_id"].is_string(), "{source}: {result}");
         let response = app
@@ -10401,6 +10453,13 @@ async fn test_detector_adapters_audit_mitigation_creation() {
         assert_eq!(entry["actor_id"], "anonymous");
         assert_eq!(entry["details"]["source"], source);
         assert_eq!(entry["target_id"], result["mitigation_id"]);
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered["mitigation_id"], entry["target_id"]);
+        assert_eq!(delivered["actor_type"], "detector");
+        assert_eq!(delivered["actor_id"], entry["details"]["source"]);
         assert_eq!(entry["details"]["event_id"], result["event_id"]);
         assert_eq!(entry["details"]["origin_mode"], "dry-run");
     }
@@ -14181,6 +14240,8 @@ async fn manual_creation_sends_one_created_alert() {
     let received = received.lock().unwrap();
     assert_eq!(received.len(), 1, "{received:?}");
     assert_eq!(received[0]["event_type"], "mitigation.created");
+    assert_eq!(received[0]["actor_type"], "operator");
+    assert_eq!(received[0]["actor_id"], "anonymous");
     assert_eq!(received[0]["mitigation_id"], body["mitigation_id"]);
 }
 
