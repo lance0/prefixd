@@ -195,6 +195,22 @@ write_env() {
     env_temporary=
 }
 
+# Labels cannot identify a bind mount or external volume. Compare Compose's
+# normalized mounts and volume definitions with the shipped service, ignoring
+# unrelated overrides such as ports and container names. Never print the model.
+postgres_storage() {
+    POSTGRES_PASSWORD=unused docker compose "$@" config --format yaml postgres |
+        awk '
+            /^      PGDATA:/ { print }
+            /^    volumes:$/ { mounts = 1; seen = 1; next }
+            /^    [^ ]|^[^ ]/ { mounts = 0 }
+            /^volumes:$/ { definitions = 1; next }
+            /^[^ ]/ { definitions = 0 }
+            mounts || definitions { print }
+            END { if (!seen) exit 1 }
+        '
+}
+
 if [[ "$mode" == env ]]; then
     # The shell environment beats .env for every Compose command, so an
     # exported value would initialize PostgreSQL with a password .env lacks.
@@ -250,6 +266,15 @@ if [[ "$mode" == env ]]; then
         fi
         existing_volumes+=("$volume")
     done
+    if ((${#existing_volumes[@]} == 0)); then
+        storage=$(postgres_storage) || die "cannot read the PostgreSQL storage configuration"
+        standard=$(postgres_storage -f docker-compose.yml) || die "cannot read the default PostgreSQL storage configuration"
+        if [[ "$storage" != "$standard" ]]; then
+            [[ -n "$kept_password" ]] ||
+                die "custom PostgreSQL storage may already contain a database; set POSTGRES_PASSWORD in $env_file to its password before rerunning"
+            existing_volumes+=("custom storage")
+        fi
+    fi
     if ((${#existing_volumes[@]})); then
         if [[ -z "$kept_password" ]]; then
             die "Compose project $project already has a PostgreSQL volume (${existing_volumes[*]}), created with an earlier password. Set POSTGRES_PASSWORD in $env_file to that password (prefixd_secret if it was never set) instead"

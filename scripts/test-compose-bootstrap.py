@@ -27,7 +27,13 @@ case "$args" in
             touch "$FAKE_LOG.blocked"
             for _ in $(seq 300); do [[ -e "$FAKE_LOG.release" ]] && break; sleep 0.1; done
         fi
-        echo "name: prefixd" ;;
+        echo "name: prefixd"
+        echo "    volumes:"
+        if [[ -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ]]; then
+            echo "      - type: bind"
+        else
+            echo "      - type: volume"
+        fi ;;
     "compose"*"config --services"*)
         # The script must ask what .env alone selects.
         [[ -z "${COMPOSE_PROFILES+set}" ]] || { echo "shell COMPOSE_PROFILES leaked" >&2; exit 98; }
@@ -559,6 +565,18 @@ class EnvFile(Harness):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("already has a PostgreSQL volume", result.stderr)
                 self.assertFalse(self.env_file().exists())
+
+    def test_custom_storage_is_not_fresh_without_volume_labels(self):
+        result = self.run_script("env", "rustbgpd", custom_storage="1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("custom PostgreSQL storage", result.stderr)
+        self.assertFalse(self.env_file().exists())
+        self.env_file().write_text("POSTGRES_PASSWORD=kept\n")
+        result = self.run_script("env", "rustbgpd", custom_storage="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.env_file().read_text(), "POSTGRES_PASSWORD=kept\nCOMPOSE_PROFILES=rustbgpd\n"
+        )
 
     def test_selector_preserved_existing_volume_unset_and_failures(self):
         for fake in ("pg_volume", "pg18_volume"):

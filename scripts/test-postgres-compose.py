@@ -190,6 +190,15 @@ class PostgresCompose(unittest.TestCase):
                 self.compose("up", "-d", "--wait", "postgres")
                 old = self.seed(16)
                 shutil.copy(ROOT / base.name, base)
+                before = self.dotenv.read_bytes()
+                subprocess.run(
+                    ["scripts/compose-bootstrap.sh", "env", "rustbgpd"],
+                    cwd=self.root,
+                    env=self.env,
+                    check=True,
+                    timeout=60,
+                )
+                self.assertEqual(self.dotenv.read_bytes(), before)
                 self.compose("up", "-d")
                 self.healthy("postgres")
                 self.assertEqual(self.identity(16), old)

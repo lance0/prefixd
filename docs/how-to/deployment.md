@@ -692,8 +692,10 @@ both images so checkout updates bring minor fixes without changing majors.
 on November 9, 2028. [Move an existing 16 database](upgrading.md#postgresql-16-to-18)
 before then. Changing the selector alone does not transfer data.
 
-Existing clusters can keep their bind mounts and `PGDATA`. For a new
-installation with custom storage, mount the **same directory twice**: for
+Existing clusters can keep their bind mounts and `PGDATA`. If an override
+changes PostgreSQL storage, bootstrap requires the password in `.env` and
+leaves an absent major selector unset (16). For a new installation with
+custom storage, choose the major explicitly and mount the **same directory twice**: for
 16, at `/var/lib/postgresql/data` and read-only at `/pg16`; for 18, at
 `/var/lib/postgresql` and read-only at `/pg18`. Keep the opposite major's
 read-only mount, too. Use the default `PGDATA` and no nested mounts during
