@@ -235,6 +235,12 @@ them at runtime has no effect. No Compose changes are required.
 
 ### Update the API clients
 
+Upgrade the controller before using the new [audit filters](../reference/api.md#list-audit-entries)
+with `prefixdctl audit list`. Older controllers ignore unknown filters and
+can return more entries than requested.
+Allow two additional database connections per controller for audit searches.
+Handle `503` by retrying later with a narrower time range.
+
 [Reinstall the bundled script](detectors/fastnetmon.md#installation) on each
 FastNetMon host. Keep `curl` and `jq` installed. Older controllers and proxies
 that strip the JSON `code` field can prevent HTTP retries and leave withdrawal
