@@ -473,6 +473,14 @@ pub trait RepositoryTrait: Send + Sync {
         .await
     }
     async fn list_events_filtered(&self, params: &EventListParams) -> Result<Vec<AttackEvent>>;
+    /// The highest reported rates per source, victim, vector and step, of events
+    /// stored from `first` until before `now`. The steps start at `first`.
+    async fn reported_rates(
+        &self,
+        first: DateTime<Utc>,
+        now: DateTime<Utc>,
+        step: chrono::TimeDelta,
+    ) -> Result<Vec<crate::domain::StepRates>>;
     /// Record what ingestion did with a stored event, preserving committed
     /// mitigation IDs. Final outcomes are write-once; a failed ban may recover.
     /// `fence` is checked right before COMMIT, as for `begin_withdrawal`.

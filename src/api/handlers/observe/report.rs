@@ -107,7 +107,7 @@ pub async fn list_observed_rules(
         event_id: query.event_id,
         result: query.result,
     };
-    let page = match report(&state, |repo| async move {
+    let page = match report(&state, "observed rule report", |repo| async move {
         repo.list_observed_rules(&params).await
     })
     .await
@@ -133,9 +133,13 @@ pub async fn list_observed_rules(
     .into_response())
 }
 
-// Neither report queues for a turn or shares a connection with real work.
-async fn report<T, F: Future<Output = crate::error::Result<T>> + Send>(
+// No report queues for a turn or shares a connection with real work.
+pub(in crate::api::handlers) async fn report<
+    T,
+    F: Future<Output = crate::error::Result<T>> + Send,
+>(
     state: &AppState,
+    name: &'static str,
     read: impl FnOnce(Arc<dyn crate::db::RepositoryTrait>) -> F + Send,
 ) -> Result<T, AppError> {
     let busy = || AppError(PrefixdError::StorageUnavailable);
@@ -149,7 +153,7 @@ async fn report<T, F: Future<Output = crate::error::Result<T>> + Send>(
         .await
         .map_err(|_| busy())?
         .map_err(|error| {
-            log_server_error(&error, "observed rule report");
+            log_server_error(&error, name);
             busy()
         })
 }
@@ -219,7 +223,7 @@ pub async fn observed_totals(
     }
     let pop = &state.settings.pop;
     let books = &state.playbooks;
-    let totals = match report(&state, |repo| async move {
+    let totals = match report(&state, "observed rule report", |repo| async move {
         let observing = books
             .read()
             .await

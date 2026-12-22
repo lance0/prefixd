@@ -104,6 +104,7 @@ pub struct AppState {
     pub(crate) event_preview_slots: tokio::sync::Semaphore,
     /// Records what observing playbooks would have done (ADR 044).
     pub(crate) observer: crate::api::handlers::Observer,
+    pub(crate) attack_rates: crate::api::handlers::RateCache,
     /// WebSocket broadcast channel for real-time updates
     pub ws_broadcast: broadcast::Sender<WsMessage>,
     /// Server start time for uptime calculation
@@ -361,6 +362,7 @@ impl AppState {
 
         Ok(Arc::new(Self {
             observer: crate::api::handlers::Observer::new(repo.clone()),
+            attack_rates: Default::default(),
             settings,
             inventory: RwLock::new(inventory),
             playbooks: RwLock::new(playbooks),

@@ -1848,6 +1848,46 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
+    async fn reported_rates(
+        &self,
+        first: chrono::DateTime<Utc>,
+        now: chrono::DateTime<Utc>,
+        step: chrono::TimeDelta,
+    ) -> Result<Vec<crate::domain::StepRates>> {
+        let events = self.events.lock().unwrap();
+        let mut groups = HashMap::new();
+        for event in events.iter() {
+            let ban = event.action == "ban";
+            if event.ingested_at < first
+                || event.ingested_at >= now
+                || ban && event.bps.or(event.pps).is_none()
+            {
+                continue;
+            }
+            let steps = (event.ingested_at - first).num_seconds() / step.num_seconds();
+            let group = groups
+                .entry((&event.source, &event.victim_ip, &event.vector, steps))
+                .or_insert_with(|| crate::domain::StepRates {
+                    source: event.source.clone(),
+                    victim_ip: event.victim_ip.clone(),
+                    vector: event.vector.parse().unwrap(),
+                    step: first + step * steps as i32,
+                    bps: None,
+                    pps: None,
+                    reported_at: None,
+                    unban_at: None,
+                });
+            if ban {
+                group.bps = group.bps.max(event.bps);
+                group.pps = group.pps.max(event.pps);
+                group.reported_at = group.reported_at.max(Some(event.ingested_at));
+            } else {
+                group.unban_at = group.unban_at.max(Some(event.ingested_at));
+            }
+        }
+        Ok(groups.into_values().collect())
+    }
+
     async fn insert_scrubber_audit(
         &self,
         entry: &AuditEntry,

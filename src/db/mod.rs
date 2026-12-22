@@ -65,7 +65,7 @@ pub async fn init_postgres_pool(connection_string: &str) -> Result<PgPool> {
     Ok(pool)
 }
 
-/// Two connections for everything about observed rules (ADR 044), so that work
+/// Two connections for observed rules (ADR 044) and attack rates, so that work
 /// never takes one from a real ban. Opened when first needed.
 pub fn observation_pool(connection_string: &str) -> Result<PgPool> {
     Ok(PgPoolOptions::new()
