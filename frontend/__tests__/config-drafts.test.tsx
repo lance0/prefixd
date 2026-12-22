@@ -10,7 +10,7 @@ import { CommandPalette } from "@/components/dashboard/command-palette"
 import { UserMenu } from "@/components/user-menu"
 import { diffLines } from "@/lib/config-revision"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
-import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -43,6 +43,22 @@ const correlation = (window: number, weight = 1, description = "old"): Correlati
   default_weight: 1,
   sources: { fastnetmon: { weight, type: "detector", confidence_mapping: {} } },
   webhook_adapters: [adapter(description)],
+})
+
+const twoSources = (window = 300): CorrelationConfig => ({
+  ...correlation(window),
+  sources: {
+    fastnetmon: { weight: 1, type: "detector", confidence_mapping: {} },
+    alertmanager: { weight: 0.8, type: "telemetry", confidence_mapping: {} },
+  },
+})
+
+const twoAdapters = (otherDescription: string): CorrelationConfig => ({
+  ...correlation(300),
+  webhook_adapters: [
+    adapter("radware-description"),
+    { ...adapter(otherDescription), name: "other" },
+  ],
 })
 
 type DocumentPath = typeof PLAYBOOKS | typeof ALERTING | typeof CORRELATION
@@ -219,6 +235,7 @@ describe.each(editors)("$name", (editor) => {
     await draftIn(editor)
     documents.set(path, "rev-b", editor.body(values.theirs))
     fireEvent.click(editor.save())
+    confirmSaveReview()
 
     expect(await screen.findByText(CHANGED)).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText("Saving is off until you load the newer version.")).toBeInTheDocument())
@@ -241,6 +258,7 @@ describe.each(editors)("$name", (editor) => {
 
     type(editor, values.mine)
     fireEvent.click(editor.save())
+    confirmSaveReview()
     await waitFor(() => expect(saves(path)).toHaveLength(2))
     expect(saves(path).map((body) => body.revision)).toEqual(["rev-a", "rev-b"])
     expect(editor.saved(saves(path)[1])).toBe(values.mine)
@@ -255,6 +273,7 @@ describe.each(editors)("$name", (editor) => {
     const lockedNow = () => field.matches(":disabled, [readonly]")
     expect(lockedNow()).toBe(false)
     fireEvent.click(editor.save())
+    confirmSaveReview()
     expect(lockedNow()).toBe(true)
     await waitFor(() => expect(saves(path)).toHaveLength(1))
     expect(lockedNow()).toBe(true)
@@ -283,6 +302,7 @@ describe.each(editors)("$name", (editor) => {
     let down = true
     controller.route("GET", path, () => down ? failure(503) : answer())
     fireEvent.click(editor.save())
+    confirmSaveReview()
 
     expect(await screen.findByText("Saving is off until the newer version can be read.")).toBeInTheDocument()
     expect(editor.field()).toHaveDisplayValue(values.mine)
@@ -319,6 +339,7 @@ describe.each(editors)("$name", (editor) => {
       return json({ ...editor.body(values.mine), loaded_at: "2026-12-21T09:00:00Z", events: [], revision: "rev-b" })
     })
     fireEvent.click(editor.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", path)).toHaveLength(2))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     await settle()
@@ -334,6 +355,7 @@ describe.each(editors)("$name", (editor) => {
     controller.route("PUT", path, saved)
     controller.route("GET", path, () => down ? failure(503) : saved())
     fireEvent.click(editor.save())
+    confirmSaveReview()
     expect(await screen.findByText(read)).toBeInTheDocument()
     expect(saves(path)).toHaveLength(1)
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
@@ -356,6 +378,7 @@ describe("reads and saves", () => {
     documents.set(CORRELATION, "rev-b", settings.body("222"))
     controller.route("GET", CORRELATION, () => json({ config: correlation(222), loaded_at: "x", revision: "rev-b" }))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
 
     old.resolve(json({ config: correlation(300), loaded_at: "x", revision: "rev-a" }))
@@ -371,6 +394,7 @@ describe("reads and saves", () => {
       return failure(504, "gateway timeout")
     })
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
     expect(screen.getByText(/the newer version may be your own save/)).toBeInTheDocument()
     expect(settings.save()).toBeDisabled()
@@ -380,6 +404,7 @@ describe("reads and saves", () => {
     await draftIn(settings)
     documents.set(CORRELATION, "rev-b", settings.body("222"))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
     expect(screen.queryByText(/may be your own save/)).not.toBeInTheDocument()
   })
@@ -387,6 +412,7 @@ describe("reads and saves", () => {
   it("saves an HMAC adapter's variable name back with a settings change", async () => {
     await draftIn(settings)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(saves(CORRELATION)).toHaveLength(1))
     expect(saves(CORRELATION)[0].config.webhook_adapters[0].auth.secret_env).toBe("PREFIXD_WEBHOOK_RADWARE_SECRET")
     await settle()
@@ -417,6 +443,7 @@ describe("a file edited on disk", () => {
       return json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" })
     })
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     expect(await screen.findByText("This configuration file was edited on disk.")).toBeInTheDocument()
     expect(alerting.save()).toBeDisabled()
 
@@ -434,6 +461,7 @@ describe("a file edited on disk", () => {
     controller.route("PUT", ALERTING, () => conflict("file_changed"))
     controller.route("POST", "/v1/config/reload", () => json({ code: "config_invalid", error: "alerting.yaml is invalid", details: {} }, 422))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
     expect(await screen.findByText(/alerting\.yaml is invalid/)).toBeInTheDocument()
     expect(screen.getByText("This configuration file was edited on disk.")).toBeInTheDocument()
@@ -451,6 +479,7 @@ describe("a file edited on disk", () => {
     await draftIn(alerting)
     controller.route("PUT", ALERTING, () => conflict("restart_required"))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeInTheDocument()
     expect(alerting.save()).toBeDisabled()
     const restart = () => screen.queryByText("The controller must be restarted to load this configuration.")
@@ -489,6 +518,7 @@ describe("a file edited on disk", () => {
     controller.route("PUT", ALERTING, () => conflict("file_changed"))
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: waiting, timestamp: "x" }))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     const refusal = "This configuration file was edited on disk."
     expect(await screen.findByText(refusal)).toBeInTheDocument()
     await waitFor(() => expect(button("Reload configuration")).toBeEnabled())
@@ -517,6 +547,7 @@ describe("the draft in the review", () => {
     fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://hooks.example.net/typed-secret" } })
     documents.set(ALERTING, "rev-b", alerting.body("#theirs"))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     const { mine } = await openReview()
     expect(mine).toHaveTextContent("webhook_url: (typed secret, not shown)")
     expect(mine).not.toHaveTextContent("typed-secret")
@@ -578,25 +609,180 @@ describe("the draft in the review", () => {
 })
 
 describe("removing", () => {
-  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s closes when the configuration changes under it", async (name, item) => {
+  const lostUpdateCases = [
+    {
+      name: "source",
+      button: "Remove",
+      initial: twoSources(300),
+      theirs: twoSources(400),
+      check: (put: { config: CorrelationConfig }) => {
+        expect(put.config.window_seconds).toBe(400)
+        expect(put.config.sources).toHaveProperty("alertmanager")
+        expect(put.config.sources).not.toHaveProperty("fastnetmon")
+      },
+    },
+    {
+      name: "adapter",
+      button: "Remove adapter",
+      initial: twoAdapters("other-old"),
+      theirs: twoAdapters("other-new"),
+      check: (put: { config: CorrelationConfig }) => {
+        expect(put.config.webhook_adapters).toHaveLength(1)
+        expect(put.config.webhook_adapters?.[0]?.name).toBe("other")
+        expect(put.config.webhook_adapters?.[0]?.description).toBe("other-new")
+      },
+    },
+  ]
+
+  const removeFirst = (buttonName: string) => {
+    fireEvent.click(screen.getAllByRole("button", { name: buttonName })[0])
+  }
+
+  it.each(lostUpdateCases)("keeps another admin's save after canceling a $name removal", async ({ button, initial, theirs, check }) => {
+    documents.set(CORRELATION, "rev-a", { config: initial })
+    const app = configTab()
+    await screen.findAllByRole("button", { name: button })
+    removeFirst(button)
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    documents.set(CORRELATION, "rev-b", { config: theirs })
+    await refetch(app, "correlation-config")
+    removeFirst(button)
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    await waitFor(() => expect(saves(CORRELATION)).toHaveLength(1))
+    const put = saves(CORRELATION)[0]
+    expect(put.revision).toBe("rev-b")
+    check(put)
+  })
+
+  it.each(lostUpdateCases)("keeps another admin's save made while a $name removal confirms", async ({ button, initial, theirs, check }) => {
+    documents.set(CORRELATION, "rev-a", { config: initial })
+    const app = configTab()
+    await screen.findAllByRole("button", { name: button })
+    removeFirst(button)
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    documents.set(CORRELATION, "rev-b", { config: theirs })
+    await refetch(app, "correlation-config")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    removeFirst(button)
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    await waitFor(() => expect(saves(CORRELATION)).toHaveLength(1))
+    const put = saves(CORRELATION)[0]
+    expect(put.revision).toBe("rev-b")
+    check(put)
+  })
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s opens the review directly with its warning, then closes on a new revision", async (name, item) => {
     const app = configTab()
     fireEvent.click(await screen.findByRole("button", { name }))
-    await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+
+    const warning = name === "Remove"
+      ? `This will remove the signal source "${item}" and its weight configuration.`
+      : `This will disable the /v1/signals/webhook/${item} endpoint.`
+
+    expect(dialog).toHaveTextContent(warning)
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
     documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
     await refetch(app, "correlation-config")
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
-    expect(await screen.findByText(new RegExp(`changed while you were confirming\\. Check "${item}"`))).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(saves(CORRELATION)).toHaveLength(0)
   })
 
-  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s saves against the revision it was opened with", async (name) => {
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s saves against the revision it was opened with", async (name, item) => {
     configTab()
     fireEvent.click(await screen.findByRole("button", { name }))
     documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
-    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
-    expect(await screen.findByText(/changed while you were confirming/)).toBeInTheDocument()
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(saves(CORRELATION)[0].revision).toBe("rev-a")
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(await screen.findByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`)).toBeVisible()
+    expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
+    expect(button(name)).toBeEnabled()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s explains a file_changed conflict and offers Reload", async (name, item) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => conflict("file_changed"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText("This configuration file was edited on disk.")).toBeVisible()
+    expect(screen.getByText("Saving is off until the controller reloads the file. Your draft stays here.")).toBeVisible()
+    expect(button("Reload configuration")).toBeVisible()
+    expect(screen.queryByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`)).not.toBeInTheDocument()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s explains a restart_required conflict and offers Reload", async (name) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => conflict("restart_required"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeVisible()
+    expect(screen.getByText("Restart the controller, or put the alerting configuration in alerting.yaml and reload. Your draft stays here.")).toBeVisible()
+    expect(button("Reload configuration")).toBeVisible()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s tells the operator when an unknown removal left the version unchanged", async (name, item) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => failure(504, "gateway timeout"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText(`The controller did not confirm the removal. Check whether "${item}" is still there.`)).toBeVisible()
+    expect(screen.queryByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`)).not.toBeInTheDocument()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s tells the operator when the removal outcome is unknown", async (name, item) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => {
+      documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
+
+      return failure(504, "gateway timeout")
+    })
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`)).toBeVisible()
+    expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
+    expect(button(name)).toBeEnabled()
+  })
+
+  it.each(lostUpdateCases)("leaves no draft after canceling or superseding a $name removal", async ({ button: removeButton, initial, theirs }) => {
+    documents.set(CORRELATION, "rev-a", { config: initial })
+    const app = configTab()
+    await screen.findAllByRole("button", { name: removeButton })
+    removeFirst(removeButton)
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
+    expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true)
+    expect(confirm).not.toHaveBeenCalled()
+
+    removeFirst(removeButton)
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    documents.set(CORRELATION, "rev-b", { config: theirs })
+    await refetch(app, "correlation-config")
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
+    expect(fireEvent(window, new Event("beforeunload", { cancelable: true }))).toBe(true)
+    expect(button("Add source")).toBeEnabled()
+    expect(button("Add adapter")).toBeEnabled()
+    expect(screen.getAllByRole("button", { name: "Edit" })[0]).toBeEnabled()
+  })
+
+  it.each(["Remove", "Remove adapter"])("%s does not open a review without a revision", async (name) => {
+    documents.set(CORRELATION, "", { config: correlation(300) })
+    configTab()
+    await screen.findByText("Saving from the dashboard is off.")
+    fireEvent.click(button(name))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(saves(CORRELATION)).toHaveLength(0)
   })
 })
 
@@ -644,6 +830,7 @@ describe("someone else signing in", () => {
     await draftBehindAuth()
     controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(settings.field()).toHaveDisplayValue("300"))
     expect(saves(CORRELATION)).toHaveLength(0)
   })
@@ -654,6 +841,7 @@ describe("someone else signing in", () => {
     const checks = controller.calls("GET", "/v1/auth/me").length
     controller.route("GET", "/v1/auth/me", () => slow.promise)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
     controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
     fireEvent.focus(window)
@@ -688,6 +876,7 @@ describe("someone else signing in", () => {
     const checks = controller.calls("GET", "/v1/auth/me").length
     controller.route("GET", "/v1/auth/me", () => slow.promise)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
     app.rerender(<p>Another page</p>)
     slow.resolve(json(operatorResponse("admin")))
@@ -699,6 +888,7 @@ describe("someone else signing in", () => {
     await draftBehindAuth()
     controller.route("GET", "/v1/auth/me", () => failure(503))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
     expect(saves(CORRELATION)).toHaveLength(0)
     expect(settings.field()).toHaveDisplayValue("111")

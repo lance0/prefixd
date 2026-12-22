@@ -3,6 +3,8 @@ import { ApiError } from "@/lib/api"
 
 export type ConflictReason = "version_changed" | "file_changed" | "restart_required"
 
+export const REVIEW_REVISION_CHANGED_MESSAGE = "The configuration changed while you were confirming. Review the newer version before saving again."
+
 /** The controller's conflict reason; unknown or missing reasons mean a newer version. */
 export function conflictReasonOf(error: Error): ConflictReason | null {
   if (!(error instanceof ApiError) || error.code !== "conflict_config_revision") return null
@@ -14,9 +16,9 @@ export function conflictReasonOf(error: Error): ConflictReason | null {
   return "version_changed"
 }
 
-/** YAML with every field the API sent; null fields, which it sends for unset options, are left out. */
-export function toYaml<T>(value: T): string {
-  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry) => entry ?? undefined)), { lineWidth: 120, noRefs: true })
+/** YAML with every field the API sent; null fields, which it sends for unset options, are left out unless preserved. */
+export function toYaml<T>(value: T, { preserveNulls = false }: { preserveNulls?: boolean } = {}): string {
+  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry) => preserveNulls ? entry : entry ?? undefined)), { lineWidth: 120, noRefs: true })
 }
 
 export interface DiffLine {

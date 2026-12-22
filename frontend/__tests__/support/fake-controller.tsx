@@ -1,5 +1,5 @@
 import { type ReactElement, type ReactNode } from "react"
-import { act, render } from "@testing-library/react"
+import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime"
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime"
 import { Toaster, toast } from "sonner"
@@ -31,6 +31,15 @@ export interface Deferred<T> {
   promise: Promise<T>
   resolve: (value: T) => void
   reject: (reason: Error) => void
+}
+
+/** Confirm the open save-review dialog. */
+export function confirmSaveReview(name: string | RegExp = /^(Save changes|Save switch to observe)$/) {
+  const dialog = screen.getAllByRole("dialog").at(-1)
+
+  if (!dialog) throw new Error("expected a save review dialog")
+
+  fireEvent.click(within(dialog).getByRole("button", { name }))
 }
 
 export function deferred<T>(): Deferred<T> {
