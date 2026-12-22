@@ -27,6 +27,11 @@ case "$args" in
             touch "$FAKE_LOG.blocked"
             for _ in $(seq 300); do [[ -e "$FAKE_LOG.release" ]] && break; sleep 0.1; done
         fi
+        major=${PREFIXD_POSTGRES_MAJOR:-}
+        if [[ -z "$major" && -f .env ]]; then
+            major=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?PREFIXD_POSTGRES_MAJOR[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)
+        fi
+        major=${major:-16}
         echo "name: prefixd"
         echo "services:"
         echo "  postgres:"
@@ -35,12 +40,26 @@ case "$args" in
         if [[ -n "${FAKE_PGDATA:-}" ]]; then
             echo "      PGDATA: $FAKE_PGDATA"
         fi
-        echo "    image: postgres:16.16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        if [[ "$major" == 18 ]]; then
+            echo "    image: postgres:18.7-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        else
+            echo "    image: postgres:16.16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        fi
         echo "    volumes:"
-        if [[ ( -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ) || -n "${FAKE_EDITED_BASE:-}" ]]; then
+        if [[ -n "${FAKE_STORAGE_TARGET:-}" ]]; then
+            echo "      - type: bind"
+            echo "        source: /custom/storage"
+            echo "        target: $FAKE_STORAGE_TARGET"
+        elif [[ ( -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ) || -n "${FAKE_EDITED_BASE:-}" ]]; then
             echo "      - type: bind"
             echo "        source: /custom/storage"
             echo "        target: /var/lib/postgresql/data"
+        elif [[ "$major" == 18 ]]; then
+            echo "      - type: volume"
+            echo "        source: postgres18-data"
+            echo "        target: /var/lib/postgresql"
+            echo "        volume:"
+            echo "          nocopy: true"
         else
             echo "      - type: volume"
             echo "        source: postgres-data"
@@ -629,6 +648,24 @@ class EnvFile(Harness):
         result = self.run_script("env", "rustbgpd", volume_names="one,two")
         self.assertEqual(result.returncode, 1)
         self.assertIn("Refusing to guess which storage", result.stderr)
+
+    def test_pgdata_mount_is_storage_and_not_unreadable(self):
+        self.env_file().write_text("POSTGRES_PASSWORD=kept\n")
+        result = self.run_script("env", "rustbgpd", pgdata="/db/cluster", storage_target="/db")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.env_file().read_text(), "POSTGRES_PASSWORD=kept\nCOMPOSE_PROFILES=rustbgpd\n"
+        )
+
+    def test_existing_selector_18_without_password_is_fresh(self):
+        self.env_file().write_text("PREFIXD_POSTGRES_MAJOR=18\n")
+        result = self.run_script("env", "rustbgpd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(
+            self.env_file().read_text(),
+            r"^PREFIXD_POSTGRES_MAJOR=18\nPOSTGRES_PASSWORD=[0-9a-f]{64}\nCOMPOSE_PROFILES=rustbgpd\n$",
+        )
+        self.assertIn("Kept PREFIXD_POSTGRES_MAJOR=18", result.stdout)
 
     def test_init_mount_is_not_custom_storage(self):
         result = self.run_script("env", "rustbgpd", init_mount="1")

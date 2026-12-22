@@ -197,12 +197,12 @@ write_env() {
 
 # Labels cannot identify a bind mount or external volume. Compare only storage
 # mounts (at or below /var/lib/postgresql) and the volume definitions they use.
-# Init scripts, certificates and other unrelated mounts are ignored. Never
-# print the model.
+# Init scripts, certificates and other unrelated mounts are ignored. Compare
+# with the shipped 16 layout, not the selector in .env. Never print the model.
 postgres_storage() {
-    POSTGRES_PASSWORD=unused docker compose config --format yaml postgres |
+    POSTGRES_PASSWORD=unused PREFIXD_POSTGRES_MAJOR=16 docker compose config --format yaml postgres |
         awk '
-            /^      PGDATA:/ { print }
+            /^      PGDATA:/ { print; seen = 1 }
             /^      - type:/ { mount = $0; next }
             /^        source:/ { mount = mount "\n" $0; volume = $2 ":" }
             /^        target: \/var\/lib\/postgresql(\/|$)/ { print mount; print; used[volume]; seen = 1 }

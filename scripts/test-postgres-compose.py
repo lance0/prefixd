@@ -70,9 +70,34 @@ class PostgresCompose(unittest.TestCase):
             self.dotenv.write_text(
                 f"POSTGRES_PASSWORD={uuid.uuid4().hex}\nCOMPOSE_PROFILES={profile}\n"
             )
-        self.addCleanup(
-            self.compose, "down", "-t", "2", "-v", "--remove-orphans", root=self.root, env=self.env
+        self.addCleanup(self.cleanup_project, self.root, self.env)
+
+    def cleanup_project(self, root, env):
+        project = env["COMPOSE_PROJECT_NAME"]
+
+        def docker(*args):
+            return subprocess.run(
+                ["docker", *args],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=True,
+            ).stdout.split()
+
+        containers = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}")
+        if containers:
+            docker("rm", "-f", *containers)
+        volumes = docker(
+            "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"
         )
+        if volumes:
+            docker("volume", "rm", *volumes)
+        networks = docker(
+            "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"
+        )
+        if networks:
+            docker("network", "rm", *networks)
 
     def compose(self, *args, root=None, env=None, check=True):
         result = subprocess.run(
