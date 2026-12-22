@@ -1,4 +1,4 @@
-import type { ConfigPlaybook } from "./api"
+import type { ConfigPlaybook, JsonValue } from "./api"
 
 /** A playbook without a mode is enforced; this is also what older controllers send. */
 export function playbookMode(playbook: ConfigPlaybook): "enforce" | "observe" {
@@ -21,11 +21,31 @@ function withoutMode(playbook: ConfigPlaybook): Omit<ConfigPlaybook, "mode"> {
   return rest
 }
 
+type JsonRecord = { [key: string]: JsonValue | undefined }
+
+function orderedJson(_key: string, value: JsonValue | undefined): JsonValue | undefined {
+  if (value instanceof Object && !Array.isArray(value)) {
+    // SAFETY: the replacer receives values from JSON-compatible playbook objects.
+    const record = value as JsonRecord
+    const ordered: { [key: string]: JsonValue } = {}
+
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key]
+
+      if (entry !== null && entry !== undefined) ordered[key] = entry
+    }
+
+    return ordered
+  }
+
+  return value ?? undefined
+}
+
 function samePlaybookExceptMode(a: ConfigPlaybook, b: ConfigPlaybook): boolean {
   const left = withoutMode(withExplicitMode(a))
   const right = withoutMode(withExplicitMode(b))
 
-  return JSON.stringify(left, (_key, entry) => entry ?? undefined) === JSON.stringify(right, (_key, entry) => entry ?? undefined)
+  return JSON.stringify(left, orderedJson) === JSON.stringify(right, orderedJson)
 }
 
 export function samePlaybook(a: ConfigPlaybook, b: ConfigPlaybook): boolean {

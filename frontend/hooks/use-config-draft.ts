@@ -30,7 +30,7 @@ export interface ConfigDraft<T> {
   end: () => void
   /** True once saved, false when refused by a conflict; throws any other failure. */
   save: (put: (revision: string) => Promise<T>) => Promise<boolean>
-  /** Records a conflict or unknown result from a request that wrote nothing; true when refused by a conflict. */
+  /** Records a conflict or unknown result from a check-only request that wrote nothing; true when refused by a conflict. */
   refuse: (cause: unknown) => Promise<boolean>
   retry: () => Promise<void>
   /** Loads the file from disk on the controller, then reads the result. */
@@ -139,14 +139,14 @@ export function useConfigDraft<T extends { revision: string }>(
     }
   }
 
-  const recordFailure = async (cause: unknown): Promise<ConflictReason | null> => {
+  const recordFailure = async (cause: unknown, wrote: boolean): Promise<ConflictReason | null> => {
     const failure = asError(cause)
     const reason = conflictReasonOf(failure)
     const unknown = requestOutcomeUnknown(failure)
 
     if (reason) setRefused(reason)
 
-    if (unknown) setMaybeOwn(true)
+    if (unknown && wrote) setMaybeOwn(true)
 
     if (reason || unknown) await latest()
 
@@ -186,7 +186,7 @@ export function useConfigDraft<T extends { revision: string }>(
       return true
     } catch (cause) {
       const failure = asError(cause)
-      const reason = await recordFailure(failure)
+      const reason = await recordFailure(failure, true)
 
       if (!reason) throw failure
 
@@ -236,7 +236,7 @@ export function useConfigDraft<T extends { revision: string }>(
     start,
     end,
     save,
-    refuse: async (cause: unknown) => (await recordFailure(cause)) !== null,
+    refuse: async (cause: unknown) => (await recordFailure(cause, false)) !== null,
     retry: async () => { await latest() },
     reload,
   }

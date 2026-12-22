@@ -39,7 +39,6 @@ export function PlaybookSwitchDialog({
   reports,
   busy,
   notice,
-  error,
   onCancel,
   onConfirm,
   returnFocus,
@@ -48,7 +47,6 @@ export function PlaybookSwitchDialog({
   reports: ObserveSwitchReport[]
   busy: boolean
   notice?: string
-  error?: string[]
   onCancel: () => void
   onConfirm: (confirmations: ConfirmedTakeover[]) => void | Promise<void>
   returnFocus?: RefObject<HTMLElement | null>
@@ -96,11 +94,6 @@ export function PlaybookSwitchDialog({
         </AlertDialogHeader>
         <div role="region" aria-label="Switch details" tabIndex={0} className="min-h-0 flex-1 space-y-4 overflow-y-auto py-4 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {notice ? <p role="status" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-foreground">{notice}</p> : null}
-          {error && error.length > 0 ? (
-            <div role="alert" className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-              {error.map((message, index) => <p key={`${message}-${index}`} className={index ? "font-mono" : "font-medium"}>{message}</p>)}
-            </div>
-          ) : null}
           {reports.map((report, index) => {
             const rulesUnknown = report.live_rules === null || report.live_rule_count === null || report.unattributed_rule_count === null
             const takeovers = report.may_take_over

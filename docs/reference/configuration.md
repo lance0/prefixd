@@ -1878,10 +1878,15 @@ refuses the save and the dashboard shows its message. The sample preview lists
 observing playbooks separately and marks a trial `too_large` only when its
 rules exceed the 256-rule preview limit; other refusals show their reason.
 **Mitigate now** skips observing playbooks and says when only an observing
-playbook matches; it does not prefill from one. The correlation settings label
-observing playbook overrides. A reload reports the playbooks the file moved to
-observe, their takeover consequences, and when the controller says the switch
-list may be incomplete.
+playbook matches; it does not prefill from one. When a match changes and no
+enforced playbook supplies an action, the action must be chosen. A refresh
+leaves the fields in place and blocks checks and creation until the vector is
+chosen again if prefilled values came from a playbook that no longer matches;
+changing the destination or ports clears unedited prefilled fields. A confirmed
+save failure stays visible in the workspace, and another attempt checks the
+switch again. The correlation settings label observing playbook overrides. A
+reload reports the playbooks the file moved to observe, their takeover
+consequences, and when the controller says the switch list may be incomplete.
 
 This example gives one customer a higher police rate, adds a blackhole when
 FastNetMon reports a very large attack on that customer, and polices everything

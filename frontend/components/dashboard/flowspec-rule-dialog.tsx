@@ -36,7 +36,7 @@ export interface RuleForm {
   confirmDestinationAny?: boolean
   victimIp: string
   protocol: string
-  action: "discard" | "police" | "mark"
+  action: "" | "discard" | "police" | "mark"
   dscp?: string
   rateBps: string
   dstPorts: string
@@ -166,7 +166,9 @@ export function validateRule(form: RuleForm, guardrails: RuleGuardrails): RuleEr
     errors.protocol = "Protocol does not match the destination's address family."
   }
 
-  if (form.action === "mark") {
+  if (form.action === "") {
+    errors.action = "Choose an action."
+  } else if (form.action === "mark") {
     if (!form.routingScope || form.routingScope === "global" || form.sourceOnly) errors.action = "Marking requires a VPN destination rule."
 
     if (!/^\d{1,2}$/.test(form.dscp ?? "") || Number(form.dscp) > 63) errors.dscp = "Enter an exact DSCP value from 0 to 63."
@@ -241,7 +243,8 @@ export function toRequest(form: RuleForm): CreateFlowSpecRequest {
   const request: CreateFlowSpecRequest = {
     victim_ip: form.victimIp.trim(),
     protocol: form.protocol,
-    action: form.action,
+    // SAFETY: validation blocks an empty action before any request is sent.
+    action: form.action as CreateFlowSpecRequest["action"],
     ttl_seconds: Number(form.ttl),
     reason: form.reason,
   }
@@ -366,24 +369,64 @@ const REASON_PREFIX = "Mitigate now: "
 
 /**
  * Writes the picker's fields into the form, except the ones the operator has edited since
- * choosing the vector. Rerun when the destination or ports change, since both can select a
- * different playbook or protocol family.
+ * choosing the vector, and clears picker-filled fields the new match no longer supplies.
+ * Rerun when the destination or ports change, since both can select a different playbook or
+ * protocol family.
  */
-export function applyPrefill(form: RuleForm, vector: string, playbooks: ConfigPlaybook[], own: ReadonlySet<keyof RuleForm>): RuleForm {
+export function applyPrefill(
+  form: RuleForm,
+  vector: string,
+  playbooks: ConfigPlaybook[],
+  own: ReadonlySet<keyof RuleForm>,
+  filled: Set<keyof RuleForm>,
+): RuleForm {
   const next = playbookPrefill(vector, playbooks, form)
   const result = { ...form }
 
-  if (next.fields.protocol !== undefined && !own.has("protocol")) result.protocol = next.fields.protocol
+  if (own.has("protocol")) {
+    filled.delete("protocol")
+  } else if (next.fields.protocol !== undefined) {
+    result.protocol = next.fields.protocol
+    filled.add("protocol")
+  }
 
-  if (next.fields.action !== undefined && !own.has("action")) result.action = next.fields.action
+  if (own.has("action")) {
+    filled.delete("action")
+  } else if (next.fields.action !== undefined) {
+    result.action = next.fields.action
+    filled.add("action")
+  } else {
+    // No enforced playbook supplies an action; never fall back to the blank form's discard.
+    result.action = ""
+    filled.delete("action")
+  }
 
-  if (next.fields.rateBps !== undefined && !own.has("rateBps")) result.rateBps = next.fields.rateBps
+  if (own.has("rateBps")) {
+    filled.delete("rateBps")
+  } else if (next.fields.rateBps !== undefined) {
+    result.rateBps = next.fields.rateBps
+    filled.add("rateBps")
+  } else if (filled.has("rateBps")) {
+    result.rateBps = EMPTY_FORM.rateBps
+    filled.delete("rateBps")
+  }
 
-  if (next.fields.ttl !== undefined && !own.has("ttl")) result.ttl = next.fields.ttl
+  if (own.has("ttl")) {
+    filled.delete("ttl")
+  } else if (next.fields.ttl !== undefined) {
+    result.ttl = next.fields.ttl
+    filled.add("ttl")
+  } else if (filled.has("ttl")) {
+    result.ttl = DEFAULT_TTL_SECONDS
+    filled.delete("ttl")
+  }
 
   // A reason the operator typed is kept; one the picker wrote follows the playbook.
-  if (!own.has("reason") && (!form.reason || form.reason.startsWith(REASON_PREFIX))) {
+  if (own.has("reason")) {
+    filled.delete("reason")
+  } else {
     result.reason = `${REASON_PREFIX}${vector}${next.playbook ? ` (playbook ${next.playbook})` : ""}`
+    filled.add("reason")
   }
 
   return result
@@ -426,6 +469,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const [appliedPrefill, setAppliedPrefill] = useState<{ playbook: string | null; key: string } | null>(null)
   // Fields the operator changed after choosing a vector; a later prefill leaves them alone.
   const ownEdits = useRef(new Set<keyof RuleForm>())
+  // Fields the picker filled; a match change clears the ones the operator has not edited.
+  const pickerFilled = useRef(new Set<keyof RuleForm>())
   const [touched, setTouched] = useState<Set<keyof RuleForm>>(new Set())
   const [submitted, setSubmitted] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -456,7 +501,9 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     if (form.action === "mark") throw new Error("Source-only marking is unavailable.")
 
     const request: SourceOnlyVpnRequest = {
-      scope: scopeName, src_prefix: form.srcPrefix.trim(), protocol: form.protocol, action: form.action,
+      scope: scopeName, src_prefix: form.srcPrefix.trim(), protocol: form.protocol,
+      // SAFETY: validation blocks an empty action before this request is built.
+      action: form.action as SourceOnlyVpnRequest["action"],
       ttl_seconds: Number(form.ttl), reason: form.reason,
     }
 
@@ -498,14 +545,18 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     const matchInput = field === "victimIp" || field === "dstPorts"
 
     // A typed reason stays the operator's even before a vector is chosen.
-    if ((vector || field === "reason") && !matchInput) ownEdits.current.add(field)
+    if ((vector || field === "reason") && !matchInput) {
+      ownEdits.current.add(field)
+      pickerFilled.current.delete(field)
+    }
+
     const next = { ...form, [field]: value }
 
     if (vector && matchInput) {
       const nextPrefill = playbookPrefill(vector, playbooks?.playbooks ?? [], next)
 
       setAppliedPrefill({ playbook: nextPrefill.playbook, key: prefillKey(nextPrefill) })
-      setForm(applyPrefill(next, vector, playbooks?.playbooks ?? [], ownEdits.current))
+      setForm(applyPrefill(next, vector, playbooks?.playbooks ?? [], ownEdits.current, pickerFilled.current))
     } else {
       setForm(next)
     }
@@ -519,6 +570,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     setVector("")
     setAppliedPrefill(null)
     ownEdits.current = new Set()
+    pickerFilled.current = new Set()
     setTouched(new Set())
     setSubmitted(false)
     setError(null)
@@ -530,19 +582,24 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     invalidateAdmission()
     setVector(value)
     ownEdits.current = new Set(ownEdits.current.has("reason") ? ["reason"] : [])
+
+    if (ownEdits.current.has("reason")) pickerFilled.current.delete("reason")
     const nextPrefill = playbookPrefill(value, playbooks?.playbooks ?? [], form)
 
     setAppliedPrefill({ playbook: nextPrefill.playbook, key: prefillKey(nextPrefill) })
-    setForm(applyPrefill(form, value, playbooks?.playbooks ?? [], ownEdits.current))
+    setForm(applyPrefill(form, value, playbooks?.playbooks ?? [], ownEdits.current, pickerFilled.current))
   }
 
   const prefill = fromPlaybook && vector ? playbookPrefill(vector, playbooks?.playbooks ?? [], form) : null
   const appliedCurrent = prefill !== null && appliedPrefill?.key === prefillKey(prefill)
 
+  const stalePickerFields = appliedPrefill !== null && !appliedCurrent && appliedPrefill.playbook !== null &&
+    pickerFilled.current.size > 0
+
   const handleCheckAdmission = async () => {
     setSubmitted(true)
 
-    if (!isValid || isChecking || isSubmitting) return
+    if (!isValid || stalePickerFields || isChecking || isSubmitting) return
     const generation = ++admissionGeneration.current
     setIsChecking(true)
     setAdmission(null)
@@ -621,7 +678,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     event.preventDefault()
     setSubmitted(true)
 
-    if (!isValid || isSubmitting) return
+    if (!isValid || stalePickerFields || isSubmitting) return
     setError(null)
     setIsSubmitting(true)
     setIsChecking(false)
@@ -723,7 +780,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   )
 
   const handleCreateAnyway = async () => {
-    if (pendingPreview === undefined || isSubmitting) return
+    if (pendingPreview === undefined || stalePickerFields || isSubmitting) return
     await createRule(pendingPreview)
   }
 
@@ -885,10 +942,10 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="fs-action">Action</Label>
-              <Select value={form.action} onValueChange={(value) => { if (value === "discard" || value === "police" || value === "mark") update("action", value) }}>
-                <SelectTrigger id="fs-action" className="h-9" aria-invalid={Boolean(shown("action"))} aria-describedby={describedBy("action", "fs-action")}>
-                  <SelectValue />
-                </SelectTrigger>
+            <Select value={form.action} onValueChange={(value) => { if (value === "discard" || value === "police" || value === "mark") update("action", value) }}>
+              <SelectTrigger id="fs-action" className="h-9" aria-invalid={Boolean(shown("action"))} aria-describedby={describedBy("action", "fs-action")}>
+                <SelectValue placeholder="Choose action…" />
+              </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="discard">discard</SelectItem>
                   <SelectItem value="police">police</SelectItem>
@@ -1038,7 +1095,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           <section aria-labelledby="fs-admission-title" className="space-y-3 rounded-md border p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 id="fs-admission-title" className="text-xs font-semibold">Controller admission</h3>
-              <Button type="button" variant="outline" size="sm" onClick={handleCheckAdmission} disabled={isChecking || isSubmitting}>
+              <Button type="button" variant="outline" size="sm" onClick={handleCheckAdmission} disabled={isChecking || isSubmitting || stalePickerFields}>
                 {isChecking && <RefreshCw className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
                 {isChecking ? "Checking…" : "Check admission"}
               </Button>
@@ -1105,7 +1162,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                 )}
               </Button>
             ) : (
-              <Button type="submit" size="sm" disabled={isSubmitting || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
+              <Button type="submit" size="sm" disabled={isSubmitting || stalePickerFields || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
                 {isSubmitting ? (
                   <>
                     <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />

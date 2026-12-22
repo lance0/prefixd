@@ -296,7 +296,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts observing playbooks and notes that live reports are not recorded yet.
   The YAML editor requires an explicit mode on every edited entry and warns
   when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
-  skips observing playbooks and says when only an observer matches.
+  skips observing playbooks and says when only an observer matches, clears
+  unedited playbook defaults when the match changes, and requires choosing an
+  action when none is supplied. A confirmed save failure stays visible and a
+  retry checks the switch again.
   A save that makes a second switch or changes another playbook is refused by
   the controller, and the dashboard shows that message and keeps the draft.
   The switch checks the takeover list first, shows what may take over, whether

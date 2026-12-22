@@ -1,3 +1,5 @@
+import { useEffect } from "react"
+import { useSWRConfig } from "swr"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
@@ -6,7 +8,7 @@ import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { OBSERVING_LIVE_REPORTS_NOTE } from "@/components/dashboard/playbook-observe-summary"
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import type { ConfigPlaybook, ConfigPlaybooksResponse, ConfirmedTakeover, EventPreview, ObserveSwitchReport, PreviewRule } from "@/lib/api"
+import { REQUEST_OUTCOME_UNKNOWN_MESSAGE, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type EventPreview, type ObserveSwitchReport, type PreviewRule } from "@/lib/api"
 import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -59,6 +61,27 @@ function setupConfig(loaded: ConfigPlaybooksResponse) {
 
 async function openConfig() {
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+  await screen.findByText(/First enforced match wins/)
+}
+
+let deliverPlaybooks: ((next: ConfigPlaybooksResponse) => Promise<void>) | undefined
+
+function PlaybookRefreshProbe() {
+  const { mutate } = useSWRConfig()
+
+  useEffect(() => {
+    deliverPlaybooks = async (next) => {
+      await mutate("config-playbooks", next, { revalidate: false })
+    }
+
+    return () => { deliverPlaybooks = undefined }
+  }, [mutate])
+
+  return null
+}
+
+async function openConfigWithRefreshProbe() {
+  renderApp(<><ConfigPage /><PlaybookRefreshProbe /></>, { url: "/config?tab=playbooks" })
   await screen.findByText(/First enforced match wins/)
 }
 
@@ -238,6 +261,28 @@ describe("playbook mode in the editor", () => {
     fireEvent.change(textbox, { target: { value: textbox.value.replace("mode: enforce", "mode: active") } })
     expect(screen.getByText('Playbook "edge": mode must be enforce or observe')).toBeVisible()
     expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()
+  })
+
+  it("treats reordered YAML keys as unchanged when transferred to the form", async () => {
+    setupConfig(file([playbook("edge")]))
+    await openConfig()
+    fireEvent.click(screen.getByRole("button", { name: "YAML" }))
+    const yamlBox = screen.getByLabelText("Playbooks YAML")
+
+    if (!(yamlBox instanceof HTMLTextAreaElement)) throw new Error("expected YAML textarea")
+    fireEvent.change(yamlBox, { target: { value: `playbooks:
+  - steps:
+      - ttl_seconds: 120
+        rate_bps: 8000000
+        action: police
+    match:
+      vector: udp_flood
+    mode: enforce
+    name: edge
+` } })
+    fireEvent.click(screen.getByRole("button", { name: "Form" }))
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
   })
 
   it("round-trips mode between YAML and the form and saves it from YAML", async () => {
@@ -626,6 +671,142 @@ describe("switching to observe", () => {
     }, 400)))
     expect(await screen.findByText(MIXED_SWITCH_MESSAGE)).toBeVisible()
     expect(screen.getByRole("button", { name: "Form" })).toHaveAttribute("aria-pressed", "true")
+  })
+
+  it.each([
+    { label: "file_changed", unexpected: "This configuration file was edited on disk." },
+    { label: "400", unexpected: "switch refused now" },
+    { label: "timeout", unexpected: "timed out" },
+  ])("ignores a canceled check answer ($label) after a refresh and edit", async ({ label, unexpected }) => {
+    const loaded = file([playbook("edge")])
+    let current = loaded
+    setupConfig(loaded)
+    controller.route("GET", PLAYBOOKS, () => json(current))
+    const pending = deferred<Response>()
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+
+      if (!body.check_only) throw new Error("only the check should be sent")
+
+      return pending.promise
+    })
+    await openConfig()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
+    current = { ...loaded, loaded_at: "2026-12-22T08:05:00Z" }
+    const reads = controller.calls("GET", PLAYBOOKS).length
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await waitFor(() => expect(controller.calls("GET", PLAYBOOKS).length).toBeGreaterThan(reads))
+    await waitFor(() => expect(screen.getByRole("button", { name: "YAML" })).toBeEnabled())
+    fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "" } })
+    expect(await screen.findByText('Playbook "edge" step 1: TTL must be 1-86400 seconds')).toBeVisible()
+
+    await act(async () => {
+      if (label === "file_changed") {
+        pending.resolve(json({ code: "conflict_config_revision", error: "configuration changed", details: { reason: "file_changed" } }, 409))
+      } else if (label === "400") {
+        pending.resolve(json({ code: "validation_failed", error: "validation failed", details: { errors: ["switch refused now"] } }, 400))
+      } else {
+        pending.reject(new Error("timed out"))
+      }
+    })
+    await waitFor(() => expect(screen.queryByText(unexpected)).not.toBeInTheDocument())
+    expect(screen.getByLabelText("Step 1 TTL (seconds)")).toHaveValue(0)
+    expect(screen.getByText('Playbook "edge" step 1: TTL must be 1-86400 seconds')).toBeVisible()
+  })
+
+  it("does not call a check-only timeout the operator's own save when a newer version exists", async () => {
+    const loaded = file([playbook("edge")])
+    let current = loaded
+    setupConfig(loaded)
+    controller.route("GET", PLAYBOOKS, () => json(current))
+    const pending = deferred<Response>()
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+
+      if (!body.check_only) throw new Error("only the check should be sent")
+
+      return pending.promise
+    })
+    await openConfig()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
+    current = file([playbook("edge")], "rev-2")
+    await act(async () => pending.reject(new Error("timed out")))
+    expect(await screen.findByText("This configuration changed while you were editing.")).toBeVisible()
+    expect(screen.queryByText(/the newer version may be your own save/)).not.toBeInTheDocument()
+  })
+
+  it("shows a confirmed save failure in the workspace after a refresh closed its confirmation and checks again on retry", async () => {
+    const loaded = file([playbook("edge"), playbook("soft"), playbook("catch-all")])
+    setupConfig(loaded)
+    const pending = deferred<Response>()
+    const sent: PutBody[] = []
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+      sent.push(body)
+
+      if (body.check_only) return json({ ...loaded, observe_switches: [switchReport()] })
+
+      return pending.promise
+    })
+    await openConfigWithRefreshProbe()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    const dialog = await screen.findByRole("alertdialog")
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    await act(async () => {
+      await deliverPlaybooks?.({ ...loaded, loaded_at: "2026-12-22T08:05:00Z" })
+    })
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await act(async () => pending.resolve(json({
+      code: "validation_failed", error: "validation failed", details: { errors: ["switch refused now"] },
+    }, 400)))
+    expect(await screen.findByText("switch refused now")).toBeVisible()
+    expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
+    expect(screen.getByRole("button", { name: /Save all/ })).toBeEnabled()
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(sent).toHaveLength(3))
+    expect(sent[2].check_only).toBe(true)
+  })
+
+  it("shows an unknown confirmed-save outcome in the workspace after a refresh closed its confirmation", async () => {
+    const loaded = file([playbook("edge"), playbook("soft"), playbook("catch-all")])
+    setupConfig(loaded)
+    const pending = deferred<Response>()
+    const sent: PutBody[] = []
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+      sent.push(body)
+
+      if (body.check_only) return json({ ...loaded, observe_switches: [switchReport()] })
+
+      return pending.promise
+    })
+    await openConfigWithRefreshProbe()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    const dialog = await screen.findByRole("alertdialog")
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    await act(async () => {
+      await deliverPlaybooks?.({ ...loaded, loaded_at: "2026-12-22T08:05:00Z" })
+    })
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await act(async () => pending.reject(new Error(REQUEST_OUTCOME_UNKNOWN_MESSAGE)))
+    expect(await screen.findByText(REQUEST_OUTCOME_UNKNOWN_MESSAGE)).toBeVisible()
+    expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
   })
 
   it("drops a running check when normal refresh sees a new loaded_at", async () => {

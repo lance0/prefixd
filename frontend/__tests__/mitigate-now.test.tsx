@@ -253,8 +253,88 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
     expect(dialog.getByText("Only observing playbooks match this vector; they install no rules. Choose the action.")).toBeVisible()
     expect(dialog.queryByText(/from playbook/)).not.toBeInTheDocument()
+    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("300")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood")
+    fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    expect(await dialog.findByText("Choose an action.")).toBeVisible()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("clears playbook defaults after a refresh makes the match observer-only and blocks stale checks", async () => {
+    const discard: ConfigPlaybook = {
+      name: "udp_discard", mode: "enforce",
+      match: { vector: "udp_flood" },
+      steps: [{ action: "discard", ttl_seconds: 600 }],
+    }
+
+    let list = [discard]
+    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
+    await openAs("operator", "/mitigations?mitigate=true")
+    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    await waitFor(() => expect(vector).toBeEnabled())
+    fireEvent.keyDown(vector, { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    expect(dialog.getByLabelText(/^TTL/)).toHaveValue("600")
+    expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood (playbook udp_discard)")
+
+    const reads = controller.calls("GET", "/v1/config/playbooks").length
+    list = [{ ...discard, mode: "observe" }]
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
+    expect(await dialog.findByText(/The playbook match changed after fields were filled/)).toBeVisible()
+    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("discard")
+    expect(dialog.getByLabelText(/^TTL/)).toHaveValue("600")
+    expect(dialog.getByRole("button", { name: "Check admission" })).toBeDisabled()
+    expect(dialog.getByRole("button", { name: "Create rule" })).toBeDisabled()
+
+    fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
+    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
+    expect(dialog.getByRole("combobox", { name: "Action" })).not.toHaveTextContent("discard")
+    expect(dialog.getByLabelText(/^TTL/)).toHaveValue("300")
+    expect(dialog.getByLabelText(/^TTL/)).not.toHaveValue("600")
+    expect(dialog.getByLabelText(/^Reason/)).toHaveValue("Mitigate now: udp_flood")
+    const previews = controller.calls("POST", "/v1/mitigations/preview").length
+    fireEvent.click(dialog.getByRole("button", { name: "Check admission" }))
+    fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    expect(await dialog.findByText("Choose an action.")).toBeVisible()
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(previews)
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("keeps a manually edited TTL after a refresh makes the match observer-only", async () => {
+    const discard: ConfigPlaybook = {
+      name: "udp_discard", mode: "enforce",
+      match: { vector: "udp_flood" },
+      steps: [{ action: "discard", ttl_seconds: 600 }],
+    }
+
+    let list = [discard]
+    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
+    await openAs("operator", "/mitigations?mitigate=true")
+    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    await waitFor(() => expect(vector).toBeEnabled())
+    fireEvent.keyDown(vector, { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "UDP flood" }))
+    fireEvent.change(dialog.getByLabelText(/^TTL/), { target: { value: "650" } })
+
+    const reads = controller.calls("GET", "/v1/config/playbooks").length
+    list = [{ ...discard, mode: "observe" }]
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
+    fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
+    expect(dialog.getByRole("combobox", { name: "Action" })).toHaveTextContent("Choose action…")
+    expect(dialog.getByLabelText(/^TTL/)).toHaveValue("650")
+    fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+    expect(await dialog.findByText("Choose an action.")).toBeVisible()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
   })
 
   it("does not label earlier fields as coming from a new match after a refresh", async () => {
