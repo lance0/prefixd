@@ -181,9 +181,9 @@ async function run() {
   void responsePromise.catch(() => {})
   await dialog.getByRole("button", { name: "Withdraw rule", exact: true }).click()
   await arrived.promise
-  await dialog.waitFor()
-  // A closed dialog stays visible during its exit animation.
-  assert.notEqual(await dialog.getAttribute("data-open"), null, "pending dialog must remain open")
+  // Base UI keeps the popup visible with data-closed during its exit animation.
+  const openDialog = dialog.and(page.locator("[data-open]:not([data-closed])"))
+  assert(await openDialog.isVisible(), "pending dialog must remain open")
   const pending = dialog.getByRole("button", { name: "Withdrawing…", exact: true })
   await pending.waitFor()
   assert(await pending.isDisabled(), "pending confirmation must be disabled")
