@@ -27,10 +27,10 @@ curl -K - --fail-with-body "$PREFIXD_URL/v1/events/preview" \
 ```
 
 Read `policy.attempts` to see which playbook won and why earlier ones failed.
-Check `policy.rules`, each rule's `check` and `policy.omitted_dst_ports` before
-enabling the detector. The preview doesn't read the adapter's field mapping. An
-adapter on a detector allowlist also needs `fields.source_id` to resolve for
-every ban, or prefixd refuses the payload.
+Check `policy.rules`, each rule's `check`, `policy.omitted_dst_ports` and
+`policy.disallowed_dst_ports` before enabling the detector. The preview doesn't
+read the adapter's field mapping. An adapter on a detector allowlist also needs
+`fields.source_id` to resolve for every ban, or prefixd refuses the payload.
 [Preview](../../reference/api.md#preview-an-attack-event) doesn't save or
 announce anything. **Policy and current checks only. Ingest checks again.**
 

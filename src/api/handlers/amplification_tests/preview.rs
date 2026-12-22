@@ -179,6 +179,121 @@ async fn split_destinations_preserve_rank_and_omissions() {
 }
 
 #[tokio::test]
+async fn ports_the_service_removes_are_listed_only_where_the_step_uses_them() {
+    let f = loaded(|_, b| {
+        for (vector, step) in [
+            (
+                "syn_flood",
+                json!({"action":"police","rate_bps":8000000,"ttl_seconds":120}),
+            ),
+            (
+                "icmp_flood",
+                json!({"action":"police","rate_bps":8000000,"ttl_seconds":120}),
+            ),
+            ("ack_flood", json!({"action":"blackhole","ttl_seconds":120})),
+        ] {
+            b.playbooks.push(
+                serde_json::from_value(
+                    json!({"name":vector,"match":{"vector":vector},"steps":[step]}),
+                )
+                .unwrap(),
+            );
+        }
+    });
+    {
+        let mut inventory = f.state.inventory.write().await;
+        let mut customers = inventory.customers.clone();
+        customers[0].prefixes.push("2001:db8::/32".into());
+        let service = &mut customers[0].services[0];
+        service.allowed_ports.tcp = (1..=9).collect();
+        let mut v6 = service.assets[0].clone();
+        v6.ip = "2001:db8::10".into();
+        service.assets.push(v6);
+        *inventory = Inventory::new(customers);
+    }
+    const WEB: &str = "203.0.113.20"; // has no UDP list
+    for victim in [VICTIM, "2001:db8::10", WEB] {
+        for (vector, dst, src, matched, disallowed, omitted) in [
+            // UDP 53 is allowed. Repeats are listed once.
+            (
+                "udp_flood",
+                vec![123, 53, 80, 123],
+                vec![],
+                vec![53],
+                vec![80, 123],
+                vec![],
+            ),
+            // TCP has its own list, and the limit of eight is a separate reason.
+            (
+                "syn_flood",
+                vec![53, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                vec![],
+                vec![1, 2],
+                vec![53],
+                vec![9],
+            ),
+            // A `rules` step matches source ports, so nothing was removed.
+            (
+                "udp_amplification",
+                vec![53, 123],
+                vec![389],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            // Without a reflector port the UDP flood playbook decides.
+            (
+                "udp_amplification",
+                vec![53, 123],
+                vec![1],
+                vec![53],
+                vec![123],
+                vec![],
+            ),
+            // A blackhole has no ports, and ICMP has no allowed ports.
+            ("ack_flood", vec![80], vec![], vec![], vec![], vec![]),
+            ("icmp_flood", vec![80], vec![], vec![80], vec![], vec![]),
+        ] {
+            if victim == WEB && vector == "syn_flood" {
+                continue;
+            }
+            let mut event =
+                json!({"source":"sample","vector":vector,"victim_ip":victim,"top_dst_ports":dst});
+            if !src.is_empty() {
+                event["top_src_ports"] = json!(src);
+            }
+            let report = preview(&f, &event).await;
+            let p = &report["policy"];
+            assert_eq!(p["status"], "selected", "{report}");
+            assert_eq!(p["omitted_dst_ports"], json!(omitted), "{report}");
+            let attempts = p["attempts"].as_array().unwrap();
+            assert!(
+                attempts
+                    .iter()
+                    .all(|attempt| attempt.get("disallowed").is_none())
+            );
+            if victim == WEB {
+                assert_eq!(p["disallowed_dst_ports"], json!([]), "{report}");
+                assert_eq!(p["disallowed_protocol"], Value::Null, "{report}");
+                continue;
+            }
+            let protocol = match vector {
+                _ if disallowed.is_empty() => Value::Null,
+                "syn_flood" => json!("tcp"),
+                _ => json!("udp"),
+            };
+            assert_eq!(p["disallowed_protocol"], protocol, "{report}");
+            assert_eq!(p["disallowed_dst_ports"], json!(disallowed), "{report}");
+            assert_eq!(
+                p["rules"][0]["match_criteria"]["dst_ports"],
+                json!(matched),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn first_failure_and_shadowing() {
     let _guard = METRICS_TEST_LOCK.lock().await;
     let f = loaded(|_, b| {
@@ -377,8 +492,11 @@ async fn disjoint_ports_and_no_match_never_widen() {
         if status == "refused" {
             assert_eq!(p["code"], "no_allowed_ports");
             assert_eq!(answer["code"], p["code"]);
+            assert_eq!(p["disallowed_dst_ports"], json!([123]));
+            assert_eq!(p["disallowed_protocol"], "udp");
             assert_eq!(p["attempts"][0]["selected"], 1);
         } else {
+            assert_eq!(p["disallowed_dst_ports"], json!([]));
             assert_eq!(answer["status"], "accepted_no_playbook");
         }
         assert!(rows(&f).await.is_empty());

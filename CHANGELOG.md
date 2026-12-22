@@ -349,7 +349,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [a draft before saving it](docs/reference/configuration.md#test-playbooks-before-you-save-them),
   with `POST /v1/events/preview` or `prefixdctl events preview`. A draft gets the
   same checks as a save. Nothing is saved or announced. Policy and current checks
-  only. Ingest checks again.
+  only. Ingest checks again. The report's `disallowed_dst_ports` and
+  `disallowed_protocol`, the dashboard and `prefixdctl` list the sample's
+  destination ports that the service's allowed UDP or TCP ports in the inventory
+  leave out. The dashboard and `prefixdctl` explain a sample refused because none
+  are allowed.
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
