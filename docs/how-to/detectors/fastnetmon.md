@@ -459,7 +459,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 400 | `validation_failed`, `malformed_json` | invalid event | error text; final |
 | 403 | `forbidden`, `source_not_bound`, `token_pop_mismatch` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |
 | 408 | `request_body_timeout` | the request body took longer than 30 seconds to arrive; nothing was accepted | the script retries the same event ID; check the network path |
-| 422 | `invalid_body` or a guardrail code such as `safelisted`, `quota_exceeded` | guardrail or VPN scope refused; the event may still be recorded | the code and error text: safelist, quota, `l3vpn` capability |
+| 422 | `invalid_body` or a guardrail code such as `safelisted`, `quota_exceeded` | guardrail or VPN scope refused; the event may still be recorded. `details.renewed` names a smaller rule that was renewed instead | the code and error text: safelist, quota, `l3vpn` capability |
 | 429 | `rate_limited`, `retry_after_seconds` | event rate limit | `http.rate_limit`; the script retries after the bounded wait |
 | 409 | `duplicate_event` with `event_outcome`; or a `conflict_*` code | completed duplicate; historical unknown outcome, speaker binding, owner or POP conflict | only a retried ban's `duplicate_event` is interpreted; other conflicts are final |
 | 500 | `internal_error`, `mutation_outcome_unknown` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
@@ -691,7 +691,11 @@ that reports destination ports follows the [destination-port selection and
 splitting rules](../../reference/api.md#destination-ports-and-splitting); a new
 event ID with the same report omits the same ports again, so only a manual rule
 or a shorter report covers omitted ports. A UDP/TCP detector discard without
-destination ports is refused. Explicit reflector source-port rules below retain
+destination ports is refused. A FastNetMon alert carries none, so a playbook for
+larger attacks can't use `discard`. If such a rule is refused while a smaller
+police rule is live, prefixd
+[renews the smaller rule](../../reference/configuration.md#keep-a-working-rule-after-a-refusal)
+and names it in the `422` body. A host unban still withdraws it. Explicit reflector source-port rules below retain
 their own matching behavior.
 
 ### UDP amplification

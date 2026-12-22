@@ -1,13 +1,25 @@
 //! The same renewal against PostgreSQL: what commits between its reads and its
 //! write wins, and a lost COMMIT is never reported as a decision.
 use super::*;
-use crate::db::turn_tests::{lock_waiter, postgres, while_waiting};
+use crate::db::turn_tests::{
+    configure_synchronous_standby, lock_waiter, postgres, wait_sync_rep, while_waiting,
+};
 use crate::db::{DbBudget, Repository, RepositoryTrait};
+use crate::error::ApiErrorCode;
 use sqlx::PgPool;
 
 /// One controller process on the shared database.
 fn controller(pool: &PgPool, clock: Option<DateTime<Utc>>, books: &str) -> Arc<AppState> {
-    let (f, _) = waiting(books, |_| {});
+    controller_with(pool, clock, books, |_| {})
+}
+
+fn controller_with(
+    pool: &PgPool,
+    clock: Option<DateTime<Utc>>,
+    books: &str,
+    tweak: impl FnOnce(&mut Settings),
+) -> Arc<AppState> {
+    let (f, _) = waiting(books, tweak);
     let state = AppState::new(
         f.state.settings.clone(),
         crate::config::parse_yaml::<Inventory>(include_str!(
@@ -57,11 +69,56 @@ async fn event_of(state: &AppState, id: &str) -> AttackEvent {
 
 async fn reset(pool: &PgPool) {
     sqlx::raw_sql(
-        "TRUNCATE mitigations, events, withdrawal_requests, signal_groups, safelist CASCADE",
+        "TRUNCATE mitigations, events, withdrawal_requests, signal_groups, safelist,
+         corroborating_signals CASCADE",
     )
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// Another controller process commits this change.
+async fn change(case: &str, other: &Arc<AppState>, before: &Mitigation) {
+    match case {
+        "operator withdrawal" => {
+            let request = crate::domain::WithdrawalRequest::new(
+                before,
+                false,
+                "operator",
+                "admin",
+                "done".into(),
+                true,
+            )
+            .unwrap();
+            other.repo.begin_withdrawal(&request, None).await.unwrap();
+        }
+        "unban" => {
+            let answer = send(other, "u1", 5, "unban").await.unwrap();
+            assert_eq!(answer.status, "withdrawn");
+        }
+        "deferred unban" => {
+            let answer = send(other, "u1", 5, "unban").await.unwrap();
+            assert_eq!(answer.status, "unban_deferred");
+        }
+        "pause" => {
+            let paused =
+                other
+                    .repo
+                    .set_automation(&before.pop, true, "admin", Some("maintenance"), None);
+            paused.await.unwrap();
+        }
+        "safelist" => {
+            let entry = format!("{VICTIM}/32");
+            let added = other.repo.insert_safelist(&entry, "admin", None);
+            added.await.unwrap();
+        }
+        "operator extension" => {
+            let mut longer = before.clone();
+            longer.expires_at += Duration::seconds(3600);
+            other.repo.update_mitigation(&longer).await.unwrap();
+        }
+        _ => {}
+    }
 }
 
 /// Each writer is another controller process that commits while the renewal
@@ -118,46 +175,7 @@ async fn a_change_committed_between_read_and_write_wins() {
         sqlx::query(lock).execute(&mut *barrier).await.unwrap();
         let changed = std::cell::Cell::new(None);
         let meanwhile = async {
-            match case {
-                "operator withdrawal" => {
-                    let request = crate::domain::WithdrawalRequest::new(
-                        &before,
-                        false,
-                        "operator",
-                        "admin",
-                        "done".into(),
-                        true,
-                    )
-                    .unwrap();
-                    other.repo.begin_withdrawal(&request, None).await.unwrap();
-                }
-                "unban" => {
-                    let answer = send(&other, "u1", 5, "unban").await.unwrap();
-                    assert_eq!(answer.status, "withdrawn");
-                }
-                "deferred unban" => {
-                    let answer = send(&other, "u1", 5, "unban").await.unwrap();
-                    assert_eq!(answer.status, "unban_deferred");
-                }
-                "pause" => {
-                    let paused =
-                        other
-                            .repo
-                            .set_automation(&pop, true, "admin", Some("maintenance"), None);
-                    paused.await.unwrap();
-                }
-                "safelist" => {
-                    let entry = format!("{VICTIM}/32");
-                    let added = other.repo.insert_safelist(&entry, "admin", None);
-                    added.await.unwrap();
-                }
-                "operator extension" => {
-                    let mut longer = before.clone();
-                    longer.expires_at += Duration::seconds(3600);
-                    other.repo.update_mitigation(&longer).await.unwrap();
-                }
-                _ => {}
-            }
+            change(case, &other, &before).await;
             changed.set(Some(row(&state, earned).await));
             barrier.commit().await.unwrap();
         };
@@ -437,4 +455,413 @@ async fn the_candidate_read_ends_with_the_budget() {
         "{result:?}"
     );
     barrier.rollback().await.unwrap();
+}
+
+/// So does the group read of a renewal after a refusal.
+#[tokio::test]
+async fn the_group_read_ends_with_the_budget() {
+    let (_container, pool) = postgres().await;
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE signal_groups IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let now = tokio::time::Instant::now();
+    let limit = std::time::Duration::from_millis(500);
+    let budget = DbBudget::new(Some(now..now + limit), std::time::Duration::ZERO);
+    let repo = Arc::new(Repository::new(pool.clone()))
+        .for_lifecycle(budget)
+        .unwrap();
+    let read = repo.find_open_group(VICTIM, "udp_flood");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+        .await
+        .expect("the read is bounded");
+    assert!(
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+        "{result:?}"
+    );
+    barrier.rollback().await.unwrap();
+}
+
+/// The renewal after a refusal has the same barrier: what commits between its
+/// reads and its write wins, and the refusal is answered as if nothing was tried.
+#[tokio::test]
+async fn a_change_committed_during_a_refusal_wins() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let books = refused::discard_books();
+    for case in [
+        "pause",
+        "control",
+        "operator withdrawal",
+        "unban",
+        "deferred unban",
+        "expiry",
+        "safelist",
+        "operator extension",
+    ] {
+        reset(&pool).await;
+        let clock = (case == "expiry").then(|| Utc::now() - Duration::seconds(1000));
+        let books = match case {
+            "unban" => books.replace("unban_hold_seconds: 30", "unban_hold_seconds: 0"),
+            _ => books.clone(),
+        };
+        let state = controller(&pool, clock, &books);
+        let other = controller(&pool, None, &books);
+        for paused in [true, false] {
+            let pop = &state.settings.pop;
+            let set = state
+                .repo
+                .set_automation(pop, paused, "admin", Some("test"), None);
+            set.await.unwrap();
+        }
+        let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
+        let before = row(&state, earned).await;
+        let mut barrier = pool.begin().await.unwrap();
+        let (lock, waits) = if case == "pause" {
+            (
+                "LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE",
+                "%FROM safelist%",
+            )
+        } else {
+            (
+                "SELECT 1 FROM automation_controls FOR UPDATE",
+                "%FROM automation_controls%",
+            )
+        };
+        sqlx::query(lock).execute(&mut *barrier).await.unwrap();
+        let changed = std::cell::Cell::new(None);
+        let meanwhile = async {
+            change(case, &other, &before).await;
+            changed.set(Some(row(&state, earned).await));
+            barrier.commit().await.unwrap();
+        };
+        let answer = while_waiting(&pool, waits, send(&state, "l1", 5000, "ban"), meanwhile).await;
+        let error = answer.unwrap_err();
+        assert_eq!(
+            error.code(),
+            ApiErrorCode::DestinationPortsRequired,
+            "{case}"
+        );
+        let renewed = matches!(error, PrefixdError::RefusedAndRenewed { .. });
+        let after = row(&state, earned).await;
+        assert_eq!(renewed, case == "control", "{case}");
+        if renewed {
+            assert!(after.expires_at > before.expires_at);
+            assert_eq!(after.last_event_id, before.last_event_id);
+        } else {
+            assert_eq!(Some(after), changed.take(), "{case}");
+        }
+        let stored = state.repo.find_ban_event_by_external_id("a", "l1").await;
+        assert!(stored.unwrap().is_none(), "{case}");
+    }
+}
+
+/// The renewal's COMMIT reply is lost after PostgreSQL kept or dropped the
+/// write. Either way the refusal is the answer, and the audit entry says that
+/// the renewal is unconfirmed. A write refused before COMMIT is not.
+#[tokio::test]
+async fn a_lost_renewal_commit_is_unconfirmed() {
+    const APP: &str = "prefixd-refused-renewal-test";
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let app_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .application_name(APP),
+        )
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(77282, 4401); RETURN NEW; END $$;
+         CREATE FUNCTION refuse_write() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refused'; END $$;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let terminate = async |pid: i32| {
+        let ended = sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)").bind(pid);
+        assert!(ended.fetch_one(&pool).await.unwrap());
+    };
+    for case in ["committed", "rolled back", "refused"] {
+        reset(&pool).await;
+        sqlx::query("TRUNCATE audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The quota refusal comes after storage, the ports refusal before it.
+        let stored = case == "rolled back";
+        let action = if stored { "blackhole" } else { "discard" };
+        let state = controller_with(&app_pool, None, &refused::books(action), |s| {
+            s.blackhole.max_active_per_pop = 0;
+        });
+        let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
+        let before = row(&state, earned).await;
+        let logs = crate::test_support::CapturedLogs::default();
+        let capture = tracing_subscriber::fmt().with_writer(logs.clone());
+        let _capture = crate::test_support::capture(capture.with_ansi(false).finish());
+        let ban = send(&state, "l1", 5000, "ban");
+        let answer = match case {
+            "committed" => {
+                let set = "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'";
+                configure_synchronous_standby(&pool, set, "prefixd_missing_standby").await;
+                let lose = async {
+                    terminate(wait_sync_rep(&pool, APP).await).await;
+                    let clear = "ALTER SYSTEM RESET synchronous_standby_names";
+                    configure_synchronous_standby(&pool, clear, "").await;
+                };
+                tokio::join!(ban, lose).0
+            }
+            "rolled back" => {
+                sqlx::raw_sql(
+                    "CREATE CONSTRAINT TRIGGER hold_commit AFTER UPDATE ON mitigations
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     EXECUTE FUNCTION hold_commit();",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let mut barrier = pool.begin().await.unwrap();
+                sqlx::query("SELECT pg_advisory_xact_lock(77282, 4401)")
+                    .execute(&mut *barrier)
+                    .await
+                    .unwrap();
+                let lose = async { terminate(lock_waiter(&pool, "COMMIT").await).await };
+                let answer = while_waiting(&pool, "COMMIT", ban, lose).await;
+                barrier.rollback().await.unwrap();
+                sqlx::query("DROP TRIGGER hold_commit ON mitigations")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                answer
+            }
+            _ => {
+                sqlx::raw_sql(
+                    "CREATE TRIGGER refuse_write BEFORE UPDATE ON mitigations
+                     FOR EACH ROW EXECUTE FUNCTION refuse_write();",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                ban.await
+            }
+        };
+        let (error, renewed) = refused::split(answer.unwrap_err());
+        let code = if stored {
+            ApiErrorCode::QuotaExceeded
+        } else {
+            ApiErrorCode::DestinationPortsRequired
+        };
+        assert_eq!((error.code(), renewed), (code, None), "{case}");
+        let after = row(&state, earned).await;
+        assert_eq!(after.expires_at > before.expires_at, case == "committed");
+        let audit = refused::reject_audit(&*state.repo).await;
+        assert_eq!(audit.len(), 1, "{case}");
+        let details = &audit[0].details;
+        assert!(details.get("renewed").is_none(), "{case}: {details}");
+        let expected = (case != "refused").then(|| json!(earned));
+        let unconfirmed = details.get("renewal_unconfirmed");
+        assert_eq!(unconfirmed, expected.as_ref(), "{case}: {details}");
+        let (said, unsaid) = match case {
+            "refused" => ("no rule was renewed", "is unconfirmed"),
+            _ => ("is unconfirmed", "no rule was renewed"),
+        };
+        let text = logs.text();
+        assert!(text.contains(said) && !text.contains(unsaid), "{text}");
+        if stored {
+            let reason = event_of(&state, "l1").await.outcome.outcome_reason.unwrap();
+            let note = format!("; the renewal of {earned} is unconfirmed");
+            assert!(reason.ends_with(&note), "{reason}");
+        }
+    }
+}
+
+/// `small` needs three sources. Another source's group and a cached signal give
+/// the other two only while both are still valid once everything was read. A
+/// member that joins during the reads counts, but not in a resolved group.
+#[tokio::test]
+async fn evidence_that_ends_during_the_reads_renews_nothing() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let books = refused::discard_books();
+    for case in [
+        "control",
+        "member joins",
+        "resolved, then member joins",
+        "group ends",
+        "signal ends",
+        "later signal",
+    ] {
+        let joins = case.ends_with("member joins");
+        let expires = case.contains("ends") || case == "later signal";
+        reset(&pool).await;
+        let state = controller(&pool, None, &books);
+        send(&state, "s1", 5, "ban").await.unwrap();
+        let strict = books.replace(
+            "min_bps: 1}\n    correlation: {min_sources: 1}",
+            "min_bps: 1}\n    correlation: {min_sources: 3}",
+        );
+        assert_ne!(strict, books);
+        state.playbooks.write().await.value = Playbooks::from_yaml(&strict).unwrap();
+        state.correlation_config.write().await.sources = refused::corroborating("router");
+        let grant = crate::api::auth::SourceGrant::for_test("b");
+        let other = handle_ban(state.clone(), &grant, sized_event("s2", "b", Some(5))).await;
+        let (_, crate::api::error::Json(other)) = other.map_err(|AppError(e)| e).unwrap();
+        assert_eq!(other.status, "awaiting_corroboration");
+
+        let ends = Utc::now() + Duration::milliseconds(1500);
+        let mut signal = refused::router_signal(&state, 0.9);
+        if case == "signal ends" {
+            signal.expires_at = ends;
+        }
+        if case != "later signal" && !joins {
+            state
+                .repo
+                .insert_corroborating_signal(&signal)
+                .await
+                .unwrap();
+        }
+        if ["group ends", "later signal"].contains(&case) {
+            sqlx::query("UPDATE signal_groups SET window_expires_at = $1 WHERE status = 'open'")
+                .bind(ends)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let group = state.repo.find_open_group(VICTIM, "udp_flood").await;
+        let group = group.unwrap().unwrap().group_id;
+        // Hold the read of the members, after the group was found.
+        let mut barrier = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE signal_group_events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        let meanwhile = async {
+            while expires && Utc::now() <= ends {
+                tokio::task::yield_now().await;
+            }
+            if case.starts_with("resolved") {
+                sqlx::query("UPDATE signal_groups SET status = 'resolved' WHERE status = 'open'")
+                    .execute(&mut *barrier)
+                    .await
+                    .unwrap();
+            }
+            if joins {
+                // A writer that chose the group while it was open.
+                sqlx::query(
+                    "INSERT INTO signal_group_events (group_id, event_id, source_weight,
+                         is_corroborating, corroborator_signal_id, corroborator_source,
+                         corroborator_confidence, corroborator_ingested_at)
+                     VALUES ($1, $2, 1.0, true, $2, 'router', 0.9, now())",
+                )
+                .bind(group)
+                .bind(signal.signal_id)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            }
+            if case == "later signal" {
+                state
+                    .repo
+                    .insert_corroborating_signal(&signal)
+                    .await
+                    .unwrap();
+            }
+            barrier.commit().await.unwrap();
+        };
+        let ban = send(&state, "l1", 5000, "ban");
+        let answer = while_waiting(&pool, "%FROM signal_group_events%", ban, meanwhile).await;
+        let (error, renewed) = refused::split(answer.unwrap_err());
+        assert_eq!(error.code(), ApiErrorCode::DestinationPortsRequired);
+        let renews = ["control", "member joins"].contains(&case);
+        assert_eq!(renewed.is_some(), renews, "{case}");
+    }
+}
+
+/// A signal that is in the group but lacks the note that names it, and an event
+/// stored before its refusal, count once. Each score pair puts the mean and a
+/// mean that counts one of them twice on opposite sides of the gate.
+#[tokio::test]
+async fn each_piece_of_evidence_counts_once() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    for stored in [false, true] {
+        // Source `b` in the group scores 0.5, so the correct mean is 0.5.
+        for (signal_score, event_score, threshold, renews) in [
+            (1.0, 0.0, 0.6, false),
+            (0.0, 1.0, 0.4, true),
+            (1.0, 0.0, 0.45, true),
+            (0.0, 1.0, 0.55, false),
+        ] {
+            let case = format!("stored {stored}, {signal_score} {event_score} {threshold}");
+            reset(&pool).await;
+            let action = if stored { "blackhole" } else { "discard" };
+            let books = refused::books(action);
+            let gated = |gate: &str| {
+                let small = books.find("  - name: small").unwrap();
+                let large = books[..small].replace(
+                    "min_sources: 1}",
+                    "min_sources: 1, confidence_threshold: 0.0}",
+                );
+                let small = books[small..].replace("min_sources: 1}", gate);
+                Playbooks::from_yaml(&format!("{large}{small}")).unwrap()
+            };
+            let state = controller_with(&pool, None, &books, |s| {
+                s.blackhole.max_active_per_pop = 0;
+            });
+            let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
+            state.playbooks.write().await.value = gated("min_sources: 3}");
+            state.correlation_config.write().await.sources = refused::corroborating("router");
+            let grant = crate::api::auth::SourceGrant::for_test("b");
+            let mut other = sized_event("s2", "b", Some(5));
+            other.confidence = Some(0.5);
+            let other = handle_ban(state.clone(), &grant, other).await;
+            let (_, crate::api::error::Json(other)) = other.map_err(|AppError(e)| e).unwrap();
+            assert_eq!(other.status, "awaiting_corroboration", "{case}");
+            let signal = refused::router_signal(&state, signal_score);
+            let repo = &state.repo;
+            repo.insert_corroborating_signal(&signal).await.unwrap();
+            let group = repo.find_open_group(VICTIM, "udp_flood").await.unwrap();
+            let id = group.unwrap().group_id;
+            let attached = repo
+                .attach_corroborators_to_group(id, &[signal], None)
+                .await;
+            assert_eq!(attached.unwrap(), ["router"], "{case}");
+            sqlx::query("UPDATE corroborating_signals SET attached_group_ids = '{}'")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let gate = format!("min_sources: 1, confidence_threshold: {threshold}}}");
+            state.playbooks.write().await.value = gated(&gate);
+            let before = row(&state, earned).await;
+            let mut input = sized_event("l1", "a", Some(5000));
+            input.confidence = Some(event_score);
+            let grant = crate::api::auth::SourceGrant::for_test("a");
+            let AppError(error) = handle_ban(state.clone(), &grant, input).await.unwrap_err();
+            let (error, renewed) = refused::split(error);
+            let code = if stored {
+                ApiErrorCode::QuotaExceeded
+            } else {
+                ApiErrorCode::DestinationPortsRequired
+            };
+            assert_eq!(error.code(), code, "{case}");
+            assert_eq!(renewed.is_some(), renews, "{case}");
+            let after = row(&state, earned).await;
+            assert_eq!(after.expires_at > before.expires_at, renews, "{case}");
+        }
+    }
+}
+
+/// With correlation on, the gate is read from the open group and the cached
+/// signals in SQL, and neither changes.
+#[tokio::test]
+async fn a_refusal_reads_the_group_and_leaves_it() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    refused::assert_evidence_is_read_and_not_changed(|books| controller(&pool, None, books)).await;
 }

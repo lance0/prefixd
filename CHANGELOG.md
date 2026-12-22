@@ -715,6 +715,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A working rule no longer expires because a larger rule was refused.** When
+  an attack grew into a playbook whose rule was refused, such as a portless
+  `discard` or a blackhole over its quota, the smaller police rule ran out while
+  the attack went on. prefixd now
+  [renews it](docs/reference/configuration.md#keep-a-working-rule-after-a-refusal)
+  if current policy would still produce it. The refusal keeps its status, `code`
+  and `error`; `details.renewed` in the answer and the audit entry names the
+  rule. If the database doesn't confirm the renewal, the audit entry has
+  `renewal_unconfirmed` instead.
 - **Orphan blackhole cleanup verifies the exact local route before deleting it.**
   A blackhole withdrawn while reconciliation walked the speaker inventory could
   be deleted and audited a second time. Cleanup now rereads that one local
