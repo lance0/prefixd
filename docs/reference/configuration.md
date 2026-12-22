@@ -1103,9 +1103,10 @@ correlation:
 | `transforms` | no | map | Per-field transforms applied post-extraction (see below) |
 
 Untransformed `bps` and `pps` JSON integers retain their exact signed 64-bit
-values, including both endpoints. Fractional values truncate toward zero.
-Floating-point values and transform results must be finite and strictly between
-`-2^63` and `2^63`; otherwise the event gets a per-item mapping error. The floating
+values, including both endpoints. Fractional sizes round down, so a ban with
+`-0.5` is refused as negative. Floating-point values and transform results must be
+finite and strictly between `-2^63` and `2^63`; otherwise a ban gets a per-item
+mapping error and an unban drops the size. The floating
 lower endpoint is rejected because the JSON parser can round an integer below
 `i64::MIN` to that same value. Use an untransformed integer for exact `i64::MIN`.
 Transforms use ordinary `f64` arithmetic and can round large integers; they do not

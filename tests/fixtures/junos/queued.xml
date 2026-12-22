@@ -1,0 +1,66 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <route-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing">
+    <route-table>
+      <table-name>inetflow.0</table-name>
+      <destination-count>3</destination-count>
+      <total-route-count>3</total-route-count>
+      <active-route-count>3</active-route-count>
+      <holddown-route-count>0</holddown-route-count>
+      <hidden-route-count>0</hidden-route-count>
+      <rt>
+        <rt-destination>203.0.113.61,*,proto=17,dstport=9001</rt-destination>
+        <rt-prefix-length>term:1</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT queued (pending) add</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:0</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>198.51.100.10</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.62,*,proto=17,dstport=9001</rt-destination>
+        <rt-prefix-length>term:N/A</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT queued (pending) add</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:0</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>198.51.100.10</peer-id>
+        </rt-entry>
+      </rt>
+      <rt>
+        <rt-destination>203.0.113.63,*,proto=17,dstport=9001</rt-destination>
+        <rt-prefix-length>term:N/A</rt-prefix-length>
+        <rt-entry-count>1</rt-entry-count>
+        <tsi>KRT queued (pending) add</tsi>
+        <tsi/>
+        <rt-entry>
+          <current-active/>
+          <protocol-name>BGP</protocol-name>
+          <gateway>198.51.100.10</gateway>
+          <rt-entry-state>Active Ext SendNhToPFE</rt-entry-state>
+          <communities>
+            <extended-community>traffic-rate:0:0</extended-community>
+          </communities>
+          <bgp-rt-flag>Accepted</bgp-rt-flag>
+          <peer-id>198.51.100.10</peer-id>
+        </rt-entry>
+      </rt>
+    </route-table>
+  </route-information>
+</rpc-reply>
