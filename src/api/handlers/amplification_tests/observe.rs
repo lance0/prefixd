@@ -308,10 +308,15 @@ async fn preview(f: &Fixture, sample: &serde_json::Value) -> serde_json::Value {
 #[tokio::test]
 async fn an_observing_trial_over_the_preview_limit_is_marked() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let rule =
-        |rate: u32| format!("{{match: {{src_ports: [53]}}, action: police, rate_bps: {rate}}}");
+    let rule = |n: u32| {
+        let rate = n * 1_000_000;
+        format!(
+            "{{match: {{src_ports: [1, {}]}}, action: police, rate_bps: {rate}}}",
+            n + 1
+        )
+    };
     let book = |name: &str, rules: u32| {
-        let rules: Vec<_> = (1..=rules).map(|n| rule(n * 1_000_000)).collect();
+        let rules: Vec<_> = (1..=rules).map(rule).collect();
         format!(
             "  - {{name: {name}, mode: observe, match: {{vector: udp_amplification}}, steps: [{{ttl_seconds: 60, rules: [{}]}}]}}\n",
             rules.join(", ")

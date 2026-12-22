@@ -770,6 +770,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two rules that match the same traffic no longer make a ban partially
+  fail.** When an amplification step had equal matches, a healthy database
+  still answered `202` with a partial-admission warning and rejected one rule
+  as `storage_unavailable`, or `ban_admission_changed` on a repeat. prefixd
+  now admits one rule, keeping the first in ranked admission order, and drops
+  the duplicate without a warning, audit entry or metric.
 - **The attack page explains what a signal group is actually waiting for.**
   It uses the group's playbook thresholds when known, says how many detectors
   or how much confidence is missing, and says the requirement is unknown
