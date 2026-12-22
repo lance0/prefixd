@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useCallback, useEffect, useId } from "react"
+import { useState, useEffect, useId, type ReactNode } from "react"
 import { toast } from "sonner"
 import { copyText } from "@/lib/clipboard"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -37,13 +37,17 @@ import {
 } from "@/components/ui/select"
 import { useCorrelationConfig } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
+import { useConfigRevision, useUnsavedChangesWarning } from "@/hooks/use-config-revision"
 import { serverErrors, updateCorrelationConfig } from "@/lib/api"
 import type {
   CorrelationConfig,
+  CorrelationConfigResponse,
   WebhookAdapter,
   WebhookAuth,
   WebhookFieldMap,
 } from "@/lib/api"
+import { correlationChanges, correlationEquals, correlationSnapshot } from "@/lib/config-revision"
+import { ConfigRevisionAlerts, ConfigSyncError } from "@/components/dashboard/config-revision"
 import {
   Plus,
   Pencil,
@@ -57,70 +61,124 @@ import {
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 const SECRET_ENV_PREFIX = "PREFIXD_WEBHOOK_"
 
+interface AdapterDialogState {
+  isNew: boolean
+  originalName?: string
+  snapshot: CorrelationConfig
+  touched: boolean
+}
+
 export function WebhookAdaptersEditor() {
-  const { data: config, error, isLoading, mutate } = useCorrelationConfig()
+  const { data: server, error, isLoading, mutate } = useCorrelationConfig()
   const { isAdmin } = usePermissions()
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const [editing, setEditing] = useState<WebhookAdapter | null>(null)
+  const [dialog, setDialog] = useState<AdapterDialogState | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
 
+  const correlation = useConfigRevision<CorrelationConfigResponse, CorrelationConfig>({
+    server,
+    error,
+    mutate,
+    extract: correlationSnapshot,
+    equals: correlationEquals,
+    draft: dialog ? dialog.snapshot : null,
+    forceDirty: dialog?.touched ?? false,
+    onFollow: (snapshot) => setDialog((previous) => {
+      if (!previous) return previous
+      if (!previous.isNew && previous.originalName && !(snapshot.webhook_adapters ?? []).some((adapter) => adapter.name === previous.originalName)) return null
+
+      return { ...previous, snapshot }
+    }),
+  })
+
+  useUnsavedChangesWarning(correlation.dirty)
+
+  const config = correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
   const adapters = config?.webhook_adapters ?? []
+  const latest = correlation.latestSnapshot
+  const summary = correlation.baseSnapshot && latest
+    ? correlationChanges(correlation.baseSnapshot, latest)
+    : ""
 
-  /** Saves the adapters; returns the controller's refusal reasons, or null once saved. */
-  const persist = useCallback(
-    async (updater: (adapters: WebhookAdapter[]) => WebhookAdapter[]): Promise<string[] | null> => {
-      if (!config) return ["The correlation configuration is not loaded. Retry."]
+  const openNew = () => {
+    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
 
-      const next: CorrelationConfig = {
-        ...config,
-        webhook_adapters: updater(adapters),
-      }
+    if (!snapshot) return
+    correlation.clearConflict()
+    setDialog({ isNew: true, snapshot, touched: false })
+  }
 
-      try {
-        await updateCorrelationConfig(next)
-        await mutate()
-        toast.success("Webhook adapters saved")
+  const openEdit = (adapter: WebhookAdapter) => {
+    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
 
-        return null
-      } catch (e) {
-        return e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"]
-      }
-    },
-    [config, adapters, mutate],
-  )
+    if (!snapshot || !(snapshot.webhook_adapters ?? []).some((entry) => entry.name === adapter.name)) return
+    correlation.clearConflict()
+    setDialog({ isNew: false, originalName: adapter.name, snapshot, touched: false })
+  }
 
+  const closeDialog = () => {
+    setDialog(null)
+    correlation.clearConflict()
+  }
+
+  /** Saves the adapters; returns the controller's refusal reasons, or null once saved or conflicted. */
   const handleUpsert = async (adapter: WebhookAdapter): Promise<string[] | null> => {
-    const refused = await persist((list) => {
-      const idx = list.findIndex((a) => a.name === adapter.name)
+    if (!dialog || !correlation.baseRevision) return ["The correlation configuration is not loaded. Retry."]
 
-      if (idx >= 0) {
-        const clone = [...list]
-        clone[idx] = adapter
+    const list = [...(dialog.snapshot.webhook_adapters ?? [])]
 
-        return clone
-      }
+    if (!dialog.isNew && dialog.originalName) {
+      const idx = list.findIndex((entry) => entry.name === dialog.originalName)
 
-      return [...list, adapter]
-    })
+      if (idx >= 0) list[idx] = adapter
+      else list.push(adapter)
+    } else {
+      list.push(adapter)
+    }
 
-    // A refused save keeps the editor open with the controller's reasons.
-    if (refused) return refused
-    setDialogOpen(false)
-    setEditing(null)
+    const next: CorrelationConfig = {
+      ...dialog.snapshot,
+      webhook_adapters: list,
+    }
 
-    return null
+    try {
+      const response = await updateCorrelationConfig(next, correlation.baseRevision)
+      await correlation.commitSave(response)
+      toast.success("Webhook adapters saved")
+      setDialog(null)
+
+      return null
+    } catch (e) {
+      if (e instanceof Error && await correlation.reportConflict(e)) return null
+
+      return e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"]
+    }
   }
 
   const handleDelete = async () => {
-    if (!deleteTarget) return
+    if (!deleteTarget || !config || !correlation.baseRevision) return
     const name = deleteTarget
     setDeleteTarget(null)
-    const refused = await persist((list) => list.filter((a) => a.name !== name))
+    const next: CorrelationConfig = {
+      ...config,
+      webhook_adapters: (config.webhook_adapters ?? []).filter((adapter) => adapter.name !== name),
+    }
 
-    if (refused) toast.error("Failed to save", { description: refused.join(" ") })
+    try {
+      const response = await updateCorrelationConfig(next, correlation.baseRevision)
+      await correlation.commitSave(response)
+      toast.success("Webhook adapters saved")
+    } catch (e) {
+      if (e instanceof Error && await correlation.reportConflict(e)) {
+        toast.error("The configuration changed. Review it and try again.")
+      } else {
+        toast.error("Failed to save", {
+          description: e instanceof Error ? serverErrors(e).join(" ") : "Failed to update webhook adapters",
+        })
+      }
+    }
   }
 
-  if (isLoading && !error) {
+  if (isLoading && !error && !config) {
     return (
       <Card>
         <CardHeader>
@@ -133,7 +191,7 @@ export function WebhookAdaptersEditor() {
     )
   }
 
-  if (error) {
+  if (error && !config) {
     return (
       <Card>
         <CardHeader>
@@ -150,6 +208,10 @@ export function WebhookAdaptersEditor() {
     )
   }
 
+  const initialAdapter = dialog && !dialog.isNew && dialog.originalName
+    ? (dialog.snapshot.webhook_adapters ?? []).find((adapter) => adapter.name === dialog.originalName) ?? null
+    : null
+
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between">
@@ -163,10 +225,7 @@ export function WebhookAdaptersEditor() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => {
-              setEditing(newAdapter())
-              setDialogOpen(true)
-            }}
+            onClick={openNew}
           >
             <Plus className="h-3 w-3 mr-1" /> Add adapter
           </Button>
@@ -197,10 +256,7 @@ export function WebhookAdaptersEditor() {
                 key={a.name}
                 adapter={a}
                 canEdit={isAdmin}
-                onEdit={() => {
-                  setEditing(a)
-                  setDialogOpen(true)
-                }}
+                onEdit={() => openEdit(a)}
                 onDelete={() => setDeleteTarget(a.name)}
               />
             ))}
@@ -209,15 +265,51 @@ export function WebhookAdaptersEditor() {
       </CardContent>
 
       <AdapterDialog
-        open={dialogOpen}
+        open={dialog != null}
         onOpenChange={(o) => {
-          setDialogOpen(o)
-
-          if (!o) setEditing(null)
+          if (!o) closeDialog()
         }}
-        initial={editing}
+        initial={initialAdapter}
         existingNames={adapters.map((a) => a.name)}
         onSubmit={handleUpsert}
+        onDirty={() => setDialog((previous) => previous && !previous.touched ? { ...previous, touched: true } : previous)}
+        saveBlocked={correlation.saveBlocked}
+        revisionAlerts={dialog && correlation.dirty ? (
+          <ConfigRevisionAlerts
+            conflictKind={correlation.conflictKind}
+            summary={summary}
+            reviewOpen={correlation.reviewOpen}
+            reviewContent={latest ? (
+              <dl className="space-y-1">
+                {(latest.webhook_adapters ?? []).map((adapter) => (
+                  <div key={adapter.name}>
+                    <dt className="font-mono font-medium text-foreground">{adapter.name}</dt>
+                    <dd className="text-muted-foreground">
+                      {adapter.enabled ? "enabled" : "disabled"} · auth {adapter.auth.type}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            ) : undefined}
+            syncError={correlation.syncError}
+            refreshing={correlation.refreshing}
+            onReview={() => correlation.setReviewOpen(true)}
+            onCloseReview={() => correlation.setReviewOpen(false)}
+            onKeepDraft={() => correlation.rebaseDraft()}
+            onRefresh={() => { void correlation.refresh() }}
+            onDiscard={async () => {
+              const fresh = await correlation.discardDraft()
+
+              if (fresh) closeDialog()
+            }}
+          />
+        ) : correlation.syncError ? (
+          <ConfigSyncError
+            error={correlation.syncError}
+            onRetry={() => { void correlation.refresh() }}
+            retrying={correlation.refreshing}
+          />
+        ) : null}
       />
 
       <AlertDialog
@@ -329,21 +421,31 @@ function AdapterDialog({
   initial,
   existingNames,
   onSubmit,
+  onDirty,
+  saveBlocked = false,
+  revisionAlerts,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
   initial: WebhookAdapter | null
   existingNames: string[]
   onSubmit: (a: WebhookAdapter) => Promise<string[] | null>
+  onDirty?: () => void
+  saveBlocked?: boolean
+  revisionAlerts?: ReactNode
 }) {
   const id = useId()
-  const [form, setForm] = useState<WebhookAdapter>(initial ?? newAdapter())
+  const [form, setFormState] = useState<WebhookAdapter>(initial ?? newAdapter())
+  const setForm = (next: WebhookAdapter) => {
+    onDirty?.()
+    setFormState(next)
+  }
   const [saving, setSaving] = useState(false)
   const [refused, setRefused] = useState<string[]>([])
 
-  // Reset form whenever `initial` changes (dialog opened for a different adapter).
+  // Reset form whenever `initial` changes (dialog opened for a different adapter or a clean follow).
   useEffect(() => {
-    setForm(initial ?? newAdapter())
+    setFormState(initial ?? newAdapter())
     setRefused([])
   }, [initial])
 
@@ -353,7 +455,7 @@ function AdapterDialog({
   const auth = form.auth
 
   const handleSave = async () => {
-    if (!canSave) return
+    if (!canSave || saveBlocked) return
     setSaving(true)
     setRefused([])
 
@@ -373,9 +475,9 @@ function AdapterDialog({
         if (saving) return
         onOpenChange(o)
 
-        if (o && initial) setForm(initial)
+        if (o && initial) setFormState(initial)
 
-        if (o && !initial) setForm(newAdapter())
+        if (o && !initial) setFormState(newAdapter())
       }}
     >
       <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
@@ -388,6 +490,7 @@ function AdapterDialog({
         </DialogHeader>
 
         <div className="space-y-4 text-xs">
+          {revisionAlerts}
           <Field
             label="Name"
             hint="URL path segment and the adapter's source: lowercase letters, digits and hyphens, starting with a letter or digit"
@@ -560,7 +663,7 @@ function AdapterDialog({
           <Button
             size="sm"
             onClick={handleSave}
-            disabled={!canSave || saving}
+            disabled={!canSave || saving || saveBlocked}
           >
             {saving ? (
               <Loader2 className="h-3 w-3 mr-1 animate-spin" />

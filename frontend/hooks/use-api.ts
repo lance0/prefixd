@@ -441,7 +441,7 @@ export function useSignalSources() {
 export function useCorrelationConfig() {
   return useSWR(
     "correlation-config",
-    api.getCorrelationConfig,
+    api.getCorrelationConfigResponse,
     {
       refreshInterval: 0,
       revalidateOnFocus: true,

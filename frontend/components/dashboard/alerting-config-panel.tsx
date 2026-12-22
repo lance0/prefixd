@@ -12,10 +12,29 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { apiErrorMessage, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
+import { useConfigRevision, useUnsavedChangesWarning } from "@/hooks/use-config-revision"
+import {
+  apiErrorMessage,
+  serverErrors,
+  testAlerting,
+  updateAlertingConfig,
+  type AlertingConfigResponse,
+  type AlertingDestination,
+  type AlertingTestResult,
+} from "@/lib/api"
+import {
+  alertingChanges,
+  alertingMissingSecretIndices,
+  stableEqual,
+} from "@/lib/config-revision"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
+import {
+  ConfigRevisionAlerts,
+  ConfigSyncError,
+  DiscardDraftDialog,
+} from "@/components/dashboard/config-revision"
 
 const DEST_TYPES = ["slack", "discord", "teams", "telegram", "pagerduty", "opsgenie", "generic"] as const
 
@@ -169,9 +188,40 @@ function DestinationOperationsToggle({ dest, onChange }: { dest: DraftDestinatio
   )
 }
 
-function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
+function secretFieldFor(type: DestType): keyof DraftDestination {
+  switch (type) {
+    case "slack":
+    case "discord":
+    case "teams":
+      return "webhook_url"
+    case "telegram":
+      return "bot_token"
+    case "pagerduty":
+      return "routing_key"
+    case "opsgenie":
+      return "api_key"
+    case "generic":
+      return "secret"
+  }
+}
+
+function DestinationForm({
+  dest,
+  onChange,
+  requiresSecretReentry = false,
+}: {
+  dest: DraftDestination
+  onChange: (d: DraftDestination) => void
+  requiresSecretReentry?: boolean
+}) {
   const id = useId()
   const update = (field: string, value: string) => onChange({ ...dest, [field]: value })
+  const secretValue = (dest as unknown as Record<string, unknown>)[secretFieldFor(dest.type)]
+  const secretPlaceholder = (fallback: string) => (
+    secretValue === "***"
+      ? requiresSecretReentry ? "Enter the secret again" : "Leave as *** to keep existing"
+      : fallback
+  )
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
@@ -184,7 +234,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
               type={dest.webhook_url === "***" ? "password" : "text"}
               value={dest.webhook_url ?? ""}
               onChange={(e) => update("webhook_url", e.target.value)}
-              placeholder={dest.webhook_url === "***" ? "Leave as *** to keep existing" : "https://hooks.slack.com/services/…"}
+              placeholder={secretPlaceholder("https://hooks.slack.com/services/…")}
               className="h-8 text-xs font-mono"
             />
           </div>
@@ -232,7 +282,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
               type={dest.bot_token === "***" ? "password" : "text"}
               value={dest.bot_token ?? ""}
               onChange={(e) => update("bot_token", e.target.value)}
-              placeholder={dest.bot_token === "***" ? "Leave as *** to keep existing" : "123456:ABC-DEF…"}
+              placeholder={secretPlaceholder("123456:ABC-DEF…")}
               className="h-8 text-xs font-mono"
             />
           </div>
@@ -251,7 +301,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
               type={dest.routing_key === "***" ? "password" : "text"}
               value={dest.routing_key ?? ""}
               onChange={(e) => update("routing_key", e.target.value)}
-              placeholder={dest.routing_key === "***" ? "Leave as *** to keep existing" : "routing-key"}
+              placeholder={secretPlaceholder("routing-key")}
               className="h-8 text-xs font-mono"
             />
           </div>
@@ -270,7 +320,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
               type={dest.api_key === "***" ? "password" : "text"}
               value={dest.api_key ?? ""}
               onChange={(e) => update("api_key", e.target.value)}
-              placeholder={dest.api_key === "***" ? "Leave as *** to keep existing" : "api-key"}
+              placeholder={secretPlaceholder("api-key")}
               className="h-8 text-xs font-mono"
             />
           </div>
@@ -292,7 +342,16 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
         <>
           <div className="space-y-1 sm:col-span-2">
             <Label htmlFor={`${id}-url`} className="text-muted-foreground">URL</Label>
-            <Input id={`${id}-url`} value={dest.url ?? ""} onChange={(e) => update("url", e.target.value)} placeholder="https://example.com/webhook" className="h-8 text-xs font-mono" />
+            <Input
+              id={`${id}-url`}
+              type={dest.url === "***" ? "password" : "text"}
+              value={dest.url ?? ""}
+              onChange={(e) => update("url", e.target.value)}
+              placeholder={dest.url === "***"
+                ? requiresSecretReentry ? "Enter the secret again" : "Leave as *** to keep existing"
+                : "https://example.com/webhook"}
+              className="h-8 text-xs font-mono"
+            />
           </div>
           <div className="space-y-1">
             <Label htmlFor={`${id}-secret`} className="text-muted-foreground">HMAC Secret (optional)</Label>
@@ -301,7 +360,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
               type={dest.secret === "***" ? "password" : "text"}
               value={dest.secret ?? ""}
               onChange={(e) => update("secret", e.target.value)}
-              placeholder={dest.secret === "***" ? "Leave as *** to keep existing" : "hmac-secret"}
+              placeholder={secretPlaceholder("hmac-secret")}
               className="h-8 text-xs font-mono"
             />
           </div>
@@ -349,6 +408,17 @@ function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; tes
   )
 }
 
+interface AlertingSnapshot {
+  destinations: AlertingDestination[]
+  events: string[]
+}
+
+const alertingSnapshot = (response: AlertingConfigResponse): AlertingSnapshot => ({
+  destinations: response.destinations,
+  events: response.events,
+})
+const alertingEquals = (a: AlertingSnapshot, b: AlertingSnapshot) => stableEqual(a, b)
+
 export function AlertingConfigPanel() {
   const { data, error, isLoading, mutate: mutateAlerting } = useAlertingConfig()
   const { canEditAlerting, canReloadConfig } = usePermissions()
@@ -356,6 +426,8 @@ export function AlertingConfigPanel() {
   const [testResults, setTestResults] = useState<AlertingTestResult[] | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [discarding, setDiscarding] = useState(false)
+  const [toolbarDiscardOpen, setToolbarDiscardOpen] = useState(false)
   const testGeneration = useRef(0)
 
   // Draft state for editing
@@ -364,7 +436,28 @@ export function AlertingConfigPanel() {
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [addingType, setAddingType] = useState<DestType | null>(null)
 
-  const configIdentity = JSON.stringify(data)
+  const draftSnapshot = useMemo<AlertingSnapshot | null>(() => (
+    draft && draftEvents ? { destinations: draft.map(stripDraftId), events: draftEvents } : null
+  ), [draft, draftEvents])
+
+  const revision = useConfigRevision<AlertingConfigResponse, AlertingSnapshot>({
+    server: data,
+    error,
+    mutate: mutateAlerting,
+    extract: alertingSnapshot,
+    equals: alertingEquals,
+    draft: draftSnapshot,
+    onFollow: (snapshot) => {
+      setDraft(snapshot.destinations.map(toDraft))
+      setDraftEvents([...snapshot.events])
+    },
+  })
+
+  const latest = revision.latestSnapshot
+  const base = revision.baseSnapshot
+  const display = latest ?? base ?? (data ? alertingSnapshot(data) : null)
+  const latestFingerprint = useMemo(() => JSON.stringify(latest ?? null), [latest])
+
   useEffect(() => {
     testGeneration.current += 1
     setTestResults(null)
@@ -373,56 +466,88 @@ export function AlertingConfigPanel() {
     // saved positions may now name other destinations. Keep the edits, but
     // treat every card like an added one: no result until a new draft.
     setDraft((prev) => prev?.map((dest) => ({ ...dest, _source: undefined })) ?? null)
-  }, [configIdentity])
+  }, [latestFingerprint])
 
   const isEditing = draft !== null
+  const hasChanges = revision.dirty
 
-  const initDraft = useCallback(() => {
-    if (!data) return
-    setDraft(data.destinations.map(toDraft))
-    setDraftEvents([...data.events])
-  }, [data])
+  useUnsavedChangesWarning(hasChanges)
 
-  const discardDraft = useCallback(() => {
+  const exitDraft = useCallback(() => {
     setDraft(null)
     setDraftEvents(null)
     setEditingIndex(null)
     setAddingType(null)
   }, [])
 
-  const hasChanges = useMemo(() => {
-    if (!draft || !draftEvents || !data) return false
-    const strippedDraft = draft.map(stripDraftId)
+  const initDraft = useCallback(() => {
+    const snapshot = base ?? latest ?? (data ? alertingSnapshot(data) : null)
 
-    return canonicalDestinations(strippedDraft) !== canonicalDestinations(data.destinations) ||
-      JSON.stringify(draftEvents) !== JSON.stringify(data.events)
-  }, [draft, draftEvents, data])
+    if (!snapshot) return
+    revision.clearConflict()
+    setDraft(snapshot.destinations.map(toDraft))
+    setDraftEvents([...snapshot.events])
+    setEditingIndex(null)
+    setAddingType(null)
+  }, [base, latest, data, revision])
+
+  const handleDiscard = useCallback(async () => {
+    setDiscarding(true)
+
+    try {
+      const fresh = await revision.discardDraft()
+
+      if (fresh) {
+        exitDraft()
+        setToolbarDiscardOpen(false)
+        setTestResults(null)
+        setTestError(null)
+      }
+    } finally {
+      setDiscarding(false)
+    }
+  }, [revision, exitDraft])
+
+  const missingSecretIndices = useMemo(() => (
+    draft && draftEvents
+      ? alertingMissingSecretIndices(draft.map(stripDraftId), base?.destinations ?? [])
+      : []
+  ), [draft, draftEvents, base])
 
   const handleSave = useCallback(async () => {
-    if (!draft || !draftEvents) return
+    if (!draft || !draftEvents || !revision.baseRevision) return
+
+    if (missingSecretIndices.length > 0) {
+      setEditingIndex(missingSecretIndices[0]!)
+
+      return
+    }
+
     setSaving(true)
     testGeneration.current += 1
     setTestResults(null)
     setTestError(null)
 
     try {
-      await updateAlertingConfig({
+      const response = await updateAlertingConfig({
         destinations: draft.map(stripDraftId),
         events: draftEvents,
+        revision: revision.baseRevision,
       })
-      await mutateAlerting()
+      await revision.commitSave(response)
       // Results name positions in the configuration that was just replaced.
       setTestResults(null)
-      discardDraft()
+      exitDraft()
       toast.success("Alerting config saved and reloaded")
     } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to save alerting config")
+      const saveError = e instanceof Error ? e : new Error("Failed to save alerting config")
 
-      toast.error(serverErrors(error).join("; "))
+      if (await revision.reportConflict(saveError)) return
+      toast.error(serverErrors(saveError).join("; "))
     } finally {
       setSaving(false)
     }
-  }, [draft, draftEvents, mutateAlerting, discardDraft])
+  }, [draft, draftEvents, revision, missingSecretIndices, exitDraft])
 
   const handleTest = async () => {
     const generation = ++testGeneration.current
@@ -472,16 +597,16 @@ export function AlertingConfigPanel() {
   }, [])
 
   const readOnlyDestinations = useMemo(() => {
-    if (!data) return []
+    if (!display) return []
 
-    return data.destinations.map((dest, i) => ({
+    return display.destinations.map((dest, i) => ({
       ...dest,
       _id: `readonly-${dest.type}-${destSummary(dest)}-${i}`,
       _source: i,
     }))
-  }, [data])
+  }, [display])
 
-  if (isLoading && !error) {
+  if (isLoading && !display) {
     return (
       <Card>
         <CardHeader>
@@ -492,7 +617,7 @@ export function AlertingConfigPanel() {
     )
   }
 
-  if (error) {
+  if (error && !display) {
     return (
       <Card>
         <CardHeader>
@@ -507,12 +632,21 @@ export function AlertingConfigPanel() {
     )
   }
 
-  if (!data) return null
+  if (!display) return null
+
+  const summary = base && latest ? alertingChanges(base, latest) : ""
 
   // Read-only mode
   if (!canEditAlerting) {
     return (
       <div className="space-y-3">
+        {revision.syncError ? (
+          <ConfigSyncError
+            error={revision.syncError}
+            onRetry={() => { void revision.refresh() }}
+            retrying={revision.refreshing}
+          />
+        ) : null}
         <Card>
           <CardHeader>
             <div className="flex items-center justify-between">
@@ -525,7 +659,7 @@ export function AlertingConfigPanel() {
               ) : null}
             </div>
           </CardHeader>
-          {data.destinations.length === 0 ? (
+          {display.destinations.length === 0 ? (
             <EmptyState
               title="No alert destinations configured"
               description="Alerts are not being delivered anywhere. An operator with alerting access can add a destination."
@@ -533,20 +667,20 @@ export function AlertingConfigPanel() {
           ) : (
             <CardContent className="space-y-2">
               {/* Results are keyed by configuration position, not result order. */}
-              {data.destinations.map((dest, i) => (
+              {display.destinations.map((dest, i) => (
                 <ReadOnlyDestCard key={`${dest.type}-${i}`} dest={dest} testResult={testResults?.find((result) => result.index === i)} />
               ))}
             </CardContent>
           )}
         </Card>
-        {data.events.length > 0 && (
+        {display.events.length > 0 && (
           <Card>
             <CardHeader>
               <CardTitle>Event filters</CardTitle>
             </CardHeader>
             <CardContent>
               <div className="flex flex-wrap gap-1.5">
-                {data.events.map((event) => (
+                {display.events.map((event) => (
                   <Badge key={event} variant="outline">{event}</Badge>
                 ))}
               </div>
@@ -565,10 +699,80 @@ export function AlertingConfigPanel() {
 
   // Editable mode
   const destinations = isEditing ? draft! : readOnlyDestinations
-  const events = isEditing ? draftEvents! : data.events
+  const events = isEditing ? draftEvents! : display.events
 
   return (
     <div className="space-y-3">
+      {isEditing ? (
+        <ConfigRevisionAlerts
+          conflictKind={hasChanges ? revision.conflictKind : null}
+          summary={summary}
+          reviewOpen={revision.reviewOpen}
+          reviewContent={latest ? (
+            <div className="space-y-2">
+              <p>{summary}</p>
+              <ul className="space-y-1">
+                {latest.destinations.map((dest, index) => (
+                  <li key={`${dest.type}-${index}`} className="font-mono">
+                    {DEST_LABELS[dest.type] ?? dest.type}
+                    {dest.operations ? " · operational incidents" : ""}
+                    {dest.events && dest.events.length > 0 ? ` · ${dest.events.join(", ")}` : ""}
+                  </li>
+                ))}
+              </ul>
+              <p>Event filters: {latest.events.length > 0 ? latest.events.join(", ") : "all events"}</p>
+            </div>
+          ) : undefined}
+          syncError={revision.syncError}
+          refreshing={revision.refreshing}
+          disabled={saving || discarding}
+          onReview={() => revision.setReviewOpen(true)}
+          onCloseReview={() => revision.setReviewOpen(false)}
+          onKeepDraft={() => revision.rebaseDraft()}
+          onRefresh={() => { void revision.refresh() }}
+          onDiscard={handleDiscard}
+        />
+      ) : revision.syncError ? (
+        <ConfigSyncError
+          error={revision.syncError}
+          onRetry={() => { void revision.refresh() }}
+          retrying={revision.refreshing}
+        />
+      ) : null}
+
+      {isEditing && missingSecretIndices.length > 0 ? (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs space-y-2"
+        >
+          <p className="font-medium text-destructive">
+            Re-enter the secret for a destination that is no longer in the newer configuration.
+          </p>
+          <p className="text-muted-foreground">
+            The masked secret cannot be kept because the newer configuration does not contain that destination. Re-enter the secret or remove the destination before saving.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {missingSecretIndices.map((index) => {
+              const dest = draft?.[index]
+
+              if (!dest) return null
+
+              return (
+                <Button
+                  key={dest._id}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setEditingIndex(index)}
+                >
+                  Re-enter secret for {DEST_LABELS[dest.type] ?? dest.type}
+                </Button>
+              )
+            })}
+          </div>
+        </div>
+      ) : null}
+
       {/* Action bar */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -600,7 +804,7 @@ export function AlertingConfigPanel() {
               ) : null}
             </>
           )}
-          <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || saving}>
+          <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || saving || discarding}>
             {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}
             Test
           </Button>
@@ -610,11 +814,20 @@ export function AlertingConfigPanel() {
             {hasChanges && (
               <StatusPill tone="warning">Unsaved changes</StatusPill>
             )}
-            <Button variant="ghost" size="sm" onClick={discardDraft} disabled={saving}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setToolbarDiscardOpen(true)}
+              disabled={saving || discarding}
+            >
               <Undo2 className="h-3.5 w-3.5 mr-1.5" />
               Discard
             </Button>
-            <Button size="sm" onClick={handleSave} disabled={!hasChanges || saving}>
+            <Button
+              size="sm"
+              onClick={handleSave}
+              disabled={!hasChanges || saving || discarding || revision.saveBlocked}
+            >
               <Save className="h-3.5 w-3.5 mr-1.5" />
               {saving ? "Saving…" : "Save"}
             </Button>
@@ -662,7 +875,11 @@ export function AlertingConfigPanel() {
                           </Button>
                         </div>
                       </div>
-                      <DestinationForm dest={dest} onChange={(d) => updateDest(i, d)} />
+                      <DestinationForm
+                        dest={dest}
+                        onChange={(d) => updateDest(i, d)}
+                        requiresSecretReentry={missingSecretIndices.includes(i)}
+                      />
                     </CardContent>
                   </Card>
                 )
@@ -746,6 +963,13 @@ export function AlertingConfigPanel() {
           <span className="text-destructive text-xs">{testError}</span>
         </div>
       )}
+
+      <DiscardDraftDialog
+        open={toolbarDiscardOpen}
+        onOpenChange={setToolbarDiscardOpen}
+        onConfirm={() => { void handleDiscard() }}
+        busy={discarding}
+      />
     </div>
   )
 }

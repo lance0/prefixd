@@ -34,7 +34,8 @@ export default function SignalGroupDetailPage({
   const { id } = use(params)
 
   const { data: group, isLoading, error, mutate } = useSignalGroupDetail(id)
-  const { data: correlationConfig } = useCorrelationConfig()
+  const { data: correlationResponse } = useCorrelationConfig()
+  const correlationConfig = correlationResponse?.config
 
   if (isLoading && !error) {
     return (

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useCallback, useEffect, useId } from "react"
+import { useState, useCallback, useEffect, useId, type ReactNode } from "react"
 import { toast } from "sonner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -29,14 +29,29 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
+import { useConfigRevision, useUnsavedChangesWarning } from "@/hooks/use-config-revision"
 import { apiErrorMessage, serverErrors, updateCorrelationConfig } from "@/lib/api"
 import type {
   ConfigPlaybook,
   CorrelationConfig,
+  CorrelationConfigResponse,
   MatchDimension,
   SourceConfig,
   SourceMode,
 } from "@/lib/api"
+import {
+  correlationChanges,
+  correlationEquals,
+  correlationSnapshot,
+  stableEqual,
+} from "@/lib/config-revision"
+import {
+  ConfigReviewPanel,
+  ConfigRevisionAlerts,
+  ConfigRevisionNotice,
+  ConfigSyncError,
+  DiscardDraftDialog,
+} from "@/components/dashboard/config-revision"
 import { Plus, Pencil, Trash2, Save, Loader2, Link as LinkIcon } from "lucide-react"
 import Link from "next/link"
 
@@ -56,14 +71,31 @@ export function ConfigTab() {
 // ── Correlation Settings Editor ────────────────────────────
 
 function CorrelationSettingsEditor() {
-  const { data: config, error, isLoading, mutate } = useCorrelationConfig()
+  const { data: server, error, isLoading, mutate } = useCorrelationConfig()
   const { isAdmin } = usePermissions()
   const [saving, setSaving] = useState(false)
+  const [discarding, setDiscarding] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
   const [formState, setFormState] = useState<CorrelationConfig | null>(null)
   const [validationErrors, setValidationErrors] = useState<ConfigError[]>([])
 
-  // Initialize form state from fetched config
-  const form = formState ?? config
+  const correlation = useConfigRevision<CorrelationConfigResponse, CorrelationConfig>({
+    server,
+    error,
+    mutate,
+    extract: correlationSnapshot,
+    equals: correlationEquals,
+    draft: formState,
+    onFollow: (snapshot) => setFormState((previous) => (previous === null ? null : snapshot)),
+  })
+
+  const form = formState ?? correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
+  const hasChanges = correlation.dirty
+  const summary = correlation.baseSnapshot && correlation.latestSnapshot
+    ? correlationChanges(correlation.baseSnapshot, correlation.latestSnapshot)
+    : ""
+
+  useUnsavedChangesWarning(hasChanges)
 
   const handleFieldChange = <K extends keyof CorrelationConfig>(field: K, value: CorrelationConfig[K]) => {
     if (!form) return
@@ -73,7 +105,7 @@ function CorrelationSettingsEditor() {
   }
 
   const handleSave = useCallback(async () => {
-    if (!formState) return
+    if (!formState || !correlation.baseRevision) return
     const errors = validateConfig(formState)
 
     if (errors.length > 0) {
@@ -85,16 +117,34 @@ function CorrelationSettingsEditor() {
     setSaving(true)
 
     try {
-      await updateCorrelationConfig(formState)
-      await mutate()
+      const response = await updateCorrelationConfig(formState, correlation.baseRevision)
+      await correlation.commitSave(response)
       setFormState(null)
+      setValidationErrors([])
       toast.success("Correlation config saved")
     } catch (e) {
+      if (e instanceof Error && await correlation.reportConflict(e)) return
       toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     } finally {
       setSaving(false)
     }
-  }, [formState, mutate])
+  }, [formState, correlation])
+
+  const handleDiscard = async () => {
+    setDiscarding(true)
+
+    try {
+      const fresh = await correlation.discardDraft()
+
+      if (fresh) {
+        setFormState(null)
+        setValidationErrors([])
+        setDiscardOpen(false)
+      }
+    } finally {
+      setDiscarding(false)
+    }
+  }
 
   if (isLoading && !error) {
     return (
@@ -107,7 +157,7 @@ function CorrelationSettingsEditor() {
     )
   }
 
-  if (error) {
+  if (error && !correlation.baseSnapshot) {
     return (
       <Card>
         <CardHeader>
@@ -124,8 +174,8 @@ function CorrelationSettingsEditor() {
 
   if (!form) return null
 
-  const isDirty = formState != null
   const readOnly = !isAdmin
+  const latest = correlation.latestSnapshot
 
   const errorProps = (field: keyof CorrelationConfig) => {
     const invalid = validationErrors.some(([f]) => f === field)
@@ -144,6 +194,38 @@ function CorrelationSettingsEditor() {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        {hasChanges && correlation.conflictKind ? (
+          <ConfigRevisionNotice
+            kind={correlation.conflictKind}
+            summary={summary}
+            reviewOpen={correlation.reviewOpen}
+            onReview={() => correlation.setReviewOpen(true)}
+            onDiscard={() => setDiscardOpen(true)}
+            disabled={saving || discarding}
+          />
+        ) : null}
+        {correlation.syncError ? (
+          <ConfigSyncError
+            error={correlation.syncError}
+            onRetry={() => { void correlation.refresh() }}
+            retrying={correlation.refreshing}
+          />
+        ) : null}
+        {correlation.reviewOpen && correlation.conflictKind === "version_changed" && latest ? (
+          <ConfigReviewPanel
+            onKeepDraft={() => correlation.rebaseDraft()}
+            onClose={() => correlation.setReviewOpen(false)}
+          >
+            <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
+              <div><dt className="text-muted-foreground">Window (seconds)</dt><dd className="font-mono">{latest.window_seconds}</dd></div>
+              <div><dt className="text-muted-foreground">Min sources</dt><dd className="font-mono">{latest.min_sources}</dd></div>
+              <div><dt className="text-muted-foreground">Confidence threshold</dt><dd className="font-mono">{latest.confidence_threshold}</dd></div>
+              <div><dt className="text-muted-foreground">Enabled</dt><dd className="font-mono">{latest.enabled ? "yes" : "no"}</dd></div>
+              <div><dt className="text-muted-foreground">Signal sources</dt><dd className="font-mono">{Object.keys(latest.sources ?? {}).join(", ") || "none"}</dd></div>
+              <div><dt className="text-muted-foreground">Webhook adapters</dt><dd className="font-mono">{(latest.webhook_adapters ?? []).map((adapter) => adapter.name).join(", ") || "none"}</dd></div>
+            </dl>
+          </ConfigReviewPanel>
+        ) : null}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="space-y-1.5">
             <Label htmlFor="corr-window">Window (seconds)</Label>
@@ -196,12 +278,17 @@ function CorrelationSettingsEditor() {
           </div>
         )}
 
-        {isAdmin && isDirty && (
+        {isAdmin && formState != null && (
           <div className="flex justify-end gap-2">
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => { setFormState(null); setValidationErrors([]) }}
+              onClick={() => {
+                setFormState(null)
+                setValidationErrors([])
+                correlation.clearConflict()
+              }}
+              disabled={saving || discarding}
               className="text-xs"
             >
               Cancel
@@ -209,7 +296,7 @@ function CorrelationSettingsEditor() {
             <Button
               size="sm"
               onClick={handleSave}
-              disabled={saving || validationErrors.length > 0}
+              disabled={saving || discarding || validationErrors.length > 0 || !hasChanges || correlation.saveBlocked}
               className="text-xs"
             >
               {saving ? (
@@ -228,36 +315,116 @@ function CorrelationSettingsEditor() {
           </p>
         )}
       </CardContent>
+      <DiscardDraftDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        onConfirm={() => { void handleDiscard() }}
+        busy={discarding}
+      />
     </Card>
   )
 }
 
 // ── Signal Source CRUD Cards ────────────────────────────
 
+interface SourceDialogState {
+  isNew: boolean
+  originalName?: string
+  snapshot: CorrelationConfig
+  touched: boolean
+}
+
 function SignalSourceCards() {
-  const { data: config, mutate } = useCorrelationConfig()
+  const { data: server, error, isLoading, mutate } = useCorrelationConfig()
   const { isAdmin } = usePermissions()
-  const [editingSource, setEditingSource] = useState<{ name: string; config: SourceConfig } | null>(null)
-  const [addingSource, setAddingSource] = useState(false)
+  const [dialog, setDialog] = useState<SourceDialogState | null>(null)
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
 
-  if (!config) return null
+  const correlation = useConfigRevision<CorrelationConfigResponse, CorrelationConfig>({
+    server,
+    error,
+    mutate,
+    extract: correlationSnapshot,
+    equals: correlationEquals,
+    draft: dialog ? dialog.snapshot : null,
+    forceDirty: dialog?.touched ?? false,
+    onFollow: (snapshot) => setDialog((previous) => {
+      if (!previous) return previous
+      if (!previous.isNew && previous.originalName && !snapshot.sources?.[previous.originalName]) return null
+
+      return { ...previous, snapshot }
+    }),
+  })
+
+  const config = correlation.baseSnapshot ?? correlation.latestSnapshot ?? server?.config
+  useUnsavedChangesWarning(correlation.dirty)
+
+  if (isLoading && !config) {
+    return (
+      <Card>
+        <CardHeader><CardTitle>Signal sources</CardTitle></CardHeader>
+        <LoadingRows label="Loading signal sources" />
+      </Card>
+    )
+  }
+
+  if (!config) {
+    return error ? (
+      <Card>
+        <CardHeader><CardTitle>Signal sources</CardTitle></CardHeader>
+        <ErrorState
+          title="Unable to load signal sources"
+          detail={apiErrorMessage(error, "The correlation configuration could not be read; retry to reload.")}
+          onRetry={() => { void mutate() }}
+        />
+      </Card>
+    ) : null
+  }
 
   const sources = Object.entries(config.sources ?? {})
+  const latest = correlation.latestSnapshot
+  const summary = correlation.baseSnapshot && latest
+    ? correlationChanges(correlation.baseSnapshot, latest)
+    : ""
+
+  const openAdd = () => {
+    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
+
+    if (!snapshot) return
+    correlation.clearConflict()
+    setDialog({ isNew: true, snapshot, touched: false })
+  }
+
+  const openEdit = (name: string) => {
+    const snapshot = correlation.latestSnapshot ?? correlation.baseSnapshot ?? server?.config
+
+    if (!snapshot?.sources?.[name]) return
+    correlation.clearConflict()
+    setDialog({ isNew: false, originalName: name, snapshot, touched: false })
+  }
+
+  const closeDialog = () => {
+    setDialog(null)
+    correlation.clearConflict()
+  }
 
   const handleDeleteSource = async (name: string) => {
-    if (!config) return
+    if (!config || !correlation.baseRevision) return
     setDeleting(true)
     const updated = { ...config, sources: { ...config.sources } }
     delete updated.sources[name]
 
     try {
-      await updateCorrelationConfig(updated)
-      await mutate()
+      const response = await updateCorrelationConfig(updated, correlation.baseRevision)
+      await correlation.commitSave(response)
       toast.success(`Removed source "${name}"`)
     } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      if (e instanceof Error && await correlation.reportConflict(e)) {
+        toast.error("The configuration changed. Review it and try again.")
+      } else {
+        toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      }
     } finally {
       setDeleting(false)
       setDeleteConfirm(null)
@@ -265,20 +432,25 @@ function SignalSourceCards() {
   }
 
   const handleSaveSource = async (name: string, sourceConfig: SourceConfig, isNew: boolean) => {
-    if (!config) return
+    if (!dialog || !correlation.baseRevision) return
 
-    const updated = {
-      ...config,
-      sources: { ...config.sources, [name]: sourceConfig },
+    const updated: CorrelationConfig = {
+      ...dialog.snapshot,
+      sources: { ...dialog.snapshot.sources },
     }
 
+    if (!dialog.isNew && dialog.originalName && dialog.originalName !== name) {
+      delete updated.sources[dialog.originalName]
+    }
+    updated.sources[name] = sourceConfig
+
     try {
-      await updateCorrelationConfig(updated)
-      await mutate()
+      const response = await updateCorrelationConfig(updated, correlation.baseRevision)
+      await correlation.commitSave(response)
       toast.success(isNew ? `Added source "${name}"` : `Updated source "${name}"`)
-      setEditingSource(null)
-      setAddingSource(false)
+      setDialog(null)
     } catch (e) {
+      if (e instanceof Error && await correlation.reportConflict(e)) return
       toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
     }
   }
@@ -294,7 +466,7 @@ function SignalSourceCards() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setAddingSource(true)}
+              onClick={openAdd}
               className="h-7 text-xs"
             >
               <Plus className="h-3 w-3 mr-1" />
@@ -359,7 +531,7 @@ function SignalSourceCards() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => setEditingSource({ name, config: src })}
+                      onClick={() => openEdit(name)}
                       className="h-6 text-xs px-2"
                     >
                       <Pencil className="h-2.5 w-2.5 mr-1" />
@@ -384,12 +556,50 @@ function SignalSourceCards() {
 
       {/* Add/Edit Dialog */}
       <SourceDialog
-        open={addingSource || editingSource != null}
-        onClose={() => { setAddingSource(false); setEditingSource(null) }}
+        open={dialog != null}
+        onClose={closeDialog}
         onSave={handleSaveSource}
-        initialName={editingSource?.name}
-        initialConfig={editingSource?.config}
-        isNew={addingSource}
+        onDirty={() => setDialog((previous) => previous && !previous.touched ? { ...previous, touched: true } : previous)}
+        initialName={dialog?.isNew ? undefined : dialog?.originalName}
+        initialConfig={dialog && !dialog.isNew && dialog.originalName ? dialog.snapshot.sources?.[dialog.originalName] : undefined}
+        isNew={dialog?.isNew ?? false}
+        saveBlocked={correlation.saveBlocked}
+        revisionAlerts={dialog && correlation.dirty ? (
+          <ConfigRevisionAlerts
+            conflictKind={correlation.conflictKind}
+            summary={summary}
+            reviewOpen={correlation.reviewOpen}
+            reviewContent={latest ? (
+              <dl className="space-y-1">
+                {Object.entries(latest.sources ?? {}).map(([name, source]) => (
+                  <div key={name}>
+                    <dt className="font-mono font-medium text-foreground">{name}</dt>
+                    <dd className="text-muted-foreground">
+                      weight {source.weight} · {source.mode ?? "primary"} · {source.type || "unknown"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            ) : undefined}
+            syncError={correlation.syncError}
+            refreshing={correlation.refreshing}
+            onReview={() => correlation.setReviewOpen(true)}
+            onCloseReview={() => correlation.setReviewOpen(false)}
+            onKeepDraft={() => correlation.rebaseDraft()}
+            onRefresh={() => { void correlation.refresh() }}
+            onDiscard={async () => {
+              const fresh = await correlation.discardDraft()
+
+              if (fresh) closeDialog()
+            }}
+          />
+        ) : correlation.syncError ? (
+          <ConfigSyncError
+            error={correlation.syncError}
+            onRetry={() => { void correlation.refresh() }}
+            retrying={correlation.refreshing}
+          />
+        ) : null}
       />
 
       {/* Delete Confirmation Dialog */}
@@ -424,16 +634,22 @@ function SourceDialog({
   open,
   onClose,
   onSave,
+  onDirty,
   initialName,
   initialConfig,
   isNew,
+  saveBlocked = false,
+  revisionAlerts,
 }: {
   open: boolean
   onClose: () => void
   onSave: (name: string, config: SourceConfig, isNew: boolean) => Promise<void>
+  onDirty?: () => void
   initialName?: string
   initialConfig?: SourceConfig
   isNew: boolean
+  saveBlocked?: boolean
+  revisionAlerts?: ReactNode
 }) {
   const id = useId()
   const [name, setName] = useState(initialName || "")
@@ -470,13 +686,14 @@ function SourceDialog({
   }, [resetForm])
 
   const toggleDimension = (dim: MatchDimension) => {
+    onDirty?.()
     setMatchDims((prev) =>
       prev.includes(dim) ? prev.filter((d) => d !== dim) : [...prev, dim]
     )
   }
 
   const handleSave = async () => {
-    if (!name.trim()) return
+    if (!name.trim() || saveBlocked) return
     setFormError(null)
 
     if (mode === "corroborating" && matchDims.length === 0) {
@@ -519,12 +736,16 @@ function SourceDialog({
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-4 py-2">
+          {revisionAlerts}
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-name`}>Name</Label>
             <Input
               id={`${id}-name`}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                onDirty?.()
+                setName(e.target.value)
+              }}
               disabled={!isNew}
               placeholder="e.g., fastnetmon"
               className="h-8 text-xs font-mono"
@@ -532,7 +753,13 @@ function SourceDialog({
           </div>
           <div className="space-y-1.5">
             <Label htmlFor={`${id}-type`}>Type</Label>
-            <Select value={type} onValueChange={setType}>
+            <Select
+              value={type}
+              onValueChange={(value) => {
+                onDirty?.()
+                setType(value)
+              }}
+            >
               <SelectTrigger id={`${id}-type`} className="h-8">
                 <SelectValue />
               </SelectTrigger>
@@ -549,7 +776,10 @@ function SourceDialog({
               id={`${id}-weight`}
               type="number"
               value={weight}
-              onChange={(e) => setWeight(e.target.value)}
+              onChange={(e) => {
+                onDirty?.()
+                setWeight(e.target.value)
+              }}
               className="h-8 text-xs"
               min={0}
               step={0.1}
@@ -561,6 +791,7 @@ function SourceDialog({
               value={mode}
               onValueChange={(v) => {
                 if (v !== "primary" && v !== "corroborating") return
+                onDirty?.()
                 setMode(v)
 
                 if (v === "primary") {
@@ -633,7 +864,7 @@ function SourceDialog({
           <Button
             size="sm"
             onClick={handleSave}
-            disabled={saving || !name.trim()}
+            disabled={saving || !name.trim() || saveBlocked}
           >
             {saving ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Save className="h-3 w-3 mr-1" />}
             {isNew ? "Add" : "Save"}

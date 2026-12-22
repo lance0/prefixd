@@ -260,7 +260,7 @@ export function ApiTokensPanel() {
   const creatorFilter = useRef<HTMLButtonElement | null>(null)
   const revoked = useRef(false)
 
-  const { bearerAdapters, sourceSuggestions } = detectorSources(correlation)
+  const { bearerAdapters, sourceSuggestions } = detectorSources(correlation?.config)
 
   const creators = [...new Set((tokens ?? []).map((token) => token.created_by))].sort()
   const allRows = (tokens ?? []).map((token): TokenRow => ({ token, ...tokenExpiry(token, now) })).sort(compareRows)
