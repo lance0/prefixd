@@ -176,7 +176,7 @@ rule with `action_type: "police"`, `rate_bps: 1000000`, `ttl_seconds: 60`,
 `check: "passed"`. Preview checks policy and current guardrails only; ingest checks again.
 
 Save this render of the template using the published alarm fixture (with the sample
-inventory address `203.0.113.10` in place of its `209.50.158.100`) as `kentik-alarm.json`:
+inventory address `203.0.113.10` in place of its published address) as `kentik-alarm.json`:
 
 ```json
 {
