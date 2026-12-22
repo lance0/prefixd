@@ -114,8 +114,8 @@ class PostgresCompose(unittest.TestCase):
             self.fail(f"docker compose {args}: {result.stderr}")
         return result
 
-    def sql(self, query):
-        return self.compose(
+    def sql(self, query, database=None):
+        args = [
             "exec",
             "-T",
             "postgres",
@@ -125,9 +125,10 @@ class PostgresCompose(unittest.TestCase):
             "ON_ERROR_STOP=1",
             "-U",
             "prefixd",
-            "-c",
-            query,
-        ).stdout.strip()
+        ]
+        if database:
+            args += ["-d", database]
+        return self.compose(*args, "-c", query).stdout.strip()
 
     def healthy(self, service):
         deadline = time.monotonic() + 90
@@ -585,6 +586,40 @@ class PostgresCompose(unittest.TestCase):
             self.assertIn(line, text)
         self.assertEqual(list(self.root.glob("prefixd-pg16.*/final.dump")), [])
         self.assertEqual(self.sql("select value from proof"), "orig")
+
+    def test_move_refuses_postgres_database_table_before_dump(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        self.sql("create table notes(value text)", database="postgres")
+        result = self.run_before()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("database postgres: table public.notes", result.stderr)
+        self.assertEqual(list(self.root.glob("prefixd-pg16.*/final.dump")), [])
+        self.assertEqual(self.sql("select value from proof"), "orig")
+
+    def test_extras_empty_on_fresh_clusters(self):
+        extras = BEFORE[BEFORE.index("extras()") : BEFORE.index("backup=")]
+        for major in (16, 18):
+            with self.subTest(major=major):
+                self.project()
+                with self.dotenv.open("a") as file:
+                    file.write(f"PREFIXD_POSTGRES_MAJOR={major}\n")
+                self.compose("up", "-d", "--wait", "postgres")
+                result = subprocess.run(
+                    ["bash", "-ec", extras + "\nextras"],
+                    cwd=self.root,
+                    env={**self.env, "HOME": str(self.root)},
+                    text=True,
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "", result.stdout)
 
     def test_move_carries_roles_and_settings_before_restore(self):
         self.project()

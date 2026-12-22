@@ -234,7 +234,7 @@ outlive their TTL.
 ```bash
 controller=prefixd-rustbgpd
 extras() {
-  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL' || return 1
 SELECT line FROM (
   SELECT 'database ' || datname AS line
   FROM pg_database
@@ -267,6 +267,81 @@ SELECT line FROM (
   FROM pg_namespace
   WHERE nspname NOT IN ('public', 'tower_sessions', 'pg_catalog', 'information_schema', 'pg_toast')
     AND nspname NOT LIKE 'pg\_%' ESCAPE '\'
+  UNION ALL
+  SELECT 'tablespace ' || spcname
+  FROM pg_tablespace
+  WHERE spcname NOT IN ('pg_default', 'pg_global')
+  UNION ALL
+  SELECT 'replication slot ' || slot_name
+  FROM pg_replication_slots
+  UNION ALL
+  SELECT 'database comment ' || datname || ': ' || shobj_description(oid, 'pg_database')
+  FROM pg_database
+  WHERE datname = 'prefixd'
+    AND shobj_description(oid, 'pg_database') IS NOT NULL
+  UNION ALL
+  SELECT 'database owner ' || datname || ' = ' || pg_get_userbyid(datdba)
+  FROM pg_database
+  WHERE datname = 'prefixd'
+    AND datdba <> (SELECT oid FROM pg_roles WHERE rolname = 'prefixd')
+  UNION ALL
+  SELECT 'database privilege ' || datname || ' = ' || datacl::text
+  FROM pg_database
+  WHERE datname IN ('prefixd', 'postgres') AND datacl IS NOT NULL
+  UNION ALL
+  SELECT 'database locale ' || datname || ' = ' || datcollate || '/' || datctype
+  FROM pg_database
+  WHERE datname = 'prefixd'
+    AND (datcollate IS DISTINCT FROM (
+           SELECT datcollate FROM pg_database WHERE datname = 'postgres')
+         OR datctype IS DISTINCT FROM (
+           SELECT datctype FROM pg_database WHERE datname = 'postgres'))
+) found
+ORDER BY line;
+SQL
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd -d postgres <<'SQL'
+SELECT 'database postgres: ' || line FROM (
+  SELECT CASE c.relkind
+           WHEN 'r' THEN 'table'
+           WHEN 'p' THEN 'table'
+           WHEN 'v' THEN 'view'
+           WHEN 'm' THEN 'materialized view'
+           WHEN 'S' THEN 'sequence'
+           WHEN 'f' THEN 'foreign table'
+         END || ' ' || n.nspname || '.' || c.relname AS line
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_depend d
+      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+  UNION ALL
+  SELECT 'function ' || n.nspname || '.' || p.proname || '(' ||
+         pg_get_function_identity_arguments(p.oid) || ')'
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_depend d
+      WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+  UNION ALL
+  SELECT 'extension ' || extname
+  FROM pg_extension
+  WHERE extname <> 'plpgsql'
+  UNION ALL
+  SELECT 'schema ' || n.nspname
+  FROM pg_namespace n
+  WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast')
+    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_depend d
+      WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid AND d.deptype = 'e')
+  UNION ALL
+  SELECT 'large object ' || oid
+  FROM pg_largeobject_metadata
 ) found
 ORDER BY line;
 SQL
@@ -314,7 +389,12 @@ ALTER SYSTEM SET maintenance_work_mem = '1GB';
 Other databases, schemas besides `public` and `tower_sessions`, and extensions
 are not carried automatically: move other databases by hand, verify a listed
 schema's data after the restore, and confirm an extension exists in the 18
-image, or stay on 16. After handling every listed line, export
+image, or stay on 16. Lines naming the `postgres` database report what an
+operator put there; that database is not carried. Move those objects by hand
+or stay on 16. Tablespaces, replication slots, database-level owner, privilege,
+comment and locale differences, and edits in `postgresql.conf`, `pg_hba.conf`
+or `conf.d` inside the old volume are not carried either; apply them in the 18
+cluster or stay on 16. After handling every listed line, export
 `PREFIXD_CARRY_EXTRAS=1` and run the Move block again; it creates a fresh
 backup directory, so write `$backup/pre-restore.sql` in that directory before
 the restore block.
