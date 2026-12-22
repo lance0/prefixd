@@ -209,6 +209,13 @@ named volumes do not import their configuration.
 
 ## After 0.30.0
 
+### PostgreSQL 16 minimum
+
+PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. prefixd
+does not check the server version, so 14 or 15 still starts; to move off them,
+stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
+18 cluster, compare the restored data, then point the controller at it.
+
 ### Identify the running build
 
 For support, include **Controller version** and **Controller build** from

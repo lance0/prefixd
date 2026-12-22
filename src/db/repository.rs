@@ -6267,7 +6267,7 @@ mod checked_timestamp_rows {
     #[tokio::test]
     async fn every_owned_timestamp_row_checks_binary_values_and_preserves_valid_dates() {
         let container = Postgres::default()
-            .with_tag("16-alpine")
+            .with_tag(crate::db::test_postgres_tag())
             .with_startup_timeout(std::time::Duration::from_secs(60))
             .with_host_config_modifier(|config| {
                 config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
@@ -6635,7 +6635,7 @@ mod unban_plan_under_lock {
     #[tokio::test]
     async fn pending_immutable_intent_wins_and_only_new_deferrals_write() {
         let container = Postgres::default()
-            .with_tag("16-alpine")
+            .with_tag(crate::db::test_postgres_tag())
             .with_startup_timeout(std::time::Duration::from_secs(60))
             .with_host_config_modifier(|config| {
                 config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
