@@ -333,13 +333,19 @@ accepts. The error names the field, not the value.
 | Value | Ban | Unban |
 |-------|-----|-------|
 | Blank `source`, or a NUL character in it | `400` | `400` |
-| NUL in the event ID | `400` | `400` |
-| Negative `bps` or `pps` | `400` | Ignored, and stored as null |
+| Event ID over 1024 bytes, or with a NUL | `400` | `400` |
+| Negative `bps` or `pps` | `400` | Stored as null |
+| `confidence` outside 0–1 | `400` | Stored as null |
+| More than 64 `top_src_ports` | `400` | Stored as null |
 | NUL anywhere in `raw_details`, including keys | `400` | `raw_details` is stored as null |
 
-An unban ignores a bad size or raw payload because neither selects the rules it
-withdraws. PostgreSQL can't store NUL, so a resend would fail the same way. A
-batch, Alertmanager or generic webhook request refuses only the bad item, with
+An unban drops these bad values because none of them selects the rules it
+withdraws. Its `vector` does, so that still counts. A value of the wrong JSON
+type, such as `"bps": "high"`, is different: the body can't be decoded, so
+`/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
+Generic webhook mappings instead drop a bad time, size, confidence or port list
+from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
+so a resend would fail the same way. A batch, Alertmanager or generic webhook request refuses only the bad item, with
 code `validation_failed`, and keeps its usual status. The event ID and
 `raw_details` of an adapter come from the
 [fields it maps](#retrying-after-a-connection-error). For the FastNetMon and generic
@@ -348,8 +354,8 @@ prefixd doesn't use counts too. The corroborator route refuses a blank `source`
 and a NUL in any text field. A `source` with leading or trailing spaces is
 accepted as sent and counts as a different source.
 
-Confidence validation applies to ban and unban events, including adapter-mapped
-events after their existing confidence normalization. Generic webhook adapters
+Confidence validation includes adapter-mapped events, after their existing
+confidence normalization. Generic webhook adapters
 retain their configured scaling and clamping to 0–1. Rejected confidence does not consume the external event ID; corrected
 retries can use the same ID. Batch ingestion keeps per-item rejection results.
 

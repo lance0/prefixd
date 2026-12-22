@@ -48,7 +48,8 @@ impl Fixture {
                 "root_path": "$.events[*]",
                 "fields": {
                     "victim_ip": "$.ip", "vector": "$.vector", "bps": "$.bps", "pps": "$.pps",
-                    "confidence": "$.score", "source_id": "$.id", "action": "$.action"
+                    "confidence": "$.score", "source_id": "$.id", "action": "$.action",
+                    "top_src_ports": "$.ports", "timestamp": "$.at"
                 }
             }]
         }))
@@ -134,7 +135,7 @@ impl Fixture {
         }
     }
 
-    /// Withdraws the ban's rule and keeps neither the size nor a NUL.
+    /// Withdraws the ban's rule and stores none of the unban's bad values.
     async fn withdrawn(&mut self, path: &str, ban: Value, unban: Value, case: &str) {
         let (status, banned) = self.post(path, &ban).await;
         assert!(status.is_success(), "{path} {case}: {banned}");
@@ -146,8 +147,10 @@ impl Fixture {
         assert!(rule.is_string(), "{path} {case}: {banned}");
         let (status, answer) = self.post(path, &unban).await;
         let result = first(&answer);
-        let stored: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT bps, pps FROM events WHERE action = 'unban' AND event_id::text = $1",
+        type Stored = (Option<i64>, Option<i64>, Option<f32>, Option<String>);
+        let stored: Option<Stored> = sqlx::query_as(
+            "SELECT bps, pps, confidence, top_src_ports_json FROM events
+             WHERE action = 'unban' AND event_id::text = $1",
         )
         .bind(result["event_id"].as_str())
         .fetch_optional(&self.ctx.pool)
@@ -156,7 +159,14 @@ impl Fixture {
         if !status.is_success()
             || result["status"] != "withdrawn"
             || result["mitigation_id"] != rule
-            || stored != Some((None, None))
+            || !stored
+                .as_ref()
+                .is_some_and(|(bps, pps, confidence, ports)| {
+                    bps.is_none()
+                        && pps.is_none()
+                        && confidence.is_none_or(|value| (0.0..=1.0).contains(&value))
+                        && ports.is_none()
+                })
         {
             self.failures.push(format!(
                 "{path} unban {case}: {status}, stored {stored:?}, {answer}"
@@ -218,6 +228,14 @@ fn with(mut body: Value, pointer: &str, value: Value) -> Value {
     body
 }
 
+/// Random, so PostgreSQL can't compress it to fit an index entry.
+fn long_id() -> String {
+    (0..600).map(|_| uuid::Uuid::new_v4().to_string()).collect()
+}
+
+const LONG_ID: &str = "event_id exceeds maximum length of 1024 bytes";
+const CONFIDENCE: &str = "confidence must be finite and between 0 and 1 inclusive";
+const PORTS: &str = "top_src_ports accepts at most 64 entries";
 const BLANK: &str = "source must not be blank";
 const NUL_SOURCE: &str = "source must not contain a NUL character";
 const NUL_ID: &str = "event_id must not contain a NUL character";
@@ -239,6 +257,9 @@ async fn bans_are_refused_on_every_route() {
         ("/raw_details", json!("a\0b"), NUL_RAW),
         ("/raw_details", json!({"a": [{"b": "c\0"}]}), NUL_RAW),
         ("/raw_details", json!({"a\0": 1}), NUL_RAW),
+        ("/event_id", json!(long_id()), LONG_ID),
+        ("/confidence", json!(1.5), CONFIDENCE),
+        ("/top_src_ports", json!(vec![53; 65]), PORTS),
     ] {
         n += 2;
         let bad = with(event(&format!("bad-{n}"), n), field, value);
@@ -251,6 +272,7 @@ async fn bans_are_refused_on_every_route() {
         ("/annotations/bps", json!("-1"), BPS),
         ("/annotations/pps", json!("-1"), PPS),
         ("/fingerprint", json!("a\0b"), NUL_ID),
+        ("/fingerprint", json!(long_id()), LONG_ID),
     ] {
         n += 2;
         let bad = with(alert(&format!("bad-{n}"), n), field, value);
@@ -260,8 +282,12 @@ async fn bans_are_refused_on_every_route() {
     }
     for (field, value, reason) in [
         ("/bps", json!(-1), BPS),
+        ("/bps", json!(-0.5), BPS),
         ("/pps", json!(-1), PPS),
+        ("/pps", json!(-0.5), PPS),
         ("/id", json!("a\0b"), NUL_ID),
+        ("/id", json!(long_id()), LONG_ID),
+        ("/ports", json!(vec![53; 65]), PORTS),
         ("/unmapped", json!("a\0b"), NUL_RAW),
     ] {
         n += 2;
@@ -278,6 +304,7 @@ async fn bans_are_refused_on_every_route() {
         ),
         ("/attack_details/total_incoming_pps", json!(-1), PPS),
         ("/attack_details/attack_uuid", json!("a\0b"), NUL_ID),
+        ("/attack_details/attack_uuid", json!(long_id()), LONG_ID),
         ("/attack_details/unmodeled", json!("a\0b"), NUL_RAW),
     ] {
         n += 1;
@@ -321,14 +348,16 @@ async fn bans_are_refused_on_every_route() {
 }
 
 #[tokio::test]
-async fn a_bad_size_never_stops_a_withdrawal() {
+async fn a_value_that_picks_no_rule_never_stops_a_withdrawal() {
     let mut f = Fixture::new().await;
     let mut n = 0;
-    // The raw payload is only for forensics, so a NUL there doesn't either.
     for (case, field, value) in [
         ("bps", "/bps", json!(-1)),
         ("pps", "/pps", json!(-1)),
         ("raw", "/raw_details", json!({"a": "b\0"})),
+        ("confidence", "/confidence", json!(1.5)),
+        ("confidence", "/confidence", json!(-0.1)),
+        ("ports", "/top_src_ports", json!(vec![53; 65])),
     ] {
         n += 1;
         let ban = event(&format!("ban-{n}"), n);
@@ -367,10 +396,18 @@ async fn a_bad_size_never_stops_a_withdrawal() {
     for (field, value) in [
         ("/bps", json!(-1)),
         ("/pps", json!(-1)),
+        ("/bps", json!(-0.5)),
+        ("/pps", json!(-0.5)),
         // Outside the range a ban accepts, which the mapping itself refuses.
         ("/bps", json!(-1e300)),
         ("/pps", json!(1e300)),
         ("/unmapped", json!("a\0b")),
+        ("/score", json!(-1e300)),
+        ("/score", json!("high")),
+        ("/ports", json!(vec![53; 65])),
+        ("/ports", json!("53")),
+        ("/at", json!("yesterday")),
+        ("/at", json!(5)),
     ] {
         n += 1;
         let ban = mapped(&format!("ban-{n}"), n);
@@ -412,6 +449,7 @@ async fn a_bad_size_never_stops_a_withdrawal() {
         ("/source", json!("\n"), BLANK),
         ("/source", json!("a\0b"), NUL_SOURCE),
         ("/event_id", json!("a\0b"), NUL_ID),
+        ("/event_id", json!(long_id()), LONG_ID),
     ] {
         let unban = with(event("x", 200), "/action", json!("unban"));
         let unban = with(unban, field, value);
@@ -419,17 +457,17 @@ async fn a_bad_size_never_stops_a_withdrawal() {
         f.refused(BATCH, json!({"events": [unban]}), Some(0), reason)
             .await;
     }
-    let nul = json!("a\0b");
-    let resolved = with(alert("a\0b", 200), "/status", json!("resolved"));
-    f.refused(ALERTMANAGER, alerts(&[resolved]), Some(0), NUL_ID)
-        .await;
-    let unban = with(mapped("a\0b", 200), "/action", json!("unban"));
-    f.refused(WEBHOOK, json!({"events": [unban]}), Some(0), NUL_ID)
-        .await;
-    for body in [notify("x", 200), hostgroup("x")] {
-        let unban = with(body, "/action", json!("unban"));
-        let unban = with(unban, "/attack_details/attack_uuid", nul.clone());
-        f.refused(FASTNETMON, unban, None, NUL_ID).await;
+    for (id, reason) in [("a\0b".to_string(), NUL_ID), (long_id(), LONG_ID)] {
+        let resolved = with(alert(&id, 200), "/status", json!("resolved"));
+        f.refused(ALERTMANAGER, alerts(&[resolved]), Some(0), reason)
+            .await;
+        let unban = with(mapped(&id, 200), "/action", json!("unban"));
+        f.refused(WEBHOOK, json!({"events": [unban]}), Some(0), reason)
+            .await;
+        for body in [notify(&id, 200), hostgroup(&id)] {
+            let unban = with(body, "/action", json!("unban"));
+            f.refused(FASTNETMON, unban, None, reason).await;
+        }
     }
     f.finish();
 }

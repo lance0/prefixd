@@ -194,13 +194,19 @@ instead of losing the port restriction. Check `results[].error` even on HTTP
 ### Check detector sources and sizes
 
 Before upgrading, check that no detector sends a blank `source`, a negative
-`bps` or `pps`, or a NUL character in its source, event ID or raw payload. A ban
-with one of these now gets
+`bps` or `pps`, or a NUL character in its source, event ID or raw payload. Check
+too that no signal adapter sends an event ID over 1024 bytes. A ban with one of
+these now gets
 [`400 validation_failed`](../reference/api.md#refused-values). Earlier releases
 accepted a blank source or a negative size and answered a NUL with a `503`,
-or a `500` on the corroborator route. An unban ignores a negative size and drops
-raw details that contain NUL, so neither stops a withdrawal. It still needs a
-usable source and event ID.
+or a `500` on the corroborator route. A very long adapter event ID also got a
+`503`. An unban now drops a negative size, an out-of-range confidence, more than
+64 source ports or raw details that contain NUL, so none of them stops a
+withdrawal. It still needs a usable source and event ID.
+
+An Alertmanager or FastNetMon hostgroup unban repeats its ban's event ID. If a
+live rule came from an adapter ID over 1024 bytes that an earlier release could
+store, its unban is now refused. Withdraw the rule by hand or let it expire.
 
 Fix the sender, because none of the documented senders resends these:
 

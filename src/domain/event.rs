@@ -94,26 +94,23 @@ pub struct AttackEventInput {
     /// Host address, or a canonical CIDR for an opted-in detector prefix event.
     pub victim_ip: String,
     pub vector: AttackVector,
-    /// Measured size. A ban refuses a negative one; an unban ignores it.
+    /// Measured size. A ban refuses a negative one; an unban drops it.
     #[serde(default)]
-    #[schema(minimum = 0)]
     pub bps: Option<i64>,
+    /// As for `bps`.
     #[serde(default)]
-    #[schema(minimum = 0)]
     pub pps: Option<i64>,
     /// Destination ports, stored as sent. Destination-based steps filter by service,
     /// take the first eight distinct eligible ports in report order and split the sorted result
     /// into rules of at most `guardrails.max_ports` ports (default five).
     #[serde(default)]
     pub top_dst_ports: Option<Vec<u16>>,
-    /// UDP source ports ranked by descending share by the detector, at most 64. Policy uses only
-    /// ports in the reflector-port library (ADR 028).
+    /// UDP source ports ranked by descending share by the detector. A ban refuses more than
+    /// 64; an unban drops them. Policy uses only ports in the reflector-port library (ADR 028).
     #[serde(default)]
-    #[schema(max_items = 64)]
     pub top_src_ports: Option<Vec<u16>>,
-    /// Optional finite detection confidence in the inclusive range 0..=1.
+    /// Optional detection confidence. A ban refuses one outside 0..=1; an unban drops it.
     #[serde(default)]
-    #[schema(minimum = 0, maximum = 1)]
     pub confidence: Option<f32>,
     /// Action type: "ban" (default) or "unban"
     #[serde(default = "default_action")]
@@ -144,6 +141,25 @@ fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Longest source, event ID or reason. A longer ID can exceed PostgreSQL's
+/// index entry limit, which a resend can't change.
+pub(crate) const MAX_STRING_LEN: usize = 1024;
+
+pub(crate) fn validate_string_len(
+    value: &str,
+    field: &str,
+    max: usize,
+) -> crate::error::Result<()> {
+    if value.len() > max {
+        Err(crate::error::PrefixdError::InvalidRequest(format!(
+            "{} exceeds maximum length of {} bytes",
+            field, max
+        )))
+    } else {
+        Ok(())
+    }
 }
 
 /// PostgreSQL stores no NUL in text or JSONB, so a resend would fail again.
@@ -188,20 +204,29 @@ fn has_nul(value: &serde_json::Value) -> bool {
 
 impl AttackEventInput {
     /// The value checks every ban and unban passes before anything is read or
-    /// stored, and which event preview shares. An unban's size and raw payload
-    /// select no rule, so a bad one is dropped instead of stopping the
-    /// withdrawal.
+    /// stored, and which event preview shares. An unban's size, confidence,
+    /// source ports and raw payload select no rule, so a bad one is dropped
+    /// instead of stopping the withdrawal.
     pub(crate) fn validated(mut self) -> crate::error::Result<Self> {
         validate_source(&self.source)?;
-        refuse_nul("event_id", self.event_id.as_deref())?;
-        validate_confidence(self.confidence)?;
-        validate_top_src_ports(self.top_src_ports.as_deref())?;
+        if let Some(id) = &self.event_id {
+            validate_string_len(id, "event_id", MAX_STRING_LEN)?;
+            refuse_nul("event_id", Some(id))?;
+        }
         if self.action == "unban" {
             self.bps = self.bps.filter(|bps| *bps >= 0);
             self.pps = self.pps.filter(|pps| *pps >= 0);
+            self.confidence = self
+                .confidence
+                .filter(|value| validate_confidence(Some(*value)).is_ok());
+            self.top_src_ports = self
+                .top_src_ports
+                .filter(|ports| validate_top_src_ports(Some(ports)).is_ok());
             self.raw_details = self.raw_details.filter(|raw| !has_nul(raw));
             return Ok(self);
         }
+        validate_confidence(self.confidence)?;
+        validate_top_src_ports(self.top_src_ports.as_deref())?;
         for (field, size) in [("bps", self.bps), ("pps", self.pps)] {
             if size.is_some_and(|size| size < 0) {
                 return Err(crate::error::PrefixdError::InvalidRequest(format!(
