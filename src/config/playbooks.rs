@@ -2389,7 +2389,7 @@ mod matcher_tests {
     /// A customer or service the inventory lacks warns, and never refuses.
     #[test]
     fn an_unknown_customer_or_service_warns() {
-        let inventory = Inventory::from_yaml(
+        let (inventory, _) = Inventory::from_yaml(
             "customers:
   - {customer_id: a, name: A, prefixes: [203.0.113.0/24], services: [{service_id: dns, name: DNS}]}
   - {customer_id: b, name: B, prefixes: [198.51.100.0/24]}

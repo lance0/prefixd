@@ -1596,7 +1596,10 @@ customers:
 
 Every prefix must be an IPv4 or IPv6 CIDR and every asset `ip` a literal address.
 Load and reload reject the whole file on an invalid entry; a failed reload keeps
-the previous inventory.
+the previous inventory. Unknown keys are ignored with a warning at startup and
+reload and listed by `prefixd --check`; the warning names the full path by
+position, such as `customers[0].services[0].allowed_port`, never the value. See
+[unknown keys](#unknown-keys).
 
 ### Services
 
@@ -2366,12 +2369,13 @@ the next startup would refuse.
 A file that fails to load or validate returns 422 with an error naming it. Loader
 detail is included for `inventory.yaml` and `playbooks.yaml` only; for other
 files, which can hold secrets, see the controller log. For `prefixd.yaml`,
-`correlation.yaml` and `alerting.yaml`, a YAML parse error in the log or at
-startup gives the key path, line, column and what was expected, never the value,
-for example `prefixd.yaml: mode: unknown variant, expected one of dry-run,
-enforced at line 2 column 7`. Key text stops at its first `:`. Validation that
-runs after parsing has no line or column; its messages name the keys they check
-and may name non-secret identifiers, such as a VPN scope or adapter name.
+`correlation.yaml`, `alerting.yaml` and `inventory.yaml`, a YAML parse error in
+the log or at startup gives the key path, line, column and what was expected,
+never the value, for example `prefixd.yaml: mode: unknown variant, expected one
+of dry-run, enforced at line 2 column 7`. Key text stops at its first `:`.
+Validation that runs after parsing has no line or column; its messages name the
+keys they check and may name non-secret identifiers, such as a VPN scope or
+adapter name.
 
 ```bash
 # CLI
@@ -2559,9 +2563,11 @@ section, so a `chanel:` typo cannot be mistaken for configuration. Webhook
 adapter `auth` and `transforms` keys are reported the same way, such as
 `webhook_adapters[0].auth.heder`. A key is cut at its first character that no
 configuration key uses, so a flow-style typo such as `{token_env:SECRET}`
-reports `token_env` and never the text after it. This covers
-`prefixd.yaml`, `correlation.yaml` and `alerting.yaml`; `inventory.yaml` is not
-checked for unknown keys yet.
+reports `token_env` and never the text after it. This covers `prefixd.yaml`,
+`correlation.yaml`, `alerting.yaml` and `inventory.yaml`. Inventory keys are
+named by position, for example
+`customers[0].services[0].allowed_port`; only key paths are reported, never
+values.
 
 These sections already reject unknown keys, which stops startup instead of
 warning: the keys directly under `bgp` (not those inside `bgp.rustbgpd` or a

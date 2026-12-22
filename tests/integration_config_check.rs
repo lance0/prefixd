@@ -212,6 +212,52 @@ fn startup_warns_about_an_unknown_key_instead_of_refusing() {
     assert!(!stderr.contains("failed to load"), "{stderr}");
 }
 
+/// Startup warns about an unknown inventory key with its full path and keeps
+/// loading, reaching the database gate instead of refusing the file.
+#[test]
+fn startup_warns_about_an_unknown_inventory_key_instead_of_refusing() {
+    const CANARY: &str = "hunter2-inventory-canary";
+    let directory = tempfile::tempdir().unwrap();
+    write_directory(directory.path(), STARTUP);
+    let inventory = format!(
+        "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+    );
+    std::fs::write(directory.path().join("inventory.yaml"), inventory).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_prefixd"))
+        .arg("--config")
+        .arg(directory.path())
+        .env_remove("DATABASE_URL")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stdout.contains("unknown configuration key ignored"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("customers[0].services[0].allowed_port"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            &directory
+                .path()
+                .join("inventory.yaml")
+                .display()
+                .to_string()
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(CANARY) && !stderr.contains(CANARY));
+    assert!(
+        stderr.contains("set DATABASE_URL or storage.connection_string"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("failed to load"), "{stderr}");
+}
+
 /// The shipped configuration is accepted, the check names what it validated
 /// and what it cannot check without a speaker, and nothing is printed as an
 /// error.
@@ -276,6 +322,30 @@ fn check_names_an_oidc_block_only_when_one_is_configured() {
     let stderr = String::from_utf8(output.stderr.clone()).unwrap();
     assert!(!output.status.success(), "{stderr}");
     assert!(!sso_words(&stderr).is_empty(), "{stderr}");
+}
+
+/// An unknown inventory key is reported by `--check` with its full path by
+/// position, without the value, and does not fail the check.
+#[test]
+fn check_warns_about_an_unknown_inventory_key_and_exits_zero() {
+    const CANARY: &str = "hunter2-inventory-canary";
+    let directory = tempfile::tempdir().unwrap();
+    write_directory(directory.path(), SHIPPED);
+    let inventory = format!(
+        "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+    );
+    std::fs::write(directory.path().join("inventory.yaml"), inventory).unwrap();
+    let output = check(directory.path());
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let expected = format!(
+        "{}: unknown key `customers[0].services[0].allowed_port`; ignored",
+        directory.path().join("inventory.yaml").display()
+    );
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
+    assert!(!stderr.contains(CANARY));
+    assert!(stdout.contains("1 unknown key(s) ignored"), "{stdout}");
 }
 
 /// A warning about an ignored key does not fail the check.

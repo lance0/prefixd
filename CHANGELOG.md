@@ -135,6 +135,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
   `POST /v1/auth/login` now returns `403 login_disabled_mtls` in mTLS mode
   without creating a session.
+- **Check inventory keys with `prefixd --check`.** `inventory.yaml` now reports
+  unknown keys at startup, reload and `--check` with the same warnings as the
+  other configuration files. The warning names the full path by position, such
+  as `customers[0].services[0].allowed_port`, and never the value. Unknown keys
+  are still ignored, and a failed inventory reload still keeps the previous
+  inventory. Run `prefixd --check --config /etc/prefixd` before upgrading. See
+  [inventory keys](docs/how-to/upgrading.md#check-inventory-keys).
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
@@ -741,6 +748,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unknown keys in `inventory.yaml` are reported instead of silently ignored.**
+  Startup, reload and `prefixd --check` name the full key path by position,
+  such as `customers[0].services[0].allowed_port`, and never the value. A typo
+  that previously dropped port limits now produces a warning; `policy_profile`
+  remains accepted.
 - **Operator text with a NUL character gets a `400` instead of a `500` or a
   stored row.** Manual, VPN and source-only mitigation creation, safelist
   additions and removals answered `500`; lifetime extension stored the escaped

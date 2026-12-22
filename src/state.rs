@@ -604,7 +604,7 @@ impl AppState {
         let optional = |name: &'static str| {
             crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
-        let inventory = Inventory::from_yaml(&required(inventory_file)?)
+        let (inventory, inventory_keys) = Inventory::from_yaml(&required(inventory_file)?)
             .map_err(|e| invalid(inventory_file, e))?;
 
         let _mitigation_guard = self.mitigation_lock.lock().await;
@@ -739,6 +739,7 @@ impl AppState {
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
         let mut alerting_loaded_at = self.alerting_loaded_at.write().await;
         turn.ensure_request()?;
+        warn_unknown(inventory_file, inventory_keys);
         let now = Utc::now();
         *inventory_guard = inventory;
         *inventory_loaded_at = now;

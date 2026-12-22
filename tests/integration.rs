@@ -9645,12 +9645,20 @@ async fn reload_warns_about_unknown_keys() {
     };
     let alerting = directory.path().join("alerting.yaml");
     let correlation = directory.path().join("correlation.yaml");
+    let inventory = directory.path().join("inventory.yaml");
     std::fs::write(
         &alerting,
         format!("destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    chanel: {CANARY}\n"),
     )
     .unwrap();
     std::fs::write(&correlation, format!("close_after: {CANARY}\n")).unwrap();
+    std::fs::write(
+        &inventory,
+        format!(
+            "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+        ),
+    )
+    .unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -9660,6 +9668,10 @@ async fn reload_warns_about_unknown_keys() {
             (
                 alerting.display().to_string(),
                 "destinations[0].chanel".to_string()
+            ),
+            (
+                inventory.display().to_string(),
+                "customers[0].services[0].allowed_port".to_string()
             ),
         ]
     );
@@ -9674,6 +9686,7 @@ async fn reload_warns_about_unknown_keys() {
     )
     .unwrap();
     std::fs::write(&correlation, "enabled: true\n").unwrap();
+    std::fs::write(&inventory, "customers: []\n").unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     tracing::warn!(target: "prefixd::test_support", "capture probe");

@@ -159,8 +159,9 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
         "the page's adapter config is invalid: {errors:?}"
     );
 
-    let inventory =
+    let (inventory, keys) =
         Inventory::from_yaml(include_str!("../configs/inventory.yaml")).expect("inventory");
+    assert!(keys.is_empty(), "inventory: {keys:?}");
     let playbooks =
         Playbooks::from_yaml(include_str!("../configs/playbooks.yaml")).expect("playbooks");
     let repo = Arc::new(MockRepository::new());
