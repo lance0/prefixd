@@ -6068,6 +6068,16 @@ See [monitoring access](../how-to/deployment.md#monitoring).
 without labels. A resend does not increment it. A lost database reply at
 commit can leave a stored event uncounted; use the events list for the record.
 
+`prefixd_events_not_owned_total{source}` counts bans recorded with outcome
+`not_owned`, not attempts. Resending a completed event ID does not count
+again. A report without an ID can create a new event on every submission.
+A lost database reply when the outcome commits can leave a stored event
+uncounted, so the events list is the full record.
+The controller exports zero at startup for `fastnetmon`,
+`fastnetmon-hostgroup`, `alertmanager` and `other`. All other source names
+share `other`; filter `GET /v1/events?outcome=not_owned` to see the original
+source and destination. The counter resets on restart.
+
 Returns Prometheus text format:
 
 ```

@@ -297,6 +297,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
+  `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
+  announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`
+  counter and [Prometheus warning](docs/how-to/grafana.md#bans-outside-customer-inventory)
+  flag bans that matched no customer and created no rule.
 - **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
   Chat shows who acted, for example `By alice (operator)`. Webhooks and
   incident details include `actor_type` and `actor_id` with searchable names.

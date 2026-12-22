@@ -3,6 +3,23 @@ rule_files:
 # Resolve the 10-second stale window between 130-second failures.
 evaluation_interval: 5s
 tests:
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_events_not_owned_total{job="prefixd",instance="a",source="fastnetmon",fence_domain="east"}'
+        values: '0 1x12'
+      - series: 'prefixd_events_not_owned_total{job="prefixd",instance="a",source="other"}'
+        values: '5x13'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PrefixdBanNotOwned
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, source: fastnetmon, fence_domain: east}
+            exp_annotations:
+              summary: "Ban outside customer inventory"
+              description: "a recorded a ban from fastnetmon without a matching customer in the last 10 minutes. No rule was created. Check not_owned events and compare announced prefixes with prefixdctl inventory coverage."
+      - eval_time: 12m
+        alertname: PrefixdBanNotOwned
+        exp_alerts: []
   # Blackholes active, then prefixd goes down: all three relevant alerts fire.
   - interval: 1m
     input_series:

@@ -292,6 +292,19 @@ connectivity and lock waits. Keep availability alerts enabled for down targets.
    not clear its count. Expired rows age out of the alert after 14 days, so
    a cleared alert alone does not prove delivery recovered.
 
+### Bans outside customer inventory
+
+`PrefixdBanNotOwned` warns when `prefixd_events_not_owned_total` increases
+over ten minutes, including in dry-run. It keeps the instance, fence domain
+and source labels. A flat counter clears the warning after the increase
+leaves the window. Prometheus needs a baseline scrape to see the first rise.
+
+Inspect `GET /v1/events?outcome=not_owned`, then run
+[`prefixdctl inventory coverage`](../reference/cli.md#inventory-coverage)
+against a fresh export. To silence expected reports in Alertmanager, match
+`alertname="PrefixdBanNotOwned"` and the `source` label. Silencing `other`
+affects every source outside the three built-in names.
+
 ### Operational alerts
 
 Prometheus evaluates the `prefixd-operations` group. These alerts do not

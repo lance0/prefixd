@@ -1358,6 +1358,7 @@ scrape_configs:
 |--------|-------------|
 | `prefixd_mitigations_active` | Active mitigations |
 | `prefixd_events_ingested_total` | Events received |
+| `prefixd_events_not_owned_total{source}` | Stored bans outside customer inventory |
 | `prefixd_announcements_total` | FlowSpec announcements |
 | `prefixd_bgp_session_up` | BGP session status |
 | `prefixd_guardrail_rejections_total` | Rejected events |
