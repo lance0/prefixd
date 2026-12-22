@@ -218,7 +218,8 @@ as that Admin, actor type `operator`.
 ### Preview an attack event
 
 `POST /v1/events/preview` explains one sample ban against the playbooks
-loaded at this POP. **Policy and current checks only. Ingest checks again.**
+loaded at this POP, or against a draft you haven't saved. **Policy and current
+checks only. Ingest checks again.**
 It doesn't save an event, refresh a session, stamp a token or call the speaker.
 An Operator or Admin session or token can preview. Viewer sessions and ingest
 tokens can't. As elsewhere, `mtls` trusts a verified client as Admin and `none`
@@ -242,11 +243,26 @@ Supply `source`, `victim_ip` and `vector`. Optional fields are `pps`, `bps`,
 [refused values](#refused-values) as a ban. Omit unknown measurements: zero is a measured
 value. Send at most 256 ports combined, including at most 64 source ports.
 Use a host or a canonical prefix. Don't send an event ID, action, timestamp,
-raw payload, scope or inventory overrides. Draft policy isn't supported.
+raw payload, scope or inventory overrides.
+
+`policy` names the playbooks to test:
+
+| `policy` | Tests |
+|----------|-------|
+| `{"kind": "loaded"}` | The playbooks this controller is running |
+| `{"kind": "draft", "playbooks": [...]}` | The list you send, in order, instead of the loaded one. Each entry has the same shape as in [`PUT /v1/config/playbooks`](#update-playbooks) |
+
+A draft goes through the same content checks as that `PUT`, including the
+guardrail settings and what the speaker supports. A draft the `PUT` would refuse
+gets `400` with the same `details.errors`. It needs no `revision`, and it is not
+saved, audited or kept. A draft with missing, null or empty `playbooks` is an
+error: the preview never falls back to the loaded playbooks. Only an Admin can
+save, but an Operator can test a draft.
 
 A `200` response is a report, even when the sample fails a check. It names
-the POP, mode and read start. `playbooks_version` is a content hash of the
-loaded playbooks, not a revision of all controller settings.
+the POP, mode and read start. `policy.kind` says whether the `loaded` or the
+`draft` playbooks were tested. `playbooks_version` is a content hash of that
+list. It is not a configuration `revision`, so a `PUT` can't use it.
 
 - `inventory` reports `owned` with customer and optional service, `unowned`
   for a host or `prefix_conflict` when one owner can't be established.
@@ -274,7 +290,7 @@ loaded playbooks, not a revision of all controller settings.
   duplicates, speaker and router. The sample source doesn't grant permission to
   ingest.
 
-Invalid input, more than 256 loaded playbooks or generated rules, or a report
+Invalid input, more than 256 playbooks or generated rules, or a report
 over 1 MiB returns `400`. `details.errors` names the field and problem, not the
 value; malformed JSON gives a position in `details.reason`. A body that isn't
 `application/json` returns `415`. A request over 1 MiB returns `413`. Authentication

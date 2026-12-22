@@ -10,6 +10,8 @@ use std::process::ExitCode;
 
 #[path = "prefixdctl/doctor.rs"]
 mod doctor;
+#[path = "prefixdctl/event_preview.rs"]
+mod event_preview;
 #[path = "prefixdctl/history.rs"]
 mod history;
 #[path = "prefixdctl/rollback.rs"]
@@ -87,7 +89,7 @@ enum Commands {
     #[command(subcommand)]
     Mitigations(MitigationCommands),
 
-    /// List detector events
+    /// List detector events, or test a sample against playbooks
     #[command(subcommand)]
     Events(history::EventCommands),
 

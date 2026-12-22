@@ -311,6 +311,27 @@ pub async fn get_config_playbooks(
     }))
 }
 
+/// Everything a playbook save checks about its content, shared with event
+/// preview: the validator, the rule opt-ins and speaker capability (ADR 028) and
+/// the blackhole enablement, TTL cap and lease gate (ADR 027). Empty = valid.
+pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks) -> Vec<String> {
+    // Other errors repeat the name, once per step or later playbook, so a huge
+    // one would multiply. Report it alone, without the name.
+    let long_names: Vec<String> = books
+        .playbooks
+        .iter()
+        .enumerate()
+        .filter(|(_, book)| book.name.len() > 128)
+        .map(|(i, _)| format!("playbook[{i}]: name exceeds 128 bytes"))
+        .collect();
+    if !long_names.is_empty() {
+        return long_names;
+    }
+    let mut errors = books.validate();
+    errors.extend(books.check_settings(&state.settings, state.announcer.capabilities()));
+    errors
+}
+
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdatePlaybooksRequest {
@@ -377,10 +398,7 @@ pub async fn update_playbooks(
         return Ok(config_revision_refused("playbooks", error));
     }
 
-    // Validate, including the rule opt-ins and speaker capability (ADR 028) and
-    // the blackhole enablement, TTL cap and lease gate (ADR 027).
-    let mut errors = new_playbooks.validate();
-    errors.extend(new_playbooks.check_settings(&state.settings, state.announcer.capabilities()));
+    let errors = check_playbooks(&state, &new_playbooks);
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
     }

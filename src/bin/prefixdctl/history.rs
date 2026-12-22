@@ -78,6 +78,14 @@ pub(super) enum EventCommands {
         #[command(flatten)]
         page: PageArgs,
     },
+
+    /// Test one sample ban against the loaded playbooks or a draft (operator role
+    /// or above). Policy and current checks only; nothing is saved or sent to a router
+    Preview {
+        /// Request JSON with `event` and `policy`, or - for stdin
+        #[arg(long)]
+        file: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,7 +234,7 @@ pub(super) struct Listing<T> {
 }
 
 /// Write to stdout. `false` means the reader closed the pipe, as `head` does.
-fn emit(text: &str) -> Result<bool, CliError> {
+pub(super) fn emit(text: &str) -> Result<bool, CliError> {
     let mut stdout = std::io::stdout().lock();
     match stdout
         .write_all(text.as_bytes())
@@ -410,7 +418,7 @@ pub(super) async fn list<T: Serialize>(
 }
 
 /// A field as terminal-safe text; `-` when it is absent, null or empty.
-fn cell(row: &Value, field: &str) -> String {
+pub(super) fn cell(row: &Value, field: &str) -> String {
     match &row[field] {
         Value::Null => "-".into(),
         Value::String(text) if text.is_empty() => "-".into(),
@@ -481,14 +489,19 @@ pub(super) async fn cmd_events(
     command: EventCommands,
     format: OutputFormat,
 ) -> Result<(), CliError> {
-    let EventCommands::List {
-        source,
-        vector,
-        outcome,
-        search,
-        range,
-        page,
-    } = command;
+    let (source, vector, outcome, search, range, page) = match command {
+        EventCommands::List {
+            source,
+            vector,
+            outcome,
+            search,
+            range,
+            page,
+        } => (source, vector, outcome, search, range, page),
+        EventCommands::Preview { file } => {
+            return super::event_preview::run(client, &file, format).await;
+        }
+    };
     let listing = Listing {
         path: "/v1/events",
         noun: "events",

@@ -851,6 +851,48 @@ prefixdctl events list --limit 2
 [event outcomes](api.md#list-events). `--search` finds part of an IP address or
 event ID.
 
+### Preview an Event
+
+`events preview` tests one sample ban against the loaded playbooks or a draft.
+It needs the Operator role or above. `--file` takes the JSON body of
+[`POST /v1/events/preview`](api.md#preview-an-attack-event), or `-` for standard
+input:
+
+```bash
+prefixdctl events preview --file request.json
+```
+
+This is the output for the
+[example request](configuration.md#test-playbooks-before-you-save-them) on a
+dry-run controller with the shipped inventory:
+
+```text
+Policy and current checks only. Ingest checks again.
+Nothing was saved, and nothing was sent to the speaker or a router.
+
+Tested:       draft playbooks, version 42c77a6567d4
+Controller:   iad1 (dry-run), read 2026-12-22T04:45:18.589657469Z
+Inventory:    owned, customer cust_example, service svc_dns
+Result:       a playbook was selected
+
+Playbooks for udp_flood:
+  1. large_udp_flood  selected
+
+Rules, in admission order:
+  1. police 203.0.113.10/32 udp dst 53 to 5000000 bps, TTL 300 s: passed
+
+Not checked: quotas, safelist, pause, existing rules, pending rules, diversions, correlation group, detector credentials, adapter mapping, duplicates, speaker, router
+```
+
+The command sends the file as written, up to 1 MiB, in one request. `-f json`
+prints the controller's whole report.
+
+It exits 0 only when a playbook was selected and every rule passed its check. If
+no playbook matches, or the sample or any rule is refused, it prints the report
+and exits 1 with the reason on stderr. A refused request, such as an invalid
+draft, exits 6 and lists each error. An unavailable controller or a reply it
+can't read also exits nonzero; see [exit codes](#exit-codes).
+
 ### List Audit Entries
 
 ```bash
