@@ -184,6 +184,7 @@ async fn run(route: &str, payload: Payload, books: &str) -> Value {
 
 #[tokio::test]
 async fn an_observing_playbook_changes_nothing_real_on_any_ingest_route() {
+    let mut changed = Vec::new();
     for (route, payload) in ROUTES {
         let without = run(route, payload, ENFORCED).await;
         let text = without.to_string();
@@ -193,8 +194,11 @@ async fn an_observing_playbook_changes_nothing_real_on_any_ingest_route() {
         }
         assert_eq!(without.as_array().unwrap().last().unwrap()[0], 1, "{route}");
         let with = run(route, payload, &format!("{OBSERVING}{ENFORCED}")).await;
-        assert_eq!(with, without, "{route}");
+        if with != without {
+            changed.push(format!("{route}\nwith: {with}\nwithout: {without}"));
+        }
     }
+    assert!(changed.is_empty(), "{}", changed.join("\n\n"));
 }
 
 /// Startup logs the takeover warning of a hand-edited file and keeps going.
