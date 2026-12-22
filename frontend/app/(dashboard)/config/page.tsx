@@ -32,6 +32,7 @@ export default function ConfigPage() {
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
   const [saving, setSaving] = useState(false)
+  const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
 
   const handleReload = async () => {
     setReloading(true)
@@ -152,7 +153,9 @@ export default function ConfigPage() {
             <div className="rounded-md border bg-card"><LoadingRows label="Loading playbooks" /></div>
           ) : canEditPlaybooks ? (
             <PlaybookWorkspace
-              key={playbooksData.loaded_at}
+              version={playbooksData.loaded_at}
+              view={playbookView}
+              onViewChange={setPlaybookView}
               loaded={formatTime(playbooksData.loaded_at)}
               playbooks={playbooksData.playbooks}
               onSave={handleSavePlaybooks}

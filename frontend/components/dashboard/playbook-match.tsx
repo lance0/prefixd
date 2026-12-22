@@ -3,7 +3,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import type { ConfigCustomer, ConfigPlaybook } from "@/lib/api"
-import { formatBps, formatPps } from "@/lib/format"
+import { formatFloor } from "@/lib/format"
 
 type Match = ConfigPlaybook["match"]
 
@@ -13,6 +13,23 @@ export type FloorText = Partial<Record<typeof floors[number], string>>
 
 export function validFloor(text: string) {
   return text === "" || (/^[0-9]+$/.test(text) && Number.isSafeInteger(Number(text)))
+}
+
+export function inventoryMismatch(match: Match, customers: ConfigCustomer[]) {
+  if (!match.customer_id && !match.service_id) return false
+
+  return !customers.some((customer) =>
+    (!match.customer_id || customer.customer_id === match.customer_id) &&
+    (!match.service_id || customer.services.some((service) => service.service_id === match.service_id)))
+}
+
+function floorHint(value: string, packets: boolean) {
+  if (value === "") return "No minimum"
+  const size = Number(value)
+
+  if (size === 0) return `0 ${packets ? "pps" : "bps"} · Requires a reported value.`
+
+  return formatFloor(size, packets)
 }
 
 export function MatchSummary({ match }: { match: Match }) {
@@ -27,7 +44,8 @@ export function MatchSummary({ match }: { match: Match }) {
   return details.length ? <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{details.join(" · ")}</p> : null
 }
 
-function InventoryField({ label, value, options, disabled, onChange }: {
+function InventoryField({ label, value, options, disabled, loading, onChange }: {
+  loading?: boolean
   label: string
   value?: string
   options: string[] | undefined
@@ -50,13 +68,14 @@ function InventoryField({ label, value, options, disabled, onChange }: {
         </SelectContent>
       </Select>
       <p id={`${id}-hint`} className={`min-h-4 text-xs ${warning ? "text-warning" : "text-muted-foreground"}`}>
-        {disabled ? "Prefixes have no service." : warning ? "No inventory match. This playbook matches nothing until inventory changes." : !options ? "Inventory unavailable" : null}
+        {disabled ? "Prefixes have no service." : warning ? "No inventory match. This playbook matches nothing until inventory changes." : !options ? (loading ? "Loading inventory…" : "Inventory unavailable") : null}
       </p>
     </div>
   )
 }
 
-export function MatchFields({ match, text, customers, sources, onChange }: {
+export function MatchFields({ match, text, customers, loading, sources, onChange }: {
+  loading?: boolean
   match: Match
   text: FloorText
   customers?: ConfigCustomer[]
@@ -86,8 +105,8 @@ export function MatchFields({ match, text, customers, sources, onChange }: {
             onChange={(event) => setField("source", event.target.value)} />
           <datalist id={`${id}-sources`}>{sources.map((source) => <option key={source} value={source} />)}</datalist>
         </div>
-        <InventoryField label="Customer" value={match.customer_id} options={customers?.map((customer) => customer.customer_id)} onChange={(v) => setField("customer_id", v)} />
-        <InventoryField label="Service" value={match.service_id} options={services && [...new Set(services)]} disabled={match.scope === "prefix"} onChange={(v) => setField("service_id", v)} />
+        <InventoryField label="Customer" loading={loading} value={match.customer_id} options={customers?.map((customer) => customer.customer_id)} onChange={(v) => setField("customer_id", v)} />
+        <InventoryField label="Service" loading={loading} value={match.service_id} options={services && [...new Set(services)]} disabled={match.scope === "prefix"} onChange={(v) => setField("service_id", v)} />
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
         {floors.map((key) => {
@@ -110,7 +129,7 @@ export function MatchFields({ match, text, customers, sources, onChange }: {
                   onChange(next, { ...text, [key]: raw })
                 }} />
               <p id={`${inputId}-hint`} aria-live="polite" className={`min-h-4 text-xs ${valid ? "text-muted-foreground" : "text-destructive"}`}>
-                {!valid ? "Digits only: 0–9007199254740991." : value !== "" ? (packets ? formatPps : formatBps)(Number(value)) : "Zero requires a reported value."}
+                {!valid ? "Digits only: 0–9007199254740991." : floorHint(value, packets)}
               </p>
             </div>
           )

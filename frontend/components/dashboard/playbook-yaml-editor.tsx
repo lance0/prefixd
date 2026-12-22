@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState } from "react"
 import * as yaml from "js-yaml"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -53,6 +53,7 @@ function playbooksToYaml(playbooks: ConfigPlaybook[]): string {
 
 interface ParsedPlaybooks {
   playbooks?: ConfigPlaybook[]
+  fitsForm?: boolean
   error?: string
 }
 
@@ -99,39 +100,80 @@ function parseYaml(text: string): ParsedPlaybooks {
   // controller validates it on save.
   const playbooks: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
 
-  return { playbooks }
+  return { playbooks, fitsForm: entries.every(fitsForm) }
 }
 
-// YAML can contain arbitrary values. Never render an object as a label or turn a
-// refused null matcher into a missing key by switching views.
-function fitsForm({ name, match, steps }: ConfigPlaybook) {
-  return isText(name) &&
-    [match.source, match.customer_id, match.service_id].every((v) => v === undefined || isText(v) && v.trim() !== "") &&
-    [match.min_pps, match.min_bps].every((v) => v === undefined || Number.isSafeInteger(v) && v >= 0) &&
-    !(match.scope === "prefix" && match.service_id !== undefined) &&
-    steps.every(({ rules }) => rules == null || Array.isArray(rules) && rules.every((rule) =>
-      rule && rule.match instanceof Object && isText(rule.action) &&
-      (!Array.isArray(rule.match.src_ports) || rule.match.src_ports.every(Number.isInteger))))
+// Apply still sends the parsed document to the controller. Switching is stricter:
+// serialization omits nulls and the form owns internal keys. Accept only shapes
+// that the form can display and return intact, never repair a rejected draft.
+function fields(value: JsonValue, allowed: Record<string, (v: JsonValue) => boolean>) {
+  return isMapping(value) && Object.entries(value).every(([key, v]) =>
+    v !== null && Object.hasOwn(allowed, key) && allowed[key](v))
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, header, onSave, saving }: EditorProps) {
+function integer(value: JsonValue) {
+  return Number.isSafeInteger(value) && Number(value) >= 0
+}
+
+function matcher(value: JsonValue) {
+  return isText(value) && value.trim() !== ""
+}
+
+function fitsRule(rule: JsonValue) {
+  return isMapping(rule) && isText(rule.action) && isMapping(rule.match) && fields(rule, {
+    action: (v) => v === "police" || v === "discard",
+    rate_bps: integer,
+    match: (match) => fields(match, {
+      src_ports: (ports) => ports === "from_event" || Array.isArray(ports) && ports.every(integer),
+      fragment: (v) => v === "non_first",
+      packet_length: (range) => isMapping(range) && integer(range.min) && integer(range.max) &&
+        fields(range, { min: integer, max: integer }),
+    }),
+  })
+}
+
+function fitsForm(entry: JsonValue) {
+  return fields(entry, {
+    name: isText,
+    unban_hold_seconds: integer,
+    match: (match) => isMapping(match) && !(match.scope === "prefix" && match.service_id !== undefined) && fields(match, {
+      vector: isText,
+      scope: (v) => v === "host" || v === "prefix",
+      require_top_ports: (v) => v === true || v === false,
+      source: matcher,
+      customer_id: matcher,
+      service_id: matcher,
+      min_pps: integer,
+      min_bps: integer,
+    }),
+    correlation: (overrides) => fields(overrides, {
+      min_sources: integer,
+      confidence_threshold: Number.isFinite,
+      confidence_decay_half_life_seconds: integer,
+    }),
+    steps: (steps) => Array.isArray(steps) && steps.every((step) => fields(step, {
+      action: isText,
+      ttl_seconds: integer,
+      rate_bps: integer,
+      require_confidence_at_least: Number.isFinite,
+      require_persistence_seconds: integer,
+      rules: (rules) => Array.isArray(rules) && rules.every(fitsRule),
+    })),
+  })
+}
+
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
 
   const hasChanges = text !== initialYaml
 
-  const { parsed, parseError, validationErrors } = useMemo(() => {
-    const result = parseYaml(text)
+  const { playbooks: parsed, error, fitsForm: compatible } = useMemo(() => parseYaml(text), [text])
+  const allErrors = error ? [error] : parsed ? validatePlaybooks(parsed) : []
+  const transferable = compatible && !allErrors.length && parsed ? parsed : null
 
-    if (result.error) return { parsed: null, parseError: result.error, validationErrors: [] }
-    const valErrors = result.playbooks ? validatePlaybooks(result.playbooks) : []
-
-    return { parsed: result.playbooks ?? null, parseError: null, validationErrors: valErrors }
-  }, [text])
-
-  const allErrors = parseError ? [parseError] : validationErrors
-  const canSwitch = parsed && !allErrors.length && parsed.every(fitsForm)
+  useLayoutEffect(() => onDraft?.(transferable), [onDraft, transferable])
 
   const handleDiscard = useCallback(() => {
     setText(initialYaml)
@@ -151,9 +193,8 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, header, 
 
   return (
     <div className="space-y-3">
-      {header?.(canSwitch ? parsed : null)}
-      {header && !canSwitch && !allErrors.length && (
-        <p className="text-xs text-warning">Check the playbook names, match criteria and rules before switching to the form.</p>
+      {onDraft && !compatible && !allErrors.length && (
+        <p role="alert" className="text-xs text-warning">The form cannot preserve this YAML. Check for blank values, unknown keys or incorrect field types.</p>
       )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         {hasChanges && (

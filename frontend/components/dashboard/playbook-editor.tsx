@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState, useId } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState, useId } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -13,14 +13,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox"
 import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
-import { MatchFields, MatchSummary, validFloor, type FloorText } from "./playbook-match"
+import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
 
 const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
 
 export interface EditorProps {
   seed?: ConfigPlaybook[]
-  header?: (current: ConfigPlaybook[] | null) => React.ReactNode
+  onDraft?: (current: ConfigPlaybook[] | null) => void
   playbooks: ConfigPlaybook[]
   onSave: (playbooks: ConfigPlaybook[]) => Promise<void>
   saving: boolean
@@ -372,7 +372,12 @@ function StepEditor({
   )
 }
 
-function ReadOnlyPlaybookCard({ playbook, actions, errors = [] }: { playbook: ConfigPlaybook; actions?: React.ReactNode; errors?: string[] }) {
+function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
+  playbook: ConfigPlaybook
+  actions?: React.ReactNode
+  errors?: string[]
+  customers?: ConfigCustomer[]
+}) {
   return (
     <Card>
       <CardHeader>
@@ -386,6 +391,9 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [] }: { playbook: Co
           {actions}
         </div>
         <MatchSummary match={playbook.match} />
+        {customers && inventoryMismatch(playbook.match, customers) && (
+          <p className="text-xs text-warning">No inventory match. This playbook matches nothing until inventory changes.</p>
+        )}
         <SaveErrors errors={errors} />
       </CardHeader>
       <CardContent>
@@ -399,21 +407,25 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [] }: { playbook: Co
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, seed, header, onSave, saving, customers, sources = [] }: EditorProps & {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving, customers, inventoryLoading, sources = [] }: EditorProps & {
   customers?: ConfigCustomer[]
+  inventoryLoading?: boolean
   sources?: string[]
 }) {
   const id = useId()
   const [draft, setDraft] = useState<DraftPlaybook[]>(() => toDraft(seed ?? initialPlaybooks))
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [refusal, setRefusal] = useState<{ draft: DraftPlaybook[]; errors: string[] }>()
-  const saveErrors = refusal?.draft === draft ? refusal.errors : []
+  // Only indexed coverage errors become misleading after the draft changes.
+  const saveErrors = refusal?.errors.filter((error) => refusal.draft === draft || coverageIndex(error) === Infinity) ?? []
   const invalidFloor = draft.some((item) => Object.values(item._floors).some((raw) => !validFloor(raw)))
 
   const apiDraft = useMemo(() => toApiPlaybooks(draft), [draft])
   const hasChanges = invalidFloor || !samePlaybooks(apiDraft, initialPlaybooks)
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
+
+  useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
 
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
     setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
@@ -431,6 +443,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, header, onSa
 
   const handleDiscard = useCallback(() => {
     setDraft(toDraft(initialPlaybooks))
+    setRefusal(undefined)
     setEditingIndex(null)
   }, [initialPlaybooks])
 
@@ -457,7 +470,6 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, header, onSa
 
   return (
     <div className="space-y-3">
-      {header?.(invalidFloor ? null : apiDraft)}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button variant="outline" size="sm" onClick={addPlaybook} disabled={invalidFloor || saving}>
           <Plus className="h-3.5 w-3.5 mr-1.5" />
@@ -512,7 +524,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, header, onSa
 
           if (!isEditing) {
             return (
-              <ReadOnlyPlaybookCard key={playbook._id} playbook={playbook} errors={errorsHere} actions={
+              <ReadOnlyPlaybookCard key={playbook._id} playbook={playbook} customers={customers} errors={errorsHere} actions={
                 <div className="ml-auto flex items-center gap-1 [&_[aria-disabled=true]]:opacity-40">
                   <Button variant="ghost" size="icon" className="size-8" aria-disabled={index === 0} onClick={() => move(index, index - 1)} aria-label={`Move ${label} up`}>
                     <ArrowUp aria-hidden="true" />
@@ -574,7 +586,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, header, onSa
                     <Label htmlFor={`ports-${playbook._id}`} className="text-muted-foreground cursor-pointer">Require top ports</Label>
                   </div>
                 </div>
-                <MatchFields match={playbook.match} text={playbook._floors} customers={customers} sources={sources}
+                <MatchFields match={playbook.match} text={playbook._floors} customers={customers} loading={inventoryLoading} sources={sources}
                   onChange={(match, _floors) => updatePlaybook(index, { ...playbook, match, _floors })} />
                 <SaveErrors errors={errorsHere} />
               </CardHeader>

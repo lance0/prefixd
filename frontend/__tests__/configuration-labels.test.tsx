@@ -6,7 +6,7 @@ import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
-import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
+import ConfigPage from "@/app/(dashboard)/config/page"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig } from "@/lib/api"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
@@ -175,12 +175,12 @@ describe("operator configuration accessible names", () => {
     ]
 
     controller.route("GET", "/v1/config/inventory", () => json({ customers }))
-    const onSave = vi.fn()
     const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood", customer_id: "east", service_id: "dns" }, steps: [{ action: "discard", ttl_seconds: 300 }] }]
-    renderApp(<PlaybookWorkspace loaded="now" playbooks={playbooks} onSave={onSave} saving={false} />)
-    const edit = () => fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
-    edit()
-    await waitFor(() => expect(screen.queryByText("Inventory unavailable")).toBeNull())
+    controller.route("GET", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z" }))
+    controller.route("PUT", "/v1/config/playbooks", () => json({ playbooks }))
+    renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook udp" }))
+    await waitFor(() => expect(screen.queryAllByText(/Loading inventory/)).toHaveLength(0))
     fireEvent.click(screen.getByLabelText("Service"))
     expect(screen.getByRole("option", { name: "dns" })).toBeVisible()
     expect(screen.queryByRole("option", { name: "web" })).toBeNull()
@@ -197,8 +197,9 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByRole("button", { name: "Form" }))
     expect(screen.getByText(/Source: custom.*Customer: east.*≥ 0 pps.*≥ 5,000,000,000 bps/)).toBeVisible()
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
-    expect(onSave.mock.calls[0][0][0].match).toStrictEqual({ vector: "udp_flood", customer_id: "east", source: "custom", min_pps: 0, min_bps: 5000000000 })
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
+    const saved = JSON.parse(controller.calls("PUT", "/v1/config/playbooks")[0].body ?? "")
+    expect(saved.playbooks[0].match).toStrictEqual({ vector: "udp_flood", customer_id: "east", source: "custom", min_pps: 0, min_bps: 5000000000 })
   })
 
   it("associates playbook metadata and every editable step parameter", () => {
