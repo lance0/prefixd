@@ -33,6 +33,43 @@ async fn saved(f: &Fixture, response: &EventResponse, confirmed: usize) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn warnings_distinguish_a_timed_out_add_from_unsent_rules() {
+    let _guard = METRICS_TEST_LOCK.lock().await;
+    for mute in [true, false] {
+        let (f, speaker, input) = setup(OperationMode::Enforced);
+        speaker.block_flowspec_adds.store(mute, SeqCst);
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let response = ban(&f, input).await.unwrap();
+        let text = logs.text();
+        let mut warnings = text
+            .lines()
+            .filter(|line| line.contains("RPC deadline exceeded") || line.contains("no add sent"));
+        if mute {
+            let timeout = warnings.next().expect("first add timed out");
+            assert!(timeout.contains("RPC deadline exceeded"));
+            assert!(timeout.contains(&format!("mitigation_id={}", response.mitigation_ids[0])));
+            for id in &response.mitigation_ids[1..] {
+                let skipped = warnings.next().expect("missing skipped add warning");
+                assert!(skipped.contains(&format!("mitigation_id={id}")));
+                assert!(skipped.contains("no add sent"));
+                assert!(skipped.contains("event speaker window closed"));
+                assert!(skipped.contains("reconciliation"));
+            }
+        } else {
+            assert_eq!(speaker.inner.announced_count().await, 8);
+        }
+        assert_eq!(warnings.next(), None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn mute_event_releases_queued_withdrawal_after_one_timeout() {
     let _guard = METRICS_TEST_LOCK.lock().await;
     let (f, speaker, input) = setup(OperationMode::Enforced);

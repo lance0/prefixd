@@ -1193,6 +1193,8 @@ async fn persist_new_mitigation(
     let mut auth = crate::bgp::AddAuth::new(turn, mitigation.expires_at, state.clock.as_ref());
     if let Some(window) = adds.as_deref_mut() {
         let Some(end) = window.next_deadline() else {
+            tracing::warn!(mitigation_id = %mitigation.mitigation_id,
+                "no add sent: event speaker window closed; reconciliation will install the rule if still needed");
             return Ok(Some(AnnouncementOutcome::Unconfirmed));
         };
         auth = auth.with_cutoff(end);

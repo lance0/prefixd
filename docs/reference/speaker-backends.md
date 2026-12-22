@@ -803,6 +803,9 @@ For a detector ban, all FlowSpec adds for one event share a six-second window
 from the first dispatch. Each call gets at most three seconds or the time left,
 whichever is shorter. After the first timeout or the end of the window, prefixd
 continues admitting rules in order but sends no more adds for that event.
+Look for `no add sent: event speaker window closed` with each skipped
+`mitigation_id`. Unlike a timed-out add, that rule never reached the speaker
+during this event. Reconciliation installs it if it is still needed.
 A definite failure such as a refused connection does not close the window.
 Each event in a batch or signal adapter gets its own window.
 
