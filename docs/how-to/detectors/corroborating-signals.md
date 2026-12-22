@@ -11,7 +11,9 @@ Typical use cases:
 - Per-customer NetFlow aggregate volumes.
 - SNMP traps that don't carry a victim `/32`.
 
-See [ADR 021](../../adr/021-corroborating-signals.md) for the full design.
+See [ADR 021](../../adr/021-corroborating-signals.md) for the full design. To
+connect a primary detector first, see the [Kentik](kentik.md) custom webhook
+recipe.
 
 ---
 

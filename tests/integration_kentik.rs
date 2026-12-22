@@ -1,0 +1,236 @@
+#![forbid(unsafe_code)]
+
+//! The Kentik recipe's rendered alarm fixture through the real bearer webhook
+//! route, using the adapter configuration from the docs page.
+
+mod common;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use prefixd::AppState;
+use prefixd::api::create_test_router;
+use prefixd::bgp::{FlowSpecReader, MockAnnouncer};
+use prefixd::config::{AuthMode, Inventory, OperationMode, Playbooks};
+use prefixd::correlation::CorrelationConfig;
+use prefixd::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
+use prefixd::domain::{ActionType, AttackVector, EventOutcome, MitigationStatus, TokenScope};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const FIXTURE: &str = include_str!("fixtures/kentik/kentik-alarm.json");
+const PAGE: &str = include_str!("../docs/how-to/detectors/kentik.md");
+const TOKEN: &str = "prefixd_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+const OTHER_TOKEN: &str = "prefixd_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
+fn adapter_config_from_page() -> String {
+    let start = PAGE
+        .find("<!-- kentik-adapter-config -->")
+        .expect("the page has the adapter config marker");
+    let after_start = &PAGE[start..];
+    let fence = "```yaml\n";
+    let body_start = after_start.find(fence).expect("the adapter block is YAML") + fence.len();
+    let body = &after_start[body_start..];
+    let body_end = body
+        .find("\n```")
+        .expect("the adapter YAML block is closed");
+    body[..body_end].to_string()
+}
+
+async fn post(app: &Router, body: &[u8], authorization: Option<&str>) -> (StatusCode, Value) {
+    let mut request =
+        Request::post("/v1/signals/webhook/kentik").header("content-type", "application/json");
+    if let Some(value) = authorization {
+        request = request.header("authorization", value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body.to_vec())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn kentik_published_fixture_builds_a_dry_run_rule_and_filters_cleared() {
+    let page_config = adapter_config_from_page();
+    let (correlation, unknown_keys) =
+        CorrelationConfig::from_yaml(&page_config).expect("the page's adapter config parses");
+    assert!(
+        unknown_keys.is_empty(),
+        "unknown keys in the page config: {unknown_keys:?}"
+    );
+
+    let mut settings = common::test_settings();
+    settings.mode = OperationMode::DryRun;
+    settings.http.auth.mode = AuthMode::Credentials;
+    settings.correlation = correlation;
+    let errors = settings
+        .correlation
+        .validate(&settings.ingest_authorization());
+    assert!(
+        errors.is_empty(),
+        "the page's adapter config is invalid: {errors:?}"
+    );
+
+    let inventory =
+        Inventory::from_yaml(include_str!("../configs/inventory.yaml")).expect("inventory");
+    let playbooks =
+        Playbooks::from_yaml(include_str!("../configs/playbooks.yaml")).expect("playbooks");
+    let repo = Arc::new(MockRepository::new());
+    repo.insert_token(TOKEN, "kentik-webhook", TokenScope::Ingest, Some("kentik"));
+    repo.insert_token(
+        OTHER_TOKEN,
+        "other-webhook",
+        TokenScope::Ingest,
+        Some("other"),
+    );
+    let speaker = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        settings,
+        inventory,
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        PathBuf::from("."),
+    )
+    .expect("test app state");
+    let app = create_test_router(state);
+
+    let list_events = || ListParams {
+        limit: 10,
+        ..Default::default()
+    };
+    let list_params = MitigationListParams {
+        limit: 10,
+        ..Default::default()
+    };
+    let assert_nothing_stored = || async {
+        assert!(repo.list_events(&list_events()).await.unwrap().is_empty());
+        assert!(
+            repo.list_mitigations(None, None, None, None, &list_params)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    };
+
+    // Controls: missing/wrong bearer and a token bound to another source.
+    let (status, body) = post(&app, FIXTURE.as_bytes(), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = post(&app, FIXTURE.as_bytes(), Some("Bearer not-a-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = post(
+        &app,
+        FIXTURE.as_bytes(),
+        Some(&format!("Bearer {OTHER_TOKEN}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "source_not_bound", "{body}");
+    assert_nothing_stored().await;
+
+    // Control: a source-keyed alarm has no IP_dst victim.
+    let mut source_keyed: Value = serde_json::from_str(FIXTURE).unwrap();
+    source_keyed["Events"][0]["Dimensions"] = serde_json::json!({"IP_src": "203.0.113.10"});
+    let source_body = serde_json::to_vec(&source_keyed).unwrap();
+    let (status, body) = post(&app, &source_body, Some(&format!("Bearer {TOKEN}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 0, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "error", "{body}");
+    assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+    assert!(
+        body["results"][0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("required field 'victim_ip' missing from payload")),
+        "{body}"
+    );
+    assert_nothing_stored().await;
+
+    // Control: a cleared alarm must never become a ban.
+    let mut cleared: Value = serde_json::from_str(FIXTURE).unwrap();
+    cleared["Events"][0]["IsActive"] = Value::Bool(false);
+    let cleared_body = serde_json::to_vec(&cleared).unwrap();
+    let (status, body) = post(&app, &cleared_body, Some(&format!("Bearer {TOKEN}"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: no events extracted from payload",
+        "{body}"
+    );
+    assert_nothing_stored().await;
+
+    // Control: a subnet in IP_dst fails victim parsing.
+    let mut subnet: Value = serde_json::from_str(FIXTURE).unwrap();
+    subnet["Events"][0]["Dimensions"]["IP_dst"] = Value::String("203.0.113.0/24".into());
+    let subnet_body = serde_json::to_vec(&subnet).unwrap();
+    let (status, body) = post(&app, &subnet_body, Some(&format!("Bearer {TOKEN}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 0, "{body}");
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "error", "{body}");
+    assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["results"][0]["error"], "invalid IP address in victim_ip",
+        "{body}"
+    );
+    assert_nothing_stored().await;
+
+    // The published alarm fixture, rendered by the page template.
+    let (status, body) = post(&app, FIXTURE.as_bytes(), Some(&format!("Bearer {TOKEN}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["failed"], 0, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    assert!(body["results"][0]["mitigation_id"].is_string(), "{body}");
+
+    let events = repo.list_events(&list_events()).await.unwrap();
+    assert_eq!(events.len(), 1, "one stored event");
+    let event = &events[0];
+    assert_eq!(event.source, "kentik");
+    assert_eq!(
+        event.external_event_id.as_deref(),
+        Some("kentik-0190db1d-5d37-70a8-95bd-4092c918ecbe")
+    );
+    assert_eq!(event.victim_ip, "203.0.113.10");
+    assert_eq!(event.vector, "unknown");
+    assert_eq!(event.bps, Some(58_555));
+    assert_eq!(event.pps, Some(11));
+    assert_eq!(event.confidence, Some(0.8));
+    assert_eq!(event.action, "ban");
+    let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+    assert_eq!(
+        event.raw_details,
+        Some(fixture["Events"][0].clone()),
+        "the selected event object is stored as raw_details"
+    );
+    assert_eq!(event.outcome.outcome, EventOutcome::DryRun);
+
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 1, "one dry-run mitigation");
+    let mitigation = &mitigations[0];
+    assert_eq!(mitigation.victim_ip, "203.0.113.10");
+    assert_eq!(mitigation.vector, AttackVector::Unknown);
+    assert_eq!(mitigation.action_type, ActionType::Police);
+    assert_eq!(mitigation.action_params.rate_bps, Some(1_000_000));
+    assert_eq!(mitigation.status, MitigationStatus::Active);
+    assert_eq!(mitigation.origin_mode, Some(OperationMode::DryRun));
+    assert_eq!(
+        mitigation.expires_at - mitigation.created_at,
+        chrono::Duration::seconds(60),
+        "the shipped unknown_conservative playbook TTL"
+    );
+    assert_eq!(speaker.announced_count().await, 0);
+    assert!(speaker.list_active().await.unwrap().is_empty());
+}
