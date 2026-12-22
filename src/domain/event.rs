@@ -94,9 +94,12 @@ pub struct AttackEventInput {
     /// Host address, or a canonical CIDR for an opted-in detector prefix event.
     pub victim_ip: String,
     pub vector: AttackVector,
+    /// Measured size. A ban refuses a negative one; an unban ignores it.
     #[serde(default)]
+    #[schema(minimum = 0)]
     pub bps: Option<i64>,
     #[serde(default)]
+    #[schema(minimum = 0)]
     pub pps: Option<i64>,
     /// Destination ports, stored as sent. Destination-based steps filter by service,
     /// take the first eight distinct eligible ports in report order and split the sorted result
@@ -134,13 +137,81 @@ pub(crate) fn validate_confidence(confidence: Option<f32>) -> crate::error::Resu
 pub const MAX_TOP_SRC_PORTS: usize = 64;
 
 /// Refuse an oversized source-port list before ingestion changes any state.
-pub(crate) fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
+fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
     if ports.is_some_and(|ports| ports.len() > MAX_TOP_SRC_PORTS) {
         return Err(crate::error::PrefixdError::InvalidRequest(format!(
             "top_src_ports accepts at most {MAX_TOP_SRC_PORTS} entries"
         )));
     }
     Ok(())
+}
+
+/// PostgreSQL stores no NUL in text or JSONB, so a resend would fail again.
+pub(crate) fn refuse_nul(field: &str, value: Option<&str>) -> crate::error::Result<()> {
+    if value.is_some_and(|value| value.contains('\0')) {
+        return Err(nul_error(field));
+    }
+    Ok(())
+}
+
+fn nul_error(field: &str) -> crate::error::PrefixdError {
+    crate::error::PrefixdError::InvalidRequest(format!("{field} must not contain a NUL character"))
+}
+
+pub(crate) fn validate_source(source: &str) -> crate::error::Result<()> {
+    if source.trim().is_empty() {
+        return Err(crate::error::PrefixdError::InvalidRequest(
+            "source must not be blank".into(),
+        ));
+    }
+    refuse_nul("source", Some(source))
+}
+
+pub(crate) fn validate_raw_details(raw: Option<&serde_json::Value>) -> crate::error::Result<()> {
+    if raw.is_some_and(has_nul) {
+        return Err(nul_error("raw_details"));
+    }
+    Ok(())
+}
+
+fn has_nul(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(members) => members
+            .iter()
+            .any(|(key, value)| key.contains('\0') || has_nul(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+impl AttackEventInput {
+    /// The value checks every ban and unban passes before anything is read or
+    /// stored, and which event preview shares. An unban's size and raw payload
+    /// select no rule, so a bad one is dropped instead of stopping the
+    /// withdrawal.
+    pub(crate) fn validated(mut self) -> crate::error::Result<Self> {
+        validate_source(&self.source)?;
+        refuse_nul("event_id", self.event_id.as_deref())?;
+        validate_confidence(self.confidence)?;
+        validate_top_src_ports(self.top_src_ports.as_deref())?;
+        if self.action == "unban" {
+            self.bps = self.bps.filter(|bps| *bps >= 0);
+            self.pps = self.pps.filter(|pps| *pps >= 0);
+            self.raw_details = self.raw_details.filter(|raw| !has_nul(raw));
+            return Ok(self);
+        }
+        for (field, size) in [("bps", self.bps), ("pps", self.pps)] {
+            if size.is_some_and(|size| size < 0) {
+                return Err(crate::error::PrefixdError::InvalidRequest(format!(
+                    "{field} must not be negative"
+                )));
+            }
+        }
+        validate_raw_details(self.raw_details.as_ref())?;
+        Ok(self)
+    }
 }
 
 /// Internal event representation

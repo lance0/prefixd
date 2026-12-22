@@ -128,7 +128,7 @@ use crate::domain::{
     EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation,
     MitigationIntent, MitigationRoute, MitigationStatus, PacketLengthRange, PolicyDecisionRecord,
     PolicySelection, PortCoverage, StoredPolicyDecision, TcpFlagsMatch, find_mitigation_owner,
-    mitigation_rule, validate_confidence, validate_top_src_ports,
+    mitigation_rule,
 };
 use crate::error::{
     ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
@@ -1395,10 +1395,9 @@ pub(crate) async fn handle_unban_with_selection(
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
+    let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(&state, &input.source, &input.action).await?;
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
-    validate_confidence(input.confidence).map_err(AppError)?;
-    validate_top_src_ports(input.top_src_ports.as_deref()).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
@@ -2345,9 +2344,8 @@ async fn admit_ban(
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
+    let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(&state, &input.source, &input.action).await?;
-    validate_confidence(input.confidence).map_err(AppError)?;
-    validate_top_src_ports(input.top_src_ports.as_deref()).map_err(AppError)?;
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.

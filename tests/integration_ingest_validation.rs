@@ -1,0 +1,502 @@
+#![forbid(unsafe_code)]
+//! Every ingest route refuses the values PostgreSQL or policy can't use, and a
+//! bad value never stops a withdrawal it doesn't identify.
+mod common;
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use prefixd::{
+    AppState, api::create_test_router, bgp::MockAnnouncer, config::OperationMode,
+    correlation::CorrelationConfig,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const EVENTS: &str = "/v1/events";
+const BATCH: &str = "/v1/events/batch";
+const PREVIEW: &str = "/v1/events/preview";
+const ALERTMANAGER: &str = "/v1/signals/alertmanager";
+const FASTNETMON: &str = "/v1/signals/fastnetmon";
+const WEBHOOK: &str = "/v1/signals/webhook/hook";
+const CORROBORATOR: &str = "/v1/signals/corroborator";
+
+struct Fixture {
+    ctx: common::TestContext,
+    app: Router,
+    /// Every failed case, so one run shows them all.
+    failures: Vec<String>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let mut ctx = common::TestContext::new().await;
+        let mut settings = ctx.state.settings.clone();
+        settings.mode = OperationMode::Enforced;
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["fastnetmon-hostgroup".into()];
+        settings.guardrails.dst_prefix_minlen = 24;
+        settings.correlation = serde_json::from_value::<CorrelationConfig>(json!({
+            "enabled": true,
+            "sources": {"witness": {"mode": "corroborating", "match_dimensions": ["pop"]}},
+            "webhook_adapters": [{
+                "name": "hook",
+                "auth": {"type": "none"},
+                "root_path": "$.events[*]",
+                "fields": {
+                    "victim_ip": "$.ip", "vector": "$.vector", "bps": "$.bps", "pps": "$.pps",
+                    "confidence": "$.score", "source_id": "$.id", "action": "$.action"
+                }
+            }]
+        }))
+        .unwrap();
+        let mut playbooks = common::test_playbooks();
+        let mut prefix = playbooks.playbooks[0].clone();
+        prefix.name = "udp_prefix".into();
+        prefix.match_criteria.scope = prefixd::config::EventScope::Prefix;
+        playbooks.playbooks.push(prefix);
+        ctx.state = AppState::new(
+            settings,
+            common::test_inventory(),
+            playbooks,
+            ctx.repo.clone(),
+            Arc::new(MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        let app = create_test_router(ctx.state.clone());
+        Self {
+            ctx,
+            app,
+            failures: Vec::new(),
+        }
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> (StatusCode, Value) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn rows(&self) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM mitigations),
+                    (SELECT COUNT(*) FROM corroborating_signals)",
+        )
+        .fetch_one(&self.ctx.pool)
+        .await
+        .unwrap()
+    }
+
+    /// `item` picks the refused entry of a route that answers per item; its
+    /// siblings must still be processed.
+    async fn refused(&mut self, path: &str, body: Value, item: Option<usize>, reason: &str) {
+        let before = self.rows().await;
+        let (status, answer) = self.post(path, &body).await;
+        let after = self.rows().await;
+        let (expected, error, stored) = match item {
+            None => (StatusCode::BAD_REQUEST, &answer, 0),
+            Some(index) => (
+                if path == BATCH {
+                    StatusCode::MULTI_STATUS
+                } else {
+                    StatusCode::OK
+                },
+                &answer["results"][index],
+                index as i64,
+            ),
+        };
+        if status != expected
+            || error["code"] != "validation_failed"
+            || error["error"] != format!("invalid request: {reason}")
+            || after != (before.0 + stored, before.1 + stored, before.2)
+        {
+            self.failures.push(format!(
+                "{path} {reason:?}: {status}, rows {before:?} -> {after:?}, {answer}"
+            ));
+        }
+    }
+
+    /// Withdraws the ban's rule and keeps neither the size nor a NUL.
+    async fn withdrawn(&mut self, path: &str, ban: Value, unban: Value, case: &str) {
+        let (status, banned) = self.post(path, &ban).await;
+        assert!(status.is_success(), "{path} {case}: {banned}");
+        let first = |answer: &Value| match answer.get("results") {
+            Some(results) => results[0].clone(),
+            None => answer.clone(),
+        };
+        let rule = first(&banned)["mitigation_id"].clone();
+        assert!(rule.is_string(), "{path} {case}: {banned}");
+        let (status, answer) = self.post(path, &unban).await;
+        let result = first(&answer);
+        let stored: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT bps, pps FROM events WHERE action = 'unban' AND event_id::text = $1",
+        )
+        .bind(result["event_id"].as_str())
+        .fetch_optional(&self.ctx.pool)
+        .await
+        .unwrap();
+        if !status.is_success()
+            || result["status"] != "withdrawn"
+            || result["mitigation_id"] != rule
+            || stored != Some((None, None))
+        {
+            self.failures.push(format!(
+                "{path} unban {case}: {status}, stored {stored:?}, {answer}"
+            ));
+        }
+    }
+
+    fn finish(self) {
+        assert!(
+            self.failures.is_empty(),
+            "{} failed cases:\n{}",
+            self.failures.len(),
+            self.failures.join("\n")
+        );
+    }
+}
+
+/// Each case bans its own host, so no case extends another's rule.
+fn victim(n: u8) -> String {
+    format!("203.0.113.{n}")
+}
+
+fn event(id: &str, n: u8) -> Value {
+    json!({"event_id": id, "timestamp": "2026-12-21T00:00:00Z", "source": "sample",
+        "victim_ip": victim(n), "vector": "udp_flood", "confidence": 0.9})
+}
+
+fn alert(id: &str, n: u8) -> Value {
+    json!({"status": "firing", "fingerprint": id, "startsAt": "2026-12-21T00:00:00Z",
+        "labels": {"victim_ip": victim(n), "vector": "udp_flood", "severity": "critical"},
+        "annotations": {}})
+}
+
+fn alerts(alerts: &[Value]) -> Value {
+    json!({"version": "4", "alerts": alerts})
+}
+
+fn notify(id: &str, n: u8) -> Value {
+    json!({"action": "ban", "ip": victim(n), "attack_details": {
+        "attack_uuid": id, "incoming_udp_pps": 5000, "incoming_tcp_pps": 0,
+        "incoming_syn_tcp_pps": 0, "incoming_icmp_pps": 0}})
+}
+
+fn hostgroup(id: &str) -> Value {
+    let mut body = notify(id, 0);
+    body.as_object_mut().unwrap().remove("ip");
+    body["alert_scope"] = json!("hostgroup");
+    body["hostgroup_networks"] = json!(["203.0.113.0/24"]);
+    body
+}
+
+fn mapped(id: &str, n: u8) -> Value {
+    json!({"id": id, "ip": victim(n), "vector": "udp_flood", "score": 0.9})
+}
+
+fn with(mut body: Value, pointer: &str, value: Value) -> Value {
+    let (parent, key) = pointer.rsplit_once('/').unwrap();
+    body.pointer_mut(parent).unwrap()[key] = value;
+    body
+}
+
+const BLANK: &str = "source must not be blank";
+const NUL_SOURCE: &str = "source must not contain a NUL character";
+const NUL_ID: &str = "event_id must not contain a NUL character";
+const NUL_RAW: &str = "raw_details must not contain a NUL character";
+const BPS: &str = "bps must not be negative";
+const PPS: &str = "pps must not be negative";
+
+#[tokio::test]
+async fn bans_are_refused_on_every_route() {
+    let mut f = Fixture::new().await;
+    let mut n = 0;
+    for (field, value, reason) in [
+        ("/source", json!(""), BLANK),
+        ("/source", json!(" \t"), BLANK),
+        ("/source", json!("a\0b"), NUL_SOURCE),
+        ("/bps", json!(-1), BPS),
+        ("/pps", json!(i64::MIN), PPS),
+        ("/event_id", json!("a\0b"), NUL_ID),
+        ("/raw_details", json!("a\0b"), NUL_RAW),
+        ("/raw_details", json!({"a": [{"b": "c\0"}]}), NUL_RAW),
+        ("/raw_details", json!({"a\0": 1}), NUL_RAW),
+    ] {
+        n += 2;
+        let bad = with(event(&format!("bad-{n}"), n), field, value);
+        f.refused(EVENTS, bad.clone(), None, reason).await;
+        let good = event(&format!("good-{n}"), n + 1);
+        f.refused(BATCH, json!({"events": [good, bad]}), Some(1), reason)
+            .await;
+    }
+    for (field, value, reason) in [
+        ("/annotations/bps", json!("-1"), BPS),
+        ("/annotations/pps", json!("-1"), PPS),
+        ("/fingerprint", json!("a\0b"), NUL_ID),
+    ] {
+        n += 2;
+        let bad = with(alert(&format!("bad-{n}"), n), field, value);
+        let good = alert(&format!("good-{n}"), n + 1);
+        f.refused(ALERTMANAGER, alerts(&[good, bad]), Some(1), reason)
+            .await;
+    }
+    for (field, value, reason) in [
+        ("/bps", json!(-1), BPS),
+        ("/pps", json!(-1), PPS),
+        ("/id", json!("a\0b"), NUL_ID),
+        ("/unmapped", json!("a\0b"), NUL_RAW),
+    ] {
+        n += 2;
+        let bad = with(mapped(&format!("bad-{n}"), n), field, value);
+        let good = mapped(&format!("good-{n}"), n + 1);
+        f.refused(WEBHOOK, json!({"events": [good, bad]}), Some(1), reason)
+            .await;
+    }
+    for (field, value, reason) in [
+        (
+            "/attack_details/total_incoming_traffic_bits",
+            json!(-1),
+            BPS,
+        ),
+        ("/attack_details/total_incoming_pps", json!(-1), PPS),
+        ("/attack_details/attack_uuid", json!("a\0b"), NUL_ID),
+        ("/attack_details/unmodeled", json!("a\0b"), NUL_RAW),
+    ] {
+        n += 1;
+        f.refused(
+            FASTNETMON,
+            with(notify(&format!("bad-{n}"), n), field, value.clone()),
+            None,
+            reason,
+        )
+        .await;
+        f.refused(
+            FASTNETMON,
+            with(hostgroup(&format!("bad-{n}")), field, value),
+            None,
+            reason,
+        )
+        .await;
+    }
+    let signal = json!({"source": "witness", "pop": "test-pop", "confidence": 0.5});
+    let (status, answer) = f.post(CORROBORATOR, &signal).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    for (field, value) in [
+        ("source", json!(" ")),
+        ("source", json!("a\0b")),
+        ("vector", json!("a\0b")),
+        ("customer_id", json!("a\0b")),
+        ("pop", json!("a\0b")),
+        ("service_id", json!("a\0b")),
+        ("interface", json!("a\0b")),
+        ("raw_details", json!({"a": "b\0"})),
+    ] {
+        let reason = if value == " " {
+            BLANK.into()
+        } else {
+            format!("{field} must not contain a NUL character")
+        };
+        let bad = with(signal.clone(), &format!("/{field}"), value);
+        f.refused(CORROBORATOR, bad, None, &reason).await;
+    }
+    f.finish();
+}
+
+#[tokio::test]
+async fn a_bad_size_never_stops_a_withdrawal() {
+    let mut f = Fixture::new().await;
+    let mut n = 0;
+    // The raw payload is only for forensics, so a NUL there doesn't either.
+    for (case, field, value) in [
+        ("bps", "/bps", json!(-1)),
+        ("pps", "/pps", json!(-1)),
+        ("raw", "/raw_details", json!({"a": "b\0"})),
+    ] {
+        n += 1;
+        let ban = event(&format!("ban-{n}"), n);
+        let unban = with(
+            with(event(&format!("unban-{n}"), n), field, value.clone()),
+            "/action",
+            json!("unban"),
+        );
+        f.withdrawn(EVENTS, ban, unban, case).await;
+        n += 1;
+        let ban = event(&format!("ban-{n}"), n);
+        let unban = with(
+            with(event(&format!("unban-{n}"), n), field, value),
+            "/action",
+            json!("unban"),
+        );
+        f.withdrawn(
+            BATCH,
+            json!({"events": [ban]}),
+            json!({"events": [unban]}),
+            case,
+        )
+        .await;
+    }
+    for key in ["bps", "pps"] {
+        n += 1;
+        let ban = alert(&format!("firing-{n}"), n);
+        let resolved = with(
+            with(ban.clone(), "/status", json!("resolved")),
+            &format!("/annotations/{key}"),
+            json!("-1"),
+        );
+        f.withdrawn(ALERTMANAGER, alerts(&[ban]), alerts(&[resolved]), key)
+            .await;
+    }
+    for (field, value) in [
+        ("/bps", json!(-1)),
+        ("/pps", json!(-1)),
+        // Outside the range a ban accepts, which the mapping itself refuses.
+        ("/bps", json!(-1e300)),
+        ("/pps", json!(1e300)),
+        ("/unmapped", json!("a\0b")),
+    ] {
+        n += 1;
+        let ban = mapped(&format!("ban-{n}"), n);
+        let unban = with(
+            with(mapped(&format!("unban-{n}"), n), field, value),
+            "/action",
+            json!("unban"),
+        );
+        f.withdrawn(
+            WEBHOOK,
+            json!({"events": [ban]}),
+            json!({"events": [unban]}),
+            field,
+        )
+        .await;
+    }
+    for (field, value) in [
+        ("/attack_details/total_incoming_traffic_bits", json!(-1)),
+        ("/attack_details/total_incoming_pps", json!(-1)),
+        ("/attack_details/unmodeled", json!("a\0b")),
+    ] {
+        n += 1;
+        for ban in [
+            notify(&format!("host-{n}"), n),
+            hostgroup(&format!("group-{n}")),
+        ] {
+            let unban = with(
+                with(ban.clone(), field, value.clone()),
+                "/action",
+                json!("unban"),
+            );
+            f.withdrawn(FASTNETMON, ban, unban, field).await;
+        }
+    }
+
+    // What names the unban or its rules still has to be right.
+    for (field, value, reason) in [
+        ("/source", json!(""), BLANK),
+        ("/source", json!("\n"), BLANK),
+        ("/source", json!("a\0b"), NUL_SOURCE),
+        ("/event_id", json!("a\0b"), NUL_ID),
+    ] {
+        let unban = with(event("x", 200), "/action", json!("unban"));
+        let unban = with(unban, field, value);
+        f.refused(EVENTS, unban.clone(), None, reason).await;
+        f.refused(BATCH, json!({"events": [unban]}), Some(0), reason)
+            .await;
+    }
+    let nul = json!("a\0b");
+    let resolved = with(alert("a\0b", 200), "/status", json!("resolved"));
+    f.refused(ALERTMANAGER, alerts(&[resolved]), Some(0), NUL_ID)
+        .await;
+    let unban = with(mapped("a\0b", 200), "/action", json!("unban"));
+    f.refused(WEBHOOK, json!({"events": [unban]}), Some(0), NUL_ID)
+        .await;
+    for body in [notify("x", 200), hostgroup("x")] {
+        let unban = with(body, "/action", json!("unban"));
+        let unban = with(unban, "/attack_details/attack_uuid", nul.clone());
+        f.refused(FASTNETMON, unban, None, NUL_ID).await;
+    }
+    f.finish();
+}
+
+#[tokio::test]
+async fn preview_and_ingest_give_the_same_answer() {
+    let f = Fixture::new().await;
+    for (index, (field, value, accepted)) in [
+        ("/source", json!(""), false),
+        ("/source", json!(" "), false),
+        ("/source", json!("a\0b"), false),
+        // Kept as sent: a padded source is another source.
+        ("/source", json!(" sample "), true),
+        ("/bps", json!(-1), false),
+        ("/bps", json!(0), true),
+        ("/pps", json!(-1), false),
+        ("/pps", json!(0), true),
+        ("/confidence", json!(1.5), false),
+        ("/top_src_ports", json!(vec![53; 65]), false),
+        ("/top_src_ports", json!(vec![53; 64]), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ban = with(event(&format!("same-{index}"), index as u8), field, value);
+        let mut sample = ban.clone();
+        for key in ["event_id", "timestamp"] {
+            sample.as_object_mut().unwrap().remove(key);
+        }
+        let (status, preview) = f
+            .post(
+                PREVIEW,
+                &json!({"event": sample, "policy": {"kind": "loaded"}}),
+            )
+            .await;
+        let (ingest_status, ingest) = f.post(EVENTS, &ban).await;
+        if accepted {
+            assert_eq!(status, StatusCode::OK, "{field}: {preview}");
+            assert_eq!(preview["policy"]["status"], "selected", "{preview}");
+            assert_eq!(ingest_status, StatusCode::ACCEPTED, "{field}: {ingest}");
+            assert!(ingest["mitigation_id"].is_string(), "{ingest}");
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {preview}");
+            assert_eq!(ingest_status, status, "{field}: {ingest}");
+            assert_eq!(preview["code"], ingest["code"], "{field}");
+            let reason = preview["details"]["errors"][0].as_str().unwrap();
+            assert_eq!(ingest["error"], format!("invalid request: {reason}"));
+        }
+    }
+}
+
+/// Earlier releases let an Admin ban under a blank source. No unban can name
+/// that source any more, so the operator withdrawal must still work.
+#[tokio::test]
+async fn an_operator_can_withdraw_a_rule_from_a_blank_source() {
+    let f = Fixture::new().await;
+    let (_, ban) = f.post(EVENTS, &event("old", 1)).await;
+    let id = ban["mitigation_id"].as_str().unwrap();
+    sqlx::query("UPDATE events SET source = ' '")
+        .execute(&f.ctx.pool)
+        .await
+        .unwrap();
+    let unban = with(event("new", 1), "/action", json!("unban"));
+    let (status, answer) = f.post(EVENTS, &with(unban, "/source", json!(" "))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let path = format!("/v1/mitigations/{id}/withdraw");
+    let (status, answer) = f.post(&path, &json!({"reason": "blank source"})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "withdrawn", "{answer}");
+}

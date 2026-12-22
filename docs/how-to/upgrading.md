@@ -191,6 +191,33 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+### Check detector sources and sizes
+
+Before upgrading, check that no detector sends a blank `source`, a negative
+`bps` or `pps`, or a NUL character in its source, event ID or raw payload. A ban
+with one of these now gets
+[`400 validation_failed`](../reference/api.md#refused-values). Earlier releases
+accepted a blank source or a negative size and answered a NUL with a `503`,
+or a `500` on the corroborator route. An unban ignores a negative size and drops
+raw details that contain NUL, so neither stops a withdrawal. It still needs a
+usable source and event ID.
+
+Fix the sender, because none of the documented senders resends these:
+
+- The bundled FastNetMon script logs the `400` and exits 1.
+- Alertmanager and generic webhook senders get HTTP 200 with the error in
+  `results[]`, so alert on `failed`. If another item in the same request has a
+  server error, the whole request gets `503` and a resend includes the bad item
+  again. That item fails the same way each time and stores nothing.
+- `/v1/events` clients get `400`, and batch clients get `207` with the item
+  marked `rejected`. Don't resend either.
+
+Only an Admin credential, a verified mTLS client or auth mode `none` could send a
+blank source. If one did, its detector can no longer unban the rules it created.
+They still expire at their TTL. To remove one sooner, find its event with a blank
+`source` in `GET /v1/events`, take the rule IDs from `outcome_mitigation_ids` and
+[withdraw each one](../reference/api.md#withdraw-mitigation) with a reason.
+
 ### Handle awaiting_corroboration in detector clients
 
 If your client matches `accepted`, handle `awaiting_corroboration` separately.

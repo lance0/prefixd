@@ -537,9 +537,6 @@ fn map_one(
         resolve_vector(adapter, transformed.as_deref())
     };
 
-    let bps = extract_numeric("bps", &compiled.bps, node, compiled.transforms.get("bps"))?;
-    let pps = extract_numeric("pps", &compiled.pps, node, compiled.transforms.get("pps"))?;
-
     let confidence_raw = compiled.confidence_value(node).and_then(Value::as_f64);
     let confidence_after_transform =
         apply_numeric_transform(confidence_raw, node, compiled.transforms.get("confidence"));
@@ -577,7 +574,13 @@ fn map_one(
         }
     };
 
-    // An unban must still reach the original rules even with bad port data.
+    // An unban must still reach the original rules even with bad size or port data.
+    let size = |field, path, transform| match extract_numeric(field, path, node, transform) {
+        Err(_) if action == "unban" => Ok(None),
+        size => size,
+    };
+    let bps = size("bps", &compiled.bps, compiled.transforms.get("bps"))?;
+    let pps = size("pps", &compiled.pps, compiled.transforms.get("pps"))?;
     let (top_dst_ports, top_src_ports) = if action == "ban" {
         (
             extract_ports("top_dst_ports", compiled.top_dst_ports.as_ref(), node)?,

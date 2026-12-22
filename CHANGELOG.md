@@ -70,6 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   item with `invalid_body`, and the signal adapters return `400`. Check
   integrations that build JSON by concatenation or merge vendor data into
   `raw_details`.
+- **[Check detector sources and sizes](docs/how-to/upgrading.md#check-detector-sources-and-sizes).**
+  A ban with a blank source, a negative `bps` or `pps`, or a NUL character
+  is now refused, with `400` or as a failed item. Detectors don't resend it, so
+  fix the sender first.
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
@@ -638,6 +642,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bad detector values get a `400` instead of a rule or an endless retry.**
+  Every ingest route refuses a blank source, a ban with a negative `bps` or
+  `pps`, and a NUL character, which PostgreSQL can't store and which used to
+  answer a retryable `503`. An unban ignores a bad size or raw payload, so
+  neither stops a withdrawal. That includes a generic webhook unban with an
+  out-of-range size, which used to be refused. See
+  [refused values](docs/reference/api.md#refused-values).
 - **`prefixdctl` errors never repeat your credential.** If a server's error
   message echoes the API token or session cookie, stderr shows `[redacted]`.
   An unwritable stderr no longer replaces the exit code with a panic.
