@@ -11383,7 +11383,12 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
         .unwrap();
     assert_eq!(
         ctx.repo
-            .list_live_by_victim_and_source("203.0.113.90/32", "empty-unban-pop", "alertmanager")
+            .list_live_by_victim_and_source(
+                "203.0.113.90/32",
+                "empty-unban-pop",
+                "alertmanager",
+                false
+            )
             .await
             .unwrap()
             .len(),

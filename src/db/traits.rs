@@ -502,15 +502,19 @@ pub trait RepositoryTrait: Send + Sync {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()>;
-    /// Extend unchanged detector intent and associate it with `last_event_id`
+    /// Extend unchanged detector intent and associate it with the event
     /// atomically. Recheck the expected row and pending withdrawal after taking
     /// the mutation lock, including an earlier request's in-flight commit.
+    /// The event is `updated.last_event_id`, or `waiting_event` for a renewal
+    /// while the event's own playbook waits. A renewal also refuses a rule that
+    /// is due by the database clock, deferred or safelisted.
     /// `fence` is checked last and the pause revision held, as in
     /// `admit_mitigation`.
     async fn extend_mitigation_for_event(
         &self,
         expected: &Mitigation,
         updated: &Mitigation,
+        waiting_event: Option<Uuid>,
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
@@ -535,11 +539,16 @@ pub trait RepositoryTrait: Send + Sync {
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering
     /// event came from `source`, oldest first: what a detector unban withdraws.
     /// Manual mitigations have no triggering event and never match.
+    /// `resolvable` keeps only rows that resolving their last event would still
+    /// end: that event is from `source`, its vector passes
+    /// `AttackVector::unban_selects`, and no unban with its external ID is
+    /// recorded on `pop`, since a repeat of one selects nothing.
     async fn list_live_by_victim_and_source(
         &self,
         victim_ip: &str,
         pop: &str,
         source: &str,
+        resolvable: bool,
     ) -> Result<Vec<Mitigation>>;
     /// One page of mitigations with each row's pending withdrawal, in one query.
     async fn list_mitigations_with_pending(

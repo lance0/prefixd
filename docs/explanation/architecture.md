@@ -43,7 +43,9 @@ source-count and confidence thresholds before mitigation. Corroborating-only
 sources can strengthen a group but cannot initiate mitigation alone. A ban that
 leaves its group below the effective source count or confidence threshold is
 recorded, creates no rule and answers `awaiting_corroboration` with a reason
-naming the failed comparisons. The reason is also stored on the event; a later
+naming the failed comparisons. If it only renews a police rule that its source
+earned at a smaller attack size, it answers `extended` with a reason instead.
+The reason is also stored on the event; a later
 event that meets the thresholds has its own outcome.
 
 Playbooks select the initial action and TTL. The current event path extends an
@@ -99,6 +101,8 @@ Loco migration.
    answers `accepted_no_playbook`, and an unmet correlation threshold or source
    count answers `awaiting_corroboration` with the stored reason. None creates
    intent or calls the speaker; a 2xx status records the event, not enforcement.
+   An event that waits can still renew an
+   [earned rule](../reference/configuration.md#match-criteria).
 4. New intent passes guardrails. With the controller lifecycle mutex held, it is
    persisted as Active desired state **before** the speaker mutation. Dry-run
    skips the mutation.
@@ -112,6 +116,8 @@ are separate observations. Neither a creation response nor a healthy BGP session
 proves that a router is applying the rule. Event responses distinguish local
 outcomes the same way: `accepted` or `extended` names created or extended
 intent, while `awaiting_corroboration` names only a recorded event with no rule.
+An `extended` ban with a `reason` renewed an earlier rule while its own playbook
+waits.
 
 ### Withdrawal and expiry
 
