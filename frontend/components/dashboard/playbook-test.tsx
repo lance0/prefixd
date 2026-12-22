@@ -261,7 +261,7 @@ function headline({ policy, inventory }: EventPreview): ReactNode {
   const name = winner ? <><span className="font-mono">{winner.playbook}</span> wins</> : "A playbook wins"
 
   if (policy.code === "no_allowed_ports") {
-    return <>{name}, but the inventory allows none of the sample&apos;s destination ports for this service. prefixd refuses such a ban. It never makes a rule for all ports instead.</>
+    return <>{name}, but this service&apos;s inventory allows none of the sample&apos;s destination ports for {policy.disallowed_protocol?.toUpperCase()}. prefixd refuses such a ban. It never makes a rule for all ports instead.</>
   }
 
   if (policy.status === "refused") return <>{name}, but its rules are refused: {words(policy.code ?? "no reason given")}.</>
@@ -284,7 +284,7 @@ function Report({ report }: { report: EventPreview }) {
         <p className="text-warning [overflow-wrap:anywhere]">Destination ports left out, over the limit: {policy.omitted_dst_ports.join(", ")}</p>
       )}
       {policy.disallowed_dst_ports.length > 0 && (
-        <p className="text-warning [overflow-wrap:anywhere]">Destination ports this service does not allow in the inventory: {policy.disallowed_dst_ports.join(", ")}</p>
+        <p className="text-warning [overflow-wrap:anywhere]">Destination ports not allowed for {policy.disallowed_protocol?.toUpperCase()} by this service&apos;s inventory: {policy.disallowed_dst_ports.join(", ")}</p>
       )}
       <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
         <p className="text-foreground">{report.notice}</p>

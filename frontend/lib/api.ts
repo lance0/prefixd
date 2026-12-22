@@ -2539,6 +2539,8 @@ export interface EventPreview {
     omitted_dst_ports: number[]
     /** Removed by the service's allowed ports in the inventory. */
     disallowed_dst_ports: number[]
+    /** The allowed ports list that removed them. */
+    disallowed_protocol: "udp" | "tcp" | null
     correlation_enabled: boolean
     corroborating_only: boolean
     thresholds: { min_sources: number; confidence_threshold: number } | null

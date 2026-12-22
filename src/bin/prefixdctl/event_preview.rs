@@ -35,9 +35,10 @@ struct Policy {
     attempts: Vec<Attempt>,
     rules: Vec<Rule>,
     omitted_dst_ports: Vec<u16>,
-    /// Missing from a controller older than this field.
+    /// Missing from an older controller, as is the protocol.
     #[serde(default)]
     disallowed_dst_ports: Vec<u16>,
+    disallowed_protocol: Option<String>,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<Value>,
@@ -282,17 +283,24 @@ impl Report {
         if !policy.omitted_dst_ports.is_empty() {
             let _ = writeln!(out, "\nPorts left out: {}", list(&policy.omitted_dst_ports));
         }
+        let protocol = policy
+            .disallowed_protocol
+            .as_deref()
+            .map_or_else(String::new, |name| {
+                format!(" for {}", human_text(&name.to_uppercase()))
+            });
         if !policy.disallowed_dst_ports.is_empty() {
             let _ = writeln!(
                 out,
-                "\nPorts this service does not allow in the inventory: {}",
+                "\nPorts not allowed{protocol} by this service's inventory: {}",
                 list(&policy.disallowed_dst_ports)
             );
         }
         if policy.code.as_deref() == Some("no_allowed_ports") {
-            out.push_str(
-                "\nThe inventory allows none of the sample's destination ports for this service.\n\
-                 prefixd refuses such a ban. It never makes a rule for all ports instead.\n",
+            let _ = writeln!(
+                out,
+                "\nThis service's inventory allows none of the sample's destination ports{protocol}.\n\
+                 prefixd refuses such a ban. It never makes a rule for all ports instead."
             );
         }
         let _ = writeln!(

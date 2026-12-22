@@ -278,7 +278,8 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
   [limit of eight](#destination-ports-and-splitting).
   `disallowed_dst_ports` holds, sorted and without repeats, the ports that the
   service's [allowed ports](configuration.md#allowed-ports) for the protocol
-  leave out. It is empty when the step doesn't use the reported destination
+  leave out. `disallowed_protocol` names that protocol, `udp` or `tcp`, and is
+  null when the list is empty. The list is empty when the step doesn't use the reported destination
   ports, as with a `rules` step or a blackhole. If no reported port is allowed,
   the sample is `refused` with the code `no_allowed_ports`. Ingest refuses such a
   ban with `422` too, and never makes a rule for all ports instead.

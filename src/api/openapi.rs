@@ -679,7 +679,9 @@ mod tests {
         let field = &schemas["PolicyPreview"]["properties"]["disallowed_dst_ports"];
         assert_eq!(field["type"], "array", "{field}");
         assert!(field.to_string().contains("inventory"), "{field}");
-        assert!(schemas["Attempt"]["properties"]["disallowed_dst_ports"].is_null());
+        let protocol = &schemas["PolicyPreview"]["properties"]["disallowed_protocol"];
+        assert_eq!(protocol["type"], serde_json::json!(["string", "null"]));
+        assert!(schemas["Attempt"]["properties"]["disallowed"].is_null());
     }
 
     #[test]

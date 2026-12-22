@@ -270,12 +270,19 @@ async fn ports_the_service_removes_are_listed_only_where_the_step_uses_them() {
             assert!(
                 attempts
                     .iter()
-                    .all(|attempt| attempt.get("disallowed_dst_ports").is_none())
+                    .all(|attempt| attempt.get("disallowed").is_none())
             );
             if victim == WEB {
                 assert_eq!(p["disallowed_dst_ports"], json!([]), "{report}");
+                assert_eq!(p["disallowed_protocol"], Value::Null, "{report}");
                 continue;
             }
+            let protocol = match vector {
+                _ if disallowed.is_empty() => Value::Null,
+                "syn_flood" => json!("tcp"),
+                _ => json!("udp"),
+            };
+            assert_eq!(p["disallowed_protocol"], protocol, "{report}");
             assert_eq!(p["disallowed_dst_ports"], json!(disallowed), "{report}");
             assert_eq!(
                 p["rules"][0]["match_criteria"]["dst_ports"],
@@ -486,6 +493,7 @@ async fn disjoint_ports_and_no_match_never_widen() {
             assert_eq!(p["code"], "no_allowed_ports");
             assert_eq!(answer["code"], p["code"]);
             assert_eq!(p["disallowed_dst_ports"], json!([123]));
+            assert_eq!(p["disallowed_protocol"], "udp");
             assert_eq!(p["attempts"][0]["selected"], 1);
         } else {
             assert_eq!(p["disallowed_dst_ports"], json!([]));

@@ -53,6 +53,7 @@ function report(kind: "draft" | "loaded", winner = "edge"): EventPreview {
       }],
       omitted_dst_ports: [],
       disallowed_dst_ports: [],
+      disallowed_protocol: null,
       correlation_enabled: false,
       corroborating_only: false,
       thresholds: null,
@@ -155,22 +156,22 @@ describe("testing a sample attack", () => {
     controller.route("POST", PREVIEW, () => {
       const answer = report("draft")
 
-      return json({ ...answer, policy: { ...answer.policy, omitted_dst_ports: [9], disallowed_dst_ports: [80, 123] } })
+      return json({ ...answer, policy: { ...answer.policy, omitted_dst_ports: [9], disallowed_dst_ports: [80, 123], disallowed_protocol: "udp" } })
     })
     await open()
     press()
-    expect(await screen.findByText("Destination ports this service does not allow in the inventory: 80, 123")).toBeVisible()
+    expect(await screen.findByText("Destination ports not allowed for UDP by this service's inventory: 80, 123")).toBeVisible()
     expect(screen.getByText("Destination ports left out, over the limit: 9")).toBeVisible()
   })
 
   it.each([
-    ["no_allowed_ports", "edge wins, but the inventory allows none of the sample's destination ports for this service. prefixd refuses such a ban. It never makes a rule for all ports instead."],
+    ["no_allowed_ports", "edge wins, but this service's inventory allows none of the sample's destination ports for TCP. prefixd refuses such a ban. It never makes a rule for all ports instead."],
     ["too_many_ports", "edge wins, but its rules are refused: too many ports."],
   ])("explains a refusal with %s", async (code, message) => {
     controller.route("POST", PREVIEW, () => {
       const answer = report("draft")
 
-      return json({ ...answer, policy: { ...answer.policy, status: "refused", code, rules: [], disallowed_dst_ports: [80] } })
+      return json({ ...answer, policy: { ...answer.policy, status: "refused", code, rules: [], disallowed_dst_ports: [80], disallowed_protocol: "tcp" } })
     })
     await open()
     press()
