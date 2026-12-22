@@ -551,9 +551,39 @@ impl PolicyEngine {
                 }
             });
         }
-        Ok(Some(
-            intents.into_iter().map(|(selected, ..)| selected).collect(),
-        ))
+        // Equal matches share the stored scope hash and admit one rule. Keep
+        // the first in ranked order so an existing playbook keeps today's
+        // winner, regardless of differing actions.
+        let mut kept = std::collections::HashMap::new();
+        let mut unique = Vec::with_capacity(intents.len());
+        for (selected, ..) in intents {
+            let scope_hash = selected
+                .intent
+                .match_criteria
+                .scope_hash_for(selected.intent.action_type);
+            if let Some((kept_rule, kept_chunk)) = kept.get(&scope_hash) {
+                tracing::debug!(
+                    event_id = %event.event_id,
+                    playbook = %playbook.name,
+                    scope_hash = %scope_hash,
+                    kept_rule = ?kept_rule,
+                    kept_chunk = *kept_chunk,
+                    dropped_rule = ?selected.selection.rule_index,
+                    dropped_chunk = selected.selection.chunk_index,
+                    "dropping duplicate rule intent with the same match identity"
+                );
+                continue;
+            }
+            kept.insert(
+                scope_hash,
+                (
+                    selected.selection.rule_index,
+                    selected.selection.chunk_index,
+                ),
+            );
+            unique.push(selected);
+        }
+        Ok(Some(unique))
     }
 
     /// The event's source ports in the reflector-port library, sorted and
@@ -1904,6 +1934,42 @@ playbooks:
                 );
             }
         }
+    }
+
+    #[test]
+    fn rule_intents_keep_distinct_rules_that_share_a_port_in_order() {
+        let playbooks: Playbooks = crate::config::parse_yaml(
+            "playbooks:\n  - name: amp\n    match: {vector: udp_amplification}\n    steps:\n      - ttl_seconds: 120\n        rules:\n          - match: {src_ports: [53]}\n            action: discard\n          - match: {src_ports: [53, 123]}\n            action: police\n            rate_bps: 20000000\n",
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(playbooks, "iad1".into(), 120)
+            .with_amplification(vec![17, 19, 53, 123], 2);
+        let mut event = make_event("203.0.113.10", "udp_amplification", &[]);
+        event.top_src_ports_json = Some("[123, 53]".into());
+        let decision = engine.evaluate(&event, None).unwrap();
+        assert_eq!(
+            decision
+                .intents
+                .iter()
+                .map(|i| (
+                    i.intent.match_criteria.src_ports.clone(),
+                    i.intent.action_type,
+                    i.intent.action_params.rate_bps,
+                    i.selection.rule_index,
+                    i.selection.chunk_index,
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (vec![53], ActionType::Discard, None, Some(0), 0),
+                (
+                    vec![53, 123],
+                    ActionType::Police,
+                    Some(20_000_000),
+                    Some(1),
+                    0
+                ),
+            ]
+        );
     }
 
     #[test]
