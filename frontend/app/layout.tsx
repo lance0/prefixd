@@ -1,6 +1,6 @@
 import type React from "react"
 import type { Metadata, Viewport } from "next"
-import { Geist, Geist_Mono } from "next/font/google"
+import { Atkinson_Hyperlegible_Next } from "next/font/google"
 import "./globals.css"
 import { SWRProvider } from "@/components/swr-provider"
 import { AuthProvider } from "@/hooks/use-auth"
@@ -8,14 +8,10 @@ import { ThemeProvider } from "@/components/theme-provider"
 import { Toaster } from "@/components/ui/sonner"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 
-const geist = Geist({ 
+// Downloaded at build time and served by us. It keeps 0 and O, and 1 and l, apart in addresses.
+const atkinson = Atkinson_Hyperlegible_Next({
   subsets: ["latin"],
-  variable: "--font-geist-sans",
-})
-
-const geistMono = Geist_Mono({ 
-  subsets: ["latin"],
-  variable: "--font-geist-mono",
+  variable: "--font-atkinson",
 })
 
 export const metadata: Metadata = {
@@ -43,10 +39,10 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  // Match the page background in each theme (globals.css --background).
+  // Match the page background in each theme (globals.css --page).
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#fafafa" },
-    { media: "(prefers-color-scheme: dark)", color: "#070707" },
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
+    { media: "(prefers-color-scheme: dark)", color: "#18211d" },
   ],
 }
 
@@ -56,7 +52,7 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className={`bg-background ${geist.variable} ${geistMono.variable}`} suppressHydrationWarning>
+    <html lang="en" className={`bg-background ${atkinson.variable}`} suppressHydrationWarning>
       <body className="font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="dark" enableSystem disableTransitionOnChange>
           <AuthProvider>

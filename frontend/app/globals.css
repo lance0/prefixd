@@ -3,122 +3,113 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Neutral greys with the prefixd brand green for interaction. */
+/* The two breakpoints: rows stack below 1100px, and the phone layout starts at 760px. */
+@custom-variant narrow (@media (width <= 1100px));
+@custom-variant phone (@media (width <= 760px));
+
+/* The one content column: 1120px, with 24px at the sides and 16px on a phone. */
+@utility page-width {
+  width: min(1120px, 100% - 48px);
+  margin-inline: auto;
+
+  @media (width <= 760px) {
+    width: calc(100% - 32px);
+  }
+}
+
+/* The product's only colors. Each has one use, and none stands alone: a line
+   style, a heading or words always say the same thing.
+     page, raised  surfaces: the page; hover, the controller strip, menus in dark
+     ink           text, the filled button, focus
+     edge          control borders, the neutral dashed line, chart bars
+     track         row separators; never the only sign of a control
+     held          the brand name and the line of a rule the speaker holds
+     wait          uncertain or waiting
+     act           a failure that needs a person; the confirm button of a withdrawal
+   Secondary text is --muted-foreground, because --muted is a surface in shadcn. */
 :root {
-  --background: oklch(0.985 0 0);
-  --foreground: oklch(0.205 0 0);
+  --page: #ffffff;
+  --raised: #f3f6f4;
+  --ink: #14201a;
+  --edge: #7e8c84;
+  --track: #d9e0dc;
+  --held: #12804a;
+  --wait: #8a5300;
+  --act: #b4232a;
+  --muted-foreground: #55625b;
+  --popover: var(--page);
 
-  /* Surfaces */
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.205 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.205 0 0);
+  /* Names the shared components use. */
+  --background: var(--page);
+  --foreground: var(--ink);
+  --card: var(--page);
+  --card-foreground: var(--ink);
+  --popover-foreground: var(--ink);
+  --primary: var(--ink);
+  --primary-foreground: var(--page);
+  --secondary: var(--raised);
+  --secondary-foreground: var(--ink);
+  --muted: var(--raised);
+  --accent: var(--raised);
+  --accent-foreground: var(--ink);
+  --destructive: var(--act);
+  --destructive-foreground: var(--page);
+  --border: var(--track);
+  --input: var(--edge);
+  --ring: var(--ink);
 
-  /* Single accent - brand green, deepened for contrast on light surfaces */
-  --primary: oklch(0.5 0.15 145);
-  --primary-foreground: oklch(0.985 0 0);
-
-  /* Secondary */
-  --secondary: oklch(0.967 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-
-  /* Muted */
-  --muted: oklch(0.967 0 0);
-  --muted-foreground: oklch(0.5 0 0);
-
-  /* Neutral hover and selection surfaces */
-  --accent: oklch(0.967 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-
-  /* Destructive */
-  --destructive: oklch(0.52 0.21 27);
-  --destructive-foreground: oklch(0.985 0 0);
-
-  /* Borders */
-  --border: oklch(0.92 0 0);
-  --input: oklch(0.92 0 0);
-  /* Unfocused boundary of inputs, text areas, selects and checkboxes: 3:1 on
-     every surface. --input stays the dark-mode control fill. */
-  --input-border: oklch(0.62 0 0);
-  --ring: oklch(0.5 0.15 145);
-
-  /* Charts */
-  --chart-1: oklch(0.5 0.15 145);
-  --chart-2: oklch(0.705 0 0);
-  --chart-3: oklch(0.442 0 0);
-  --chart-4: oklch(0.552 0 0);
-  --chart-5: oklch(0.871 0 0);
-
+  /* Controls and menus 6px, dialogs 12px. */
   --radius: 0.375rem;
 
-  /* Sidebar */
-  --sidebar: oklch(0.975 0 0);
-  --sidebar-foreground: oklch(0.205 0 0);
-  --sidebar-primary: oklch(0.5 0.15 145);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.945 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.92 0 0);
-  --sidebar-ring: oklch(0.5 0.15 145);
-
-  /* Status scale: colour means state, never decoration. The green accent is
-     for interaction only (primary action, focus, selection, links); success
-     shares its hue at a different lightness. Each status keeps 4.5:1 as text
-     on cards and on its own 10% tint. */
-  --success: oklch(0.47 0.12 145);
-  --success-foreground: oklch(0.985 0 0);
-  --warning: oklch(0.5 0.12 65);
-  --warning-foreground: oklch(0.985 0 0);
-  --info: oklch(0.5 0.15 300);
-  --info-foreground: oklch(0.985 0 0);
+  /* Old names, for pages that have not moved yet. Use the names above. */
+  --input-border: var(--edge);
+  /* Darker than --held, which is a line: old pills set it as text on its own 10% tint. */
+  --success: color-mix(in srgb, var(--held) 80%, var(--ink));
+  --success-foreground: var(--page);
+  --warning: var(--wait);
+  --warning-foreground: var(--page);
+  --info: var(--muted-foreground);
+  --info-foreground: var(--page);
+  --chart-1: var(--ink);
+  --chart-2: var(--edge);
+  --chart-3: var(--muted-foreground);
+  --chart-4: color-mix(in srgb, var(--edge) 60%, var(--page));
+  --chart-5: var(--track);
+  --sidebar: var(--raised);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--ink);
+  --sidebar-primary-foreground: var(--page);
+  --sidebar-accent: var(--track);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--track);
+  --sidebar-ring: var(--ink);
 }
 
 .dark {
-  --background: oklch(0.13 0 0);
-  --foreground: oklch(0.97 0 0);
-  --card: oklch(0.17 0 0);
-  --card-foreground: oklch(0.97 0 0);
-  /* Overlays sit one step above cards. */
-  --popover: oklch(0.2 0 0);
-  --popover-foreground: oklch(0.97 0 0);
-  --primary: oklch(0.65 0.15 145);
-  --primary-foreground: oklch(0.13 0 0);
-  --secondary: oklch(0.235 0 0);
-  --secondary-foreground: oklch(0.97 0 0);
-  --muted: oklch(0.235 0 0);
-  --muted-foreground: oklch(0.71 0 0);
-  --accent: oklch(0.235 0 0);
-  --accent-foreground: oklch(0.97 0 0);
-  --destructive: oklch(0.72 0.17 22);
-  --destructive-foreground: oklch(0.13 0 0);
-  --border: oklch(0.28 0 0);
-  --input: oklch(0.28 0 0);
-  --input-border: oklch(0.56 0 0);
-  --ring: oklch(0.65 0.15 145);
-  --chart-1: oklch(0.65 0.15 145);
-  --chart-2: oklch(0.552 0 0);
-  --chart-3: oklch(0.705 0 0);
-  --chart-4: oklch(0.4 0 0);
-  --chart-5: oklch(0.3 0 0);
-  --sidebar: oklch(0.15 0 0);
-  --sidebar-foreground: oklch(0.97 0 0);
-  --sidebar-primary: oklch(0.65 0.15 145);
-  --sidebar-primary-foreground: oklch(0.13 0 0);
-  --sidebar-accent: oklch(0.17 0 0);
-  --sidebar-accent-foreground: oklch(0.97 0 0);
-  --sidebar-border: oklch(0.235 0 0);
-  --sidebar-ring: oklch(0.65 0.15 145);
-  --success: oklch(0.8 0.15 145);
-  --success-foreground: oklch(0.13 0 0);
-  --warning: oklch(0.82 0.12 80);
-  --warning-foreground: oklch(0.13 0 0);
-  --info: oklch(0.76 0.11 300);
-  --info-foreground: oklch(0.13 0 0);
+  --page: #18211d;
+  --raised: #222d28;
+  --ink: #eaf0ec;
+  --edge: #73827a;
+  --track: #36433d;
+  --held: #4db67c;
+  --wait: #e6b054;
+  --act: #ff9086;
+  --muted-foreground: #a6b3ab;
+  /* Menus and dialogs sit one step above the page. */
+  --popover: var(--raised);
 }
 
 @theme inline {
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --font-sans: var(--font-atkinson), sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --color-page: var(--page);
+  --color-raised: var(--raised);
+  --color-ink: var(--ink);
+  --color-edge: var(--edge);
+  --color-track: var(--track);
+  --color-held: var(--held);
+  --color-wait: var(--wait);
+  --color-act: var(--act);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -144,12 +135,11 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
-  /* Radius tiers: sm 4px pills and tags; md/lg 6px controls and panels;
-     xl 8px overlays (dialogs, menus, popovers). */
+  /* sm 4px pills and tags; md/lg 6px controls and menus; xl 12px dialogs. */
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
   --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) * 2);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -171,7 +161,14 @@
     @apply border-border outline-ring/50;
   }
   body {
-    @apply bg-background text-foreground text-sm leading-5;
+    @apply bg-page text-base text-ink tabular-nums;
+  }
+}
+
+/* For content that waits before it shows; use it with a delay. */
+@keyframes appear {
+  from {
+    visibility: hidden;
   }
 }
 
@@ -220,7 +217,7 @@
 /* Keep keyboard position visible across links and existing primitives. */
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--ring);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 /* Sonner sets outline: none on toast buttons; give them the same focus outline, and only that one.
@@ -229,10 +226,6 @@
   outline: 2px solid var(--ring);
   outline-offset: 2px;
   box-shadow: none;
-}
-
-.font-mono {
-  font-variant-numeric: tabular-nums;
 }
 
 @media (prefers-reduced-motion: reduce) {
