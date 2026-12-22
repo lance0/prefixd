@@ -154,7 +154,6 @@ pub struct AppState {
     pub safelist_delete_acquired: tokio::sync::Notify,
 }
 
-#[cfg(any(test, feature = "test-utils"))]
 fn initial_config_version<T>(
     key: &ConfigRevisionKey,
     value: T,
@@ -201,21 +200,11 @@ fn version_from_source<T>(
     ConfigVersion::new(value, revision, Some(path))
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-fn set_config_source<T>(
-    version: &mut ConfigVersion<T>,
-    key: &ConfigRevisionKey,
-    config_dir: &Path,
-    section: &str,
-    source: &StartupConfigSource,
-) {
-    version.revision = key.revision(section, source.kind(), &source.bytes);
-    version.source = Some(config_dir.join(source.file));
-    version.restart_required = false;
-}
-
 impl AppState {
-    #[cfg(any(test, feature = "test-utils"))]
+    /// Test fixture constructor: reads the current files from disk. Production
+    /// uses [`AppState::with_loaded_config`] and supplies the exact startup
+    /// bytes so values and revisions cannot pair with a later file.
+    #[doc(hidden)]
     pub fn new(
         settings: Settings,
         inventory: Inventory,
@@ -232,7 +221,7 @@ impl AppState {
     /// Test fixture constructor: reads the current files from disk. Production
     /// uses [`AppState::with_loaded_config`] and supplies the exact startup
     /// bytes so values and revisions cannot pair with a later file.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
     pub fn with_pool(
         settings: Settings,
         inventory: Inventory,
@@ -432,46 +421,6 @@ impl AppState {
             PrefixdError::Internal("clock must be installed before sharing state".into())
         })?;
         state.clock = clock;
-        Ok(self)
-    }
-
-    /// Record the exact bytes startup parsed for each editable section.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn with_config_sources(
-        mut self: Arc<Self>,
-        sources: &StartupConfigSources,
-    ) -> Result<Arc<Self>> {
-        let state = Arc::get_mut(&mut self).ok_or_else(|| {
-            PrefixdError::Internal("config sources must be installed before sharing state".into())
-        })?;
-        set_config_source(
-            state.playbooks.get_mut(),
-            &state.config_revision_key,
-            &state.config_dir,
-            "playbooks",
-            &sources.playbooks,
-        );
-        set_config_source(
-            state.correlation_config.get_mut(),
-            &state.config_revision_key,
-            &state.config_dir,
-            "correlation",
-            &sources.correlation,
-        );
-        let alerting = Arc::get_mut(&mut state.alerting)
-            .ok_or_else(|| {
-                PrefixdError::Internal(
-                    "config sources must be installed before sharing state".into(),
-                )
-            })?
-            .get_mut();
-        set_config_source(
-            alerting,
-            &state.config_revision_key,
-            &state.config_dir,
-            "alerting",
-            &sources.alerting,
-        );
         Ok(self)
     }
 

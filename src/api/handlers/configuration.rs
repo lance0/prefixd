@@ -12,7 +12,7 @@ use super::ErrorResponse;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
-use crate::config::ConfigWriteError;
+use crate::config::{ConfigReadFailure, ConfigWriteError};
 use crate::error::ApiErrorCode;
 use crate::state::{ConfigRevisionError, ReloadError};
 
@@ -45,12 +45,15 @@ fn config_revision_refused(section: &'static str, error: ConfigRevisionError) ->
             .into_response(),
         ConfigRevisionError::Storage(failure) => {
             tracing::error!(target: "prefixd::api::handlers", section, failure = %failure, "configuration revision check failed");
+            let message = match failure {
+                ConfigReadFailure::Missing => {
+                    "configuration file is missing; restore the file or reload the configuration"
+                }
+                _ => "configuration could not be checked; nothing was saved",
+            };
             (
                 ApiErrorCode::InternalError.status(),
-                Json(ErrorResponse::new(
-                    ApiErrorCode::InternalError,
-                    "configuration could not be checked; nothing was saved",
-                )),
+                Json(ErrorResponse::new(ApiErrorCode::InternalError, message)),
             )
                 .into_response()
         }

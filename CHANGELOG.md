@@ -27,14 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   revision check and before validation. Serialized saves over 4 MiB are `400
   validation_failed`; disk checks refuse FIFOs and devices without blocking.
   Saves write a `0600` temporary file, preserve an existing file's mode, keep
-  new files `0600`, tighten `.yaml.bak` copies so they are never wider than
-  the file, and remove temporary files on failure; a save makes the
-  controller's user the owner. Update the dashboard, scripts and how-to
-  clients, check existing `alerting.yaml`, `correlation.yaml` and `.bak` file
-  modes, and note that external edits can still race the check-to-rename
-  window. Inventory has no `PUT`. See
+  new files `0600`, replace `.yaml.bak` copies through a private temporary
+  file without a wider mode, and remove temporary files on failure; a save
+  makes the controller's user the file owner and its primary group the group
+  owner unless the directory is setgid. Update the dashboard, scripts and
+  how-to clients, check existing `alerting.yaml`, `correlation.yaml` and
+  `.bak` modes and group access (use `chgrp` and `chmod g+s` on the directory
+  to keep operator access), and note that external edits can still race the
+  check-to-rename window. Inventory has no `PUT`. See
   [configuration revisions](docs/reference/api.md#configuration-revisions),
-  [file mode checks](docs/how-to/upgrading.md#check-configuration-file-modes-after-upgrading)
+  [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
   and
   [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)

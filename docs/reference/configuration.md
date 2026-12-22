@@ -2335,13 +2335,15 @@ is a `400 validation_failed` before any backup or temporary file is written.
 Alerting `***` sentinels are merged after the revision matches and before
 validation, so the new revision describes the merged file. Saves create a
 `0600` temporary file, preserve an existing file's mode before the atomic
-rename, keep a new file at `0600`, tighten an older wider `.bak`, and remove
-the temporary file on failure; a save makes the controller's user the owner.
-API writes and reload are serialized, but an external editor can still write
-between the check and the atomic rename and be overwritten; use the API or a
-revision-aware editor when concurrent edits matter. See
+rename, keep a new file at `0600`, replace a `.bak` copy through a private
+temporary file without a wider mode, and remove the temporary file on failure.
+A save makes the controller's user the file owner and its primary group the
+group owner unless the directory is setgid. API writes and reload are
+serialized, but an external editor can still write between the check and the
+atomic rename and be overwritten; use the API or a revision-aware editor when
+concurrent edits matter. See
 [configuration revisions](api.md#configuration-revisions) and
-[file mode checks](../how-to/upgrading.md#check-configuration-file-modes-after-upgrading).
+[keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
 
 ---
 

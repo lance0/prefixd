@@ -44,77 +44,65 @@ opaque `revision`. Send it back in every `PUT`: as a top-level `revision`
 field for playbooks and alerting, and as the `"revision"` field beside
 `"config"` for correlation (`{"config": {...}, "revision": "..."}`). A missing
 or empty revision is `400 validation_failed` with
-`details.errors: ["revision is required"]`. Nothing is written, published or
-audited on a refusal, and a refusal never includes the current revision or a
+`details.errors: ["revision is required"]`. A refusal writes nothing, publishes
+nothing and audits nothing, and never includes the current revision or a
 secret.
 
 A mismatch is `409 conflict_config_revision` with `details.reason` naming how
 to recover. Stop instead of retrying the same revision:
 
-| `details.reason` | Fixed `error` message | Recovery |
-|---|---|---|
-| `version_changed` | `the running configuration is newer; fetch it and review your changes` | `GET` the current copy and review your changes against it, then `PUT` with its revision |
-| `file_changed` | `the configuration file on disk changed; reload the configuration, then fetch it` | `POST /v1/config/reload`, then `GET` the reloaded copy and `PUT` with its revision |
-| `restart_required` | `the alerting configuration in prefixd.yaml differs from the running copy; restart the controller, or put the alerting you want in alerting.yaml and reload` | Restart the controller, or move the alerting you want into `alerting.yaml` and reload |
+| `details.reason` | Recovery |
+|---|---|
+| `version_changed` | Another write made the running copy newer. `GET` the current copy, review your changes against it, and `PUT` with its revision. |
+| `file_changed` | The file on disk changed. Run `POST /v1/config/reload`, then `GET` the reloaded copy and `PUT` with its revision. |
+| `restart_required` | The alerting config in `prefixd.yaml` differs from the running copy. Restart the controller, or put the alerting you want in `alerting.yaml` and reload. |
 
-A valid hand edit is adopted with `POST /v1/config/reload`; an invalid one
-fails reload until fixed. `file_changed` also covers a standalone file that
-was edited or created while an inline section is running. Without
-`alerting.yaml`, reload compares inline alerting with the running copy: equal
-alerting adopts the `prefixd.yaml` revision and source so saves keep working,
-while different alerting reports the `alerting` keys in `restart_required` and
-makes alerting saves return `409 restart_required` rather than `500`.
-Deleting `alerting.yaml` and reloading follows the same rule, so it never
-leaves the running alerting source pointing at a missing file.
+Reload adopts valid hand edits; fix an invalid one before retrying. A
+standalone `correlation.yaml` or `alerting.yaml` created while that section is
+inline also returns `file_changed`. Every controller restart changes every
+revision, so clients must `GET` again after a restart. Without `alerting.yaml`,
+reload compares inline alerting with the running copy: equal alerting adopts
+`prefixd.yaml` as the save source, while different alerting reports the
+`alerting` keys in `restart_required` and alerting saves return `409
+restart_required`. Deleting `alerting.yaml` and reloading follows the same
+rule; add `alerting.yaml` and reload or restart to recover. Alerting `***`
+sentinels are merged after the revision check and before validation. An
+external editor can still write between the check and the atomic rename.
 
-Revisions are keyed HMAC-SHA256 values over the exact source bytes, the
-section name and whether the source is inline or standalone, all
-length-prefixed, using a random process-local key. They are not plain file
-hashes. Identical bytes in `prefixd.yaml` and in a standalone file have
-different revisions, and inline alerting and correlation never share a
-revision. Every revision changes on restart; a client must `GET` again after a
-restart, and a save that writes identical bytes keeps the same revision.
-Alerting `***` sentinels are merged after the revision check and before
-validation, so the new revision describes the stored bytes including inline
-secrets, never the redacted JSON response; secrets are never logged or
-returned. A save whose serialized configuration would exceed 4 MiB is refused
-with `400 validation_failed` before any backup or temporary file is written.
-
-A disk read failure during the check (missing, unreadable, not a regular file,
-or larger than 4 MiB) is a `500` with a fixed message and writes nothing.
-FIFOs and devices are opened nonblocking and refused as not regular files.
-API writes and reload are serialized, but an external editor can write between
-the check and the atomic rename and still be overwritten. Inventory remains
-read-only through the API; there is no `PUT /v1/config/inventory`. See
+A save whose serialized configuration would exceed 4 MiB is refused with `400
+validation_failed` before any backup or temporary file is written. If an
+existing file is already larger than 4 MiB, inspect it with `stat -c %s`, trim
+it on the host (or restore its `.yaml.bak` when that copy is smaller), then
+run `POST /v1/config/reload`. If startup itself refuses the file, fix it on
+the host and restart. A check for a missing file returns `500` and says to
+restore the file or reload the configuration. Inventory remains read-only
+through the API; there is no `PUT /v1/config/inventory`. See
 [configuration revisions](../reference/api.md#configuration-revisions) and
 [editing through the API](../reference/configuration.md#editing-through-the-api).
 
-### Check configuration file modes after upgrading
+### Keep configuration file access after upgrading
 
-Earlier editors could leave `alerting.yaml`, `correlation.yaml`, or their
+Earlier saves could leave `alerting.yaml`, `correlation.yaml`, or their
 `.bak` copies more readable than intended. Saves now create a temporary file
-with mode `0600`, preserve an existing file's mode before the rename, keep a
-new file at `0600`, and never make a `.bak` copy wider than the file it backs
-up (an older, wider `.bak` is tightened). They do not change owner or group;
-because the replacement file is created by the controller, a save makes the
-controller's user the owner, as earlier saves did. Inspect existing files and
-backups on every controller, for example:
+with mode `0600`, preserve an existing file's mode, keep a new file at `0600`,
+and replace a `.bak` copy through a private temporary file without changing
+the old backup in place. A save makes the controller's user the file owner
+and its primary group the group owner unless the directory is setgid.
+
+Inspect existing files and backups on every controller, then preserve
+operator group access by setting the config directory's group and setgid bit:
 
 ```bash
 stat -c '%a %U:%G %n' /etc/prefixd/alerting.yaml /etc/prefixd/alerting.yaml.bak \
   /etc/prefixd/correlation.yaml /etc/prefixd/correlation.yaml.bak
+sudo chgrp prefixd-ops /etc/prefixd
+sudo chmod g+s /etc/prefixd
 ```
 
-Tighten any mode that grants more access than intended (`chmod 600` or a group
-mode your operators require), and keep ownership consistent with the
-controller user. Check every host and both files; a `.bak` left at `0644`
+The setgid directory makes new files and `.bak` replacements inherit
+`prefixd-ops`; tighten file modes with `chmod 640` or `chmod 600` as your
+operators require. Check every host and both files; a `.bak` left at `0644`
 remains readable by others until the next save or until you change it.
-
-If a configuration file is already larger than 4 MiB, every API save is
-refused until it is back under the limit: inspect its size with `stat -c %s`,
-trim it on the host (or restore its `.yaml.bak` when that copy is smaller),
-then run `POST /v1/config/reload`. If startup itself refuses the file, fix it
-on the host and restart.
 
 ### Update account reports
 

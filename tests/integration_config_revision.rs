@@ -633,7 +633,14 @@ async fn disk_read_failures_write_nothing_and_never_echo_secrets() {
             "{failure}: {text}"
         );
         assert_eq!(response["code"], "internal_error");
-        assert!(text.contains("could not be checked"), "{failure}: {text}");
+        if failure == "missing" {
+            assert!(
+                text.contains("restore the file or reload the configuration"),
+                "{failure}: {text}"
+            );
+        } else {
+            assert!(text.contains("could not be checked"), "{failure}: {text}");
+        }
         assert!(!text.contains(&current), "{failure}: {text}");
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, current);
         assert_eq!(audit_count(&fixture.repo).await, 0);

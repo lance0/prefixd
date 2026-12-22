@@ -4743,8 +4743,9 @@ A serialized configuration larger than 4 MiB is refused with
 `400 validation_failed` before any backup or temporary file is written. A disk
 read failure during the check (missing, unreadable, not a regular file, or
 larger than 4 MiB) is `500 internal_error` with a fixed message and writes
-nothing; it is never treated as "unchanged". FIFOs and devices are opened
-nonblocking and refused as not regular files.
+nothing; it is never treated as "unchanged". A missing source file returns a
+message telling the operator to restore the file or reload the configuration.
+FIFOs and devices are opened nonblocking and refused as not regular files.
 
 API `PUT`s and reload are serialized by the section locks. External editors do
 not take those locks, so a hand edit that lands exactly between the revision
@@ -4755,11 +4756,12 @@ stored file bytes, including inline secrets, never the redacted JSON response;
 validation, and the new revision describes the merged file.
 
 Saves write a temporary file at `0600`, preserve an existing file's mode
-before the atomic rename, leave a new file at `0600`, and tighten an older,
-wider `.yaml.bak` before copying and replace it with a backup whose mode is
-never wider than the file. The temporary file is removed on failure. The
-writer does not change owner or group; the replacement file is owned by the
-controller's user, as earlier saves did.
+before the atomic rename, leave a new file at `0600`, and replace a `.yaml.bak`
+copy through a private temporary file whose mode is never wider than the file.
+The temporary file is removed on failure. A save makes the controller's user
+the file owner and its primary group the group owner unless the directory is
+setgid. See
+[keeping configuration file access](../how-to/upgrading.md#keep-configuration-file-access-after-upgrading).
 
 ### Config Playbooks
 

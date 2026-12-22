@@ -81,35 +81,53 @@ webhook_adapters:
 In Compose the live file is `/etc/prefixd/correlation.yaml` in the
 `prefixd-config` volume; editing `configs/correlation.yaml` in the checkout has
 no effect. Apply the change with **Config → Correlation** in the dashboard, or
-send the complete configuration as JSON. Keep the base file in a private
-temporary directory and capture its revision before editing:
+send the complete configuration as JSON. Prepare the edit in two separate
+blocks: the first fetches the revision before copying the controller's file
+into a private temporary directory; the second sends it after you edit:
 
 ```bash
-umask 077
-temporary=$(mktemp -d)
-trap 'rm -rf "$temporary"' EXIT
-# Start from the controller's correlation.yaml and keep it before editing.
-# In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
-cp /etc/prefixd/correlation.yaml "$temporary/correlation.yaml"
-curl -fsS http://prefixd.example.com/v1/config/correlation \
-  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-  -o "$temporary/live.json"
-revision=$(jq -er '.revision' "$temporary/live.json")
-python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-  < "$temporary/correlation.yaml" > "$temporary/correlation.json"
-# Edit $temporary/correlation.json to add the adapter, then build the wrapper.
-jq -n --slurpfile config "$temporary/correlation.json" --arg revision "$revision" \
-  '{config: $config[0], revision: $revision}' > "$temporary/put.json"
-status=$(curl -sS -o "$temporary/reply.json" -w '%{http_code}' \
-  -X PUT http://prefixd.example.com/v1/config/correlation \
-  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
-  -H 'Content-Type: application/json' \
-  --data-binary @"$temporary/put.json")
-case "$status" in
-  200) ;;
-  409) echo "Configuration changed; follow details.reason, then review and retry." >&2; exit 1 ;;
-  *) cat "$temporary/reply.json" >&2; exit 1 ;;
-esac
+(
+  umask 077
+  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
+  rm -rf -- "$edit_dir"
+  mkdir -p -m 700 -- "$edit_dir"
+  # Fetch the revision first, then copy the file that revision belongs to.
+  curl -fsS http://prefixd.example.com/v1/config/correlation \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+    -o "$edit_dir/live.json"
+  revision=$(jq -er '.revision' "$edit_dir/live.json")
+  # In Compose, stream /etc/prefixd/correlation.yaml from the volume instead.
+  cp /etc/prefixd/correlation.yaml "$edit_dir/correlation.yaml"
+  python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
+    < "$edit_dir/correlation.yaml" > "$edit_dir/correlation.json"
+  cp "$edit_dir/correlation.json" "$edit_dir/original.json"
+  printf 'Edit %s/correlation.json to add the adapter, then run the send block (revision %s).\n' \
+    "$edit_dir" "$revision"
+)
+```
+
+```bash
+(
+  umask 077
+  edit_dir="${TMPDIR:-/tmp}/prefixd-config-edit-$(id -u)"
+  if cmp -s "$edit_dir/correlation.json" "$edit_dir/original.json"; then
+    echo "Edit $edit_dir/correlation.json before running the send block." >&2
+  else
+    revision=$(jq -er '.revision' "$edit_dir/live.json")
+    jq -n --slurpfile config "$edit_dir/correlation.json" --arg revision "$revision" \
+      '{config: $config[0], revision: $revision}' > "$edit_dir/put.json"
+    status=$(curl -sS -o "$edit_dir/reply.json" -w '%{http_code}' \
+      -X PUT http://prefixd.example.com/v1/config/correlation \
+      -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
+      -H 'Content-Type: application/json' \
+      --data-binary @"$edit_dir/put.json")
+    case "$status" in
+      200) echo "Configuration saved." ;;
+      409) echo "Configuration changed; follow details.reason, then review and retry." >&2 ;;
+      *) cat "$edit_dir/reply.json" >&2 ;;
+    esac
+  fi
+)
 ```
 
 The route needs an Admin session or an admin API token in `PREFIXD_TOKEN`.
@@ -119,9 +137,7 @@ send the `GET` response back as the PUT body: `GET` omits HMAC adapter
 missing revision returns `400`; a conflict returns `409
 conflict_config_revision` with `details.reason`. Stop and recover from that
 reason: `version_changed` means fetch and review the newer copy;
-`file_changed` means `POST /v1/config/reload`, then fetch; `restart_required`
-means restart the controller or move the alerting you want into
-`alerting.yaml` and reload.
+`file_changed` means `POST /v1/config/reload`, then fetch.
 
 No restart is required, and the request replaces the whole file rather than
 merging with it. If you edit the file in the volume directly,

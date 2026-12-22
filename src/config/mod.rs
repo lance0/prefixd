@@ -141,8 +141,9 @@ fn file_name(path: &Path) -> &str {
         .unwrap_or("config.yaml")
 }
 
-/// Write the `.yaml.bak` copy without ever making it more readable than the
-/// source file, including while copying over an older, more open backup.
+/// Write the `.yaml.bak` copy through a private temporary file and an atomic
+/// rename, so it is never more readable than the source file and an existing
+/// backup owned by another user is replaced rather than modified.
 fn write_backup(path: &Path, original: &Metadata) -> Result<()> {
     let backup = path.with_extension("yaml.bak");
     let parent = path
@@ -150,19 +151,8 @@ fn write_backup(path: &Path, original: &Metadata) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?;
     let backup_name = file_name(&backup);
 
-    if let Some(existing) = existing_regular(&backup, "back up")? {
-        // Tighten an older backup before copying, so no wider mode is
-        // observable while the replacement is being written.
-        #[cfg(unix)]
-        {
-            let desired = permissions_from_mode(mode_bits(original));
-            if existing.permissions().mode() != mode_bits(original) {
-                std::fs::set_permissions(&backup, desired)?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = existing;
-    }
+    // Refuse to write through a symlink or non-regular backup target.
+    let _ = existing_regular(&backup, "back up")?;
 
     let tmp = temp_path(parent, backup_name, "bak-tmp");
     let mut cleanup = TempPath::new(tmp.clone());
@@ -177,24 +167,7 @@ fn write_backup(path: &Path, original: &Metadata) -> Result<()> {
     Ok(())
 }
 
-fn tighten_stale_backup(path: &Path, mode: u32) -> Result<()> {
-    let backup = path.with_extension("yaml.bak");
-
-    if let Some(existing) = existing_regular(&backup, "back up")? {
-        #[cfg(unix)]
-        if existing.permissions().mode() & 0o7777 != mode {
-            std::fs::set_permissions(&backup, permissions_from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = (existing, mode);
-    }
-    Ok(())
-}
-
 fn write_config_file_inner(path: &Path, yaml: &str) -> Result<()> {
-    if yaml.len() as u64 > revision::MAX_CONFIG_CHECK_BYTES {
-        return Err(anyhow::anyhow!("configuration exceeds limit"));
-    }
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?;
@@ -210,7 +183,6 @@ fn write_config_file_inner(path: &Path, yaml: &str) -> Result<()> {
             0o600
         }
     });
-    tighten_stale_backup(path, desired_mode)?;
     if let Some(metadata) = &existing {
         write_backup(path, metadata)?;
     }
@@ -712,14 +684,6 @@ impl AppConfig {
             }),
             _ => anyhow::bail!("{}", check.errors.join("\n")),
         }
-    }
-
-    /// Exact bytes and source file names read during startup load.
-    pub fn startup_sources(&self) -> StartupConfigSources {
-        self.startup_sources
-            .as_ref()
-            .expect("startup sources were already taken")
-            .clone()
     }
 
     /// Take the startup bytes so the caller can drop them once the revisions
@@ -2166,13 +2130,51 @@ customers:
         assert_eq!(mode(&private_backup), 0o600);
         assert!(temporary_entries().is_empty());
 
+        // A stricter old backup is replaced without chmodding it in place.
+        let read_only_backup = directory.path().join("readonly-bak.yaml");
+        std::fs::write(&read_only_backup, "old original\n").unwrap();
+        std::fs::set_permissions(&read_only_backup, Permissions::from_mode(0o644)).unwrap();
+        let read_only_backup_file = read_only_backup.with_extension("yaml.bak");
+        std::fs::write(&read_only_backup_file, "strict old backup\n").unwrap();
+        std::fs::set_permissions(&read_only_backup_file, Permissions::from_mode(0o400)).unwrap();
+        write_config_file(&read_only_backup, "new original\n").unwrap();
+        assert_eq!(mode(&read_only_backup), 0o644);
+        assert_eq!(mode(&read_only_backup_file), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&read_only_backup_file).unwrap(),
+            "old original\n"
+        );
+
+        // With no original, an old backup is left alone.
         let stale = directory.path().join("stale.yaml");
         let stale_backup = stale.with_extension("yaml.bak");
         std::fs::write(&stale_backup, "older backup\n").unwrap();
         std::fs::set_permissions(&stale_backup, Permissions::from_mode(0o644)).unwrap();
         write_config_file(&stale, "new: true\n").unwrap();
         assert_eq!(mode(&stale), 0o600);
-        assert_eq!(mode(&stale_backup), 0o600);
+        assert_eq!(mode(&stale_backup), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(&stale_backup).unwrap(),
+            "older backup\n"
+        );
+    }
+
+    #[test]
+    fn temp_path_cleanup_removes_the_file_unless_disarmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("secret.tmp");
+        std::fs::write(&path, "secret").unwrap();
+        {
+            let _cleanup = TempPath::new(path.clone());
+        }
+        assert!(!path.exists());
+
+        std::fs::write(&path, "kept").unwrap();
+        {
+            let mut cleanup = TempPath::new(path.clone());
+            cleanup.disarm();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept");
     }
 
     #[test]
