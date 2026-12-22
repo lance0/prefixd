@@ -524,7 +524,7 @@ async fn errors_name_the_problem_without_the_value() {
             "event.customer_id: unknown field `customer_id`",
         ),
         (missing, "event: missing field `source`"),
-        (draft, "policy.kind: invalid type or value"),
+        (draft, "policy: missing field `playbooks`"),
         (
             edit("source", json!("secret-7".repeat(200))),
             "source exceeds maximum length of 1024 bytes",

@@ -806,3 +806,227 @@ async fn errors_never_print_an_echoed_credential() {
         }
     }
 }
+
+const PREVIEW: &str = "/v1/events/preview";
+
+fn preview_report(policy: Value) -> Value {
+    let mut report = json!({
+        "notice": "Policy and current checks only. Ingest checks again.",
+        "pop": "pop1", "mode": "enforced", "read_at": "2026-12-21T08:00:00Z",
+        "playbooks_version": "0123456789abcdef",
+        "inventory": {"status": "owned", "customer_id": "cust_example", "service_id": null},
+        "policy": {
+            "kind": "draft", "status": "selected", "code": null,
+            "attempts": [{"vector": "udp_flood", "fallback_reason": null, "selected": 2, "entries": [
+                {"playbook": "big\u{1b}[31m", "result": "failed", "failure": "min_bps_below", "shadowed_by": null},
+                {"playbook": "small", "result": "selected", "failure": null, "shadowed_by": null},
+                {"playbook": "rest", "result": "shadowed", "failure": null, "shadowed_by": 2}
+            ]}],
+            "rules": [{
+                "selection": {}, "action_type": "police", "rate_bps": 5_000_000,
+                "match_criteria": {"dst_prefix": "203.0.113.10/32", "protocol": 17, "dst_ports": [53]},
+                "ttl_seconds": 120, "unban_hold_seconds": 30, "check": "passed", "code": null
+            }],
+            "omitted_dst_ports": [9999], "correlation_enabled": true,
+            "corroborating_only": false,
+            "thresholds": {"min_sources": 2, "confidence_threshold": 0.5}
+        },
+        "not_checked": ["quotas", "existing_rules", "router"]
+    });
+    for (key, value) in policy.as_object().unwrap() {
+        report["policy"][key] = value.clone();
+    }
+    report
+}
+
+type Requests = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Answers every route the same way and records each request's path and raw body.
+async fn preview_controller(status: StatusCode, body: String) -> (String, Requests) {
+    let requests = Requests::default();
+    let log = requests.clone();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let (log, body) = (log.clone(), body.clone());
+        async move {
+            let path = format!("{} {}", request.method(), request.uri());
+            let sent = axum::body::to_bytes(request.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            log.lock()
+                .unwrap()
+                .push((path, String::from_utf8(sent.to_vec()).unwrap()));
+            (status, [("content-type", "application/json")], body)
+        }
+    });
+    (serve(app).await, requests)
+}
+
+#[tokio::test]
+async fn preview_sends_the_request_as_written_and_reports_the_verdict() {
+    const OK: StatusCode = StatusCode::OK;
+    // The duplicate key and large integer must reach the controller unchanged.
+    let request = r#"{"event":{"source":"a","source":"b","bps":9007199254740993},"policy":{"kind":"draft","playbooks":[]}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("request.json");
+    std::fs::write(&file, request).unwrap();
+    let file = file.to_str().unwrap();
+    let rule = |check: &str, code: Value| {
+        let mut rule = preview_report(json!({}))["policy"]["rules"][0].clone();
+        rule["check"] = json!(check);
+        rule["code"] = code;
+        json!({"rules": [rule]})
+    };
+    let none = json!({"status": "no_match", "code": "no_playbook", "rules": []});
+    let refused = json!({"error": "validation failed", "code": "validation_failed", "details":
+        {"errors": ["playbooks[0].match.vector: invalid type or value", "bad\u{1b}[31m"]}});
+    let mut incomplete = preview_report(json!({}));
+    incomplete.as_object_mut().unwrap().remove("not_checked");
+    for (status, body, exit, expected) in [
+        (OK, preview_report(json!({})), 0, ""),
+        (
+            OK,
+            preview_report(rule("refused", json!("safelisted"))),
+            1,
+            "at least one rule is refused (safelisted)",
+        ),
+        (
+            OK,
+            preview_report(none),
+            1,
+            "no playbook matches the sample (no_playbook)",
+        ),
+        (
+            OK,
+            preview_report(json!({"status": "not_reached", "code": "not_owned", "rules": []})),
+            1,
+            "the sample is refused (not_owned)",
+        ),
+        (
+            OK,
+            preview_report(json!({"rules": []})),
+            1,
+            "listed no rule",
+        ),
+        (
+            OK,
+            preview_report(json!({"kind": "loaded"})),
+            1,
+            "tested other playbooks",
+        ),
+        (
+            OK,
+            preview_report(json!({"status": "maybe"})),
+            1,
+            "parse error",
+        ),
+        (OK, incomplete, 1, "parse error"),
+        (
+            StatusCode::BAD_REQUEST,
+            refused,
+            6,
+            "validation failed\n  playbooks[0].match.vector: invalid type or value\n  bad\\u{1b}[31m",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "unavailable", "code": "unavailable"}),
+            1,
+            "503",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({"error": "forbidden", "code": "forbidden"}),
+            4,
+            "403",
+        ),
+    ] {
+        let (api, requests) = preview_controller(status, body.to_string()).await;
+        for format in ["table", "json"] {
+            let args = ["-f", format, "events", "preview", "--file", file];
+            let (code, stdout, stderr) = run(&api, &args).await;
+            assert_eq!(code, Some(exit), "{expected}: {stderr}");
+            assert!(stderr.contains(expected), "{expected}: {stderr}");
+            assert_eq!(stderr.is_empty(), exit == 0, "{stderr}");
+            let printed = status == OK
+                && !["parse", "tested"]
+                    .iter()
+                    .any(|word| expected.contains(word));
+            assert_eq!(!stdout.is_empty(), printed, "{expected}: {stdout}");
+            if printed && format == "json" {
+                assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap(), body);
+            } else if printed {
+                assert!(
+                    stdout.starts_with(
+                        "Policy and current checks only. Ingest checks again.\n\
+                     Nothing was saved, and nothing was sent to the speaker or a router.\n"
+                    ),
+                    "{stdout}"
+                );
+                assert!(!stdout.contains('\u{1b}'), "{stdout}");
+            }
+        }
+        let expected = ("POST ".to_owned() + PREVIEW, request.to_owned());
+        assert_eq!(*requests.lock().unwrap(), vec![expected; 2]);
+    }
+}
+
+#[tokio::test]
+async fn preview_text_shows_the_match_the_rules_and_what_was_not_checked() {
+    let (api, requests) =
+        preview_controller(StatusCode::OK, preview_report(json!({})).to_string()).await;
+    let mut child = cli(&api, &["events", "preview", "--file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let request = br#"{"policy":{"kind":"draft"}}"#;
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, request)
+        .await
+        .unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "Tested:       draft playbooks, version 0123456789ab\n",
+        "Inventory:    owned, customer cust_example, service -\n",
+        "Correlation:  not checked; needs 2 source(s) and confidence 0.5\n",
+        "  1. big\\u{1b}[31m  failed: min_bps_below\n",
+        "  2. small  selected\n",
+        "  3. rest  shadowed by 2\n",
+        "  1. police 203.0.113.10/32 udp dst 53 to 5000000 bps, TTL 120 s, unban hold 30 s: passed\n",
+        "Ports left out: 9999\n",
+        "Not checked: quotas, existing rules, router\n",
+    ] {
+        assert!(text.contains(expected), "{expected}\n---\n{text}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn preview_refuses_an_unusable_file_without_a_request() {
+    let (api, requests) = preview_controller(StatusCode::OK, String::new()).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content, expected) in [
+        ("missing", None, "cannot read"),
+        ("broken", Some("{".to_owned()), "is not a JSON request"),
+        (
+            "large",
+            Some(" ".repeat(1024 * 1024 + 1)),
+            "larger than 1 MiB",
+        ),
+    ] {
+        let file = dir.path().join(name);
+        if let Some(content) = content {
+            std::fs::write(&file, content).unwrap();
+        }
+        let args = ["events", "preview", "--file", file.to_str().unwrap()];
+        let (code, stdout, stderr) = run(&api, &args).await;
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
