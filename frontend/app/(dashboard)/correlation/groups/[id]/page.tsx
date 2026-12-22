@@ -2,7 +2,7 @@
 
 import { use } from "react"
 import Link from "next/link"
-import { useSignalGroupDetail, useCorrelationConfig } from "@/hooks/use-api"
+import { useSignalGroupDetail, useCorrelationConfig, useConfigPlaybooks } from "@/hooks/use-api"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { PageHeader } from "@/components/dashboard/page-header"
@@ -12,6 +12,7 @@ import { ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { apiErrorMessage, isNotFound } from "@/lib/api"
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatConfidence, isConfidence } from "@/lib/confidence"
+import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { AlertTriangle, CheckCircle2, Info } from "lucide-react"
 
@@ -34,8 +35,8 @@ export default function SignalGroupDetailPage({
   const { id } = use(params)
 
   const { data: group, isLoading, error, mutate } = useSignalGroupDetail(id)
-  const { data: correlationResponse } = useCorrelationConfig()
-  const correlationConfig = correlationResponse?.config
+  const { data: correlationResponse, error: correlationError } = useCorrelationConfig()
+  const { data: playbooksResponse, error: playbooksError } = useConfigPlaybooks()
 
   if (isLoading && !error) {
     return (
@@ -101,9 +102,29 @@ export default function SignalGroupDetailPage({
     }
   })
 
-  // Distinct source count for corroboration
-  const distinctSources = new Set(sortedEvents.map((e) => e.source)).size
-  const minSources = correlationConfig?.min_sources ?? 1
+  const correlationConfig = correlationError ? undefined : correlationResponse?.config
+
+  const requirement = resolveCorroborationRequirement({
+    playbookName: group.playbook_name,
+    playbooks: playbooksError ? undefined : playbooksResponse?.playbooks,
+    correlationConfig,
+  })
+
+  const waitingFor: string[] = []
+
+  if (requirement.known && !group.corroboration_met) {
+    if (group.source_count < requirement.minSources) {
+      const needed = requirement.minSources - group.source_count
+
+      waitingFor.push(`Waiting for ${needed} more detector${needed === 1 ? "" : "s"}`)
+    }
+
+    if (group.derived_confidence < requirement.confidenceThreshold) {
+      waitingFor.push(
+        `Confidence ${group.derived_confidence.toFixed(2)} is below the ${requirement.confidenceThreshold.toFixed(2)} this playbook needs`,
+      )
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -234,17 +255,31 @@ export default function SignalGroupDetailPage({
                 <div className="space-y-1">
                   <StatusPill tone="success" icon={<CheckCircle2 aria-hidden="true" />}>Corroborated</StatusPill>
                   <p className="text-xs text-muted-foreground tabular-nums">
-                    {distinctSources} of {minSources} required source{minSources !== 1 ? "s" : ""} confirmed
+                    {requirement.known
+                      ? `${group.source_count} of ${requirement.minSources} required source${requirement.minSources !== 1 ? "s" : ""} confirmed`
+                      : `${group.source_count} source${group.source_count !== 1 ? "s" : ""} confirmed`}
                   </p>
                 </div>
               ) : (
                 <div className="space-y-1">
                   <StatusPill tone="warning" icon={<AlertTriangle aria-hidden="true" />}>
-                    Pending corroboration {distinctSources}/{minSources}
+                    Pending corroboration
                   </StatusPill>
-                  <p className="text-xs text-muted-foreground tabular-nums">
-                    {minSources - distinctSources} more distinct source{(minSources - distinctSources) !== 1 ? "s" : ""} needed
-                  </p>
+                  {requirement.known ? (
+                    waitingFor.length > 0 ? (
+                      waitingFor.map((line) => (
+                        <p key={line} className="text-xs text-muted-foreground text-pretty">{line}</p>
+                      ))
+                    ) : (
+                      <p className="text-xs text-muted-foreground text-pretty">
+                        Both requirements look met. This group is judged again with the next report.
+                      </p>
+                    )
+                  ) : (
+                    <p className="text-xs text-muted-foreground text-pretty">
+                      The corroboration requirement is not known.
+                    </p>
+                  )}
                 </div>
               )}
             </CardContent>
@@ -301,9 +336,13 @@ export default function SignalGroupDetailPage({
                 >
                   <ConfidenceBar value={group.derived_confidence} />
                 </Field>
-                <Field label="Distinct sources"><span className="tabular-nums">{distinctSources}</span></Field>
-                <Field label="Confidence threshold"><span className="tabular-nums">{formatConfidence(correlationConfig?.confidence_threshold)}</span></Field>
-                <Field label="Min sources required"><span className="tabular-nums">{minSources}</span></Field>
+                <Field label="Distinct sources"><span className="tabular-nums">{group.source_count}</span></Field>
+                <Field label="Confidence threshold">
+                  <span className="tabular-nums">{requirement.known ? formatConfidence(requirement.confidenceThreshold) : "Unknown"}</span>
+                </Field>
+                <Field label="Min sources required">
+                  <span className="tabular-nums">{requirement.known ? requirement.minSources : "Unknown"}</span>
+                </Field>
                 <Field label="Group ID"><span className="break-all font-mono text-xs">{group.group_id}</span></Field>
               </FieldList>
             </CardContent>

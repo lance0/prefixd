@@ -770,6 +770,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The attack page explains what a signal group is actually waiting for.**
+  It uses the group's playbook thresholds when known, says how many detectors
+  or how much confidence is missing, and says the requirement is unknown
+  instead of showing a default when it cannot be resolved.
 - **Changing a playbook no longer carries over its old corroboration pass.**
   Saving withdraws nothing. The next new report uses the new rules; repeated
   event IDs do not count again. After tightening the gate, a live rule may

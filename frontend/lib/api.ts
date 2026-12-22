@@ -2948,6 +2948,8 @@ export interface SignalGroup {
   source_count: number
   status: "open" | "resolved" | "expired"
   corroboration_met: boolean
+  /** Name of the playbook that matched the group's primary event, when one was recorded. */
+  playbook_name?: string | null
 }
 
 export interface SignalGroupEvent {
