@@ -1,41 +1,13 @@
 import { act } from "react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { describe, expect, it, vi } from "vitest"
+import { fireEvent, render, screen } from "@testing-library/react"
 import { renderToString } from "react-dom/server"
 import { hydrateRoot } from "react-dom/client"
-import { TimeZoneProvider, TIME_ZONE_STORAGE_KEY, useTimeFormat, useTimeZone } from "@/components/time-zone-provider"
+import { TimeZoneProvider, TIME_ZONE_STORAGE_KEY } from "@/components/time-zone-provider"
 import { DisplayPreferencesPanel } from "@/components/dashboard/display-preferences"
-import { ActiveMitigationsMini } from "@/components/dashboard/active-mitigations-mini"
-import { AuditLogContentLive } from "@/components/dashboard/audit-log-content-live"
-import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
-import type { AuditEntry, Mitigation } from "@/lib/api"
+import { TimeReadout, installTimeZoneSetup } from "./support/time-zone-preferences"
 
-const controller = useFakeController()
-const stamp = "2026-11-01T06:30:00Z"
-const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView")
-
-function TimeReadout() {
-  const { timeZone, formatTime } = useTimeFormat()
-  const { setTimeZone } = useTimeZone()
-
-  return <><output aria-label="Display time">{timeZone}: {formatTime(stamp)}</output><button onClick={() => setTimeZone("America/New_York")}>Choose New York</button></>
-}
-
-beforeEach(() => {
-  localStorage.clear()
-  // jsdom has no layout/scroll API; the actual Radix selection behavior still runs.
-  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() })
-  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-18T12:00:00Z"))
-})
-
-afterEach(() => {
-  cleanup()
-  localStorage.clear()
-  vi.restoreAllMocks()
-
-  if (originalScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView)
-  else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView")
-})
+installTimeZoneSetup()
 
 describe("browser display timezone", () => {
   it("defaults to UTC and persists an explicit choice across remounts", () => {
@@ -98,40 +70,5 @@ describe("browser display timezone", () => {
     fireEvent.click(screen.getByRole("button", { name: "Choose New York" }))
     expect(screen.getByLabelText("Display time")).toHaveTextContent("01:30:00 UTC-05:00")
     expect(screen.getByText(/Could not save the timezone in this browser/)).toBeInTheDocument()
-  })
-
-  it("rerenders real mitigation and audit views without changing timestamps, TTL or API queries", async () => {
-    const now = Date.parse("2026-11-01T05:00:00Z")
-    vi.spyOn(Date, "now").mockReturnValue(now)
-    const expires = "2026-11-01T06:05:00Z"
-
-    const mitigation: Mitigation = {
-      mitigation_id: "rule-1", scope_hash: "scope-1", status: "active",
-      customer_id: null, service_id: null, pop: "example", victim_ip: "192.0.2.10",
-      dst_prefix: "192.0.2.10/32", action_type: "discard", rate_bps: null,
-      vector: "unknown", protocol: null, dst_ports: [], reason: "owned fixture",
-      created_at: stamp, updated_at: stamp, expires_at: expires, withdrawn_at: null,
-      triggering_event_id: "event-1", last_event_id: "event-1",
-      acknowledged_at: null, acknowledged_by: null,
-    }
-
-    const audit: AuditEntry = {
-      audit_id: "audit-1", schema_version: 1, timestamp: stamp, actor_type: "system", actor_id: null,
-      action: "mitigation.created", target_type: "mitigation", target_id: "rule-1", details: {},
-    }
-
-    signIn(controller, "credentials", operatorResponse("operator"))
-    controller.route("GET", "/v1/audit", () => json({ entries: [audit], count: 1, next_cursor: null, has_more: false }))
-    const { container } = renderApp(<TimeZoneProvider><TimeReadout /><ActiveMitigationsMini mitigations={[mitigation]} /><AuditLogContentLive /></TimeZoneProvider>)
-    expect(await screen.findByText("01 Nov 06:30:00 UTC")).toBeInTheDocument()
-    expect(screen.getByText("1h 5m")).toBeInTheDocument()
-    const requests = controller.requests.map(request => [request.method, request.path, request.query.toString()])
-    fireEvent.click(screen.getByRole("button", { name: "Choose New York" }))
-    expect(screen.getByText("01 Nov 01:05:00 UTC-05:00")).toBeInTheDocument()
-    expect(screen.getByText("01 Nov 01:30:00 UTC-05:00")).toBeInTheDocument()
-    expect(screen.getByText("1h 5m")).toBeInTheDocument()
-    expect(container.querySelector(`time[datetime="${expires}"]`)).toBeInTheDocument()
-    expect(container.querySelector(`time[datetime="${stamp}"]`)).toBeInTheDocument()
-    await waitFor(() => expect(controller.requests.map(request => [request.method, request.path, request.query.toString()])).toEqual(requests))
   })
 })

@@ -1,96 +1,21 @@
 import { Suspense } from "react"
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
-import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
 import { FlowSpecRuleDialog, toRequest, validateRule, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
-import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
-import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE } from "@/lib/api"
+import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import {
+  createdAt, fragmentRule, installAmplificationEnvironment, lengthRule, rule, sourcePortRule, validForm,
+} from "./support/amplification-surfaces"
 
 const controller = useFakeController()
 
-const createdAt = new Date(Date.now() - 60_000).toISOString()
-
-function rule(id: string, fields: Partial<Mitigation>): Mitigation {
-  return {
-    mitigation_id: id, scope_hash: `scope-${id}`, status: "active",
-    customer_id: null, service_id: null, pop: "test-pop", victim_ip: "203.0.113.10",
-    vector: "udp_amplification", action_type: "discard", rate_bps: null,
-    dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [], src_ports: [], fragment: null, packet_length: null,
-    created_at: createdAt, updated_at: createdAt, expires_at: new Date(Date.now() + 300_000).toISOString(),
-    withdrawn_at: null, triggering_event_id: "event-amp", last_event_id: "event-amp", reason: "reflection",
-    acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
-    ...fields,
-  }
-}
-
-const sourcePortRule = rule("00000000-0000-4000-8000-000000000123", { src_prefix: "198.51.100.0/24", src_ports: [123, 389, 1900, 3702, 5353, 11211] })
-
-const fragmentRule = rule("00000000-0000-4000-8000-000000000012", { fragment: "non_first", action_type: "police", rate_bps: 20_000_000 })
-
-const lengthRule = rule("00000000-0000-4000-8000-000000000010", {
-  src_ports: [11211], packet_length: { min: 1000, max: 65535 }, triggering_event_id: "event-other",
-})
-
-// jsdom lacks the pointer-capture and scrolling APIs Radix Select calls while opening.
-const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
-const originals = new Map(pointerApis.map((name) => [name, Object.getOwnPropertyDescriptor(Element.prototype, name)]))
-
-beforeEach(() => {
-  for (const name of pointerApis) Object.defineProperty(Element.prototype, name, { configurable: true, value: vi.fn(() => false) })
-  vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
-  vi.stubGlobal("ResizeObserver", class {
-    observe = vi.fn()
-    unobserve = vi.fn()
-    disconnect = vi.fn()
-  })
-  controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: createdAt }))
-  controller.route("GET", "/v1/mitigations", () => json({ mitigations: [sourcePortRule, fragmentRule, lengthRule], count: 3, next_cursor: null, has_more: false }))
-})
-
-afterEach(() => {
-  for (const [name, descriptor] of originals) {
-    if (descriptor) Object.defineProperty(Element.prototype, name, descriptor)
-    else Reflect.deleteProperty(Element.prototype, name)
-  }
-})
+installAmplificationEnvironment(controller)
 
 describe("amplification match display", () => {
-  it("distinguishes split destinations on desktop and mobile without hiding the full match", async () => {
-    signIn(controller, "credentials", operatorResponse("viewer"))
-
-    const mitigations = [
-      rule("first", { dst_ports: [53, 80, 123, 443, 5353] }),
-      rule("second", { dst_ports: [8080] }),
-      sourcePortRule,
-    ]
-
-    controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: 3, next_cursor: null, has_more: false }))
-    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
-    const long = await screen.findByText("UDP dst 53, 80, 123 +2", { selector: "td" })
-    expect(long).toHaveAttribute("title", "Destination ports: 53, 80, 123, 443, 5353")
-    expect(screen.getByText(/UDP dst 53, 80, 123 \+2 · created/)).toHaveAttribute("title", long.title)
-    expect(screen.getByText("UDP dst 8080", { selector: "td" })).toBeVisible()
-    expect(screen.getByText(/^UDP from .* src /, { selector: "td" })).not.toHaveTextContent("dst")
-  })
-
-  it("shows source ports, fragments and packet length in the mitigation list", async () => {
-    signIn(controller, "credentials", operatorResponse("viewer"))
-    await act(async () => {
-      renderApp(<MitigationsContentLive />, { url: "/mitigations" })
-    })
-    await settle()
-    const ports = await screen.findByText("UDP from 198.51.100.0/24 src 123, 389, 1900, 3702, 5353, 11211", { selector: "td" })
-    // A long port list wraps inside its cell instead of widening the table.
-    expect(ports).toHaveClass("whitespace-normal", "break-words")
-    expect(screen.getByText("UDP non-first fragments", { selector: "td" })).toBeInTheDocument()
-    expect(screen.getByText("UDP src 11211 length 1000–65535 B", { selector: "td" })).toBeInTheDocument()
-  })
-
   it("shows every component on the detail page and links rules from the same event", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     controller.route("GET", `/v1/mitigations/${sourcePortRule.mitigation_id}`, () => json(sourcePortRule))
@@ -156,26 +81,7 @@ describe("amplification match display", () => {
       .toBe("TCP from 203.0.113.1/32 flags SYN+ACK")
     expect(describeMatch({ protocol: 6, dst_ports: [], action_type: "discard" })).toBe("all TCP")
   })
-
-  it("shows the event's top source ports, and nothing when the detector sent none", () => {
-    const event: Event = {
-      event_id: "event-amp", external_event_id: null, source: "fastnetmon", event_timestamp: createdAt,
-      ingested_at: createdAt, victim_ip: "203.0.113.10", vector: "udp_amplification", protocol: 17,
-      bps: 1_000_000_000, pps: 100_000, top_dst_ports_json: "[]", top_src_ports_json: "[123,389]", confidence: 0.9,
-    }
-
-    const { rerender } = render(<EventDetailPanel event={event} onClose={vi.fn()} />)
-    expect(screen.getByText("Top source ports").nextSibling).toHaveTextContent("123, 389")
-    rerender(<EventDetailPanel event={{ ...event, top_src_ports_json: null }} onClose={vi.fn()} />)
-    expect(screen.queryByText("Top source ports")).not.toBeInTheDocument()
-  })
 })
-
-const validForm: RuleForm = {
-  victimIp: "203.0.113.10", protocol: "udp", action: "discard", rateBps: "", dstPorts: "", srcPorts: "123, 389",
-  srcPrefix: "",
-  nonFirstFragments: false, lengthMin: "", lengthMax: "", ttl: "300", reason: "reflection",
-}
 
 describe("manual rule validation", () => {
   const guardrails = { maxPorts: 8, allowFragmentMatch: false, allowPacketLengthMatch: false }
@@ -523,125 +429,5 @@ describe("manual rule dialog", () => {
     expect(alert).toHaveTextContent("quota exceeded: active (8/8)")
     expect(alert).not.toHaveTextContent("submitted value")
     expect(alert).not.toHaveTextContent('"error"')
-  })
-})
-
-// Shaped like GET /v1/config/playbooks: a `rules` step has no action, unset options are null,
-// and one step carries a key this dashboard does not know.
-const ampStep = {
-  rate_bps: null, ttl_seconds: 300, require_confidence_at_least: null, require_persistence_seconds: null,
-  rules: [
-    { match: { src_ports: "from_event" as const }, action: "discard" as const },
-    { match: { fragment: "non_first" as const }, action: "police" as const, rate_bps: 20_000_000 },
-    { match: { src_ports: [11211], packet_length: { min: 1000, max: 65535 } }, action: "discard" as const },
-  ],
-  future_key: { kept: true },
-}
-
-const loaded: ConfigPlaybook[] = [
-  { name: "amp_reflection", mode: "enforce", match: { vector: "udp_amplification", require_top_ports: false }, correlation: null, steps: [ampStep] },
-  {
-    name: "volumetric_blackhole", mode: "enforce", match: { vector: "udp_flood", require_top_ports: false }, correlation: null,
-    steps: [{ action: "blackhole", rate_bps: null, ttl_seconds: 600, require_confidence_at_least: null, require_persistence_seconds: null }],
-  },
-]
-
-function sentPlaybooks() {
-  const puts = controller.calls("PUT", "/v1/config/playbooks")
-  expect(puts).toHaveLength(1)
-
-  return JSON.parse(puts[0].body ?? "").playbooks
-}
-
-/** The YAML editor's textarea, checked rather than asserted. */
-function yamlText(): string {
-  const textbox = screen.getByRole("textbox", { name: "Playbooks YAML" })
-
-  if (!(textbox instanceof HTMLTextAreaElement)) throw new Error("expected the YAML textarea")
-
-  return textbox.value
-}
-
-const savePlaybooks = async (playbooks: ConfigPlaybook[]) => { await updatePlaybooks(playbooks, "amp-revision") }
-
-describe("playbook editors with rules and blackhole steps", () => {
-  beforeEach(() => {
-    controller.route("PUT", "/v1/config/playbooks", (request) => json({ ...JSON.parse(request.body ?? ""), total_playbooks: 2, loaded_at: createdAt, revision: "amp-revision-2" }))
-  })
-
-  it("form: loads, edits the step TTL, and sends every rule field and unknown key", async () => {
-    renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    expect(screen.getByText("UDP src from event → discard")).toBeInTheDocument()
-    expect(screen.getByText("UDP non-first fragments → police 20 Mbps")).toBeInTheDocument()
-    expect(screen.getByText("UDP src 11211 length 1000–65535 B → discard")).toBeInTheDocument()
-    expect(screen.getByText("blackhole")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
-
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook amp_reflection" }))
-    expect(screen.getByText("Edit rules in the YAML view. This form keeps them unchanged.")).toBeInTheDocument()
-    expect(screen.queryByRole("combobox", { name: "Step 1 action" })).not.toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "240" } })
-    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
-    expect(sentPlaybooks()).toEqual([
-      { ...loaded[0], steps: [{ ...ampStep, ttl_seconds: 240 }] },
-      loaded[1],
-    ])
-  })
-
-  it("YAML: loads, edits, and sends every rule field and unknown key", async () => {
-    renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    const text = yamlText()
-    expect(text).toContain("src_ports: from_event")
-    expect(text).toContain("action: blackhole")
-    expect(text).toContain("future_key:")
-
-    fireEvent.change(screen.getByRole("textbox", { name: "Playbooks YAML" }), { target: { value: text.replace("ttl_seconds: 300", "ttl_seconds: 240") } })
-    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
-
-    await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
-    const withoutNulls = JSON.parse(JSON.stringify(loaded, (_key, value) => value ?? undefined))
-    withoutNulls[0].steps[0].ttl_seconds = 240
-    expect(sentPlaybooks()).toEqual(withoutNulls)
-  })
-
-  it.each(["form", "YAML"])("%s: shows the controller's validation errors verbatim", async (view) => {
-    const refusal = "playbook[0] (\"amp_reflection\") step[0]: rule[1]: fragment matching not allowed (guardrails.allow_fragment_match=false)"
-    controller.route("PUT", "/v1/config/playbooks", () => json({ code: "validation_failed", error: "invalid playbook config", details: { errors: [refusal] } }, 400))
-
-    if (view === "form") {
-      renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-      fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
-      fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    } else {
-      renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-      fireEvent.change(screen.getByRole("textbox", { name: "Playbooks YAML" }), { target: { value: `${yamlText()}\n` } })
-      fireEvent.click(screen.getByRole("button", { name: "Apply" }))
-    }
-
-    const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("The controller refused the save:")
-    expect(within(alert).getByText(refusal)).toBeInTheDocument()
-  })
-
-  it("flags a blackhole step in an amplification playbook before saving", () => {
-    renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    const draft = "playbooks:\n  - name: amp\n    mode: enforce\n    match:\n      vector: udp_amplification\n    steps:\n      - action: blackhole\n        ttl_seconds: 600\n"
-    fireEvent.change(screen.getByRole("textbox", { name: "Playbooks YAML" }), { target: { value: draft } })
-    expect(screen.getByText(/a blackhole step is not valid in udp_amplification playbooks/)).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()
-  })
-})
-
-describe("controller failure text", () => {
-  it("shows only the status when a non-JSON failure body could carry arbitrary text", async () => {
-    controller.route("PUT", "/v1/config/playbooks", () => failure(502, "submitted value 203.0.113.10"))
-    renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
-    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("API error 502")
-    expect(alert).not.toHaveTextContent("submitted value")
   })
 })
