@@ -183,7 +183,7 @@ impl RustBgpdAnnouncer {
     /// Recheck authority and expiry immediately before every dispatch.
     async fn mutation_call<T, F, Fut>(
         &self,
-        operation: &str,
+        operation: &'static str,
         policy: RetryPolicy,
         mutation: Mutation<'_>,
         mut call: F,
@@ -192,7 +192,7 @@ impl RustBgpdAnnouncer {
         F: FnMut(Duration) -> Fut,
         Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        let end = || tokio::time::Instant::now() + policy.attempt_deadline();
+        let end = || mutation.attempt_end(policy);
         let mut attempts = Attempts::new(mutation);
         // The last reply or timeout that left the speaker's state unknown.
         // Nothing later in this call may hide it behind a cleaner error.
@@ -208,6 +208,12 @@ impl RustBgpdAnnouncer {
                 Err(Stop::Budget) => tonic::Status::deadline_exceeded("RPC deadline elapsed"),
                 Err(stop) => return Err(failed_by(ambiguous, attempts.stopped(stop, operation))),
             };
+            if policy == RetryPolicy::Bounded
+                && mutation.is_event_add()
+                && super::announcer::rpc_timed_out(&status)
+            {
+                return Err(PrefixdError::BgpAddTimeout(operation));
+            }
             if !transient(&status) {
                 // An ownership refusal says that this attempt changed nothing.
                 // It cannot say that about an earlier one with an unknown outcome.
