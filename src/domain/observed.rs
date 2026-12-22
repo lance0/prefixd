@@ -83,7 +83,8 @@ pub struct ObservedRule {
     pub victim_ip: String,
     /// The vector the rule would have recorded, after any amplification fallback.
     pub vector: AttackVector,
-    /// When prefixd began to admit the event's rules, or refused it.
+    /// When prefixd began to admit the event's rules. For an event that ended
+    /// before that, the moment before policy was applied, not the later refusal.
     pub observed_at: DateTime<Utc>,
     /// When live rules, quotas and the safelist were read, which is later. Null
     /// when they were not read.

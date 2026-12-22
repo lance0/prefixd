@@ -1371,9 +1371,10 @@ event, pass its `event_id`.
   enforce mode would give for this event. Its `refusal_scope` is `event` when the
   whole event would be refused, and `rule` when other rules of it could still
   apply. `not_evaluated` is not a refusal: the rule could not be judged.
-- `observed_at` is when prefixd began to admit the event's rules, or refused it. `checked_at` is when live
-  rules, quotas and the safelist were read for the comparison, usually
-  milliseconds later. When a record waited more than 10 seconds, nothing is
+- `observed_at` is when prefixd began to admit the event's rules. For an event
+  that ended before that, it is the moment before policy was applied, not the
+  later refusal. `checked_at` is when live rules, quotas and the safelist were
+  read for the comparison, usually milliseconds later. When a record waited more than 10 seconds, nothing is
   compared: the result is `not_evaluated` and `checked_at` is null.
 - `effect` says what enforce mode would have done with a rule that `would_apply`:
   `create` one, or `extend` the live rule in `live_mitigation_id`. An extended

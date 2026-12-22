@@ -1,5 +1,5 @@
 //! What an observing playbook would have done is recorded, and changes nothing.
-use super::super::waiting::{advance, alert, post, refused, waiting};
+use super::super::waiting::{advance, alert, answer_of, post, refused, waiting};
 use super::*;
 use crate::clock::Clock as _;
 use crate::domain::{ObservedEffect, ObservedResult, ObservedRule, RefusalScope};
@@ -720,6 +720,107 @@ async fn a_later_extension_is_not_undone() {
         .collect();
     // Without any real rule, with e3's extension, and without it.
     assert_eq!(ends, [30, 70, 60]);
+}
+
+/// Later writes that move neither deadline stand too, whether they extend the
+/// rule or renew it for a waiting playbook. The last ban shows that its own write
+/// is still recognized.
+async fn assert_a_write_without_new_times_stands(
+    state: &Arc<AppState>,
+    clock: &crate::clock::ManualClock,
+    renewal: bool,
+) {
+    const WAITS: &str = "
+  - name: waits
+    match: {vector: udp_flood, min_bps: 1000}
+    correlation: {min_sources: 9}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 900}]";
+    state.correlation_config.write().await.value.enabled = renewal;
+    let start = clock.now().timestamp_micros();
+    let start = chrono::DateTime::from_timestamp_micros(start).unwrap();
+    let mut writes = Vec::new();
+    for (i, ttl) in [60, 120, 90, 120].into_iter().enumerate() {
+        let real = with_ttl(REAL, 120, ttl);
+        let text = books(&[&with_ttl(LOOSE, 100, 30), WAITS, &real]);
+        state.playbooks.write().await.value = Playbooks::from_yaml(&text).unwrap();
+        let bps = if renewal && i > 0 { 5_000 } else { 5 };
+        let event = json!({"event_id": format!("e{i}"), "timestamp": chrono::Utc::now(),
+            "source": "a", "victim_ip": VICTIM, "vector": "udp_flood", "bps": bps,
+            "confidence": 0.9});
+        let (_, answer) = answer_of(state, "/v1/events", event).await;
+        assert_eq!(
+            answer["status"],
+            if i == 0 { "accepted" } else { "extended" }
+        );
+        let pop = &state.settings.pop;
+        let rule = state
+            .repo
+            .active_mitigations_for_pop(pop)
+            .await
+            .unwrap()
+            .remove(0);
+        writes.push((rule.last_event_id, (rule.expires_at - start).num_seconds()));
+        advance(clock, 10);
+        if i > 1 {
+            crate::api::handlers::observe::drain(state).await;
+        }
+    }
+    let real: Vec<_> = writes.iter().map(|(_, end)| *end).collect();
+    assert_eq!(real, [60, 130, 130, 150]);
+    assert_eq!(writes[1].0 == writes[2].0, renewal);
+    let params = crate::db::ObservedListParams {
+        pop: state.settings.pop.clone(),
+        limit: 10,
+        ..Default::default()
+    };
+    let page = state.repo.list_observed_rules(&params).await.unwrap();
+    let ends: Vec<_> = (page.rows.iter().rev())
+        .map(|row| (row.effective_expires_at.unwrap() - start).num_seconds())
+        .collect();
+    assert_eq!(ends, [30, 130, 130, 130], "renewal: {renewal}");
+}
+
+#[tokio::test]
+async fn a_later_extension_with_the_same_times_is_not_undone() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, clock) = waiting(&books(&[REAL]), |_| {});
+    assert_a_write_without_new_times_stands(&f.state, &clock, false).await;
+}
+
+#[tokio::test]
+async fn a_later_renewal_with_the_same_times_is_not_undone() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, clock) = waiting(&books(&[REAL]), |_| {});
+    assert_a_write_without_new_times_stands(&f.state, &clock, true).await;
+}
+
+/// A queued ban must not hold every source and webhook adapter.
+#[tokio::test]
+async fn a_queued_ban_keeps_only_the_gate_settings() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE, REAL]));
+    ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    let event = f.repo.find_ban_event_by_external_id("a", "e1").await;
+    let event = event.unwrap().unwrap();
+    let config: crate::correlation::CorrelationConfig = serde_json::from_value(json!({
+        "enabled": true, "min_sources": 3, "confidence_threshold": 0.7,
+        "confidence_decay_half_life_seconds": 40, "default_weight": 1.0,
+        "sources": {"a": {"weight": 0.25}, "b": {"weight": 2.0}},
+        "webhook_adapters": [{"name": "w", "enabled": true, "auth": {"type": "none"},
+            "fields": {"victim_ip": "$.ip", "vector": "$.vector", "source_id": "$.id"}}],
+    }))
+    .unwrap();
+    let place = f.state.observer.reserve(&*f.state.playbooks.read().await);
+    let now = chrono::Utc::now();
+    let place = place.unwrap();
+    let kept = crate::api::handlers::observe::Observing::begin(place, &event, None, &config, now);
+    let kept = kept.unwrap().correlation;
+    assert!(kept.sources.is_empty() && kept.webhook_adapters.is_empty());
+    assert_eq!(kept.source_weight("a"), 0.25);
+    assert!(kept.enabled);
+    assert_eq!(kept.effective_min_sources(None), 3);
+    assert_eq!(kept.effective_confidence_threshold(None), 0.7);
+    assert_eq!(kept.effective_decay_half_life(None), 40);
 }
 
 /// The wait for the live read counts too, and `checked_at` is after it.

@@ -1,5 +1,4 @@
 //! Records on PostgreSQL: order, bounds, the list, and no part in real work.
-use super::super::super::waiting::answer_of;
 use super::*;
 use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter, postgres, wait_sync_rep};
 use crate::db::{ObservedListParams, Repository, RepositoryTrait};
@@ -491,6 +490,21 @@ async fn the_list_pages_in_storage_order_and_filters() {
         (&page["count"], &page["oldest_kept"]),
         (&json!(0), &Value::Null)
     );
+}
+
+/// The stored times have microseconds, and the ban's own have more.
+#[tokio::test]
+async fn postgres_tells_a_later_write_with_the_same_times() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for renewal in [false, true] {
+        let (_container, pool) = postgres().await;
+        let (state, _) = on_postgres(&pool, &books(&[REAL])).await;
+        let now = chrono::Utc::now().timestamp_micros() * 1_000 + 789;
+        let now = chrono::DateTime::from_timestamp_nanos(now);
+        let clock = Arc::new(crate::clock::ManualClock::new(now));
+        let state = state.with_clock(clock.clone()).unwrap();
+        assert_a_write_without_new_times_stands(&state, &clock, renewal).await;
+    }
 }
 
 /// Live observations use no quota and never stop an enforced restart. Then the

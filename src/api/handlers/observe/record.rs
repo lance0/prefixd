@@ -5,7 +5,7 @@
 use super::super::*;
 use super::judge::judge;
 use crate::config::Playbooks;
-use crate::correlation::ConfidenceTriple;
+use crate::correlation::{ConfidenceTriple, CorrelationConfig};
 use crate::db::RepositoryTrait;
 use crate::domain::{ObservationScope, ObservedUnban};
 use crate::observability::metrics;
@@ -61,10 +61,12 @@ pub(in crate::api::handlers) struct Reserved {
 pub(in crate::api::handlers) struct Observing {
     slot: Option<mpsc::OwnedPermit<Job>>,
     pub(super) playbooks: Arc<Playbooks>,
-    pub(super) correlation: Arc<crate::correlation::CorrelationConfig>,
+    /// Without the sources and adapters; the default weight is this source's.
+    pub(in crate::api::handlers) correlation: CorrelationConfig,
     pub(super) context: Option<crate::config::IpContext>,
-    /// When the ban began to admit rules, or was refused before that. A slow
-    /// real rule must not shorten what a trial would have had.
+    /// When the ban began to admit rules. A slow real rule must not shorten what
+    /// a trial would have had. A ban that ended before that keeps the moment
+    /// before policy was applied, not that of the later refusal.
     pub at: DateTime<Utc>,
     /// `None` when the ban ended before it read its signal group.
     pub evidence: Option<Evidence>,
@@ -78,7 +80,7 @@ impl Observing {
         reserved: Option<Reserved>,
         event: &AttackEvent,
         context: Option<&crate::config::IpContext>,
-        correlation: &Arc<crate::correlation::CorrelationConfig>,
+        correlation: &CorrelationConfig,
         at: DateTime<Utc>,
     ) -> Option<Self> {
         let Some(Reserved { slot, playbooks }) = reserved else {
@@ -93,7 +95,12 @@ impl Observing {
         Some(Self {
             slot: Some(slot),
             playbooks,
-            correlation: correlation.clone(),
+            correlation: CorrelationConfig {
+                sources: Default::default(),
+                webhook_adapters: Vec::new(),
+                default_weight: correlation.source_weight(&event.source),
+                ..*correlation
+            },
             context: context.cloned(),
             at,
             evidence: None,
@@ -124,34 +131,43 @@ impl Evidence {
 /// One extension by the ban that is recorded, to undo it in the live state.
 pub(in crate::api::handlers) struct Extension {
     mitigation_id: Uuid,
-    before: Times,
-    after: Times,
+    before: Written,
+    after: Written,
 }
 
-/// Expiry and hold.
-type Times = (DateTime<Utc>, Option<DateTime<Utc>>);
+/// Update time, last event, expiry and hold. The first two tell a later write
+/// that moved neither deadline; a renewal keeps the last event.
+type Written = (DateTime<Utc>, Uuid, DateTime<Utc>, Option<DateTime<Utc>>);
+
+fn written(rule: &Mitigation) -> Written {
+    let (expiry, hold) = (rule.expires_at, rule.unban_hold_until);
+    (rule.updated_at, rule.last_event_id, expiry, hold)
+}
 
 impl Extension {
     pub fn of(before: &Mitigation, after: &Mitigation) -> Self {
-        let times = |rule: &Mitigation| (rule.expires_at, rule.unban_hold_until);
         Self {
             mitigation_id: before.mitigation_id,
-            before: times(before),
-            after: times(after),
+            before: written(before),
+            after: written(after),
         }
     }
 
-    /// Unless something changed the rule since, which then stands.
+    /// Unless something wrote the rule since, which then stands.
     pub(super) fn undo(&self, rule: &mut Mitigation) {
         // PostgreSQL keeps microseconds.
-        let stored = |(expiry, hold): Times| {
+        let stored = |(updated, event, expiry, hold): Written| {
             let hold = hold.map(|at| at.timestamp_micros());
-            (expiry.timestamp_micros(), hold)
+            let times = (updated.timestamp_micros(), expiry.timestamp_micros(), hold);
+            (event, times)
         };
-        if rule.mitigation_id == self.mitigation_id
-            && stored((rule.expires_at, rule.unban_hold_until)) == stored(self.after)
-        {
-            (rule.expires_at, rule.unban_hold_until) = self.before;
+        if rule.mitigation_id == self.mitigation_id && stored(written(rule)) == stored(self.after) {
+            (
+                rule.updated_at,
+                rule.last_event_id,
+                rule.expires_at,
+                rule.unban_hold_until,
+            ) = self.before;
         }
     }
 }

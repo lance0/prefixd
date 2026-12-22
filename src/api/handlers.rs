@@ -2038,7 +2038,7 @@ const REFUSAL_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Playbooks and correlation settings that were in force together.
 type BanPolicy = (
     crate::config::Playbooks,
-    Arc<crate::correlation::CorrelationConfig>,
+    crate::correlation::CorrelationConfig,
 );
 
 /// What a ban did, for recording its outcome after any return.
@@ -2508,10 +2508,7 @@ async fn admit_ban(
         // rule, also after a refusal, name a signal group or pass one (ADR 044).
         // The full list is kept only to record what they would have done.
         (
-            Arc::new((
-                playbooks.value.clone().enforced(),
-                Arc::new(correlation.clone()),
-            )),
+            Arc::new((playbooks.value.clone().enforced(), correlation.clone())),
             state.observer.reserve(&playbooks),
         )
     };

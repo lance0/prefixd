@@ -79,15 +79,16 @@ a batch, and an unban could overtake the ban before it.
 
 One read of the configuration gives the ban its enforced playbooks and the job
 its observing ones. The job also carries what the ban read for its own decision:
-the inventory entry, the raw scores of its signal group with the instant of the
-gate, and the times of the rules it extended before and after. A trial counts
+the inventory entry, the correlation thresholds, the raw scores of its signal
+group with the instant of the gate, and the times of the rules it extended before and after. A trial counts
 its TTL and lifetime from when the ban began to admit rules, so a slow real rule
 does not shorten it.
 
 **The live state is a later estimate.** The worker reads live rules, quotas and
 the safelist in one snapshot, and stores its time as `checked_at`. It takes out
 what this ban itself created or extended, because that would not have happened.
-An extension that something else changed since stays.
+An extension stays when something else wrote the rule since, also when that
+write moved neither deadline.
 A job that waited more than 10 seconds, with the wait for this read, is stored
 as `not_evaluated`.
 
