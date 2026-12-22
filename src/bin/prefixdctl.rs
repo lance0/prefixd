@@ -2423,8 +2423,7 @@ async fn cmd_mitigations(
                 } else {
                     history::parse_unpaged_mitigations
                 },
-                // Without --cursor or --all, the output stays as it was
-                // before either existed, and a zero limit is an empty list.
+                // A plain listing accepts zero and may still report more matches.
                 refuse_zero: page.requested(),
             };
             let filters = [("status", status), ("customer_id", customer)];

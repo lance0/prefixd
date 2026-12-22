@@ -657,8 +657,11 @@ prefixdctl mitigations list --status active --all
 prefixdctl -f json mitigations list
 ```
 
-Without `--cursor`, `--all` or `--router-check`, `list` prints one page and does not say whether
-more rows exist. See [read more than one page](#read-more-than-one-page).
+Without `--cursor`, `--all` or `--router-check`, `list` prints one page.
+If the controller reports more matches, stderr suggests `--all`. This
+includes `--limit 0`, which prints an empty result even when matches exist.
+Older controllers that omit `has_more` give no notice.
+Use [paging](#read-more-than-one-page) when you need the complete list.
 
 `--status` names the statuses this version writes: `active`, `expired` and
 `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
@@ -981,12 +984,12 @@ these options:
 `events`, `audit` and `signal-groups` also take `--start` (inclusive) and
 `--end` (exclusive), both RFC 3339 times.
 
-When more rows exist, a listing without `--all` prints a line such as
-`next_cursor: e1.MjAyNi0x...` on stderr, so stdout stays a table or a JSON
-array. No such line on a successful run means that was the last page.
-`mitigations list` prints it only when you pass `--cursor`; pass an empty one to
-start. Keep the same filters for every page. If stderr cannot take that line,
-the command exits 1, because the page would look like the last one.
+When more rows exist, `events`, `audit` and `signal-groups` listings without
+`--all` print `next_cursor: e1.MjAyNi0x...` (for example) on stderr.
+For `mitigations list`, pass `--cursor ''` to start with a cursor instead
+of the `--all` suggestion. Keep the same filters for every page.
+If stderr cannot take a cursor, the command exits 1. The suggestion alone
+never changes the exit code. Neither changes the table or JSON on stdout.
 
 To save every row, use `--all` and keep the file only if the command succeeds:
 
