@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest"
 import { screen, act, within, waitFor, fireEvent } from "@testing-library/react"
 import { Suspense } from "react"
 import SignalGroupDetailPage from "@/app/(dashboard)/correlation/groups/[id]/page"
-import type { CorrelationConfig, SignalGroupDetailResponse, SignalGroupEvent } from "@/lib/api"
+import type { ConfigPlaybook, CorrelationConfig, SignalGroupDetailResponse, SignalGroupEvent } from "@/lib/api"
 import { deferred, failure, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -86,14 +86,37 @@ const sampleConfig: CorrelationConfig = {
   },
 }
 
+const guardPlaybook: ConfigPlaybook = {
+  name: "udp_guard",
+  mode: "enforce",
+  match: { vector: "udp_flood" },
+  correlation: { min_sources: 2, confidence_threshold: 0.6 },
+  steps: [],
+}
+
 // ─── Setup ──────────────────────────────────────────────
 
 beforeEach(() => {
   serveConfig(sampleConfig)
+  servePlaybooks([])
 })
 
 function serveConfig(config: CorrelationConfig) {
   controller.route("GET", "/v1/config/correlation", () => json({ config, loaded_at: new Date().toISOString() }))
+}
+
+function servePlaybooks(playbooks: ConfigPlaybook[]) {
+  controller.route("GET", "/v1/config/playbooks", () =>
+    json({ playbooks, total_playbooks: playbooks.length, loaded_at: new Date().toISOString(), revision: "rev-1" }))
+}
+
+function expectUnknownRequirement() {
+  const card = screen.getByText("Corroboration").closest<HTMLElement>('[data-slot="card"]')!
+  expect(within(card).getByText("Pending corroboration")).toBeInTheDocument()
+  expect(within(card).getByText("The corroboration requirement is not known.")).toBeInTheDocument()
+  expect(within(card).queryByText(/[0-9]/)).not.toBeInTheDocument()
+  expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("Unknown")
+  expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("Unknown")
 }
 
 /** Serves one signal group: its detail, a pending request, or a failure. */
@@ -223,11 +246,8 @@ describe("SignalGroupDetailPage", () => {
     expect(screen.getByText("syn flood")).toBeInTheDocument()
     expect(screen.getByText("Open")).toBeInTheDocument()
 
-    // Pending corroboration badge
-    expect(screen.getByText("Pending corroboration 1/2")).toBeInTheDocument()
-    expect(
-      screen.getByText("1 more distinct source needed"),
-    ).toBeInTheDocument()
+    // A group without a recorded playbook has no known requirement
+    expectUnknownRequirement()
 
     // No mitigation - open status explanation
     expect(screen.getByText("No mitigation created")).toBeInTheDocument()
@@ -244,8 +264,8 @@ describe("SignalGroupDetailPage", () => {
     // Status badge
     expect(screen.getByText("Expired")).toBeInTheDocument()
 
-    // Pending corroboration
-    expect(screen.getByText("Pending corroboration 1/2")).toBeInTheDocument()
+    // A group without a recorded playbook has no known requirement
+    expectUnknownRequirement()
 
     // No mitigation - expired explanation
     expect(screen.getByText("No mitigation created")).toBeInTheDocument()
@@ -272,8 +292,10 @@ describe("SignalGroupDetailPage", () => {
   it.each([
     [0, "0%"], [null, "Unavailable"], [1.5, "Invalid"],
   ])("does not replace raw or weighted confidence %s with a fabricated zero", async (confidence, label) => {
+    servePlaybooks([{ ...guardPlaybook, correlation: null }])
     serveGroup("grp-1", {
       ...resolvedGroup,
+      playbook_name: "udp_guard",
       derived_confidence: 0,
       events: [{ ...sampleEvents[0], confidence }],
     })
@@ -312,6 +334,200 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-1")
     expect(screen.getAllByText("Invalid")).toHaveLength(2)
     expect(screen.queryByRole("meter")).not.toBeInTheDocument()
+  })
+
+  it("uses the group's playbook override to say what it is waiting for", async () => {
+    serveConfig({ ...sampleConfig, min_sources: 1, confidence_threshold: 0.5 })
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-reported", {
+      ...openGroup,
+      group_id: "grp-reported",
+      playbook_name: "udp_guard",
+      source_count: 1,
+      derived_confidence: 0.45,
+    })
+
+    await renderPage("grp-reported")
+
+    expect(screen.queryByText("0 more distinct sources needed")).not.toBeInTheDocument()
+    expect(screen.queryByText("Pending corroboration 1/1")).not.toBeInTheDocument()
+    expect(screen.getByText("Waiting for 1 more detector")).toBeInTheDocument()
+    expect(
+      screen.getByText("Confidence 0.45 is below the 0.60 this playbook needs"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/0 more/)).not.toBeInTheDocument()
+    expect(screen.queryByText("Pending corroboration 1/1")).not.toBeInTheDocument()
+    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("60%")
+    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("2")
+  })
+
+  it("falls back to the global confidence threshold when the playbook sets only sources", async () => {
+    serveConfig({ ...sampleConfig, min_sources: 2, confidence_threshold: 0.7 })
+    servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: 3, confidence_threshold: null } }])
+    serveGroup("grp-fallback-sources", {
+      ...openGroup,
+      group_id: "grp-fallback-sources",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.8,
+    })
+
+    await renderPage("grp-fallback-sources")
+
+    expect(screen.getByText("Waiting for 1 more detector")).toBeInTheDocument()
+    expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
+    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("70%")
+    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("3")
+  })
+
+  it("falls back to the global source minimum when the playbook sets only confidence", async () => {
+    serveConfig({ ...sampleConfig, min_sources: 2, confidence_threshold: 0.5 })
+    servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: null, confidence_threshold: 0.6 } }])
+    serveGroup("grp-fallback-confidence", {
+      ...openGroup,
+      group_id: "grp-fallback-confidence",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.45,
+    })
+
+    await renderPage("grp-fallback-confidence")
+
+    expect(
+      screen.getByText("Confidence 0.45 is below the 0.60 this playbook needs"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("60%")
+    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("2")
+  })
+
+  it("shows enough precision to tell a near miss from the threshold", async () => {
+    servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: 2, confidence_threshold: 0.6 } }])
+    serveGroup("grp-near-miss", {
+      ...openGroup,
+      group_id: "grp-near-miss",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.598,
+    })
+
+    await renderPage("grp-near-miss")
+
+    expect(screen.queryByText("Confidence 0.60 is below the 0.60 this playbook needs")).not.toBeInTheDocument()
+    expect(
+      screen.getByText("Confidence 0.598 is below the 0.600 this playbook needs"),
+    ).toBeInTheDocument()
+  })
+
+  it("names plural missing detectors and only the unmet requirement", async () => {
+    servePlaybooks([{ ...guardPlaybook, correlation: { min_sources: 3, confidence_threshold: 0.6 } }])
+    serveGroup("grp-plural", {
+      ...openGroup,
+      group_id: "grp-plural",
+      playbook_name: "udp_guard",
+      source_count: 1,
+      derived_confidence: 0.9,
+    })
+
+    await renderPage("grp-plural")
+
+    expect(screen.getByText("Waiting for 2 more detectors")).toBeInTheDocument()
+    expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["a deleted playbook", () => servePlaybooks([guardPlaybook]), "removed_playbook"],
+    ["an observing playbook", () => servePlaybooks([{ ...guardPlaybook, mode: "observe" }]), "udp_guard"],
+    ["failed configuration", () => controller.route("GET", "/v1/config/playbooks", () => failure(500)), "udp_guard"],
+    ["configuration not permitted", () => controller.route("GET", "/v1/config/playbooks", () => failure(403)), "udp_guard"],
+    ["loading configuration", () => controller.route("GET", "/v1/config/playbooks", () => deferred<Response>().promise), "udp_guard"],
+    ["failed correlation configuration", () => { servePlaybooks([guardPlaybook]); controller.route("GET", "/v1/config/correlation", () => failure(500)) }, "udp_guard"],
+  ] as const)("reports an unknown requirement for %s", async (_label, arrange, playbookName) => {
+    arrange()
+    serveGroup("grp-unknown", {
+      ...openGroup,
+      group_id: "grp-unknown",
+      playbook_name: playbookName,
+    })
+
+    await renderPage("grp-unknown")
+
+    expectUnknownRequirement()
+  })
+
+  it("describes a closed group without promising a recheck", async () => {
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-closed-met", {
+      ...expiredGroup,
+      group_id: "grp-closed-met",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.8,
+      corroboration_met: false,
+    })
+
+    await renderPage("grp-closed-met")
+
+    expect(screen.queryByText(/judged again/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText("It closed with 2 sources and confidence 0.80, meeting what this playbook needs now"),
+    ).toBeInTheDocument()
+  })
+
+  it("describes what a closed group ended with instead of waiting", async () => {
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-closed-short", {
+      ...expiredGroup,
+      group_id: "grp-closed-short",
+      playbook_name: "udp_guard",
+      source_count: 1,
+      derived_confidence: 0.45,
+    })
+
+    await renderPage("grp-closed-short")
+
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(
+      screen.getByText("It closed with 1 of the 2 detectors and confidence 0.45 below the 0.60 this playbook needs now"),
+    ).toBeInTheDocument()
+  })
+
+  it("says correlation is off instead of showing a requirement or wait", async () => {
+    serveConfig({ ...sampleConfig, enabled: false })
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-off", {
+      ...openGroup,
+      group_id: "grp-off",
+      playbook_name: "udp_guard",
+    })
+
+    await renderPage("grp-off")
+
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
+    expect(screen.getByText("Correlation is off, so reports are not held for a second detector.")).toBeInTheDocument()
+    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("Not applied")
+    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("Not applied")
+  })
+
+  it("says the group is judged again with the next report when requirements look met", async () => {
+    servePlaybooks([guardPlaybook])
+    serveGroup("grp-changed", {
+      ...openGroup,
+      group_id: "grp-changed",
+      playbook_name: "udp_guard",
+      source_count: 2,
+      derived_confidence: 0.8,
+      corroboration_met: false,
+    })
+
+    await renderPage("grp-changed")
+
+    expect(
+      screen.getByText("Both requirements look met. This group is judged again with the next report."),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
   })
 
   it("renders bidirectional navigation links", async () => {
