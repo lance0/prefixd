@@ -4,33 +4,101 @@ import { playbookMode } from "./playbook-mode"
 
 export type ReviewText = { changed: boolean; before: string; after: string; summary: string[] }
 
-type JsonRecord = { [key: string]: JsonValue | undefined }
-
 type ConfigSnapshot = { playbooks: ConfigPlaybook[] } | { destinations: AlertingDestination[]; events: string[] } | CorrelationConfig
 
-type AlertingReview = { destinations: AlertingDestination[]; events: string[] }
+type JsonRecord = { [key: string]: JsonValue }
+
+type ReviewDestination = AlertingDestination & { _id?: string; _source?: number }
+
+type AlertingReview = { destinations: ReviewDestination[]; events: string[] }
+
+export type DestinationIds = { before: Array<string | undefined>; after: Array<string | undefined> }
+
+function snapshotJson(value: ConfigSnapshot): JsonValue {
+  // SAFETY: configuration snapshots contain only JSON-compatible values.
+  return JSON.parse(JSON.stringify(value)) as JsonValue
+}
+
+function isJsonRecord(value: JsonValue): value is JsonRecord {
+  return value !== null && value instanceof Object && !Array.isArray(value)
+}
 
 function orderedJson(_key: string, value: JsonValue | undefined): JsonValue | undefined {
   if (value instanceof Object && !Array.isArray(value)) {
     // SAFETY: JSON.stringify supplies JSON-compatible values, so object entries are named fields.
     const record = value as JsonRecord
-    const ordered: { [key: string]: JsonValue } = {}
+    const ordered: JsonRecord = {}
 
     for (const key of Object.keys(record).sort()) {
       const entry = record[key]
 
-      if (entry !== null && entry !== undefined) ordered[key] = entry
+      if (entry !== undefined) ordered[key] = entry
     }
 
     return ordered
   }
 
-  return value ?? undefined
+  return value
+}
+
+/**
+ * Keep explicit draft nulls while treating a null the saved version sent as
+ * equivalent to an omitted key. Normalizing only when the left side is null
+ * keeps a newly added null visible in the diff and the no-op check.
+ */
+function normalizeReviewPair(left: JsonValue, right: JsonValue): [JsonValue, JsonValue] {
+  if (isJsonRecord(left) && isJsonRecord(right)) {
+    const leftOut: JsonRecord = {}
+    const rightOut: JsonRecord = {}
+    const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+
+    for (const key of keys) {
+      const before = left[key]
+      const after = right[key]
+      const hasLeft = Object.prototype.hasOwnProperty.call(left, key) && before !== undefined
+      const hasRight = Object.prototype.hasOwnProperty.call(right, key) && after !== undefined
+
+      if (!hasLeft && !hasRight) continue
+
+      if (before === null && (!hasRight || after === null)) continue
+
+      if (!hasLeft) {
+        if (hasRight && after !== undefined) rightOut[key] = after
+        continue
+      }
+
+      if (before !== undefined && before !== null && hasRight && after !== undefined && after !== null) {
+        const [shownLeft, shownRight] = normalizeReviewPair(before, after)
+
+        leftOut[key] = shownLeft
+        rightOut[key] = shownRight
+        continue
+      }
+
+      if (before !== undefined) leftOut[key] = before
+
+      if (hasRight && after !== undefined) rightOut[key] = after
+    }
+
+    return [leftOut, rightOut]
+  }
+
+  if (Array.isArray(left) && Array.isArray(right)) {
+    const common = Math.min(left.length, right.length)
+    const leftOut = left.map((entry, index) => index < common ? normalizeReviewPair(entry, right[index] ?? null)[0] : entry)
+    const rightOut = right.map((entry, index) => index < common ? normalizeReviewPair(left[index] ?? null, entry)[1] : entry)
+
+    return [leftOut, rightOut]
+  }
+
+  return [left, right]
 }
 
 /** JSON value key order and null/absent differences do not make a configuration change. */
 export function sameConfigValue(left: ConfigSnapshot, right: ConfigSnapshot): boolean {
-  return JSON.stringify(left, orderedJson) === JSON.stringify(right, orderedJson)
+  const [before, after] = normalizeReviewPair(snapshotJson(left), snapshotJson(right))
+
+  return JSON.stringify(before, orderedJson) === JSON.stringify(after, orderedJson)
 }
 
 /** A stable key for closing a save dialog when the draft changes. */
@@ -44,15 +112,18 @@ function stepActions(playbook: ConfigPlaybook): string {
   return playbook.steps.map((step) => {
     if (step.action) return step.action
 
-    if (Array.isArray(step.rules) && step.rules.length > 0) return step.rules.map((rule) => rule.action).join("+") || "rules"
+    if (Array.isArray(step.rules) && step.rules.length > 0) {
+      return step.rules.map((rule) => rule?.action ?? "").join("+") || "rules"
+    }
 
     return "no action"
   }).join(" → ")
 }
 
 export function playbookReview(before: ConfigPlaybook[], after: ConfigPlaybook[]): ReviewText {
-  const beforeText = toYaml({ playbooks: before })
-  const afterText = toYaml({ playbooks: after })
+  const [shownBefore, shownAfter] = normalizeReviewPair(snapshotJson({ playbooks: before }), snapshotJson({ playbooks: after }))
+  const beforeText = toYaml(shownBefore, { preserveNulls: true })
+  const afterText = toYaml(shownAfter, { preserveNulls: true })
   const changed = !sameConfigValue({ playbooks: before }, { playbooks: after })
   const summary: string[] = []
   const beforeByName = new Map(before.map((playbook, index) => [String(playbook.name), { playbook, index }]))
@@ -114,7 +185,7 @@ const DEST_LABELS: Record<AlertingDestination["type"], string> = {
 
 const destinationLabel = (dest: AlertingDestination, index: number) => `${DEST_LABELS[dest.type] ?? dest.type} destination ${index + 1}`
 
-function maskDestination(dest: AlertingDestination, counterpart: AlertingDestination | undefined, side: "before" | "after"): AlertingDestination {
+function maskDestination(dest: ReviewDestination, counterpart: ReviewDestination | undefined, side: "before" | "after"): ReviewDestination {
   const copy = { ...dest }
   const mask = (value: string, old: string | undefined) => (side === "after" && old !== value ? "changed" : "***")
 
@@ -153,46 +224,95 @@ function changedSecrets(before: AlertingDestination, after: AlertingDestination)
   return labels
 }
 
-function compareDestinations(before: AlertingDestination[], after: AlertingDestination[]) {
+function compareDestinations(before: ReviewDestination[], after: ReviewDestination[], ids?: DestinationIds) {
   const beforeUsed = new Set<number>()
   const pairs: Array<{ beforeIndex: number; afterIndex: number }> = []
 
-  for (const [afterIndex, dest] of after.entries()) {
-    const key = destinationKey(dest)
-    const beforeIndex = before.findIndex((candidate, index) => !beforeUsed.has(index) && destinationKey(candidate) === key)
+  if (ids) {
+    const beforeById = new Map<string, number>()
+    ids.before.forEach((id, index) => { if (id !== undefined && !beforeById.has(id)) beforeById.set(id, index) })
 
-    if (beforeIndex >= 0) {
+    for (const [afterIndex, id] of ids.after.entries()) {
+      if (id === undefined) continue
+      const beforeIndex = beforeById.get(id)
+
+      if (beforeIndex === undefined || beforeUsed.has(beforeIndex)) continue
       beforeUsed.add(beforeIndex)
       pairs.push({ beforeIndex, afterIndex })
     }
+  } else {
+    const afterUsed = new Set<number>()
+
+    for (const [afterIndex, dest] of after.entries()) {
+      const key = destinationKey(dest)
+      const beforeIndex = before.findIndex((candidate, index) => !beforeUsed.has(index) && destinationKey(candidate) === key)
+
+      if (beforeIndex >= 0) {
+        beforeUsed.add(beforeIndex)
+        afterUsed.add(afterIndex)
+        pairs.push({ beforeIndex, afterIndex })
+      }
+    }
+
+    const unmatchedBefore: number[] = []
+    const unmatchedAfter: number[] = []
+
+    for (let index = 0; index < before.length; index++) if (!beforeUsed.has(index)) unmatchedBefore.push(index)
+
+    for (let index = 0; index < after.length; index++) if (!afterUsed.has(index)) unmatchedAfter.push(index)
+
+    if (unmatchedBefore.length === unmatchedAfter.length) {
+      unmatchedBefore.forEach((beforeIndex, index) => {
+        beforeUsed.add(beforeIndex)
+        pairs.push({ beforeIndex, afterIndex: unmatchedAfter[index] })
+      })
+    }
   }
 
-  return {
-    pairs,
-    added: after.flatMap((dest, index) => pairs.some((pair) => pair.afterIndex === index) ? [] : [{ dest, index }]),
-    removed: before.flatMap((dest, index) => beforeUsed.has(index) ? [] : [{ dest, index }]),
+  const added: Array<{ dest: ReviewDestination; index: number }> = []
+  const removed: Array<{ dest: ReviewDestination; index: number }> = []
+
+  for (const [index, dest] of after.entries()) {
+    if (!pairs.some((pair) => pair.afterIndex === index)) added.push({ dest, index })
   }
+
+  for (const [index, dest] of before.entries()) {
+    if (!beforeUsed.has(index)) removed.push({ dest, index })
+  }
+
+  return { pairs, added, removed }
 }
 
 const sameEvents = (before: string[] = [], after: string[] = []) => before.slice().sort().join("\u0000") === after.slice().sort().join("\u0000")
 
-export function alertingReview(before: AlertingReview, after: AlertingReview): ReviewText {
-  const beforeText = toYaml({
-    destinations: before.destinations.map((dest, index) => maskDestination(dest, after.destinations[index], "before")),
-    events: before.events,
-  })
+export function alertingReview(before: AlertingReview, after: AlertingReview, ids?: DestinationIds): ReviewText {
+  const compared = compareDestinations(before.destinations, after.destinations, ids)
+  const afterToBefore = new Map(compared.pairs.map((pair) => [pair.afterIndex, pair.beforeIndex]))
+  const beforeToAfter = new Map(compared.pairs.map((pair) => [pair.beforeIndex, pair.afterIndex]))
 
-  const afterText = toYaml({
-    destinations: after.destinations.map((dest, index) => maskDestination(dest, before.destinations[index], "after")),
+  const [shownBefore, shownAfter] = normalizeReviewPair(snapshotJson({
+    destinations: before.destinations.map((dest, index) => {
+      const afterIndex = beforeToAfter.get(index)
+
+      return maskDestination(dest, afterIndex === undefined ? undefined : after.destinations[afterIndex], "before")
+    }),
+    events: before.events,
+  }), snapshotJson({
+    destinations: after.destinations.map((dest, index) => {
+      const beforeIndex = afterToBefore.get(index)
+
+      return maskDestination(dest, beforeIndex === undefined ? undefined : before.destinations[beforeIndex], "after")
+    }),
     events: after.events,
-  })
+  }))
+
+  const beforeText = toYaml(shownBefore, { preserveNulls: true })
+  const afterText = toYaml(shownAfter, { preserveNulls: true })
 
   const changed = !sameConfigValue(before, after)
   const summary: string[] = []
 
   if (!changed) return { changed, before: beforeText, after: afterText, summary }
-
-  const compared = compareDestinations(before.destinations, after.destinations)
 
   for (const { dest, index } of compared.added) summary.push(`${destinationLabel(dest, index)} added.`)
 
@@ -211,6 +331,21 @@ export function alertingReview(before: AlertingReview, after: AlertingReview): R
     if (!sameEvents(oldDest.events, newDest.events)) summary.push(`Event filters changed for ${label}.`)
 
     if (secrets.length > 0) summary.push(`${secrets.join(", ")} for ${label}.`)
+
+    if (oldDest.channel !== newDest.channel || oldDest.chat_id !== newDest.chat_id ||
+      oldDest.events_url !== newDest.events_url || oldDest.region !== newDest.region) {
+      summary.push(`Destination settings changed for ${label}.`)
+    }
+  }
+
+  const commonOrder = before.destinations.flatMap((_, index) => {
+    const afterIndex = beforeToAfter.get(index)
+
+    return afterIndex === undefined ? [] : [afterIndex]
+  })
+
+  if (commonOrder.some((afterIndex, index) => index > 0 && afterIndex < commonOrder[index - 1])) {
+    summary.push("Destination order changed.")
   }
 
   if (!sameEvents(before.events, after.events)) summary.push("Global alert event filters changed.")
@@ -220,10 +355,8 @@ export function alertingReview(before: AlertingReview, after: AlertingReview): R
   return { changed, before: beforeText, after: afterText, summary }
 }
 
-const isSecretEnv = (name: string | undefined) => name !== undefined && /^PREFIXD_WEBHOOK_[A-Z0-9_]+$/.test(name)
-
 function maskAdapter(adapter: WebhookAdapter, counterpart: WebhookAdapter | undefined, side: "before" | "after"): WebhookAdapter {
-  if (adapter.auth.type !== "hmac" || !adapter.auth.secret_env || isSecretEnv(adapter.auth.secret_env)) return adapter
+  if (adapter.auth.type !== "hmac" || !adapter.auth.secret_env) return adapter
 
   const old = counterpart?.auth.type === "hmac" ? counterpart.auth.secret_env : undefined
 
@@ -234,9 +367,11 @@ function maskAdapter(adapter: WebhookAdapter, counterpart: WebhookAdapter | unde
 }
 
 function maskCorrelation(config: CorrelationConfig, counterpart: CorrelationConfig | undefined, side: "before" | "after"): CorrelationConfig {
+  const byName = new Map((counterpart?.webhook_adapters ?? []).map((adapter) => [adapter.name, adapter]))
+
   return {
     ...config,
-    webhook_adapters: config.webhook_adapters?.map((adapter, index) => maskAdapter(adapter, counterpart?.webhook_adapters?.[index], side)),
+    webhook_adapters: config.webhook_adapters?.map((adapter) => maskAdapter(adapter, byName.get(adapter.name), side)),
   }
 }
 
@@ -246,8 +381,13 @@ const THRESHOLD_FIELDS = [
 ] as const
 
 export function correlationReview(before: CorrelationConfig, after: CorrelationConfig): ReviewText {
-  const beforeText = toYaml(maskCorrelation(before, after, "before"))
-  const afterText = toYaml(maskCorrelation(after, before, "after"))
+  const [shownBefore, shownAfter] = normalizeReviewPair(
+    snapshotJson(maskCorrelation(before, after, "before")),
+    snapshotJson(maskCorrelation(after, before, "after")),
+  )
+
+  const beforeText = toYaml(shownBefore, { preserveNulls: true })
+  const afterText = toYaml(shownAfter, { preserveNulls: true })
   const changed = !sameConfigValue(before, after)
   const summary: string[] = []
 
@@ -271,6 +411,26 @@ export function correlationReview(before: CorrelationConfig, after: CorrelationC
 
   for (const name of oldSources) if (!newSources.has(name)) summary.push(`Source "${name}" removed.`)
 
+  for (const name of newSources) {
+    const old = before.sources?.[name]
+    const next = after.sources?.[name]
+
+    if (!old || !next) continue
+    const oldMode = old.mode ?? "primary"
+    const nextMode = next.mode ?? "primary"
+
+    if (oldMode !== nextMode) {
+      summary.push(`Source "${name}" role changed from ${oldMode} to ${nextMode} (${nextMode === "corroborating" ? "only corroborates; cannot start a ban" : "may start a ban"}).`)
+    }
+
+    if (old.weight !== next.weight) summary.push(`Source "${name}" weight changed from ${old.weight} to ${next.weight}.`)
+
+    if (old.type !== next.type || JSON.stringify(old.match_dimensions ?? []) !== JSON.stringify(next.match_dimensions ?? []) ||
+      JSON.stringify(old.confidence_mapping) !== JSON.stringify(next.confidence_mapping)) {
+      summary.push(`Source "${name}" settings changed.`)
+    }
+  }
+
   const oldAdapters = new Map((before.webhook_adapters ?? []).map((adapter) => [adapter.name, adapter]))
   const newAdapters = new Map((after.webhook_adapters ?? []).map((adapter) => [adapter.name, adapter]))
 
@@ -285,8 +445,7 @@ export function correlationReview(before: CorrelationConfig, after: CorrelationC
 
     if (old.enabled !== adapter.enabled) summary.push(`Webhook adapter "${label}" turned ${adapter.enabled ? "on" : "off"}.`)
 
-    if (old.auth.type === "hmac" && adapter.auth.type === "hmac" && old.auth.secret_env !== adapter.auth.secret_env &&
-      (!isSecretEnv(old.auth.secret_env) || !isSecretEnv(adapter.auth.secret_env))) {
+    if (old.auth.type === "hmac" && adapter.auth.type === "hmac" && old.auth.secret_env !== adapter.auth.secret_env) {
       summary.push(`Webhook adapter "${label}" secret changed.`)
     }
   }

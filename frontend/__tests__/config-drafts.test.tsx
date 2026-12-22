@@ -593,14 +593,20 @@ describe("the draft in the review", () => {
 })
 
 describe("removing", () => {
-  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s closes when the configuration changes under it", async (name, item) => {
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s opens the review directly with its warning, then closes on a new revision", async (name, item) => {
     const app = configTab()
     fireEvent.click(await screen.findByRole("button", { name }))
-    await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+
+    const warning = name === "Remove"
+      ? `This will remove the signal source "${item}" and its weight configuration.`
+      : `This will disable the /v1/signals/webhook/${item} endpoint.`
+
+    expect(dialog).toHaveTextContent(warning)
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
     documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
     await refetch(app, "correlation-config")
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
-    expect(await screen.findByText(new RegExp(`changed while you were confirming\\. Check "${item}"`))).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(saves(CORRELATION)).toHaveLength(0)
   })
 
@@ -608,11 +614,11 @@ describe("removing", () => {
     configTab()
     fireEvent.click(await screen.findByRole("button", { name }))
     documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
-    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
     confirmSaveReview()
-    expect(await screen.findByText(/changed while you were confirming/)).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(saves(CORRELATION)[0].revision).toBe("rev-a")
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(await screen.findByText("This configuration changed while you were editing.")).toBeInTheDocument()
   })
 })
 

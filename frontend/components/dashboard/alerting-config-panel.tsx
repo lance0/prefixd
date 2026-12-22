@@ -472,7 +472,15 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   const handleSave = async () => {
     if (!draft || !draftEvents || !base) return
     const payload = { destinations: draft.map(stripDraftId), events: draftEvents }
-    const reviewData = alertingReview({ destinations: base.destinations, events: base.events }, payload)
+
+    const reviewData = alertingReview(
+      { destinations: base.destinations, events: base.events },
+      payload,
+      {
+        before: base.destinations.map((_, index) => `saved:${index}`),
+        after: draft.map((dest) => dest._source === undefined ? `new:${dest._id}` : `saved:${dest._source}`),
+      },
+    )
 
     if (!reviewData.changed) {
       review.noChange()

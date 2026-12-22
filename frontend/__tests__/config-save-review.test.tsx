@@ -6,8 +6,9 @@ import ConfigPage from "@/app/(dashboard)/config/page"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { Version } from "@/components/dashboard/config-alerts"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
-import type { AlertingDestination, ConfigPlaybook, CorrelationConfig } from "@/lib/api"
-import { alertingReview } from "@/lib/config-change-review"
+import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
+import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
+import { alertingReview, correlationReview, playbookReview, sameConfigValue } from "@/lib/config-change-review"
 import { confirmSaveReview, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -121,6 +122,7 @@ describe("the review dialog shows the request body", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
 
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    expect(within(dialog).getByText("Review what will change. Nothing is sent until you confirm. Secret values are hidden.")).toBeVisible()
     expect(within(dialog).getByText("What changes")).toBeVisible()
     const shown = shownAfter()
 
@@ -130,6 +132,37 @@ describe("the review dialog shows the request body", () => {
     await waitFor(() => expect(routes.puts).toHaveLength(1))
     expect(shown.playbooks).toStrictEqual(routes.puts[0].playbooks)
     expect(shown.playbooks[0].name).toBe("edited")
+  })
+
+  it("keeps an explicit YAML null in the review and sends it", async () => {
+    const routes = setupPlaybookRoutes()
+    renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
+    fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
+    const yamlBox = screen.getByLabelText("Playbooks YAML")
+
+    if (!(yamlBox instanceof HTMLTextAreaElement)) throw new Error("expected YAML")
+    // SAFETY: the YAML editor renders the playbook this route serves; this test adds one nullable match field.
+    const parsed = yaml.load(yamlBox.value) as { playbooks: Array<{ match: { min_pps?: number | null } }> }
+    parsed.playbooks[0].match.min_pps = null
+    fireEvent.change(yamlBox, { target: { value: yaml.dump(parsed) } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    const shown = shownAfter()
+
+    if (!("playbooks" in shown)) throw new Error("expected playbooks")
+    expect(shown.playbooks[0].match.min_pps).toBeNull()
+    confirmSaveReview()
+    await waitFor(() => expect(routes.puts).toHaveLength(1))
+    expect(routes.puts[0].playbooks[0].match.min_pps).toBeNull()
+  })
+
+  it("treats a saved null as equal to an omitted field but keeps an added null", () => {
+    const edge = playbook("edge")
+    const savedNull = { ...edge, correlation: null }
+
+    expect(sameConfigValue({ playbooks: [savedNull] }, { playbooks: [edge] })).toBe(true)
+    expect(sameConfigValue({ playbooks: [edge] }, { playbooks: [{ ...edge, correlation: null }] })).toBe(false)
   })
 
   it("matches the YAML playbook request", async () => {
@@ -199,6 +232,175 @@ describe("the review dialog shows the request body", () => {
     expect(shown).toStrictEqual(JSON.parse(JSON.stringify(puts[0].config)))
   })
 })
+
+const adapter = (name: string, secret: string): WebhookAdapter => ({
+  name,
+  description: "",
+  enabled: true,
+  auth: { type: "hmac", secret_env: secret, header: "X-Signature", algorithm: "sha256" },
+  fields: { victim_ip: "$.victim_ip" },
+})
+
+describe("stable destination and adapter pairing", () => {
+  it("keeps an untouched secret unchanged and names the removed first Slack destination", async () => {
+    const first = { type: "slack" as const, webhook_url: "first-old-secret", channel: "#first" }
+    const second = { type: "slack" as const, webhook_url: "second-old-secret", channel: "#second" }
+    const puts: AlertingPut[] = []
+
+    controller.route("GET", ALERTING, () => json({ destinations: [first, second], events: [], revision: "rev-1" }))
+    controller.route("PUT", ALERTING, (request) => {
+      const put = bodyOf<AlertingPut>(request.body)
+      puts.push(put)
+
+      return json({ destinations: put.destinations, events: put.events, revision: "rev-2" })
+    })
+    renderApp(<AlertingConfigPanel />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("button", { name: "Remove Slack destination 1" }))
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    const summary = within(dialog).getByRole("region", { name: "Summary of changes" })
+
+    expect(summary).toHaveTextContent("Slack destination 1 removed.")
+    expect(summary).not.toHaveTextContent("Slack destination 2 removed.")
+    expect(within(dialog).getByRole("region", { name: "What will be sent" })).not.toHaveTextContent(/:\s*['"]?changed/)
+    expect(dialog).not.toHaveTextContent("first-old-secret")
+    expect(dialog).not.toHaveTextContent("second-old-secret")
+
+    confirmSaveReview()
+    await waitFor(() => expect(puts).toHaveLength(1))
+    expect(puts[0].destinations).toStrictEqual([second])
+  })
+
+  it("does not call a channel edit an addition and removal or mark secrets changed", async () => {
+    const first = { type: "slack" as const, webhook_url: "first-old-secret", channel: "#first" }
+    const second = { type: "slack" as const, webhook_url: "second-old-secret", channel: "#second" }
+
+    controller.route("GET", ALERTING, () => json({ destinations: [first, second], events: [], revision: "rev-1" }))
+    renderApp(<AlertingConfigPanel />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+    fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    const summary = within(dialog).getByRole("region", { name: "Summary of changes" })
+
+    expect(summary).toHaveTextContent("Destination settings changed for Slack destination 1.")
+    expect(summary).not.toHaveTextContent(/added|removed/)
+    expect(within(dialog).getByRole("region", { name: "What will be sent" })).not.toHaveTextContent("webhook_url: changed")
+    expect(dialog).not.toHaveTextContent("first-old-secret")
+    expect(dialog).not.toHaveTextContent("second-old-secret")
+  })
+
+  it("pairs reordered destinations by their ids", () => {
+    const one = { type: "slack" as const, webhook_url: "one-old-secret", channel: "#one" }
+    const two = { type: "slack" as const, webhook_url: "two-old-secret", channel: "#two" }
+
+    const review = alertingReview(
+      { destinations: [one, two], events: [] },
+      { destinations: [two, one], events: [] },
+      { before: ["saved:0", "saved:1"], after: ["saved:1", "saved:0"] },
+    )
+
+    expect(review.summary).toContain("Destination order changed.")
+    expect(review.summary.join(" ")).not.toMatch(/added|removed/)
+    expect(review.after).not.toContain("changed")
+    expect(review.after).not.toContain("old-secret")
+  })
+
+  it("keeps an untouched adapter secret unchanged when the first adapter is removed", async () => {
+    const first = adapter("first", "first-old-secret")
+    const second = adapter("second", "second-old-secret")
+    const config = { ...correlation(), webhook_adapters: [first, second] }
+
+    controller.route("GET", CORRELATION, () => json({ config, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    renderApp(<WebhookAdaptersEditor />)
+    const removeButtons = await screen.findAllByRole("button", { name: "Remove adapter" })
+    fireEvent.click(removeButtons[0]!)
+    const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
+
+    expect(within(dialog).getByRole("region", { name: "Summary of changes" })).toHaveTextContent('Webhook adapter "first" removed.')
+    expect(within(dialog).getByRole("region", { name: "What will be sent" })).not.toHaveTextContent(/:\s*['"]?changed/)
+    expect(dialog).not.toHaveTextContent("first-old-secret")
+    expect(dialog).not.toHaveTextContent("second-old-secret")
+  })
+})
+
+describe("no-change notices inside edit dialogs", () => {
+  const source = { weight: 1, type: "detector", confidence_mapping: {}, mode: "primary" as const, match_dimensions: [] }
+
+  const migratedAdapter: WebhookAdapter = {
+    name: "radware",
+    description: "",
+    enabled: true,
+    auth: { type: "hmac", secret_env: "PREFIXD_WEBHOOK_RADWARE_SECRET", header: "X-Signature", algorithm: "sha256" },
+    fields: { victim_ip: "$.victim_ip" },
+  }
+
+  beforeEach(() => {
+    controller.route("GET", CORRELATION, () => json({
+      config: { ...correlation(), sources: { fastnetmon: source }, webhook_adapters: [migratedAdapter] },
+      loaded_at: "2026-12-22T08:00:00Z",
+      revision: "rev-1",
+    }))
+  })
+
+  it("announces no changes inside the source edit dialog", async () => {
+    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    const dialog = await screen.findByRole("dialog", { name: "Edit source: fastnetmon" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    expect(within(dialog).getByRole("status")).toHaveTextContent("No changes to save.")
+    expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
+  })
+
+  it("announces no changes inside the adapter edit dialog", async () => {
+    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
+    fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" }))
+    const dialog = await screen.findByRole("dialog", { name: "Edit radware" })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    expect(within(dialog).getByRole("status")).toHaveTextContent("No changes to save.")
+    expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
+  })
+})
+
+it("names source role and weight changes", () => {
+  const before = { ...correlation(), sources: { fastnetmon: { weight: 1, type: "detector", confidence_mapping: {}, mode: "primary" as const } } }
+  const heavier = { ...before, sources: { fastnetmon: { ...before.sources.fastnetmon, weight: 3 } } }
+  const corroborating = { ...before, sources: { fastnetmon: { ...before.sources.fastnetmon, mode: "corroborating" as const, match_dimensions: ["pop" as const] } } }
+  const primary = { ...before, sources: { fastnetmon: { ...before.sources.fastnetmon, mode: "primary" as const } } }
+  const onlyCorroborates = correlationReview(before, corroborating)
+  const mayStartBan = correlationReview(corroborating, primary)
+
+  expect(correlationReview(before, heavier).summary).toContain('Source "fastnetmon" weight changed from 1 to 3.')
+  expect(onlyCorroborates.summary.join(" ")).toContain('Source "fastnetmon" role changed from primary to corroborating (only corroborates; cannot start a ban).')
+  expect(mayStartBan.summary.join(" ")).toContain('Source "fastnetmon" role changed from corroborating to primary (may start a ban).')
+})
+
+  it("masks valid HMAC secret_env names in the review and names the change", () => {
+    const before = { ...correlation(300), webhook_adapters: [adapter("radware", "PREFIXD_WEBHOOK_RADWARE_OLD")] }
+    const after = { ...before, webhook_adapters: [adapter("radware", "PREFIXD_WEBHOOK_RADWARE_NEW")] }
+    const review = correlationReview(before, after)
+
+    expect(review.changed).toBe(true)
+    expect(review.before).not.toContain("PREFIXD_WEBHOOK_RADWARE_OLD")
+    expect(review.after).not.toContain("PREFIXD_WEBHOOK_RADWARE_NEW")
+    expect(review.before).toMatch(/secret_env: ['"]?\*\*\*/)
+    expect(review.after).toMatch(/secret_env: ['"]?changed/)
+    expect(review.summary).toContain('Webhook adapter "radware" secret changed.')
+  })
+
+  it("summarizes a playbook with a null rule entry without failing", () => {
+    const before = [playbook("edge")]
+    const malformed = [{ ...playbook("edge"), steps: [{ action: undefined, ttl_seconds: 120, rules: [null] }] }]
+    // SAFETY: the YAML editor can produce a null rule entry; this fixture reproduces that malformed draft.
+    const after = JSON.parse(JSON.stringify(malformed)) as ConfigPlaybook[]
+    const review = playbookReview(before, after)
+
+    expect(review.changed).toBe(true)
+    expect(review.summary).toContain('Playbook "edge" changed action: police → rules.')
+  })
 
 describe("secrets in the review", () => {
   const oldSecret = "seeded-old-secret-value"
@@ -407,4 +609,20 @@ it("shows three context lines around changes with a way to show all", () => {
   expect(pre).toHaveTextContent("line0: value0")
   expect(pre).toHaveTextContent("line11: value11")
   expect(screen.queryByText(/unchanged lines hidden/)).not.toBeInTheDocument()
+})
+
+it("shows context around a contiguous block of changes", () => {
+  const lines = Array.from({ length: 20 }, (_, index) => `  line${index}: value${index}`)
+  const before = lines.join("\n")
+  const after = [...lines.slice(0, 8), "  changed: one", "  changed: two", "  changed: three", ...lines.slice(8)].join("\n")
+  render(<ContextHarness before={before} after={after} />)
+
+  const pre = screen.getByRole("region", { name: "What will be sent" }).querySelector("pre")
+
+  if (!pre) throw new Error("expected the diff")
+  expect(pre).toHaveTextContent("line5: value5")
+  expect(pre).not.toHaveTextContent("line4: value4")
+  expect(pre).toHaveTextContent("line10: value10")
+  expect(pre).not.toHaveTextContent("line11: value11")
+  expect(pre).toHaveTextContent("changed: two")
 })

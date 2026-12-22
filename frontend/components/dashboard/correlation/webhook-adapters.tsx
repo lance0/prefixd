@@ -19,16 +19,6 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog"
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
-import {
   Select,
   SelectContent,
   SelectItem,
@@ -36,7 +26,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useCorrelationConfig } from "@/hooks/use-api"
-import { useConfigDraft, useReloadBoundary, useStaleConfirmation } from "@/hooks/use-config-draft"
+import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
 import { getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
@@ -66,24 +56,27 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
   const response = useCorrelationConfig()
   const { data, error, isLoading, mutate } = response
   const doc = useConfigDraft("correlation", response, getCorrelationConfigResponse)
+  const docRef = useRef(doc)
+  docRef.current = doc
   const { isAdmin } = usePermissions()
-  const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
+  const [open, setOpen] = useState<{ kind: "add" | "edit"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
 
   const review = useConfigSaveReview<CorrelationConfig>({
-    staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}\u0000${doc.base?.revision ?? ""}`,
+    staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}`,
     draftKey: "",
   })
 
   useReloadBoundary(review.close)
 
-  const show = (kind: "add" | "edit" | "remove", name = "") => {
+  const show = (kind: "add" | "edit", name = "") => {
     opener.current = document.activeElement
     doc.start()
     setOpen({ kind, name })
   }
 
   const close = () => {
+    review.close()
     doc.end()
     setOpen(null)
   }
@@ -95,12 +88,10 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
     if (opener.current instanceof HTMLElement) opener.current.focus()
   }
 
-  useStaleConfirmation(doc, open?.kind === "remove" ? open.name : null, close)
-
   const adapters = data?.config.webhook_adapters ?? []
   const base = doc.base?.config
   const baseAdapters = base?.webhook_adapters ?? []
-  const editing = open && base && open.kind !== "remove" ? open : null
+  const editing = open && base ? open : null
 
   /** This adapter in place of the one being edited, or at the end when it is new. */
   const withAdapter = (adapter: WebhookAdapter) => editing?.kind === "edit"
@@ -108,22 +99,25 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
     : [...baseAdapters, adapter]
 
   /** Saves the adapters; throws the controller's refusal. */
-  const persist = async (next: WebhookAdapter[]) => {
-    if (!base || !doc.base) return
-    const nextConfig = { ...base, webhook_adapters: next }
-    const reviewData = correlationReview(doc.base.config, nextConfig)
+  const persist = async (next: WebhookAdapter[], warning?: string) => {
+    const baseConfig = doc.base?.config ?? data?.config
+
+    if (!baseConfig) return false
+    const nextConfig = { ...baseConfig, webhook_adapters: next }
+    const reviewData = correlationReview(baseConfig, nextConfig)
 
     if (!reviewData.changed) {
       review.noChange()
 
-      return
+      return false
     }
 
-    await review.request({
+    return await review.request({
       ...reviewData,
       payload: nextConfig,
+      warning,
       save: async (config) => {
-        const saved = await doc.save((revision) => updateCorrelationConfig(config, revision))
+        const saved = await docRef.current.save((revision) => updateCorrelationConfig(config, revision))
 
         if (!saved) return { saved: false }
         toast.success("Webhook adapters saved")
@@ -135,8 +129,17 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
   }
 
   const handleDelete = async (name: string) => {
+    const baseConfig = doc.base?.config ?? data?.config
+
+    if (!baseConfig) return
+    opener.current = document.activeElement
+    doc.start()
+
     try {
-      await persist(baseAdapters.filter((adapter) => adapter.name !== name))
+      await persist(
+        (baseConfig.webhook_adapters ?? []).filter((adapter) => adapter.name !== name),
+        `This will disable the /v1/signals/webhook/${name} endpoint. Existing events are unaffected. You can re-add it later.`,
+      )
     } catch (e) {
       toast.error("Failed to save", { description: e instanceof Error ? serverErrors(e).join(" ") : undefined })
     }
@@ -202,7 +205,10 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
       <CardContent className="space-y-2">
         {isAdmin && locked ? <p className="text-xs text-muted-foreground">Save or cancel the correlation settings before you change adapters.</p> : null}
         {open ? null : <SavedUnread draft={doc} />}
-        {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+        {!editing && !review.open ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+        {!editing && !review.open && base ? (
+          <CorrelationAlerts draft={doc} mine={base} onLoad={handleLoad} />
+        ) : null}
         {review.dialog}
         <p className="text-xs text-muted-foreground">
           Generic webhook endpoints at{" "}
@@ -230,7 +236,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
                 canEdit={isAdmin}
                 locked={locked}
                 onEdit={() => show("edit", a.name)}
-                onDelete={() => show("remove", a.name)}
+                onDelete={() => { void handleDelete(a.name) }}
               />
             ))}
           </div>
@@ -247,6 +253,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
           isNew={editing.kind === "add"}
           busy={doc.busy}
           saveBlocked={doc.saveBlocked}
+          notice={review.notice}
           onEdit={review.close}
           onSubmit={(adapter) => persist(withAdapter(adapter))}
           alerts={(adapter) => (
@@ -255,35 +262,6 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
         />
       ) : null}
 
-      <AlertDialog
-        open={open?.kind === "remove"}
-        onOpenChange={(next) => { if (!next && !doc.busy) close() }}
-      >
-        <AlertDialogContent onCloseAutoFocus={returnFocus}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove webhook adapter?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This will disable the <code>/v1/signals/webhook/{open?.name}</code>{" "}
-              endpoint. Existing events are unaffected. You can re-add it later.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {base ? <CorrelationAlerts draft={doc} mine={base} onLoad={close} /> : null}
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={doc.busy}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                // The confirmation stays until the controller answers.
-                event.preventDefault()
-
-                if (open) void handleDelete(open.name)
-              }}
-              disabled={doc.busy || doc.saveBlocked}
-            >
-              {doc.busy ? "Removing…" : "Remove"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
     </Card>
   )
 }
@@ -382,6 +360,7 @@ function AdapterDialog({
   busy,
   saveBlocked,
   onEdit,
+  notice,
   onSubmit,
   alerts,
 }: {
@@ -393,7 +372,8 @@ function AdapterDialog({
   busy: boolean
   saveBlocked: boolean
   onEdit?: () => void
-  onSubmit: (a: WebhookAdapter) => Promise<void>
+  notice?: string | null
+  onSubmit: (a: WebhookAdapter) => Promise<boolean | void>
   alerts: (a: WebhookAdapter) => ReactNode
 }) {
   const id = useId()
@@ -434,6 +414,7 @@ function AdapterDialog({
           </DialogTitle>
         </DialogHeader>
 
+        {notice ? <p role="status" className="text-xs text-muted-foreground">{notice}</p> : null}
         {alerts(form)}
 
         <fieldset disabled={busy} className="min-w-0 space-y-4 text-xs disabled:pointer-events-none">

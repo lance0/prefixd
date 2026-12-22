@@ -194,22 +194,33 @@ type VersionRow = { line: DiffLine } | { omitted: number }
 
 function visibleRows(lines: DiffLine[], context: number) {
   const keep = new Set<number>()
+  let remaining = 0
 
-  lines.forEach((line, index) => {
-    if (!line.change) return
-
-    keep.add(index)
-
-    for (const direction of [-1, 1]) {
-      let unchanged = 0
-
-      for (let cursor = index + direction; cursor >= 0 && cursor < lines.length && unchanged < context; cursor += direction) {
-        keep.add(cursor)
-
-        if (!lines[cursor].change) unchanged++
-      }
+  for (let index = 0; index < lines.length; index++) {
+    if (lines[index].change) {
+      keep.add(index)
+      remaining = context
+    } else if (remaining > 0) {
+      keep.add(index)
+      remaining--
+    } else {
+      remaining = 0
     }
-  })
+  }
+
+  remaining = 0
+
+  for (let index = lines.length - 1; index >= 0; index--) {
+    if (lines[index].change) {
+      keep.add(index)
+      remaining = context
+    } else if (remaining > 0) {
+      keep.add(index)
+      remaining--
+    } else {
+      remaining = 0
+    }
+  }
 
   const rows: VersionRow[] = []
   let hidden = false

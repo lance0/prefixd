@@ -14,9 +14,9 @@ export function conflictReasonOf(error: Error): ConflictReason | null {
   return "version_changed"
 }
 
-/** YAML with every field the API sent; null fields, which it sends for unset options, are left out. */
-export function toYaml<T>(value: T): string {
-  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry) => entry ?? undefined)), { lineWidth: 120, noRefs: true })
+/** YAML with every field the API sent; null fields, which it sends for unset options, are left out unless preserved. */
+export function toYaml<T>(value: T, { preserveNulls = false }: { preserveNulls?: boolean } = {}): string {
+  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry) => preserveNulls ? entry : entry ?? undefined)), { lineWidth: 120, noRefs: true })
 }
 
 export interface DiffLine {

@@ -786,6 +786,41 @@ describe("switching to observe", () => {
     expect(sent[2].check_only).toBe(true)
   })
 
+  it("shows a stale takeover refusal instead of reopening the dialog", async () => {
+    const loaded = file([playbook("edge"), playbook("soft"), playbook("catch-all")])
+    setupConfig(loaded)
+    const pending = deferred<Response>()
+    const sent: PutBody[] = []
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+      sent.push(body)
+
+      if (body.check_only) return json({ ...loaded, observe_switches: [switchReport()] })
+
+      return pending.promise
+    })
+    await openConfigWithRefreshProbe()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
+    await waitFor(() => expect(sent).toHaveLength(2))
+    await act(async () => {
+      await deliverPlaybooks?.({ ...loaded, loaded_at: "2026-12-22T08:05:00Z" })
+    })
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await act(async () => pending.resolve(json({
+      code: "takeover_unconfirmed",
+      error: "takeover refused after reload",
+      details: { observe_switches: [switchReport()] },
+    }, 409)))
+    expect(await screen.findByText("takeover refused after reload")).toBeVisible()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
+  })
+
   it("shows an unknown confirmed-save outcome in the workspace after a refresh closed its confirmation", async () => {
     const loaded = file([playbook("edge"), playbook("soft"), playbook("catch-all")])
     setupConfig(loaded)
@@ -814,6 +849,25 @@ describe("switching to observe", () => {
     await act(async () => pending.reject(new Error(REQUEST_OUTCOME_UNKNOWN_MESSAGE)))
     expect(await screen.findByText(REQUEST_OUTCOME_UNKNOWN_MESSAGE)).toBeVisible()
     expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
+  })
+
+  it("drops a running check when a reload returns the same version", async () => {
+    const loaded = file([playbook("edge")])
+    setupConfig(loaded)
+    const pending = deferred<Response>()
+    controller.route("PUT", PLAYBOOKS, () => pending.promise)
+    controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: [], timestamp: "2026-12-22T08:01:00Z" }))
+    await openConfig()
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
+    expect(screen.getByRole("button", { name: "YAML" })).toBeDisabled()
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }))
+    await waitFor(() => expect(controller.calls("POST", "/v1/config/reload")).toHaveLength(1))
+    await waitFor(() => expect(screen.getByRole("button", { name: "YAML" })).toBeEnabled())
+    await act(async () => pending.resolve(json({ ...loaded, observe_switches: [switchReport()] })))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
   it("drops a running check when normal refresh sees a new loaded_at", async () => {

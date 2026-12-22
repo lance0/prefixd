@@ -6,7 +6,7 @@ import { useConfigInventory, useCorrelationConfig } from "@/hooks/use-api"
 import { detectorSources } from "@/lib/detector-sources"
 import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
-import { ApiError, getConfigPlaybooks, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover } from "@/lib/api"
+import { ApiError, getConfigPlaybooks, serverErrors, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
 import { playbookReview } from "@/lib/config-change-review"
 import { playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
@@ -67,7 +67,13 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     draftKey: "",
   })
 
-  useReloadBoundary(review.close)
+  const invalidateCheck = useCallback(() => {
+    checkGeneration.current += 1
+    setChecking(false)
+    review.close()
+  }, [review.close])
+
+  useReloadBoundary(invalidateCheck)
   const { data: inventory, isLoading } = useConfigInventory()
   const { data: correlation } = useCorrelationConfig()
 
@@ -85,10 +91,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
   useEffect(() => {
     // A reload or another writer supersedes a running check and its confirmation.
-    checkGeneration.current += 1
-    setChecking(false)
-    review.close()
-  }, [data.loaded_at, data.revision, doc.base?.revision, review.close])
+    invalidateCheck()
+  }, [data.loaded_at, data.revision, doc.base?.revision, invalidateCheck])
 
   function switchView(target: View) {
     const seed = current.current?.transfer
@@ -137,6 +141,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
             return {
               switchReports: cause.observeSwitches,
               switchNotice: "What may take over changed before the save. Review the new list and confirm again.",
+              switchError: serverErrors(cause).join("; "),
             }
           }
 

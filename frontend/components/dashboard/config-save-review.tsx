@@ -10,7 +10,7 @@ import { SwitchConfirmationSection } from "./playbook-switch-dialog"
 
 type SaveOutcome =
   | { saved: boolean }
-  | { switchReports: ObserveSwitchReport[]; switchNotice: string }
+  | { switchReports: ObserveSwitchReport[]; switchNotice: string; switchError?: string }
 
 interface SaveReviewRequest<P> {
   changed: boolean
@@ -22,6 +22,7 @@ interface SaveReviewRequest<P> {
   switchReports?: ObserveSwitchReport[]
   title?: string
   confirmLabel?: string
+  warning?: string
   returnFocus?: RefObject<HTMLElement | null>
   fallbackFocus?: RefObject<HTMLElement | null>
 }
@@ -30,6 +31,7 @@ interface ActiveReview<P> extends Omit<SaveReviewRequest<P>, "changed"> {
   key: number
   attempt: number
   busy: boolean
+  stale: boolean
   switchNotice?: string
   staleKey: string
   draftKey: string
@@ -47,7 +49,7 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
   onCancel: () => void
   onConfirm: (confirmations: ConfirmedTakeover[]) => void
 }) {
-  const { title, summary, before, after, busy, switchReports, switchNotice, confirmLabel, opener, returnFocus, fallbackFocus } = active
+  const { title, summary, before, after, busy, switchReports, switchNotice, confirmLabel, warning, opener, returnFocus, fallbackFocus } = active
   const [showAll, setShowAll] = useState(false)
   const [confirmations, setConfirmations] = useState<ConfirmedTakeover[] | null>(null)
   const hasSwitch = Boolean(switchReports && switchReports.length > 0)
@@ -69,11 +71,10 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
       >
         <DialogHeader className="shrink-0 space-y-1 border-b p-4 text-left">
           <DialogTitle className="[overflow-wrap:anywhere] text-base sm:text-lg">{title}</DialogTitle>
-          <DialogDescription>
-            Nothing is sent until you confirm. The lines below are exactly what the controller will receive.
-          </DialogDescription>
+          <DialogDescription>Review what will change. Nothing is sent until you confirm. Secret values are hidden.</DialogDescription>
         </DialogHeader>
         <div role="region" aria-label="Configuration changes" tabIndex={0} className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          {warning ? <p role="status" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm">{warning}</p> : null}
           {summary.length > 0 ? (
             <section aria-label="Summary of changes" className="space-y-1.5">
               <h3 className="text-sm font-medium">What changes</h3>
@@ -119,11 +120,19 @@ export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: strin
   const [notice, setNotice] = useState<string | null>(null)
 
   const close = useCallback(() => {
+    setNotice(null)
     const current = activeRef.current
 
-    if (!current || current.busy) return
-    activeRef.current = null
+    if (!current) return
     setActive(null)
+
+    if (current.busy) {
+      current.stale = true
+
+      return
+    }
+
+    activeRef.current = null
     current.resolve(false)
   }, [])
 
@@ -132,13 +141,8 @@ export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: strin
     const current = activeRef.current
 
     if (!current || (current.staleKey === staleKey && current.draftKey === draftKey)) return
-
-    setActive(null)
-
-    if (current.busy) return
-    activeRef.current = null
-    current.resolve(false)
-  }, [staleKey, draftKey])
+    close()
+  }, [staleKey, draftKey, close])
 
   useEffect(() => () => {
     const current = activeRef.current
@@ -181,6 +185,10 @@ export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: strin
         key,
         attempt: 1,
         busy: false,
+        stale: false,
+        switchNotice: undefined,
+        warning: review.warning,
+        switchReports: review.switchReports,
         staleKey: keys.current.staleKey,
         draftKey: keys.current.draftKey,
         opener: document.activeElement instanceof HTMLElement ? document.activeElement : null,
@@ -207,9 +215,18 @@ export function useConfigSaveReview<P>({ staleKey, draftKey }: { staleKey: strin
       if (activeRef.current?.key !== current.key) return
 
       if ("switchReports" in outcome) {
+        if (activeRef.current.stale) {
+          activeRef.current = null
+          setActive(null)
+          current.reject(new Error(outcome.switchError ?? outcome.switchNotice))
+
+          return
+        }
+
         const next = {
           ...working,
           busy: false,
+          stale: false,
           switchReports: outcome.switchReports,
           switchNotice: outcome.switchNotice,
           attempt: working.attempt + 1,
