@@ -27,7 +27,6 @@ const EXPIRY_READ_BUDGET: Duration = Duration::from_millis(800);
 struct ExpiryTick {
     pause_ticks: bool,
     failure: Option<anyhow::Error>,
-    completed_blackholes: Vec<uuid::Uuid>,
 }
 
 struct PassExpiry<'a> {
@@ -61,13 +60,13 @@ enum ExpiryRun<'a> {
     },
     Tick {
         failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        completed_blackholes: &'a mut HashSet<uuid::Uuid>,
     },
 }
 
 struct ExpiryRunOutcome {
     failure: Option<anyhow::Error>,
     pause_ticks: bool,
-    completed_blackholes: Vec<uuid::Uuid>,
 }
 
 struct ExpiryBatch {
@@ -536,7 +535,11 @@ impl ReconciliationLoop {
         pass_expiry.last_check = now;
         let turn = pass_expiry.turn;
         match self
-            .expire_due_now_in(turn, pass_expiry.failed_attempts)
+            .expire_due_now_in(
+                turn,
+                pass_expiry.failed_attempts,
+                &mut pass_expiry.completed_blackholes,
+            )
             .await
         {
             Ok(tick) => {
@@ -546,9 +549,6 @@ impl ReconciliationLoop {
                 if let Some(error) = tick.failure {
                     pass_expiry.failure = Some(error);
                 }
-                pass_expiry
-                    .completed_blackholes
-                    .extend(tick.completed_blackholes);
             }
             Err(error) => {
                 if matches!(
@@ -685,6 +685,9 @@ impl ReconciliationLoop {
                 None
             }
         };
+        if let Some(rows) = blackholes.as_mut() {
+            rows.retain(|(id, _)| !pass_expiry.completed_blackholes.contains(id));
+        }
         self.observe_exports(blackholes, flowspec, sessions.as_ref(), export_epoch)
             .await;
         if let Some(snapshot) = unknowns {
@@ -841,13 +844,16 @@ impl ReconciliationLoop {
         failed_attempts: &mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
     ) -> anyhow::Result<ExpiryTick> {
         let turn = self.fence.begin_turn()?;
-        self.expire_due_now_in(&turn, failed_attempts).await
+        let mut completed_blackholes = HashSet::new();
+        self.expire_due_now_in(&turn, failed_attempts, &mut completed_blackholes)
+            .await
     }
 
     async fn expire_due_now_in(
         &self,
         turn: &Turn,
         failed_attempts: &mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        completed_blackholes: &mut HashSet<uuid::Uuid>,
     ) -> anyhow::Result<ExpiryTick> {
         let binding = self.verified_speaker_binding()?;
         let pop = self.owning_pop();
@@ -861,7 +867,6 @@ impl ReconciliationLoop {
             return Ok(ExpiryTick {
                 pause_ticks: false,
                 failure: None,
-                completed_blackholes: Vec::new(),
             });
         }
         let candidates: Vec<_> = due
@@ -876,7 +881,6 @@ impl ReconciliationLoop {
             return Ok(ExpiryTick {
                 pause_ticks: false,
                 failure: None,
-                completed_blackholes: Vec::new(),
             });
         }
         let outcome = self
@@ -889,13 +893,15 @@ impl ReconciliationLoop {
                     candidates,
                     failure: None,
                 },
-                ExpiryRun::Tick { failed_attempts },
+                ExpiryRun::Tick {
+                    failed_attempts,
+                    completed_blackholes,
+                },
             )
             .await?;
         Ok(ExpiryTick {
             pause_ticks: outcome.pause_ticks,
             failure: outcome.failure,
-            completed_blackholes: outcome.completed_blackholes,
         })
     }
 
@@ -914,12 +920,14 @@ impl ReconciliationLoop {
             failure,
         } = batch;
         let mut failure = failure;
-        let (is_tick, mut tick_failed) = match mode {
-            ExpiryRun::FullPass { failed_attempts } => (false, failed_attempts),
-            ExpiryRun::Tick { failed_attempts } => (true, Some(failed_attempts)),
+        let (is_tick, mut tick_failed, mut completed_blackholes) = match mode {
+            ExpiryRun::FullPass { failed_attempts } => (false, failed_attempts, None),
+            ExpiryRun::Tick {
+                failed_attempts,
+                completed_blackholes,
+            } => (true, Some(failed_attempts), Some(completed_blackholes)),
         };
         let mut pause_ticks = false;
-        let mut completed_blackholes = Vec::new();
         for (id, request) in candidates {
             let _guard = match &self.state {
                 Some(state) => Some(state.mitigation_lock.lock().await),
@@ -1065,8 +1073,10 @@ impl ReconciliationLoop {
             };
             // The completion stands; the controller that took over announces it.
             turn.ensure()?;
-            if mitigation.action_type == ActionType::Blackhole {
-                completed_blackholes.push(mitigation.mitigation_id);
+            if mitigation.action_type == ActionType::Blackhole
+                && let Some(completed) = completed_blackholes.as_deref_mut()
+            {
+                completed.insert(mitigation.mitigation_id);
             }
             let message = if request.is_expiry() {
                 crate::observability::metrics::MITIGATIONS_EXPIRED
@@ -1105,7 +1115,6 @@ impl ReconciliationLoop {
         Ok(ExpiryRunOutcome {
             failure,
             pause_ticks,
-            completed_blackholes,
         })
     }
 
@@ -2159,11 +2168,6 @@ impl ReconciliationLoop {
         }
         // A partial re-add stays pending, so the next pass re-adds everything again.
         turn.ensure()?;
-        if let Some(rows) = observe.as_mut()
-            && let Some(pass_expiry) = expiry.as_ref()
-        {
-            rows.retain(|(id, _)| !pass_expiry.completed_blackholes.contains(id));
-        }
         *readd_failed = failures.forced;
         match failures.last {
             Some(error) => Err(error.into()),
@@ -10696,6 +10700,95 @@ mod tests {
                 .is_none(),
             "a withdrawn blackhole is not observed as missing"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_later_due_lookup_keeps_an_earlier_blackhole_out_of_export_evidence() {
+        use crate::bgp::{ExportDisposition, PeerExport};
+        use crate::domain::ExportObservation;
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let completed = {
+            let mut row = blackhole_row("192.0.2.1");
+            row.created_at = start - chrono::Duration::seconds(30);
+            row.updated_at = row.created_at;
+            row.expires_at = start + chrono::Duration::seconds(5);
+            row
+        };
+        let failed = {
+            let mut row = blackhole_row("192.0.2.2");
+            row.created_at = start - chrono::Duration::seconds(30);
+            row.updated_at = row.created_at;
+            row.expires_at = start + chrono::Duration::seconds(5);
+            row
+        };
+        let survivor = {
+            let mut row = blackhole_row("192.0.2.3");
+            row.created_at = start - chrono::Duration::seconds(30);
+            row.updated_at = row.created_at;
+            row.expires_at = start + chrono::Duration::seconds(300);
+            row
+        };
+        for row in [&completed, &failed, &survivor] {
+            repo.insert_mitigation(row).await.unwrap();
+        }
+        for row in [&completed, &failed] {
+            speaker
+                .inner
+                .announce_blackhole(&frozen(row), crate::fence::fixture::auth())
+                .await
+                .unwrap();
+        }
+        speaker.inner.set_exports(
+            frozen(&survivor).prefix(),
+            Ok(vec![PeerExport {
+                peer_address: "192.0.2.10".into(),
+                disposition: ExportDisposition::Committed,
+                reason: String::new(),
+                explain_code: String::new(),
+                detail: String::new(),
+                advertised_path_id: 0,
+            }]),
+        );
+        speaker.block_adds.store(true, SeqCst);
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let state =
+            blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
+        let epoch = state.fence.epoch().unwrap();
+        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence)
+            .with_app_state(state.clone());
+        let task = tokio::spawn(async move { reconciler.reconcile().await });
+        wait_for(
+            || speaker.adds.load(SeqCst) == 1,
+            "first slow blackhole add",
+        )
+        .await;
+        clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        *repo.fail_mitigation_read.lock().unwrap() = Some(failed.mitigation_id);
+        speaker.release_add.notify_one();
+        task.await
+            .unwrap()
+            .expect("the later due-row read failure stays log-only");
+        *repo.fail_mitigation_read.lock().unwrap() = None;
+        assert_eq!(status(&repo, &completed).await, MitigationStatus::Expired);
+        assert_eq!(status(&repo, &failed).await, MitigationStatus::Active);
+        assert!(
+            state
+                .export_evidence
+                .get(completed.mitigation_id, Some(epoch))
+                .is_none(),
+            "a completed blackhole is not observed as missing"
+        );
+        let observed = state
+            .export_evidence
+            .get(survivor.mitigation_id, Some(epoch))
+            .expect("the surviving rule is still observed");
+        assert_eq!(observed.status, ExportObservation::Observed);
+        assert_eq!(observed.counts.committed, 1);
     }
 
     #[tokio::test(start_paused = true)]
