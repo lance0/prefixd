@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useState, useId } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useId, type ReactNode } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -18,12 +18,23 @@ import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorTex
 const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
 
+export interface PlaybookSaveResult {
+  ok: boolean
+  conflict?: boolean
+  errors?: string[]
+}
+
 export interface EditorProps {
   seed?: ConfigPlaybook[]
   onDraft?: (current: ConfigPlaybook[] | null) => void
+  onDirtyChange?: (dirty: boolean) => void
   playbooks: ConfigPlaybook[]
-  onSave: (playbooks: ConfigPlaybook[]) => Promise<void>
+  onSave: (playbooks: ConfigPlaybook[]) => Promise<PlaybookSaveResult | void> | PlaybookSaveResult | void
   saving: boolean
+  saveBlocked?: boolean
+  resetToken?: number
+  revisionAlerts?: ReactNode
+  onRequestDiscard?: () => void
 }
 
 type DraftStep = PlaybookStep & { _id: string }
@@ -65,7 +76,7 @@ function toDraft(playbooks: ConfigPlaybook[]): DraftPlaybook[] {
 }
 
 // null and an absent key mean the same thing to the API; compare them as equal.
-function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
+export function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
   return JSON.stringify(a, (_key, value) => value ?? undefined) === JSON.stringify(b, (_key, value) => value ?? undefined)
 }
 
@@ -414,7 +425,7 @@ function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving, customers, inventoryLoading, sources = [] }: EditorProps & {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, resetToken = 0, revisionAlerts, onRequestDiscard, customers, inventoryLoading, sources = [] }: EditorProps & {
   customers?: ConfigCustomer[]
   inventoryLoading?: boolean
   sources?: string[]
@@ -432,7 +443,33 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
 
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const initialRef = useRef(initialPlaybooks)
+  const resetRef = useRef(resetToken)
+
+  useLayoutEffect(() => {
+    const initialChanged = initialRef.current !== initialPlaybooks
+    const resetChanged = resetRef.current !== resetToken
+
+    if (!initialChanged && !resetChanged) return
+
+    const wasDirty = draftRef.current.some((item) => Object.values(item._floors).some((raw) => !validFloor(raw))) ||
+      !samePlaybooks(toApiPlaybooks(draftRef.current), initialRef.current)
+
+    initialRef.current = initialPlaybooks
+    resetRef.current = resetToken
+
+    if (resetChanged || !wasDirty) {
+      setDraft(toDraft(initialPlaybooks))
+      setRefusal(undefined)
+    }
+
+    if (resetChanged) setEditingIndex(null)
+  }, [initialPlaybooks, resetToken])
+
   useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
+  useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
     if (!saving) setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
@@ -449,10 +486,15 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
   }, [draft.length])
 
   const handleDiscard = useCallback(() => {
+    if (onRequestDiscard) {
+      onRequestDiscard()
+
+      return
+    }
     setDraft(toDraft(initialPlaybooks))
     setRefusal(undefined)
     setEditingIndex(null)
-  }, [initialPlaybooks])
+  }, [initialPlaybooks, onRequestDiscard])
 
   function move(index: number, target: number) {
     if (saving || target < 0 || target >= draft.length) return
@@ -468,8 +510,14 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
     setRefusal(undefined)
 
     try {
-      await onSave(apiDraft)
-      setEditingIndex(null)
+      const result = await onSave(apiDraft)
+
+      if (!result || result.ok) {
+        setEditingIndex(null)
+        setRefusal(undefined)
+      } else if (!result.conflict) {
+        setRefusal({ draft, errors: result.errors ?? ["Failed to save playbooks"] })
+      }
     } catch (e) {
       setRefusal({ draft, errors: e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"] })
     }
@@ -477,6 +525,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
 
   return (
     <div className="space-y-3">
+      {revisionAlerts}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button variant="outline" size="sm" onClick={addPlaybook} disabled={invalidFloor || saving}>
           <Plus className="h-3.5 w-3.5 mr-1.5" />
@@ -490,7 +539,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onS
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
-          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0} onSave={handleSave} />
+          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0 || saveBlocked} onSave={handleSave} />
         </div>
       </div>
 

@@ -192,11 +192,7 @@ export function useConfigRevision<T extends Revisioned, S>({
   }, [forceDirty, latest, base, draft, setBase])
 
   const conflictKind: ConflictReason | null = conflict
-    ? (conflict.reason !== "version_changed" &&
-      latest &&
-      latest.revision !== conflict.refusedRevision
-      ? "version_changed"
-      : conflict.reason)
+    ? conflict.reason
     : hasNewer
       ? "version_changed"
       : null

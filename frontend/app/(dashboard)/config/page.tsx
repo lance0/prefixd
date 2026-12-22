@@ -1,8 +1,7 @@
 "use client"
 
-import { useCallback, useState } from "react"
+import { useState } from "react"
 import { useSWRConfig } from "swr"
-import { toast } from "sonner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -11,7 +10,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
-import { apiErrorMessage, reloadConfig, reloadStatus, reloadStatusClass, serverErrors, updatePlaybooks, type ConfigPlaybook, type ReloadStatus } from "@/lib/api"
+import { apiErrorMessage, reloadConfig, reloadStatus, reloadStatusClass, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useTabParam } from "@/hooks/use-tab-param"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -31,7 +30,6 @@ export default function ConfigPage() {
   const { canReloadConfig, canEditPlaybooks } = usePermissions()
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
-  const [saving, setSaving] = useState(false)
   const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
 
   const handleReload = async () => {
@@ -51,21 +49,6 @@ export default function ConfigPage() {
       setReloading(false)
     }
   }
-
-  const handleSavePlaybooks = useCallback(async (playbooks: ConfigPlaybook[]) => {
-    setSaving(true)
-
-    try {
-      await updatePlaybooks(playbooks)
-      await mutatePlaybooks()
-      toast.success("Playbooks saved and reloaded")
-    } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to save playbooks")
-      throw e
-    } finally {
-      setSaving(false)
-    }
-  }, [mutatePlaybooks])
 
   return (
     <div className="space-y-6">
@@ -141,7 +124,7 @@ export default function ConfigPage() {
         </TabsContent>
 
         <TabsContent value="playbooks" className="mt-4 space-y-3">
-          {playbooksError ? (
+          {!playbooksData && playbooksError ? (
             <div className="rounded-md border bg-card">
               <ErrorState
                 title="Unable to load playbooks"
@@ -153,13 +136,12 @@ export default function ConfigPage() {
             <div className="rounded-md border bg-card"><LoadingRows label="Loading playbooks" /></div>
           ) : canEditPlaybooks ? (
             <PlaybookWorkspace
-              version={playbooksData.loaded_at}
+              server={playbooksData}
+              error={playbooksError}
+              mutate={mutatePlaybooks}
               view={playbookView}
               onViewChange={setPlaybookView}
               loaded={formatTime(playbooksData.loaded_at)}
-              playbooks={playbooksData.playbooks}
-              onSave={handleSavePlaybooks}
-              saving={saving}
             />
           ) : (
             playbooksData.playbooks.length === 0 ? (
