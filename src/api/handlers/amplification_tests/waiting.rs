@@ -581,6 +581,42 @@ async fn a_fallback_rule_is_renewed_but_not_after_a_refusal() {
     assert_eq!(rows(&f).await, before);
 }
 
+/// A `discard` and a rule of a `rules` step are never renewed, even when the
+/// smaller event would extend them.
+#[tokio::test]
+async fn only_a_single_police_step_is_renewed() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let discard = blackhole_books().replace("police, rate_bps: 2000000", "discard");
+    let one_rule = AMPLIFIED
+        .replace(
+            "match: {vector: udp_flood}",
+            "match: {vector: udp_amplification}",
+        )
+        .replace(
+            "steps: [{action: police, rate_bps: 2000000, ttl_seconds: 120}]",
+            "steps: [{ttl_seconds: 120, rules: [{match: {src_ports: [53]}, action: police, rate_bps: 2000000}]}]",
+        );
+    for (books, vector) in [(discard, "udp_flood"), (one_rule, "udp_amplification")] {
+        let sized = |id: &str, bps| {
+            let mut input = event(id, vector, Some(&[53]));
+            input.source = "a".into();
+            input.top_dst_ports = (vector == "udp_flood").then(|| vec![53]);
+            input.bps = Some(bps);
+            input
+        };
+        let (f, _) = waiting(&books, |_| {});
+        let earned = ban(&f, sized("s1", 5)).await.unwrap();
+        assert_eq!(outcomes(&earned), [RuleOutcome::Created], "{vector}");
+        // Control: the smaller size does extend it.
+        let again = ban(&f, sized("s2", 5)).await.unwrap();
+        assert_eq!(again.mitigation_ids, earned.mitigation_ids, "{vector}");
+        let before = rows(&f).await;
+        let grown = ban(&f, sized("l1", 5000)).await.unwrap();
+        assert_eq!(grown.status, "awaiting_corroboration", "{vector}");
+        assert_eq!(rows(&f).await, before, "{vector}");
+    }
+}
+
 /// The playbooks stay locked while the correlation settings are read, so an
 /// edit cannot land between the two.
 #[tokio::test]

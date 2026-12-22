@@ -73,11 +73,11 @@ async fn a_change_committed_between_read_and_write_wins() {
     let no_hold = blackhole_books().replace("unban_hold_seconds: 30", "unban_hold_seconds: 0");
     let pop = controller(&pool, None, BOOKS).settings.pop.clone();
     for case in [
+        "pause",
         "control",
         "operator withdrawal",
         "unban",
         "deferred unban",
-        "pause",
         "expiry",
         "safelist",
         "operator extension",

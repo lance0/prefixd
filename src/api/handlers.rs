@@ -3613,7 +3613,6 @@ async fn renew_while_waiting(
             && rule.action_params.rate_bps == intent.action_params.rate_bps
             && rule.action_params.dscp == intent.action_params.dscp
             && rule.match_criteria == intent.match_criteria
-            && rule.pop == intent.pop
             && rule.customer_id == intent.customer_id
             && rule.service_id == intent.service_id
             && passes(earned))
