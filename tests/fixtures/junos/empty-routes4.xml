@@ -1,0 +1,3 @@
+<rpc-reply xmlns:junos="http://xml.juniper.net/junos/25.4R1.12/junos" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1">
+  <route-information xmlns="http://xml.juniper.net/junos/25.4R0/junos-routing"/>
+</rpc-reply>

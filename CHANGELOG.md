@@ -240,6 +240,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
+  with the standalone `prefixd-router-check` binary. It compares exact UDP
+  host discard rules with read-only route and filter observations on
+  vJunos-router 25.4R1.12.
 - A `possible late add` warning names the matching withdrawal when an
   unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
   expiry. The rule stays in the unknown count. See

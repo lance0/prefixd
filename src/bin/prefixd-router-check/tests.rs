@@ -1,0 +1,222 @@
+use super::netconf::{Reply, frame};
+use super::observation::{authorize, epoch, sample, version};
+use super::*;
+
+// Trimmed NETCONF replies from the two Junos qualification runs. Standalone
+// replays use message-id 1. No credentials or unrelated filter data.
+fn fixture(name: &str) -> Reply {
+    let bytes = std::fs::read_to_string(format!("tests/fixtures/junos/{name}.xml")).unwrap();
+    Reply { bytes, id: 1 }
+}
+
+fn config() -> Config {
+    serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
+}
+
+fn pair() -> [Reply; 8] {
+    [
+        "rib", "firewall", "routes4", "hidden4", "filter4", "routes6", "hidden6", "filter6",
+    ]
+    .map(fixture)
+}
+
+fn get(peer: &str, data: &[Reply]) -> observation::Snapshot {
+    let cfg = config();
+    let guard = epoch(&fixture("uptime"), &fixture(peer), &cfg).unwrap();
+    sample(data, &guard, &cfg)
+}
+
+const KEY: &str = "203.0.113.31,*,proto=17,dstport=9001";
+
+#[test]
+fn both_families_distinguish_install_from_import_refusal() {
+    let s = get("peer", &pair());
+    for (i, hit, refused) in [
+        (0, KEY, "192.0.2.77"),
+        (
+            1,
+            "2001:db8:113::31/128,*,proto=17,dstport=9001",
+            "2001:db8:bad::77/128",
+        ),
+    ] {
+        assert_eq!(s.lookup(i, hit).0, State::Installed);
+        assert_eq!(
+            s.lookup(i, &format!("{refused},*,proto=17,dstport=9001")).0,
+            State::Refused
+        );
+    }
+}
+
+#[test]
+fn same_destination_other_port_is_not_a_match() {
+    let s = get("peer", &pair());
+    assert_eq!(s.lookup(0, &KEY.replace("9001", "9100")).0, State::Missing);
+}
+
+fn empty() -> [Reply; 8] {
+    [
+        "empty-rib",
+        "empty-filter4",
+        "empty-routes4",
+        "empty-routes4",
+        "empty-filter4",
+        "empty-routes4",
+        "empty-routes4",
+        "empty-filter4",
+    ]
+    .map(fixture)
+}
+
+#[test]
+fn named_zero_requires_successful_reads() {
+    let mut data = empty();
+    assert_eq!(get("empty-peer", &data).lookup(0, KEY).0, State::Missing);
+    for i in 0..5 {
+        data[i] = fixture("denied");
+        assert_eq!(
+            get("empty-peer", &data).lookup(0, KEY).0,
+            State::Unknown,
+            "denied index {i}"
+        );
+        data = empty();
+    }
+    data[0].bytes = data[0].bytes.replace("inetflow.0", "other.0");
+    assert_eq!(get("empty-peer", &data).lookup(0, KEY).0, State::Unknown);
+}
+
+fn limit() -> [Reply; 8] {
+    let mut data = empty();
+    // The first run predates the independent instance RPC. Supply its three
+    // known active entries using the later named-count reply shape.
+    for field in ["route", "active"] {
+        data[0].bytes = data[0].bytes.replacen(
+            &format!("irib-{field}-count>0"),
+            &format!("irib-{field}-count>3"),
+            1,
+        );
+    }
+    data[1] = fixture("limit-filter");
+    data[2] = fixture("limit");
+    data[3] = fixture("limit-hidden");
+    data[4] = fixture("limit-filter");
+    data
+}
+
+#[test]
+fn three_of_five_and_queued_active_paths() {
+    let mut data = limit();
+    let s = get("limit-peer", &data);
+    for last in 61..=65 {
+        assert_eq!(
+            s.lookup(0, &KEY.replace(".31", &format!(".{last}"))).0,
+            if last <= 63 {
+                State::Installed
+            } else {
+                State::Missing
+            }
+        );
+    }
+    data[2] = fixture("queued");
+    let key = KEY.replace(".31", ".61");
+    // Even a matching term from an older installation cannot overrule KRT.
+    assert_eq!(get("limit-peer", &data).lookup(0, &key).0, State::Pending);
+    data[1] = fixture("queued-filter");
+    data[4] = fixture("queued-filter");
+    assert_eq!(get("limit-peer", &data).lookup(0, &key).0, State::Pending);
+}
+
+#[test]
+fn reject_partial_foreign_and_mismatched_evidence() {
+    for (index, from, to) in [
+        (0, "irib-active-count>1", "irib-active-count>0"),
+        (2, "198.51.100.10", "198.51.100.11"),
+        (2, "traffic-rate:0:0", "traffic-rate:0:100"),
+        (2, "discard,count", "police,count"),
+        (2, "term:2", "term:N/A"),
+        (2, "rt-entry-count>1", "rt-entry-count>2"),
+        (3, "hidden-route-count>1", "hidden-route-count>0"),
+        (4, "9001", "9002"),
+        (1, "9001", "9002"),
+    ] {
+        let mut data = pair();
+        data[index].bytes = data[index].bytes.replace(from, to);
+        assert_eq!(
+            get("peer", &data).lookup(0, KEY).0,
+            State::Unknown,
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn session_build_and_grant_are_required() {
+    assert!(epoch(&fixture("uptime"), &fixture("down"), &config()).is_err());
+    let mut peer = fixture("peer");
+    peer.bytes = peer
+        .bytes
+        .replace("peer-end-of-rib-received", "peer-end-of-rib-sent");
+    assert!(epoch(&fixture("uptime"), &peer, &config()).is_err());
+    let mut info = fixture("software");
+    version(&info).unwrap();
+    info.bytes = info
+        .bytes
+        .replace("<junos-version>25.4R1.12", "<junos-version>26.1");
+    assert!(version(&info).is_err());
+    let mut auth = fixture("auth");
+    authorize(&auth).unwrap();
+    auth.bytes = auth.bytes.replace(">view<", ">all<");
+    assert!(authorize(&auth).is_err());
+}
+
+#[tokio::test]
+async fn cutoff_and_resource_limits() {
+    let frames = b"<a/>]]>]]>\n<!-- keepalive --><b/>\n]]>]]>";
+    let mut reader = tokio::io::BufReader::with_capacity(1, &frames[..]);
+    assert_eq!(frame(&mut reader).await.unwrap(), "<a/>");
+    assert_eq!(
+        frame(&mut reader).await.unwrap(),
+        "\n<!-- keepalive --><b/>\n"
+    );
+    for name in ["cutoff", "mid-cutoff"] {
+        let b = std::fs::read(format!("tests/fixtures/junos/{name}.txt")).unwrap();
+        assert_eq!(frame(&mut b.as_slice()).await, Err("incomplete_read"));
+    }
+    assert_eq!(
+        frame(&mut vec![b'x'; 4 * 1024 * 1024 + 1].as_slice()).await,
+        Err("size_limit")
+    );
+    for (tag, n) in [("x", 35), ("rt", 4097)] {
+        let body = if tag == "x" {
+            format!("{}{}", "<x>".repeat(n), "</x>".repeat(n))
+        } else {
+            "<rt/>".repeat(n)
+        };
+        let mut info = fixture("software");
+        info.bytes = info.bytes.replace(
+            "</software-information>",
+            &format!("{body}</software-information>"),
+        );
+        // Fail at the offending opening tag even if the server never
+        // sends the frame terminator.
+        assert_eq!(frame(&mut info.bytes.as_bytes()).await, Err("xml_limit"));
+    }
+    let mut info = fixture("software");
+    info.bytes
+        .insert_str(0, "<!DOCTYPE rpc-reply [<!ENTITY test 'x'>]>");
+    assert!(version(&info).is_err());
+}
+
+#[test]
+fn reject_extra_predicates_and_ssh_expansions() {
+    let mut rule:Rule=serde_json::from_str(r#"{"dst_prefix":"203.0.113.31/32","protocol":17,"dst_ports":[9001],"action_type":"discard"}"#).unwrap();
+    assert_eq!(rule.selector(), Some((0, KEY.into())));
+    rule.extra
+        .insert("src_ports".into(), serde_json::json!([53]));
+    assert!(rule.selector().is_none());
+    let mut c = config();
+    assert!(c.valid());
+    for bad in ["/test/%h", "/known other", "/keys/${HOME}", "-oOther"] {
+        c.known_hosts = bad.into();
+        assert!(!c.valid());
+    }
+}
