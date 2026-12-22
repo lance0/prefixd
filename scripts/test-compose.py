@@ -628,6 +628,7 @@ def calls(name):
 if args[1] == "ps":
     print("running")
 elif "bash" in args:
+    sys.stdin.read()
     path, victim, port, jq = args[-4:]
     if path.startswith("/v1/config"):
         body = {"settings": {"mode": "dry-run"}}
