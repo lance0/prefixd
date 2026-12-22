@@ -39,8 +39,9 @@ pub struct RateSteps {
 #[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
 pub struct AttackSeries {
     pub victim_ip: String,
-    /// The name in the report with the highest rate shown. UDP floods and
-    /// amplification of one victim are one attack.
+    /// The name in the report with the highest `bps` shown, or the highest `pps`
+    /// if there is no `bps`. UDP floods and amplification of one victim are one
+    /// attack.
     pub vector: AttackVector,
     /// The newest report with a rate. Later values repeat an earlier report.
     pub last_report_at: DateTime<Utc>,
@@ -212,8 +213,11 @@ impl RateWindow {
                         .or(held.filter(|(since, _)| step - since < self.hold));
                     if let (Some((_, row)), Ok(step)) = (*held, usize::try_from(step)) {
                         shown[metric][step] = shown[metric][step].max(row.rates()[metric]);
+                        // Only the shown metric ranks: the other may have ended.
+                        let mut rate = [None; 2];
+                        rate[metric] = row.rates()[metric];
                         let name = row.vector.as_str();
-                        highest = highest.max(Some((row.rates(), row.reported_at, name)));
+                        highest = highest.max(Some((rate, row.reported_at, name)));
                     }
                 }
                 // The step keeps its report, but an unban after it ends the rest.
@@ -496,6 +500,28 @@ mod tests {
             [(0, None), (3, Some(9)), (18, None)]
         );
         assert_eq!(both.series[0].vector, UdpAmplification);
+    }
+
+    #[test]
+    fn a_rate_that_is_not_shown_does_not_give_the_name() {
+        let answer = fold(vec![
+            ban("a", V4, UdpFlood, -14, [9, 7]),
+            ban("a", V4, UdpAmplification, -13, [8, -1]),
+        ]);
+        assert_eq!(changes(&answer.total.bps), [(0, Some(8)), (2, None)]);
+        assert_eq!(changes(&answer.total.pps), [(0, Some(7)), (1, None)]);
+        assert_eq!(answer.series[0].vector, UdpAmplification);
+    }
+
+    /// The flood's rates come from two reports: 9 with 1 and 1 with 9.
+    #[test]
+    fn packets_do_not_break_a_tie_in_bits() {
+        let newer = StepRates {
+            reported_at: Some(at(3 * 60 + 20)),
+            ..ban("a", V4, UdpAmplification, 3, [9, 5])
+        };
+        let answer = fold(vec![ban("a", V4, UdpFlood, 3, [9, 9]), newer]);
+        assert_eq!(answer.series[0].vector, UdpAmplification);
     }
 
     #[test]

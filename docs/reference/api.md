@@ -1321,15 +1321,18 @@ The example shows two of the 60 values in each list.
 - **A value repeats** until the source's next report, its unban or 15 minutes
   (`hold_seconds`), because many detectors report an attack once.
   `last_report_at` is the newest report with a rate from any source: later
-  values repeat an earlier report.
+  values repeat an earlier report. A step keeps only its highest report, and
+  that value is what repeats, also when the source sent a lower one later in the
+  same step, even after an unban.
 - **`null` is not zero.** It means that no report counts in that step. A
   reported `0` stays `0`. `bps` and `pps` are separate, and a missing one is
   never calculated from the other.
 - **One attack is one victim and one vector.** `udp_flood` and
   `udp_amplification` of a victim are the same attack, as for an unban, and
-  `vector` is the name in the report with the highest `bps`, then `pps`; the
-  newest wins a tie. A prefix and a host inside it are separate attacks, and so
-  is `unknown`, so `total` can count the same traffic twice.
+  `vector` is the name in the report with the highest `bps` shown, or the
+  highest `pps` if there is no `bps`; the newest wins a tie. A prefix and a host
+  inside it are separate attacks, and so is `unknown`, so `total` can count the
+  same traffic twice.
 - **Sources are not added up.** The value of a step is the highest report of
   each source in it, and then the highest source. Two sources that each see a
   part of an attack therefore show less than the sum.

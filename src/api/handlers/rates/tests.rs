@@ -122,6 +122,15 @@ fn events() -> Vec<AttackEvent> {
             5 * MINUTE,
             Some(19 * G),
         ),
+        // An unban and a lower report in the step of the first one.
+        unban("c", "198.51.100.0/24", "syn_flood", 5 * MINUTE + 20),
+        ban(
+            "c",
+            "198.51.100.0/24",
+            "syn_flood",
+            5 * MINUTE + 40,
+            Some(5 * G),
+        ),
         unban("c", "198.51.100.0/24", "syn_flood", 12 * MINUTE),
         // The first and the last instant that count, and their neighbors.
         ban("c", "192.0.2.1", "syn_flood", first, Some(18 * G)),
@@ -248,7 +257,8 @@ async fn postgres_and_the_mock_give_the_same_answer() {
         json!(at(25 * 60 + 5)),
         "when it arrived"
     );
-    // The size in an unban is not a report.
+    // A step keeps only its highest report, and that one repeats. The size in an
+    // unban is not a report.
     let prefix = &hour["series"][2];
     assert_eq!([11, 12].map(|step| bps(prefix, step)), [Some(19), None]);
     let edges = [&hour["series"][3], &hour["series"][4]].map(|s| [0, 1, 58, 59].map(|k| bps(s, k)));
