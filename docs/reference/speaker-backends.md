@@ -757,9 +757,14 @@ the same turn. A silent speaker uses the whole budget on the first attempt.
 Reconciliation retries unfinished work from durable intent on a later pass.
 
 While active, a one-second expiry tick withdraws this POP's due rules without a
-full pass; standby does no expiry work and the tick does not change withdrawal
-retry or attribution. A failed read or delete pauses the check until the next
-normal pass, while a failed save skips only that row.
+full pass. During a long FlowSpec or blackhole repair pass, the same check also
+runs between repair candidates, at most once per second and outside the
+lifecycle mutex, so a slow speaker does not hold expiry until the pass ends.
+Orphan cleanup does not run the check, so its deletes can delay expiry by their
+own mutation budget. Standby does no expiry work and these checks do not change
+withdrawal retry or attribution. A failed read or delete stops further checks
+for that pass and pauses expiry ticks until the next normal pass, while a
+failed save skips only that row.
 
 ### Scheduler database waits
 
@@ -783,11 +788,11 @@ present blackhole is a run error and does not increment
 `prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
 as a repair. A missing commit reply is logged as `database
 commit outcome unknown` with the `operation` and the mitigation, event or signal
-group ID; check the stored state and audit. During expiry work (a pass or the
-on-time tick), the warning `withdrawal completion not confirmed` can follow it
-with the mitigation and operation IDs. An orphan delete can succeed without an
-audit if recording it fails; check the local RIB before intervening. An audit
-failure does not undo an accepted add.
+group ID; check the stored state and audit. During expiry work (a pass, the
+on-time tick or a between-repair check), the warning `withdrawal completion not
+confirmed` can follow it with the mitigation and operation IDs. An orphan
+delete can succeed without an audit if recording it fails; check the local RIB
+before intervening. An audit failure does not undo an accepted add.
 
 A detector ban gets the same five seconds once for all of its rules, with the
 last second kept for a blackhole's add audit and the event outcome. See

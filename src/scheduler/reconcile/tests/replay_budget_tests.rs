@@ -821,8 +821,9 @@ async fn repair_pass(reconciler: &ReconciliationLoop, blackhole: bool) -> anyhow
         let mut readd = false;
         let mut readd_failed = false;
         let mut observe = None;
+        let turn = reconciler.fence.begin_turn().unwrap();
         reconciler
-            .sync_blackholes_with(&mut readd, &mut readd_failed, &mut observe)
+            .sync_blackholes_with(&turn, &mut readd, &mut readd_failed, &mut observe, None)
             .await
     } else {
         reconciler.sync_announcements().await
