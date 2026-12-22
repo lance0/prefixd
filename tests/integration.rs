@@ -17239,6 +17239,38 @@ mod list_filter_validation {
     }
 
     #[tokio::test]
+    async fn invalid_audit_filters_name_the_field_before_reading() {
+        let app = unavailable_router().await;
+        let oversized = "a".repeat(257);
+        for (field, value) in [
+            ("actor_type", "admin"),
+            ("operation_id", "not-a-uuid"),
+            ("victim_ip", "not-an-ip"),
+            ("victim_ip", "192.0.2.1/24"),
+            ("victim_ip", "192.0.2.1&q=192.0.2.2"),
+            ("include_actions", "sometimes"),
+        ]
+        .into_iter()
+        .chain(
+            ["action", "actor_id", "q", "target_type", "target_id"]
+                .into_iter()
+                .flat_map(|field| ["", "%00", oversized.as_str()].map(|v| (field, v))),
+        ) {
+            let path = format!("/v1/audit?{field}={value}");
+            let response = get(&app, &path, None).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let error = body(response).await;
+            assert!(
+                error["details"]["reason"]
+                    .as_str()
+                    .unwrap_or_else(|| error["error"].as_str().unwrap())
+                    .contains(field),
+                "{path}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn authentication_and_audit_role_precede_filter_validation() {
         let tokens = Arc::new(MockRepository::new());
         tokens.insert_token(

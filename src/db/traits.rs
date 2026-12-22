@@ -137,10 +137,25 @@ pub struct ObservedPage {
     pub oldest_kept: Option<DateTime<Utc>>,
 }
 
+/// Read-time projection only. The original evidence never changes.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AuditListEntry {
+    #[serde(flatten)]
+    pub entry: AuditEntry,
+    /// Recorded address or network, falling back to the targeted mitigation.
+    pub victim_ip: Option<String>,
+}
+
 /// Audit-only filters, applied before tuple pagination.
 #[derive(Debug, Clone, Default)]
 pub struct AuditListParams {
     pub pagination: ListParams,
+    pub action: Option<String>,
+    pub actor_type: Option<String>,
+    pub actor_id: Option<String>,
+    pub operation_id: Option<String>,
+    pub victim_ip: Option<String>,
+    pub query: Option<String>,
     /// Exact case-sensitive target type, e.g. `mitigation`.
     pub target_type: Option<String>,
     /// Exact case-sensitive target identifier.
@@ -298,7 +313,7 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist, health counts, schema version, FlowSpec quota/rate reads and
+    /// safelist, health counts, schema version, audit pages and actions, FlowSpec quota/rate reads and
     /// active quota usage snapshots by an absolute deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
@@ -548,8 +563,10 @@ pub trait RepositoryTrait: Send + Sync {
             ..Default::default()
         })
         .await
+        .map(|rows| rows.into_iter().map(|r| r.entry).collect())
     }
-    async fn list_audit_filtered(&self, params: &AuditListParams) -> Result<Vec<AuditEntry>>;
+    async fn list_audit_filtered(&self, params: &AuditListParams) -> Result<Vec<AuditListEntry>>;
+    async fn audit_actions(&self) -> Result<Vec<String>>;
 
     // Mitigations
     /// Raw persistence for fixtures/imports; bypasses quota admission and audit.

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
   shows how to carry roles and settings before the restore. Changing the
   selector alone does not migrate data.
+- **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
+  Older controllers ignore new filters.
+  Allow two extra PostgreSQL connections per controller for searches.
 - **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
   PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
   prefixd does not check the server version and still starts against 14 or 15;
@@ -299,6 +302,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
+  `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
+  recorded operation ID and victim address, and accept literal searches.
+  Address searches include actions linked through the mitigation, such as
+  withdrawal and expiry. Request `include_actions=true` for recorded actions.
+  Searches wait up to the five-second read deadline, then return `503`.
+  A rule's own audit trail doesn't wait for a search slot.
 - **Review configuration changes before saving.** Playbook, alerting and
   correlation editors in the dashboard open one review dialog before sending a
   save. It names playbook mode, action, addition, removal and order changes;
