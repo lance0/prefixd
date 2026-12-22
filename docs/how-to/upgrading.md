@@ -191,6 +191,45 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+### Check detector sources and sizes
+
+Before upgrading, check that no detector sends a blank `source`, a negative
+`bps` or `pps`, or a NUL character in its source, event ID or raw payload. Check
+too that no signal adapter sends an event ID over 1024 bytes. A ban with one of
+these now gets
+[`400 validation_failed`](../reference/api.md#refused-values). Earlier releases
+accepted a blank source or a negative size and answered a NUL with a `503`,
+or a `500` on the corroborator route. A very long adapter event ID also got a
+`503`. An unban now drops a negative size, an out-of-range confidence, more than
+64 source ports or raw details that contain NUL, so none of them stops a
+withdrawal. It still needs a usable source. An event ID is optional except where
+the adapter requires one, but any ID sent must be valid.
+
+An Alertmanager or FastNetMon hostgroup unban repeats its ban's event ID. If a
+live rule came from an adapter ID over 1024 bytes that an earlier release could
+store, its unban is now refused. Withdraw the rule by hand or let it expire.
+
+Fix the sender, because none of the documented senders resends these:
+
+- The bundled FastNetMon script logs the `400` and exits 1.
+- Alertmanager and generic webhook senders get HTTP 200 with the error in
+  `results[]`, so alert on `failed`. If another item in the same request has a
+  server error, the whole request gets `503` and a resend includes the bad item
+  again. That item fails the same way each time and stores nothing.
+- `/v1/events` clients get `400`, and batch clients get `207` with the item
+  marked `rejected`. Don't resend either.
+
+A ban that was stored but failed before it made a rule can still be resent after
+the upgrade with the same source and event ID. If the new request is valid,
+prefixd [continues with the stored event](../reference/api.md#interrupted-ban-retries),
+including its original sizes.
+
+Only an Admin credential, a verified mTLS client or auth mode `none` could send a
+blank source. If one did, its detector can no longer unban the rules it created.
+They still expire at their TTL. To remove one sooner, find its event with a blank
+`source` in `GET /v1/events`, take the rule IDs from `outcome_mitigation_ids` and
+[withdraw each one](../reference/api.md#withdraw-mitigation) with a reason.
+
 ### Handle awaiting_corroboration in detector clients
 
 If your client matches `accepted`, handle `awaiting_corroboration` separately.

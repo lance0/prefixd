@@ -17406,23 +17406,14 @@ async fn confidence_http_rejections_preserve_state_and_same_id_retry() {
         let (status, response) =
             post_confidence_json(&app, "/v1/events", confidence_event(&id, "0.9", "ban")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
-        // The original active rule must survive an invalid unban with the same ID.
-        let before = confidence_state_snapshot(&state).await;
-        let (status, _) =
+        // Confidence picks no rule, so a bad one never stops the unban.
+        let (status, response) =
             post_confidence_json(&app, "/v1/events", confidence_event(&id, value, "unban")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(confidence_state_snapshot(&state).await, before);
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["status"], "withdrawn", "{response}");
+        let reader = state.announcer.reader().unwrap();
+        assert!(reader.list_active().await.unwrap().is_empty());
     }
-    assert!(
-        !state
-            .announcer
-            .reader()
-            .unwrap()
-            .list_active()
-            .await
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[tokio::test]
