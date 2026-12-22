@@ -4,7 +4,7 @@ import type { ConfigPlaybook } from "@/lib/api"
 import { playbookMode } from "@/lib/playbook-mode"
 
 export const OBSERVING_LIVE_REPORTS_NOTE =
-  "prefixd does not yet record what an observing playbook would have done with live reports."
+  "prefixd records what an observing playbook would have done with live reports. This page does not show it yet; read it from the API."
 
 export function ObservingPlaybooksSummary({ playbooks }: { playbooks: ConfigPlaybook[] }) {
   let count = 0

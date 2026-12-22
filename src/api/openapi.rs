@@ -68,6 +68,7 @@ use crate::error::ApiErrorCode;
         super::handlers::bulk_withdraw_mitigations,
         super::handlers::bulk_acknowledge_mitigations,
         super::handlers::list_events,
+        super::handlers::list_observed_rules,
         super::handlers::list_audit,
         super::handlers::get_stats,
         super::handlers::list_pops,
