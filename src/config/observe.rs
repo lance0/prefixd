@@ -36,12 +36,30 @@ pub struct ObserveSwitch {
     pub may_match_nothing: bool,
 }
 
+/// One takeover the operator saw and accepts, in the words of the report.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedTakeover {
+    /// The playbook that moves to observe.
+    pub playbook: String,
+    /// The playbook that may answer its reports.
+    pub takes_over: String,
+    /// `discard` or `blackhole`.
+    pub action: String,
+}
+
 impl ObserveSwitch {
-    /// Discard and blackhole playbooks that may take over and are not in `confirmed`.
-    pub fn needs_confirmation(&self, confirmed: &[String]) -> bool {
-        self.may_take_over
-            .iter()
-            .any(|next| next.action != "police" && !confirmed.contains(&next.playbook))
+    /// Whether a discard or blackhole that may take over is not in `confirmed`
+    /// exactly as reported. A police takeover needs no confirmation.
+    pub fn needs_confirmation(&self, confirmed: &[ConfirmedTakeover]) -> bool {
+        self.may_take_over.iter().any(|next| {
+            next.action != "police"
+                && !confirmed.iter().any(|seen| {
+                    seen.playbook == self.playbook
+                        && seen.takes_over == next.playbook
+                        && seen.action == next.action
+                })
+        })
     }
 
     pub fn warning(&self) -> String {
@@ -66,17 +84,14 @@ impl Playbook {
         self.mode == Some(PlaybookMode::Observe)
     }
 
-    /// Identifies the policy without its name and mode, so an edit starts new
-    /// observation totals and a switch or rename does not.
-    pub(crate) fn policy_hash(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let policy = Self {
-            name: String::new(),
-            mode: None,
-            ..self.clone()
+    /// The same name and policy, whatever the modes.
+    fn same_except_mode(&self, other: &Self) -> bool {
+        let mode = None;
+        let bare = |book: &Self| Self {
+            mode,
+            ..book.clone()
         };
-        let bytes = serde_json::to_vec(&policy).expect("a playbook serializes");
-        hex::encode(Sha256::digest(bytes))
+        bare(self) == bare(other)
     }
 
     fn first_action(&self) -> &'static str {
@@ -95,9 +110,11 @@ impl Playbook {
         }
     }
 
-    /// Without a reported library port, such a step falls back to `udp_flood`.
+    /// Without a reported library port, such a step answers nothing and the
+    /// event falls back to `udp_flood`.
     fn uses_event_ports(&self) -> bool {
-        self.steps.iter().flat_map(|step| &step.rules).any(|rule| {
+        let first = self.steps.first();
+        first.into_iter().flat_map(|step| &step.rules).any(|rule| {
             matches!(
                 rule.match_criteria.src_ports,
                 Some(SrcPortsSpec::FromEvent(_))
@@ -157,17 +174,16 @@ impl Playbooks {
         self
     }
 
-    /// Playbooks a save must give a `mode`: a client that predates the field
-    /// would otherwise turn observing playbooks into enforcing ones. While one
-    /// observes, an unknown name counts too, because it may be a rename.
+    /// While a playbook observes, a save must name every mode: a client that
+    /// predates the field would otherwise enforce the observing policy, under
+    /// its own name or another.
     pub(crate) fn missing_mode_errors(&self, running: &Self) -> Vec<String> {
         if running.observing().next().is_none() {
             return Vec::new();
         }
-        self.playbooks
-            .iter()
-            .enumerate()
-            .filter(|(_, book)| book.mode.is_none() && running.enforced_named(&book.name).is_none())
+        let missing = self.playbooks.iter().enumerate();
+        missing
+            .filter(|(_, book)| book.mode.is_none())
             .map(|(i, _)| {
                 format!(
                     "playbook[{i}]: mode is required, enforce or observe, while a playbook observes"
@@ -176,35 +192,60 @@ impl Playbooks {
             .collect()
     }
 
-    /// Playbooks in both lists whose mode differs, with the new mode.
+    /// Whether `new` moves a playbook to observe, or adds or edits an observing
+    /// one, and also changes what the others enforce. A moved playbook could
+    /// then hide behind a rename or an edit, so no report would name it.
+    pub(crate) fn mixes_a_switch(&self, new: &Self) -> bool {
+        let known = |book: &Playbook| self.observing().any(|old| old.same_except_mode(book));
+        if new.observing().all(known) {
+            return false;
+        }
+        let enforced = |name: &str| self.enforced_named(name).is_some();
+        let kept: Vec<_> = new
+            .playbooks
+            .iter()
+            .filter(|book| !book.is_observing() || enforced(&book.name))
+            .collect();
+        let running: Vec<_> = self
+            .playbooks
+            .iter()
+            .filter(|b| !b.is_observing())
+            .collect();
+        kept.len() != running.len()
+            || !kept
+                .iter()
+                .zip(&running)
+                .all(|(new, old)| new.same_except_mode(old))
+    }
+
+    /// Playbooks in both lists whose mode differs, with the new mode. Audit
+    /// entries and switch reports both come from this list.
     pub(crate) fn mode_changes(&self, new: &Self) -> Vec<(String, PlaybookMode)> {
         let changed = |book: &Playbook| {
-            let old = self.playbooks.iter().find(|old| old.name == book.name)?;
-            (old.is_observing() != book.is_observing()).then(|| {
-                let mode = book.mode.unwrap_or(PlaybookMode::Enforce);
+            let kept = new.playbooks.iter().find(|new| new.name == book.name)?;
+            (kept.is_observing() != book.is_observing()).then(|| {
+                let mode = kept.mode.unwrap_or(PlaybookMode::Enforce);
                 (book.name.clone(), mode)
             })
         };
-        new.playbooks.iter().filter_map(changed).collect()
+        self.playbooks.iter().filter_map(changed).collect()
     }
 
-    /// Playbooks that enforce here and only observe in `new`, also when renamed
-    /// in the same edit.
-    pub fn observe_switches(&self, new: &Self) -> Vec<ObserveSwitch> {
+    /// What may happen to the reports of each playbook that `changes` moves to
+    /// observe.
+    pub(crate) fn observe_switches(
+        &self,
+        new: &Self,
+        changes: &[(String, PlaybookMode)],
+    ) -> Vec<ObserveSwitch> {
         let switched = |book: &Playbook| {
-            let kept = new.playbooks.iter().find(|new| new.name == book.name);
-            kept.map_or_else(
-                || {
-                    let hash = book.policy_hash();
-                    new.observing().any(|new| new.policy_hash() == hash)
-                },
-                Playbook::is_observing,
-            )
+            let moved =
+                |(name, mode): &(String, _)| *name == book.name && *mode == PlaybookMode::Observe;
+            changes.iter().any(moved)
         };
-        self.playbooks
-            .iter()
-            .enumerate()
-            .filter(|(_, book)| !book.is_observing() && switched(book))
+        let books = self.playbooks.iter().enumerate();
+        books
+            .filter(|(_, book)| switched(book))
             .map(|(i, book)| takeover(book, &self.playbooks[..i], new))
             .collect()
     }
@@ -223,9 +264,9 @@ impl Playbooks {
 /// Enforced playbooks of `new` that may select a report `book` matches.
 /// `ahead` came before it, so what those match never reached `book`.
 fn takeover(book: &Playbook, ahead: &[Playbook], new: &Playbooks) -> ObserveSwitch {
-    let mut found: Vec<Takeover> = Vec::new();
-    // Returns the playbook that matches everything `wanted` does, if any.
-    let mut walk = |wanted: &PlaybookMatch, ahead: &[Playbook]| {
+    // The playbooks that may answer `wanted`, and whether one covers all of it.
+    let walk = |wanted: &PlaybookMatch, ahead: &[Playbook]| {
+        let mut found = Vec::new();
         for next in new.playbooks.iter().filter(|next| !next.is_observing()) {
             let had_priority = ahead.iter().any(|old| {
                 !old.is_observing()
@@ -235,33 +276,39 @@ fn takeover(book: &Playbook, ahead: &[Playbook], new: &Playbooks) -> ObserveSwit
             if had_priority || !next.match_criteria.may_overlap(wanted) {
                 continue;
             }
-            found.push(Takeover {
-                playbook: next.name.clone(),
-                action: next.first_action(),
-            });
+            found.push(next);
             if next.match_criteria.covers(wanted) {
-                return Some(next);
+                return (found, true);
             }
         }
-        None
+        (found, false)
     };
     let wanted = &book.match_criteria;
-    let mut covered = walk(wanted, ahead);
-    // An amplification report that nothing answered is tried again as
-    // `udp_flood`, from the top of the file (ADR 028).
+    let (mut found, mut covered) = walk(wanted, ahead);
+    // An amplification report falls back to `udp_flood`, from the top of the
+    // file, when no playbook matches it or when the first match needs library
+    // ports it did not send (ADR 028). If `book` needed them too, the reports
+    // without them fell back before.
+    let needs_ports = |next: &&Playbook| next.uses_event_ports();
     if wanted.vector == AttackVector::UdpAmplification
-        && covered.is_none_or(Playbook::uses_event_ports)
+        && (!covered || !book.uses_event_ports() && found.iter().any(needs_ports))
     {
         let flood = PlaybookMatch {
             vector: AttackVector::UdpFlood,
             ..wanted.clone()
         };
-        covered = walk(&flood, &[]);
+        let (floods, all) = walk(&flood, &[]);
+        found.extend(floods);
+        covered = all;
     }
+    let takeover = |next: &Playbook| Takeover {
+        playbook: next.name.clone(),
+        action: next.first_action(),
+    };
     ObserveSwitch {
         playbook: book.name.clone(),
-        may_match_nothing: covered.is_none(),
-        may_take_over: found,
+        may_match_nothing: !covered,
+        may_take_over: found.into_iter().map(takeover).collect(),
     }
 }
 
@@ -280,7 +327,8 @@ mod tests {
         let running = Playbooks::from_yaml(&yaml).unwrap();
         let mut new = running.clone();
         new.playbooks[switched].mode = Some(PlaybookMode::Observe);
-        let mut switches = running.observe_switches(&new);
+        let changes = running.mode_changes(&new);
+        let mut switches = running.observe_switches(&new, &changes);
         assert_eq!(switches.len(), 1);
         let found = switches.remove(0);
         let next = |next: Takeover| (next.playbook, next.action.to_string());
@@ -326,5 +374,21 @@ mod tests {
             ("amplified", "vector: udp_amplification", police),
         ];
         assert_eq!(switch(&books, 1), (named(&[("flood", "discard")]), false));
+        // One playbook on the way needs library ports. An event without them
+        // falls back past the catch-all below it.
+        let mut books = vec![
+            ("mine", "vector: udp_amplification, source: a", police),
+            (
+                "ports",
+                "vector: udp_amplification, min_bps: 1000",
+                "rules: [{match: {src_ports: from_event}, action: police, rate_bps: 1000000}]",
+            ),
+            ("rest", "vector: udp_amplification", police),
+        ];
+        let next = [("ports", "police"), ("rest", "police")];
+        assert_eq!(switch(&books, 0), (named(&next), true));
+        books.push(("flood", "vector: udp_flood", "action: discard"));
+        let next = [next[0], next[1], ("flood", "discard")];
+        assert_eq!(switch(&books, 0), (named(&next), false));
     }
 }

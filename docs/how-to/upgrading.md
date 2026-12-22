@@ -617,11 +617,11 @@ to `playbooks.yaml`, never the default.
 
 `GET /v1/config/playbooks` returns `mode` for every playbook. A client that
 saves playbooks must send the field back. While a playbook observes, a save that
-leaves it out for that playbook or for a new name returns `400`.
+leaves it out for any playbook returns `400`.
 
 Older versions refuse a file that contains `mode`. Before you go back to one,
 **delete each observing playbook**. Removing only its `mode` line makes the
-older version enforce it.
+older version enforce it. Then remove any `mode: enforce` lines you added by hand.
 
 ### Check playbook order and matchers
 

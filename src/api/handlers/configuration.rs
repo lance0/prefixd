@@ -14,7 +14,7 @@ use super::{AppError, ErrorResponse};
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
-use crate::config::{ConfigReadFailure, ConfigWriteError};
+use crate::config::{ConfigReadFailure, ConfigWriteError, ConfirmedTakeover};
 use crate::error::{ApiErrorCode, PrefixdError};
 use crate::fence::Turn;
 use crate::state::{ConfigRevisionError, ReloadError};
@@ -91,6 +91,9 @@ pub struct ReloadResponse {
     /// Playbooks that enforced before this reload and now only observe. The file
     /// is the operator's own edit, so a reload reports and never refuses.
     observe_switches: Vec<SwitchReport>,
+    /// The file also changed other playbooks, so a renamed or edited playbook
+    /// that now observes may be missing from `observe_switches`.
+    observe_switches_incomplete: bool,
     /// Reload timestamp
     timestamp: String,
 }
@@ -123,15 +126,12 @@ pub async fn reload_config(
                 .with_label_values(&["success"])
                 .inc();
             audit_mode_changes(&state, &operator.username, &report.mode_changes).await;
-            let live = if report.observe_switches.is_empty() {
-                None
-            } else {
-                read_live_rules(&state).await
-            };
+            let live = read_live_rules(&state, &report.observe_switches).await;
             Ok(Json(ReloadResponse {
                 reloaded: report.reloaded,
                 restart_required: report.restart_required,
                 observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
+                observe_switches_incomplete: report.observe_switches_incomplete,
                 timestamp: chrono::Utc::now().to_rfc3339(),
             })
             .into_response())
@@ -370,10 +370,10 @@ pub struct UpdatePlaybooksRequest {
     #[serde(default)]
     #[schema(required = true)]
     revision: String,
-    /// Names of the discard and blackhole playbooks that may take over the
-    /// reports of a playbook this save moves to observe, as the refusal lists them.
+    /// Every discard and blackhole takeover in the refusal's or the check's
+    /// `observe_switches`, exactly as reported.
     #[serde(default)]
-    confirm_takeover: Vec<String>,
+    confirm_takeover: Vec<ConfirmedTakeover>,
     /// Check everything and report `observe_switches`, but save nothing. The
     /// answer then carries the running playbooks and revision.
     #[serde(default)]
@@ -387,7 +387,7 @@ pub struct UpdatePlaybooksRequest {
     request_body = UpdatePlaybooksRequest,
     responses(
         (status = 200, description = "Updated playbook definitions", body = ConfigPlaybooksResponse),
-        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, revision is missing, or mode is missing while a playbook observes"),
+        (status = 400, description = "Validation failed, the serialized configuration exceeds 4 MiB, revision is missing, mode is missing while a playbook observes, or a switch to observe is mixed with other playbook changes"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required. Or takeover_unconfirmed; details.observe_switches lists what may take over. Nothing was written", body = ErrorResponse),
@@ -429,39 +429,42 @@ pub async fn update_playbooks(
         check_only,
     } = body;
     let mut new_playbooks = Playbooks { playbooks };
-    // Before the write lock, which every ban's playbook read waits for.
-    let live = if new_playbooks.observing().next().is_some() {
-        read_live_rules(&state).await
-    } else {
-        None
-    };
-
-    // Serialize concurrent updates and keep in-memory state consistent with disk updates.
-    let mut playbooks_guard = state.playbooks.write().await;
     let playbooks_path = state.playbooks_path();
-    if let Err(error) =
-        state.check_config_revision("playbooks", &revision, &playbooks_guard, &playbooks_path)
-    {
-        return Ok(config_revision_refused("playbooks", error));
-    }
 
-    // Names first: other errors may repeat an unchecked one.
+    // Check and report on a snapshot. Every ban's playbook read waits for the
+    // write lock, so only the revision check and the write happen under it.
+    let running = {
+        let guard = state.playbooks.read().await;
+        if let Err(error) =
+            state.check_config_revision("playbooks", &revision, &guard, &playbooks_path)
+        {
+            return Ok(config_revision_refused("playbooks", error));
+        }
+        guard.value.clone()
+    };
     let mut errors = check_playbooks(&state, &new_playbooks);
-    errors.extend(new_playbooks.missing_mode_errors(&playbooks_guard));
+    errors.extend(new_playbooks.missing_mode_errors(&running));
+    if running.mixes_a_switch(&new_playbooks) {
+        errors.push(
+            "a save that moves a playbook to observe, or adds or edits an observing one, cannot change, add, remove, rename or reorder other playbooks; save those edits separately"
+                .into(),
+        );
+    }
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
     }
     new_playbooks.normalize_modes();
-    let mode_changes = playbooks_guard.mode_changes(&new_playbooks);
-    let switches = playbooks_guard.observe_switches(&new_playbooks);
+    let mode_changes = running.mode_changes(&new_playbooks);
+    let switches = running.observe_switches(&new_playbooks, &mode_changes);
+    let live = read_live_rules(&state, &switches).await;
     let observe_switches = report_switches(switches, &confirm_takeover, live.as_deref());
     if check_only {
-        let running = playbooks_guard.value.clone().with_explicit_modes();
-        let revision = playbooks_guard.revision.clone();
-        drop(playbooks_guard);
+        if let Err(error) = new_playbooks.to_checked_yaml() {
+            return Ok(config_write_refused("playbooks", error));
+        }
         return Ok(Json(ConfigPlaybooksResponse {
             total_playbooks: running.playbooks.len(),
-            playbooks: running.playbooks,
+            playbooks: running.with_explicit_modes().playbooks,
             loaded_at: state.playbooks_loaded_at.read().await.to_rfc3339(),
             revision,
             observe_switches,
@@ -477,7 +480,7 @@ pub async fn update_playbooks(
             Json(
                 ErrorResponse::new(
                     ApiErrorCode::TakeoverUnconfirmed,
-                    "a discard or blackhole playbook may take over; name it in confirm_takeover to save",
+                    "a discard or blackhole playbook may take over; list each takeover in confirm_takeover to save",
                 )
                 .with_details(serde_json::json!({ "observe_switches": observe_switches })),
             ),
@@ -485,6 +488,13 @@ pub async fn update_playbooks(
             .into_response());
     }
 
+    // The same revision means the same running list as the snapshot.
+    let mut playbooks_guard = state.playbooks.write().await;
+    if let Err(error) =
+        state.check_config_revision("playbooks", &revision, &playbooks_guard, &playbooks_path)
+    {
+        return Ok(config_revision_refused("playbooks", error));
+    }
     if let Err(error) = turn.ensure_request() {
         return Ok(AppError(error).into_response());
     }
@@ -1104,6 +1114,55 @@ mod tests {
                 assert_eq!(future.1["details"]["reason"], "version_changed");
             }
         }
+    }
+
+    /// Checks run on a snapshot, so a change made since then must still win: the
+    /// revision is checked again under the write lock. A check of a list too
+    /// large to save fails like the save.
+    #[tokio::test]
+    async fn a_change_after_the_snapshot_refuses_the_save() {
+        let (dir, state) = test_state();
+        let mut playbooks: Playbooks =
+            crate::config::parse_yaml(include_str!("../../../configs/playbooks.yaml")).unwrap();
+        let revision = state.playbooks.read().await.revision.clone();
+        let save = |playbooks: &Playbooks, revision: &str, check_only| {
+            Box::pin(update_playbooks(
+                State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
+                admin(),
+                Ok(ApiJson(UpdatePlaybooksRequest {
+                    playbooks: playbooks.playbooks.clone(),
+                    revision: revision.into(),
+                    confirm_takeover: Vec::new(),
+                    check_only,
+                })),
+            ))
+        };
+        let path = dir.path().join("playbooks.yaml");
+        // The save has checked its snapshot and waits to write.
+        let reading = state.playbooks.read().await;
+        let mut waiting = save(&playbooks, &revision, false);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        std::fs::write(&path, "playbooks: []\n").unwrap();
+        drop(reading);
+        let (status, body) = finish(waiting).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"playbooks: []\n");
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            finish(save(&playbooks, &revision, false)).await.0,
+            StatusCode::OK
+        );
+        let saved = std::fs::read(&path).unwrap();
+        let revision = state.playbooks.read().await.revision.clone();
+        playbooks.playbooks[0].match_criteria.source = Some("a".repeat(5 << 20));
+        for check_only in [true, false] {
+            let (status, body) = finish(save(&playbooks, &revision, check_only)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{check_only}");
+            assert_eq!(body["code"], "validation_failed", "{check_only}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 
     /// Loses the fence, or loses and retakes it, while `request` waits for a

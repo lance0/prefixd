@@ -330,7 +330,7 @@ lines are human-only. A successful health read still exits 0 when status is
 `degraded`; exit codes describe request success, not health.
 
 When playbooks only [observe](configuration.md#observe-a-playbook-before-enforcing-it),
-status prints `Observing, no rules installed:` with their names. JSON lists them
+status prints `Observing, installs no new rules:` with their names. JSON lists them
 in `observing_playbooks`.
 
 In dry-run mode, a simulated mitigation is local intent and is not announced.
@@ -1282,7 +1282,8 @@ prefixdctl reload
 When the reload switched a playbook to
 [observe](configuration.md#observe-a-playbook-before-enforcing-it), a
 `Now observing:` line names what may answer its reports instead and how many of
-its live rules stay in place.
+its live rules stay in place. If other playbooks changed in the same edit, a
+line says that the list may be incomplete.
 
 When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 

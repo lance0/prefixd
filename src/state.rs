@@ -745,7 +745,13 @@ impl AppState {
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
         let mode_changes = playbooks_guard.mode_changes(&playbooks);
-        let observe_switches = playbooks_guard.observe_switches(&playbooks);
+        let observe_switches = playbooks_guard.observe_switches(&playbooks, &mode_changes);
+        let observe_switches_incomplete = playbooks_guard.mixes_a_switch(&playbooks);
+        if observe_switches_incomplete {
+            tracing::warn!(
+                "a playbook now observes and other playbooks changed in the same edit; the reload may not name every playbook that stopped enforcing"
+            );
+        }
         *playbooks_guard =
             ConfigVersion::new(playbooks, playbooks_revision, Some(self.playbooks_path()));
         *playbooks_loaded_at = now;
@@ -791,6 +797,7 @@ impl AppState {
             restart_required,
             mode_changes,
             observe_switches,
+            observe_switches_incomplete,
         })
     }
 
@@ -849,6 +856,8 @@ pub struct ReloadReport {
     pub mode_changes: Vec<(String, crate::config::PlaybookMode)>,
     /// Playbooks that enforced before and now only observe.
     pub observe_switches: Vec<crate::config::ObserveSwitch>,
+    /// Other playbooks changed in the same edit, so the list may lack a switch.
+    pub observe_switches_incomplete: bool,
 }
 
 /// Why a reload failed. Nothing was published either way.

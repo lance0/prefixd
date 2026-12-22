@@ -221,10 +221,15 @@ pub(crate) fn write_config_file(
     path: &Path,
     yaml: &str,
 ) -> std::result::Result<(), ConfigWriteError> {
+    check_config_size(yaml)?;
+    write_config_file_inner(path, yaml).map_err(ConfigWriteError::Failed)
+}
+
+pub(crate) fn check_config_size(yaml: &str) -> std::result::Result<(), ConfigWriteError> {
     if yaml.len() as u64 > revision::MAX_CONFIG_CHECK_BYTES {
         return Err(ConfigWriteError::TooLarge);
     }
-    write_config_file_inner(path, yaml).map_err(ConfigWriteError::Failed)
+    Ok(())
 }
 
 /// Fixed parsing policy for operator-owned configuration. No includes or interpolation.

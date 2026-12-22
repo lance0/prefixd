@@ -1794,9 +1794,14 @@ Detector events skip an observing playbook as if it were not in the file. It
 never creates, extends or renews a rule, uses quota, names a signal group or
 meets its corroboration. The next enforced playbook that matches answers
 instead. An observing playbook can sit above the one it would replace, and it
-doesn't make a later playbook unreachable. To enforce a copy like that, remove
-or narrow the original in the same edit. Startup, reload, `--check` and `PUT`
-refuse two enforced playbooks when the first covers the second.
+doesn't make a later playbook unreachable. Startup, reload, `--check` and `PUT`
+refuse two enforced playbooks when the first covers the second. So to enforce a
+copy that covers its original, do one of these in the same edit:
+
+- Remove the original.
+- Narrow the copy until it no longer covers the original.
+- Narrow the original and move it above the copy. Narrowing it where it is
+  doesn't help, because the copy still covers it.
 
 **This version does not record what an observing playbook would have done.** To
 see that for one sample event, use the [event preview](api.md#preview-an-attack-event),
@@ -1809,7 +1814,9 @@ polices, or nothing may match at all. Startup, reload and `--check` warn about
 every observing playbook and name what may take over. They compare matchers
 only, so a warning can name a playbook that no event reaches. A
 [`PUT`](api.md#update-playbooks) that switches a playbook to observe needs a
-confirmation when a discard or blackhole playbook may take over.
+confirmation when a discard or blackhole playbook may take over, and can't
+change other playbooks in the same save. In a hand edit, make the switch on its
+own too: a reload can't name a playbook that was also renamed.
 
 Changing the mode does not withdraw rules the playbook already created. They
 stay until they expire or are withdrawn. Other events for the same rule can

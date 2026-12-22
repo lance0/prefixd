@@ -22,7 +22,7 @@ pub struct Playbooks {
     pub playbooks: Vec<Playbook>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Playbook {
     pub name: String,
@@ -226,7 +226,7 @@ impl PlaybookMatch {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookStep {
     /// The single rule's action. Absent when the step carries `rules`, so a
@@ -271,7 +271,7 @@ impl PlaybookAction {
 
 /// One rule of a multi-rule step. Unknown keys fail closed: ignoring a match
 /// key would widen the rule.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookRule {
     #[serde(rename = "match")]
@@ -282,7 +282,7 @@ pub struct PlaybookRule {
 }
 
 /// Narrowing components of a rule. Every rule matches UDP to the victim host.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybookRuleMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -942,10 +942,19 @@ impl Playbooks {
         &self,
         path: P,
     ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
-        self.ensure_valid()?;
-        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
+        let yaml = self.to_checked_yaml()?;
         crate::config::write_config_file(path.as_ref(), &yaml)?;
         Ok(yaml.into_bytes())
+    }
+
+    /// What a save writes, after every check a save makes on it.
+    pub(crate) fn to_checked_yaml(
+        &self,
+    ) -> std::result::Result<String, crate::config::ConfigWriteError> {
+        self.ensure_valid()?;
+        let yaml = serde_saphyr::to_string(self).map_err(anyhow::Error::from)?;
+        crate::config::check_config_size(&yaml)?;
+        Ok(yaml)
     }
 
     /// The first enforced match in file order. There is no priority and no

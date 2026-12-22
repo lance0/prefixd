@@ -14,6 +14,8 @@ use axum::{
 };
 use tokio::time::{Duration, Instant};
 
+/// Over the whole answer, the observing playbooks' rules included.
+const MAX_RULES: usize = 256;
 const NOTICE: &str = "Policy and current checks only. Ingest checks again.";
 
 #[derive(Deserialize, ToSchema)]
@@ -177,7 +179,8 @@ struct PolicyPreview {
 #[derive(Serialize, ToSchema)]
 struct ObservedPreview {
     playbook: String,
-    /// `selected` or `refused`.
+    /// `selected`, `refused`, or `too_large` when its rules would take the whole
+    /// answer over the limit; its rules are then left out.
     status: &'static str,
     /// Why policy refused the sample before it made a rule.
     code: Option<ApiErrorCode>,
@@ -459,6 +462,21 @@ async fn explain(
         });
         return Ok(report);
     }
+    let engine = PolicyEngine::for_detector(books.clone(), settings);
+    let result = engine.evaluate_with_trace(&event, context.as_ref(), Some(&mut policy.attempts));
+    if let Some(disallowed) = policy.attempts.last_mut().and_then(|a| a.disallowed.take()) {
+        policy.disallowed_dst_ports = disallowed.ports;
+        policy.disallowed_protocol = Some(disallowed.protocol);
+    }
+    if let Some(n) = policy.attempts.last().and_then(|a| a.selected) {
+        policy.thresholds = Some(thresholds(&correlation, engine.selected_gate(n)));
+    }
+    // The real result comes first: a trial gets only the room it leaves.
+    let mut room = MAX_RULES
+        - result
+            .as_ref()
+            .map_or(0, |d| d.intents.len())
+            .min(MAX_RULES);
     for found in policy::observe(&books, settings, &event, context.as_ref()) {
         let mut observed = ObservedPreview {
             playbook: found.playbook.name.clone(),
@@ -469,24 +487,17 @@ async fn explain(
             omitted_dst_ports: Vec::new(),
         };
         match found.result {
-            Ok(mut decision) => {
+            Ok(mut decision) if decision.intents.len() <= room => {
+                room -= decision.intents.len();
                 observed.status = "selected";
                 observed.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
                 observed.rules = check_rules(settings, &event, decision);
             }
-            Err(e @ PrefixdError::InvalidRequest(_)) => return Err(e),
+            // One evaluation has the same limit and answers it this way.
+            Ok(_) | Err(PrefixdError::InvalidRequest(_)) => observed.status = "too_large",
             Err(e) => observed.code = Some(e.code()),
         }
         policy.observed.push(observed);
-    }
-    let engine = PolicyEngine::for_detector(books, settings);
-    let result = engine.evaluate_with_trace(&event, context.as_ref(), Some(&mut policy.attempts));
-    if let Some(disallowed) = policy.attempts.last_mut().and_then(|a| a.disallowed.take()) {
-        policy.disallowed_dst_ports = disallowed.ports;
-        policy.disallowed_protocol = Some(disallowed.protocol);
-    }
-    if let Some(n) = policy.attempts.last().and_then(|a| a.selected) {
-        policy.thresholds = Some(thresholds(&correlation, engine.selected_gate(n)));
     }
     let mut decision = match result {
         Ok(d) => d,

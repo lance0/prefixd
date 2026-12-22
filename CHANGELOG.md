@@ -285,7 +285,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Set `mode: observe` on a playbook to keep it out of every real decision.
   Before a switch to observe, prefixd names the playbooks that may take over,
   or that nothing may match, and lists the live rules that stay. A save needs a
-  confirmation when a discard or blackhole playbook may take over. The event
+  confirmation when a discard or blackhole playbook may take over, and can't
+  change other playbooks at the same time. The event
   preview shows what an observing playbook would send. This version does not
   record what it would have done with real events.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,

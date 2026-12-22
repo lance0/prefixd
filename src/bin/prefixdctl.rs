@@ -2129,7 +2129,7 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     .iter()
                     .map(|name| human_text(name))
                     .collect();
-                println!("Observing, no rules installed: {}", names.join(", "));
+                println!("Observing, installs no new rules: {}", names.join(", "));
             }
             println!(
                 "Controller version: {}",
@@ -2916,6 +2916,8 @@ struct ReloadResponse {
     restart_required: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     observe_switches: Vec<serde_json::Value>,
+    #[serde(default)]
+    observe_switches_incomplete: bool,
     timestamp: String,
 }
 
@@ -2932,9 +2934,12 @@ fn observe_switch_line(switch: &serde_json::Value) -> Option<String> {
     if switch["may_match_nothing"] == true {
         next.push("nothing".into());
     }
-    let live = switch["live_rule_count"]
+    let mut live = switch["live_rule_count"]
         .as_u64()
         .map_or("unknown".into(), |count| count.to_string());
+    if let Some(unread @ 1..) = switch["unattributed_rule_count"].as_u64() {
+        live += &format!(", and up to {unread} with an unreadable playbook record");
+    }
     Some(format!(
         "Now observing: {}; its reports may go to: {}; live rules that stay: {live}",
         human_text(switch["playbook"].as_str()?),
@@ -2958,6 +2963,11 @@ async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             for line in resp.observe_switches.iter().filter_map(observe_switch_line) {
                 println!("{line}");
+            }
+            if resp.observe_switches_incomplete {
+                println!(
+                    "Other playbooks changed in the same edit, so a renamed or edited playbook that now observes may not be listed"
+                );
             }
             println!("Timestamp: {}", resp.timestamp);
         }

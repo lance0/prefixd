@@ -1331,8 +1331,15 @@ async fn a_switch_to_observe_is_refused_until_a_discard_takeover_is_confirmed() 
 
     let mut books = observe_books(NARROW_ABOVE_DISCARD);
     books["playbooks"][0]["mode"] = json!("observe");
-    // A name that takes nothing over confirms nothing.
-    for options in [json!({}), json!({"confirm_takeover": ["narrow"]})] {
+    let seen = |playbook: &str, takes_over: &str, action: &str| json!([{"playbook": playbook, "takes_over": takes_over, "action": action}]);
+    // Only exactly what the report says confirms it.
+    for confirmed in [
+        json!([]),
+        seen("other", "catch_all", "discard"),
+        seen("narrow", "narrow", "discard"),
+        seen("narrow", "catch_all", "blackhole"),
+    ] {
+        let options = json!({"confirm_takeover": confirmed});
         let (status, refused) = put_books(&f, &[], books.clone(), options).await;
         assert_eq!(status, StatusCode::CONFLICT, "{refused}");
         assert_eq!(refused["code"], "takeover_unconfirmed");
@@ -1345,6 +1352,7 @@ async fn a_switch_to_observe_is_refused_until_a_discard_takeover_is_confirmed() 
         assert_eq!(switch["may_match_nothing"], false);
         assert_eq!(switch["needs_confirmation"], true);
         assert_eq!(switch["live_rule_count"], 1);
+        assert_eq!(switch["unattributed_rule_count"], 0);
         let live = &switch["live_rules"][0];
         assert_eq!(live["mitigation_id"], ban["mitigation_ids"][0]);
         assert_eq!(live["victim_ip"], "203.0.113.10");
@@ -1357,7 +1365,7 @@ async fn a_switch_to_observe_is_refused_until_a_discard_takeover_is_confirmed() 
     assert_eq!(f.state.playbooks.read().await.observing().count(), 0);
     assert_eq!(audit_actions(&f).await, audits);
 
-    let confirm = json!({"confirm_takeover": ["catch_all"]});
+    let confirm = json!({"confirm_takeover": seen("narrow", "catch_all", "discard")});
     let (status, saved) = put_books(&f, &[], books, confirm).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["playbooks"][0]["mode"], "observe");
@@ -1443,7 +1451,8 @@ async fn check_only_needs_an_admin_and_writes_nothing() {
     }
     let headers = [("cookie", admin.as_str())];
     // Confirmed or not, a check reports and saves nothing.
-    for confirmed in [json!([]), json!(["catch_all"])] {
+    let seen = json!([{"playbook": "narrow", "takes_over": "catch_all", "action": "discard"}]);
+    for confirmed in [json!([]), seen] {
         body["confirm_takeover"] = confirmed.clone();
         let (status, report, _, _) =
             send(&f.app, "PUT", PLAYBOOKS, &headers, Some(body.clone())).await;
@@ -1484,22 +1493,24 @@ playbooks:
     };
     let mut both = observe_books(TUNED);
     both["playbooks"][0]["mode"] = json!("enforce");
+    both["playbooks"][1]["mode"] = json!("enforce");
     let text = refuse(both.clone()).await;
     assert!(
         text.contains("tuned") && text.contains("original"),
         "{text}"
     );
 
-    // A client that does not know `mode` would silently enforce the copy.
+    // A client that does not know `mode` would silently enforce the copy: under
+    // its own name, a new one, or the name of the original it replaces.
     let mut old_client = observe_books(TUNED);
     let books = old_client["playbooks"].as_array_mut().unwrap();
     books.truncate(1);
     books[0].as_object_mut().unwrap().remove("mode");
-    let text = refuse(old_client.clone()).await;
-    assert!(text.contains("mode is required"), "{text}");
-    // A new name may be a rename of the observing one.
-    old_client["playbooks"][0]["name"] = json!("renamed");
-    assert!(refuse(old_client).await.contains("mode is required"));
+    for name in ["tuned", "renamed", "original"] {
+        old_client["playbooks"][0]["name"] = json!(name);
+        let text = refuse(old_client.clone()).await;
+        assert!(text.contains("mode is required"), "{name}: {text}");
+    }
     assert_eq!(
         std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap(),
         TUNED
@@ -1541,4 +1552,134 @@ async fn a_reload_warns_about_a_takeover_and_applies_the_switch() {
     );
     // Nothing changed since, so the next reload reports no switch.
     assert_eq!(reload_ok(&f.app).await["observe_switches"], json!([]));
+}
+
+/// A switch hides behind no other edit: it is its own save. Everything else
+/// that touches observing playbooks stays free.
+#[tokio::test]
+async fn a_switch_to_observe_is_its_own_save() {
+    const THREE: &str = "
+playbooks:
+  - name: narrow
+    mode: enforce
+    match: {vector: udp_flood, min_bps: 1000}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: rest
+    mode: enforce
+    match: {vector: udp_flood}
+    steps: [{action: discard, ttl_seconds: 120}]
+  - name: trial
+    mode: observe
+    match: {vector: syn_flood}
+    steps: [{action: discard, ttl_seconds: 60}]
+";
+    let (dir, f) = observe_fixture(AuthMode::None, THREE).await;
+    let file = || std::fs::read_to_string(dir.path().join("playbooks.yaml")).unwrap();
+    let extra = json!({
+        "name": "extra", "mode": "enforce", "match": {"vector": "ack_flood"},
+        "steps": [{"action": "discard", "ttl_seconds": 60}],
+    });
+    type Edit = fn(&mut Vec<Value>, &Value);
+    let start = || {
+        let mut books = observe_books(THREE);
+        for book in books["playbooks"].as_array_mut().unwrap() {
+            if book.get("mode").is_none() {
+                book["mode"] = json!("enforce");
+            }
+        }
+        books
+    };
+    let refused: &[(&str, Edit)] = &[
+        ("rename and edit", |b, _| {
+            b[0]["name"] = json!("renamed");
+            b[0]["mode"] = json!("observe");
+            b[0]["steps"][0]["ttl_seconds"] = json!(121);
+        }),
+        ("rename", |b, _| {
+            b[0]["name"] = json!("renamed");
+            b[0]["mode"] = json!("observe");
+        }),
+        ("rename and reuse the name", |b, extra| {
+            b[0]["name"] = json!("renamed");
+            b[0]["mode"] = json!("observe");
+            b.push(extra.clone());
+            b[3]["name"] = json!("narrow");
+        }),
+        ("move under the name of an observing playbook", |b, _| {
+            let moved = b.remove(0);
+            b[1] = moved;
+            b[1]["name"] = json!("trial");
+            b[1]["mode"] = json!("observe");
+        }),
+        ("edit the switched playbook", |b, _| {
+            b[0]["mode"] = json!("observe");
+            b[0]["match"]["min_bps"] = json!(2000);
+        }),
+        ("edit another", |b, _| {
+            b[0]["mode"] = json!("observe");
+            b[1]["steps"][0]["ttl_seconds"] = json!(121);
+        }),
+        ("add an enforced one", |b, extra| {
+            b[0]["mode"] = json!("observe");
+            b.push(extra.clone());
+        }),
+        ("remove one", |b, _| {
+            b[0]["mode"] = json!("observe");
+            b.remove(1);
+        }),
+        ("reorder", |b, extra| {
+            b.push(extra.clone());
+            b[3]["mode"] = json!("observe");
+            b.swap(0, 1);
+            b[0]["match"]["min_pps"] = json!(9);
+        }),
+        ("promote another", |b, _| {
+            b[0]["mode"] = json!("observe");
+            b[2]["mode"] = json!("enforce");
+        }),
+    ];
+    for (case, edit) in refused {
+        let mut books = start();
+        edit(books["playbooks"].as_array_mut().unwrap(), &extra);
+        let (status, body) = put_books(&f, &[], books, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+        let text = body.to_string();
+        assert!(
+            text.contains("save those edits separately"),
+            "{case}: {text}"
+        );
+        assert_eq!(file(), THREE, "{case}");
+    }
+    let allowed: &[(&str, Edit)] = &[
+        ("add an observing one", |b, extra| {
+            b.insert(0, extra.clone());
+            b[0]["mode"] = json!("observe");
+        }),
+        ("edit an observing one", |b, _| {
+            b[2]["steps"][0]["ttl_seconds"] = json!(61);
+        }),
+        ("promote, and change the rest", |b, _| {
+            b[2]["mode"] = json!("enforce");
+            b.remove(0);
+        }),
+        ("plain edit", |b, _| b[0]["name"] = json!("renamed")),
+    ];
+    for (case, edit) in allowed {
+        let mut books = start();
+        edit(books["playbooks"].as_array_mut().unwrap(), &extra);
+        let options = json!({"check_only": true});
+        let (status, body) = put_books(&f, &[], books, options).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+    }
+
+    // A reload cannot refuse the same mix. It names what it can and says so.
+    let mixed = THREE.replacen("narrow\n    mode: enforce", "renamed\n    mode: observe", 1);
+    std::fs::write(dir.path().join("playbooks.yaml"), mixed).unwrap();
+    let report = reload_ok(&f.app).await;
+    assert_eq!(report["observe_switches"], json!([]));
+    assert_eq!(report["observe_switches_incomplete"], true);
+    assert_eq!(
+        reload_ok(&f.app).await["observe_switches_incomplete"],
+        false
+    );
 }

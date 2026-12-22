@@ -235,25 +235,13 @@ async fn a_switch_during_a_ban_applies_to_the_next_event() {
 /// observing playbook would send if it alone were switched to enforce.
 #[tokio::test]
 async fn preview_lists_an_observing_playbook_apart_from_the_real_choice() {
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let f = loaded(GATED);
     let sample = serde_json::json!({
         "event": {"source": "a", "victim_ip": VICTIM, "vector": "udp_flood"},
         "policy": {"kind": "loaded"},
     });
-    let response = crate::api::create_test_router(f.state.clone())
-        .oneshot(
-            Request::post("/v1/events/preview")
-                .header("content-type", "application/json")
-                .body(Body::from(sample.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await;
-    let report: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    let report = preview(&f, &sample).await;
     let policy = &report["policy"];
     assert_eq!(policy["rules"][0]["selection"]["playbook"], "plain");
     assert_eq!(policy["thresholds"]["min_sources"], 2);
@@ -264,4 +252,108 @@ async fn preview_lists_an_observing_playbook_apart_from_the_real_choice() {
     assert_eq!(observed[0]["thresholds"]["min_sources"], 1);
     assert_eq!(observed[0]["rules"][0]["rate_bps"], 1_000_000);
     assert_eq!(f.repo.write_attempts(), 0);
+}
+
+async fn preview(f: &Fixture, sample: &serde_json::Value) -> serde_json::Value {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let response = crate::api::create_test_router(f.state.clone())
+        .oneshot(
+            Request::post("/v1/events/preview")
+                .header("content-type", "application/json")
+                .body(Body::from(sample.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+    serde_json::from_slice(&bytes.unwrap()).unwrap()
+}
+
+/// 256 rules is the limit of the whole answer. A trial over it is marked and
+/// never hides the real result, whether it is too large alone or with another.
+#[tokio::test]
+async fn an_observing_trial_over_the_preview_limit_is_marked() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let rule =
+        |rate: u32| format!("{{match: {{src_ports: [53]}}, action: police, rate_bps: {rate}}}");
+    let book = |name: &str, rules: u32| {
+        let rules: Vec<_> = (1..=rules).map(|n| rule(n * 1_000_000)).collect();
+        format!(
+            "  - {{name: {name}, mode: observe, match: {{vector: udp_amplification}}, steps: [{{ttl_seconds: 60, rules: [{}]}}]}}\n",
+            rules.join(", ")
+        )
+    };
+    let books = format!(
+        "playbooks:\n{}{}{}{}  - {{name: real, match: {{vector: udp_flood}}, steps: [{{action: police, rate_bps: 1000000, ttl_seconds: 60}}]}}\n",
+        book("alone", 257),
+        book("first", 130),
+        book("second", 130),
+        book("small", 2)
+    );
+    let f = loaded(&books);
+    let sample = serde_json::json!({
+        "event": {
+            "source": "a", "victim_ip": VICTIM, "vector": "udp_amplification",
+            "top_src_ports": [53],
+        },
+        "policy": {"kind": "loaded"},
+    });
+    let report = preview(&f, &sample).await;
+    let policy = &report["policy"];
+    assert_eq!(
+        policy["rules"][0]["selection"]["playbook"], "real",
+        "{report}"
+    );
+    let observed: Vec<_> = policy["observed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["playbook"].as_str().unwrap(),
+                o["status"].as_str().unwrap(),
+                o["rules"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    let expected = [
+        ("alone", "too_large", 0),
+        ("first", "selected", 130),
+        ("second", "too_large", 0),
+        ("small", "selected", 2),
+    ];
+    assert_eq!(observed, expected);
+}
+
+/// Simulations are not live rules, and a record that cannot be read is counted
+/// apart instead of being dropped.
+#[tokio::test]
+async fn a_switch_report_leaves_out_simulations_and_counts_unreadable_records() {
+    use crate::domain::StoredPolicyDecision;
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = fixture(OperationMode::Enforced, |_, _| {});
+    let made = ban(&f, event("e", "udp_flood", None)).await.unwrap();
+    let real = get(&f, made.mitigation_ids[0]).await;
+    let mut simulated = real.clone();
+    simulated.origin_mode = Some(OperationMode::DryRun);
+    let mut unreadable = real.clone();
+    unreadable.policy_decision = Some(StoredPolicyDecision::Unreadable(serde_json::json!({})));
+    let mut manual = real.clone();
+    manual.policy_decision = None;
+    let running = f.state.playbooks.read().await.value.clone();
+    set_mode(&f, "udp_flood_police", PlaybookMode::Observe).await;
+    let new = f.state.playbooks.read().await.value.clone();
+    let switches = running.observe_switches(&new, &running.mode_changes(&new));
+    let report = |live: Option<&[Mitigation]>| {
+        let reports = crate::api::handlers::observe::report_switches(switches.clone(), &[], live);
+        serde_json::to_value(&reports[0]).unwrap()
+    };
+    let found = report(Some(&[real, simulated, unreadable, manual]));
+    assert_eq!(found["live_rule_count"], 1);
+    assert_eq!(found["unattributed_rule_count"], 1);
+    let unread = report(None);
+    for field in ["live_rules", "live_rule_count", "unattributed_rule_count"] {
+        assert!(unread[field].is_null(), "{field}");
+    }
 }

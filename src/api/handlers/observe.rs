@@ -1,13 +1,14 @@
 //! What the operator hears when a playbook stops enforcing (ADR 044).
 use super::*;
-use crate::config::{ObserveSwitch, PlaybookMode};
+use crate::config::{ConfirmedTakeover, ObserveSwitch, PlaybookMode};
 use crate::observability::{ActorType, AuditEntry};
 use tokio::time::{Duration, Instant};
 
 const READ_LIMIT: Duration = Duration::from_secs(1);
 const MAX_LIVE_RULES: usize = 100;
 
-/// A live rule the playbook created. Changing the mode does not withdraw it.
+/// An active rule recorded under the playbook's name. Changing the mode does
+/// not withdraw it.
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub(crate) struct SwitchedRule {
     mitigation_id: Uuid,
@@ -24,14 +25,25 @@ pub(crate) struct SwitchReport {
     pub switch: ObserveSwitch,
     /// A discard or blackhole playbook may take over and was not confirmed.
     pub needs_confirmation: bool,
-    /// Null when the rules could not be read, never an empty list. At most 100,
-    /// the longest-lived first.
+    /// A snapshot by the name each rule was created under, without dry-run
+    /// rows. Null when it could not be read, never an empty list. At most 100,
+    /// the latest expiry first.
     live_rules: Option<Vec<SwitchedRule>>,
     live_rule_count: Option<usize>,
+    /// Active rules at this POP whose recorded playbook cannot be read, so any
+    /// of them may belong here.
+    unattributed_rule_count: Option<usize>,
 }
 
 /// Read outside every configuration lock, so a slow database holds back no ban.
-pub(super) async fn read_live_rules(state: &AppState) -> Option<Vec<Mitigation>> {
+/// Without a switch there is nothing to read for.
+pub(super) async fn read_live_rules(
+    state: &AppState,
+    switches: &[ObserveSwitch],
+) -> Option<Vec<Mitigation>> {
+    if switches.is_empty() {
+        return None;
+    }
     let deadline = Instant::now() + READ_LIMIT;
     let repo = state.repo.clone().for_bounded_reads(deadline).ok()?;
     match tokio::time::timeout_at(
@@ -51,9 +63,17 @@ pub(super) async fn read_live_rules(state: &AppState) -> Option<Vec<Mitigation>>
 
 pub(super) fn report_switches(
     switches: Vec<ObserveSwitch>,
-    confirmed: &[String],
+    confirmed: &[ConfirmedTakeover],
     live: Option<&[Mitigation]>,
 ) -> Vec<SwitchReport> {
+    let live = live.map(|live| {
+        let real = live.iter().filter(|rule| !rule.is_dry_run_origin());
+        real.collect::<Vec<_>>()
+    });
+    let live = live.as_deref();
+    let unread =
+        |rule: &&&Mitigation| rule.policy_decision.is_some() && rule.policy_record().is_none();
+    let unattributed_rule_count = live.map(|live| live.iter().filter(unread).count());
     let report = |switch: ObserveSwitch| {
         let rules = live.map(|live| {
             let mut rules: Vec<_> = live
@@ -75,6 +95,7 @@ pub(super) fn report_switches(
         });
         SwitchReport {
             needs_confirmation: switch.needs_confirmation(confirmed),
+            unattributed_rule_count,
             live_rule_count: rules.as_ref().map(Vec::len),
             live_rules: rules.map(|mut rules| {
                 rules.truncate(MAX_LIVE_RULES);
