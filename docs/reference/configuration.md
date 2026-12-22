@@ -1807,6 +1807,50 @@ up: the large event creates the blackhole next to the police rule. Use a floor
 to choose between `police` and `discard`, or between two rates, only when the
 first event already reports the size that should decide.
 
+#### Test playbooks before you save them
+
+`prefixdctl events preview` runs one sample ban through a playbook list that you
+haven't saved. It shows which playbook wins, why the others didn't match, and
+the rules, rates and TTLs that would follow. It needs the Operator role. Nothing
+is saved, and nothing is sent to the speaker or a router.
+
+Put the sample and the complete list in one file, `request.json`. The playbooks
+are JSON, in the shape `GET /v1/config/playbooks` returns:
+
+```json
+{
+  "event": {
+    "source": "fastnetmon",
+    "victim_ip": "203.0.113.10",
+    "vector": "udp_flood",
+    "bps": 5000000000,
+    "top_dst_ports": [53]
+  },
+  "policy": {
+    "kind": "draft",
+    "playbooks": [
+      {
+        "name": "large_udp_flood",
+        "match": {"vector": "udp_flood", "min_bps": 1000000000},
+        "steps": [{"action": "police", "rate_bps": 5000000, "ttl_seconds": 300}]
+      }
+    ]
+  }
+}
+```
+
+```bash
+prefixdctl events preview --file request.json
+```
+
+Try a sample just below each floor as well, and one for every playbook you moved.
+To test the playbooks the controller is running, use `"policy": {"kind": "loaded"}`.
+The draft gets the same checks as a save, so a draft that a save would refuse is
+refused here with the same errors. **Policy and current checks only. Ingest
+checks again:** quotas, the safelist, existing rules, correlation and the router
+aren't checked. See the [CLI](cli.md#preview-an-event) and
+[API](api.md#preview-an-attack-event) references.
+
 #### Playbooks that can never be selected
 
 A playbook is refused when an earlier one matches every event it would match:

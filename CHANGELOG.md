@@ -306,6 +306,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The recipe maps one incoming destination-IP host alarm through the generic
   webhook adapter with a bearer header, filters active alarms only so a cleared
   alarm cannot become a ban, and starts in dry-run.
+- Pipe `prefixdctl mitigations list --router-check` into
+  [`prefixd-router-check --rules -`](docs/reference/cli.md#prefixd-router-check)
+  to check live intent in the controller's POP by mitigation ID. Incomplete
+  pages and stale lists fail without a router verdict.
 - [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
   with the standalone `prefixd-router-check` binary. It compares exact UDP
   host discard rules with read-only route and filter observations on
@@ -327,8 +331,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expiry. The rule stays in the unknown count. See
   [how to check it before manual removal](docs/how-to/troubleshooting.md#possible-late-flowspec-add).
 - Operators and Admins can [preview a detector event](docs/reference/api.md#preview-an-attack-event)
-  against loaded playbooks with `POST /v1/events/preview` without submitting a ban.
-  Policy and current checks only. Ingest checks again.
+  against the loaded playbooks, or
+  [a draft before saving it](docs/reference/configuration.md#test-playbooks-before-you-save-them),
+  with `POST /v1/events/preview` or `prefixdctl events preview`. A draft gets the
+  same checks as a save. Nothing is saved or announced. Policy and current checks
+  only. Ingest checks again.
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
@@ -731,6 +738,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`prefixdctl` errors never repeat your credential.** If a server's error
   message echoes the API token or session cookie, stderr shows `[redacted]`.
   An unwritable stderr no longer replaces the exit code with a panic.
+- **[`prefixdctl mitigations list`](docs/reference/cli.md#read-more-than-one-page)
+  warns when more matches exist.** A plain listing now suggests `--all` on
+  stderr when the controller reports another page. Table and JSON output
+  and the exit code stay the same.
 - **`prefixdctl mitigations list` escapes filters and table text.** A `&`, `#`
   or space in `--customer` or `--status` now reaches the controller as part of
   the value, so do not percent-encode it yourself. Control characters in

@@ -311,6 +311,24 @@ async fn preview_leaves_database_files_and_credentials_unchanged() {
             assert_eq!(report["policy"]["status"], "no_match");
         }
     }
+    let draft = |playbooks: Value| {
+        json!({"event":event,"policy":{"kind":"draft","playbooks":playbooks}}).to_string()
+    };
+    let book = json!({"name":"draft","match":{"vector":"udp_flood"},
+        "steps":[{"action":"police","rate_bps":7000000,"ttl_seconds":60}]});
+    let valid = draft(json!([book]));
+    for (token, cookie) in [("", &operator), (operator_token.as_str(), &stale)] {
+        let report = send(&app, PREVIEW, token, cookie, &valid, S::OK).await;
+        assert_eq!(report["policy"]["kind"], "draft");
+        assert_eq!(report["policy"]["rules"][0]["rate_bps"], 7_000_000);
+    }
+    for (token, cookie) in [("", &viewer), (ingest.as_str(), &admin)] {
+        send(&app, PREVIEW, token, cookie, &valid, S::FORBIDDEN).await;
+    }
+    for refused in [json!(null), json!([]), json!([{"name":"draft"}])] {
+        let body = draft(refused);
+        send(&app, PREVIEW, &operator_token, "", &body, S::BAD_REQUEST).await;
+    }
     drain_stamps(&[a, o, i, e, r, p]).await;
     let after = snapshot(&ctx).await;
     assert_eq!(

@@ -26,6 +26,40 @@ paths once per selector, for example `IPv4 skipped: discard=0 police=5`.
 A failed table check reports `unknown` instead of counts. No other router
 addresses appear in the summary. `--json` keeps the result array on stdout.
 
+To check current intent without a rule file, use matching builds and a
+controller newer than 0.30.0. The reader has no controller client.
+
+```bash
+set -o pipefail
+prefixdctl --token-file "$HOME/.prefixd-ops-cli.token" mitigations list --router-check |
+  prefixd-router-check --config router.json --rules - --json
+```
+
+`--router-check` takes no filters, paging flags or `--format`. It reads
+`/v1/health/detail` and `/v1/mitigations` with Viewer access or higher.
+It requires an enforced, non-standby controller and requests one page of
+up to 1,000 active or legacy escalated rows for its exact POP. It includes
+only unexpired rows from enforced admission with an explicit null
+`withdrawal_pending`. A pending withdrawal, a different POP, a simulation
+or an unknown origin cannot yield a missing rule. Unsupported matches and
+actions stay in the list as `unsupported`, including police and multi-port rules.
+
+The CLI refuses an incomplete page, missing withdrawal information or more
+than 512 eligible rows before printing anything. It writes a versioned JSON
+object to stdout, not the ordinary list array. Pipe it directly. `--rules -`
+accepts only this format. It prints the POP and list request start (UTC) on
+stderr and adds `mitigation_id` to each result. File input keeps its old output.
+
+Use synchronized clocks. The reader refuses empty input, an unrecognized
+object, a future timestamp or a list aged 30 seconds or more. A valid empty
+list reports `no live rules to check`. These refusals exit 3 with no results.
+The reader checks time before and after the router read. A rule expired at
+either check gets `unknown` with reason `expired` (exit 2). Other rules keep
+their verdicts. An expired rule can still overlap another rule on the router.
+The list is not a lock or proof of export. Intent can change during the read,
+and a same-key replacement can match an older installation. Recheck the ID
+before acting.
+
 ## Installation
 
 The CLI is built alongside the daemon:
@@ -613,6 +647,9 @@ prefixdctl mitigations list --status active --customer acme
 # Limit results
 prefixdctl mitigations list --limit 50
 
+# Produce input only for the one-shot router reader (see prefixd-router-check)
+prefixdctl mitigations list --router-check
+
 # Every active mitigation, however many there are
 prefixdctl mitigations list --status active --all
 
@@ -620,8 +657,11 @@ prefixdctl mitigations list --status active --all
 prefixdctl -f json mitigations list
 ```
 
-Without `--cursor` or `--all`, `list` prints one page and does not say whether
-more rows exist. See [read more than one page](#read-more-than-one-page).
+Without `--cursor`, `--all` or `--router-check`, `list` prints one page.
+If the controller reports more matches, stderr suggests `--all`. This
+includes `--limit 0`, which prints an empty result even when matches exist.
+Older controllers that omit `has_more` give no notice.
+Use [paging](#read-more-than-one-page) when you need the complete list.
 
 `--status` names the statuses this version writes: `active`, `expired` and
 `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
@@ -851,6 +891,48 @@ prefixdctl events list --limit 2
 [event outcomes](api.md#list-events). `--search` finds part of an IP address or
 event ID.
 
+### Preview an Event
+
+`events preview` tests one sample ban against the loaded playbooks or a draft.
+It needs the Operator role or above. `--file` takes the JSON body of
+[`POST /v1/events/preview`](api.md#preview-an-attack-event), or `-` for standard
+input:
+
+```bash
+prefixdctl events preview --file request.json
+```
+
+This is the output for the
+[example request](configuration.md#test-playbooks-before-you-save-them) on a
+dry-run controller with the shipped inventory:
+
+```text
+Policy and current checks only. Ingest checks again.
+Nothing was saved, and nothing was sent to the speaker or a router.
+
+Tested:       draft playbooks, version 42c77a6567d4
+Controller:   iad1 (dry-run), read 2026-12-22T04:45:18.589657469Z
+Inventory:    owned, customer cust_example, service svc_dns
+Result:       a playbook was selected
+
+Playbooks for udp_flood:
+  1. large_udp_flood  selected
+
+Rules, in admission order:
+  1. police 203.0.113.10/32 udp dst 53 to 5000000 bps, TTL 300 s: passed
+
+Not checked: quotas, safelist, pause, existing rules, pending rules, diversions, correlation group, detector credentials, adapter mapping, duplicates, speaker, router
+```
+
+The command sends the file as written, up to 1 MiB, in one request. `-f json`
+prints the controller's whole report.
+
+It exits 0 only when a playbook was selected and every rule passed its check. If
+no playbook matches, or the sample or any rule is refused, it prints the report
+and exits 1 with the reason on stderr. A refused request, such as an invalid
+draft, exits 6 and lists each error. An unavailable controller or a reply it
+can't read also exits nonzero; see [exit codes](#exit-codes).
+
 ### List Audit Entries
 
 ```bash
@@ -944,12 +1026,12 @@ these options:
 `events`, `audit` and `signal-groups` also take `--start` (inclusive) and
 `--end` (exclusive), both RFC 3339 times.
 
-When more rows exist, a listing without `--all` prints a line such as
-`next_cursor: e1.MjAyNi0x...` on stderr, so stdout stays a table or a JSON
-array. No such line on a successful run means that was the last page.
-`mitigations list` prints it only when you pass `--cursor`; pass an empty one to
-start. Keep the same filters for every page. If stderr cannot take that line,
-the command exits 1, because the page would look like the last one.
+When more rows exist, `events`, `audit` and `signal-groups` listings without
+`--all` print `next_cursor: e1.MjAyNi0x...` (for example) on stderr.
+For `mitigations list`, pass `--cursor ''` to start with a cursor instead
+of the `--all` suggestion. Keep the same filters for every page.
+If stderr cannot take a cursor, the command exits 1. The suggestion alone
+never changes the exit code. Neither changes the table or JSON on stdout.
 
 To save every row, use `--all` and keep the file only if the command succeeds:
 
