@@ -69,6 +69,21 @@ rule; add `alerting.yaml` and reload or restart to recover. Alerting `***`
 sentinels are merged after the revision check and before validation. An
 external editor can still write between the check and the atomic rename.
 
+Upgrade the controller and the dashboard together, then reload every open
+dashboard tab. An older dashboard, or a tab opened before the upgrade, sends no
+revision, so its saves are refused. A new dashboard against an older controller
+turns **Save** off and says that the controller needs upgrading. Neither case
+writes anything.
+
+An HMAC webhook adapter's `auth.secret_env` must now be `PREFIXD_WEBHOOK_`
+followed by one or more of `A-Z`, `0-9` or `_`, on disabled adapters too. A
+disabled adapter with any other name, or an enabled one with lowercase letters
+or other characters after the prefix, loaded before and is now refused at
+startup, on reload and by `PUT`. Run `prefixd --check` with the new binary
+before upgrading. Rename the variable in the controller environment and in the
+file together, or remove the adapter. If the field holds a secret instead of a
+name, replace that secret: earlier releases could show it in errors and logs.
+
 A save whose serialized configuration would exceed 4 MiB is refused with `400
 validation_failed` before any backup or temporary file is written. If an
 existing file is already larger than 4 MiB, inspect it with `stat -c %s`, trim

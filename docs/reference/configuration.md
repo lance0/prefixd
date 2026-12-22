@@ -1140,7 +1140,7 @@ For `confidence`, the order of operations is: JSONPath extract → transform →
 
 | `auth.type` | Meaning |
 |-------------|---------|
-| `hmac` | HMAC-SHA256 over the raw body. `auth.header` is the request header (default `X-Signature-SHA256`). `auth.secret_env` names the env var holding the secret: it must start with `PREFIXD_WEBHOOK_` and hold at least 32 bytes. Comparison is constant-time. Hex digest may be prefixed with `sha256=`. The verified signature grants the adapter's name as source; `Authorization` is ignored. |
+| `hmac` | HMAC-SHA256 over the raw body. `auth.header` is the request header (default `X-Signature-SHA256`). `auth.secret_env` names the env var holding the secret: it must be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`, and hold at least 32 bytes. Comparison is constant-time. Hex digest may be prefixed with `sha256=`. The verified signature grants the adapter's name as source; `Authorization` is ignored. |
 | `bearer` | An ingest token bound to the adapter's name in `Authorization: Bearer`, or an Admin. |
 | `none` | No credential of its own; refused unless `http.auth.mode` is `none`. |
 
@@ -1152,8 +1152,10 @@ auth mode and both allowlists from `prefixd.yaml`: `auth.type: none` outside
 carries no nonce and the event ID is what makes a replayed signed ban a
 duplicate; an HMAC adapter that maps `fields.action` without
 `fields.source_id`, since the event ID is what makes a replayed signed unban
-reuse its original targets; and a `secret_env` outside the namespace, unset or
-shorter than 32 bytes. The error names the variable, never its value.
+reuse its original targets; and a `secret_env` that is unset or shorter than 32
+bytes. The error names the variable, never its value. A `secret_env` that is not
+a valid `PREFIXD_WEBHOOK_` name is refused even on a disabled adapter, and the
+error never repeats it.
 
 **JSONPath quick reference** (RFC 9535 via `serde_json_path`):
 

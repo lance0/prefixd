@@ -42,9 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`GET /v1/config/correlation` returns `secret_env` again.** An HMAC adapter's
   `auth.secret_env` is the name of an environment variable, and the `GET` left
   it out while the `PUT` required it, so every dashboard correlation save
-  failed once such an adapter existed. Every signed-in role can now read names
-  that start with `PREFIXD_WEBHOOK_`; any other value stays out of the reply.
-  The variable's value is never returned.
+  failed once such an adapter existed. Every signed-in role can now read the
+  name; the variable's value is never returned.
+- **Rename HMAC `secret_env` variables that are not plain names.** The value
+  must be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`,
+  even on a disabled adapter. Startup, reload and `PUT` refuse anything else
+  without repeating it, since it may be a secret pasted into the wrong field.
+  Run `prefixd --check` first. See
+  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
+- **Upgrade the dashboard with the controller, then reload open tabs.** An
+  older dashboard or tab cannot save, and a new dashboard turns Save off
+  against an older controller. Neither writes anything.
+- **A malformed correlation `PUT` returns `validation_failed`.** The `400` had
+  no body. `details.errors` now names the field, never its value.
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer

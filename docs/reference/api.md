@@ -5163,10 +5163,11 @@ Returns the correlation engine configuration with secrets redacted. See the [Cor
 
 `secret_env` names the environment variable that holds an HMAC adapter's
 secret; the secret itself is never returned. The name is returned to every
-signed-in role when it starts with `PREFIXD_WEBHOOK_`, so an edited `GET` body
-can be sent back in the `PUT`. Any other value, which only a disabled adapter
-can hold, is left out in case a secret was put there by mistake. The `PUT` then
-refuses the adapter by name until you set `auth.secret_env`.
+signed-in role, so an edited `GET` body can be sent back in the `PUT`. It must
+be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`, for a
+disabled adapter too. Anything else is refused by adapter name at startup, on
+reload and in a `PUT`, and is never repeated, in case a secret was put there by
+mistake.
 
 ### Update Correlation Config
 
@@ -5196,9 +5197,9 @@ the config, writes it to `correlation.yaml` (with `.bak` backup), and
 hot-reloads the in-memory correlation engine. Returns the updated config with
 secrets redacted and the new `revision`. A conflict returns `409
 conflict_config_revision` with `details.reason`; a serialized result over
-4 MiB returns `400 validation_failed`. A malformed body, including an unwrapped
-correlation config sent without the `config` and `revision` fields, returns a
-plain `400` without a JSON error body.
+4 MiB returns `400 validation_failed`. So does a malformed body, including an
+unwrapped correlation config sent without the `config` field; `details.errors`
+names the field, never its value.
 
 Validation rules (rejected with 400 on failure):
 - `window_seconds` must be > 0
