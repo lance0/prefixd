@@ -36,11 +36,13 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { useCorrelationConfig } from "@/hooks/use-api"
-import { useConfigDraft, useStaleConfirmation } from "@/hooks/use-config-draft"
+import { useConfigDraft, useReloadBoundary, useStaleConfirmation } from "@/hooks/use-config-draft"
 import { confirmDiscard, useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
 import { getCorrelationConfigResponse, serverErrors, updateCorrelationConfig } from "@/lib/api"
+import { correlationReview } from "@/lib/config-change-review"
 import type {
+  CorrelationConfig,
   WebhookAdapter,
   WebhookAuth,
   WebhookFieldMap,
@@ -54,6 +56,7 @@ import {
   Copy,
 } from "lucide-react"
 import { SavedUnread } from "@/components/dashboard/config-alerts"
+import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { CorrelationAlerts, isSecretEnv, SECRET_ENV_PREFIX } from "./correlation-alerts"
 
 // The adapter name is its source, so it follows the token source rule without underscores.
@@ -66,6 +69,13 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
   const { isAdmin } = usePermissions()
   const [open, setOpen] = useState<{ kind: "add" | "edit" | "remove"; name: string } | null>(null)
   const opener = useRef<Element | null>(null)
+
+  const review = useConfigSaveReview<CorrelationConfig>({
+    staleKey: `${data?.revision ?? ""}\u0000${data?.loaded_at ?? ""}\u0000${doc.base?.revision ?? ""}`,
+    draftKey: "",
+  })
+
+  useReloadBoundary(review.close)
 
   const show = (kind: "add" | "edit" | "remove", name = "") => {
     opener.current = document.activeElement
@@ -99,9 +109,29 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
 
   /** Saves the adapters; throws the controller's refusal. */
   const persist = async (next: WebhookAdapter[]) => {
-    if (!base || !(await doc.save((revision) => updateCorrelationConfig({ ...base, webhook_adapters: next }, revision)))) return
-    toast.success("Webhook adapters saved")
-    setOpen(null)
+    if (!base || !doc.base) return
+    const nextConfig = { ...base, webhook_adapters: next }
+    const reviewData = correlationReview(doc.base.config, nextConfig)
+
+    if (!reviewData.changed) {
+      review.noChange()
+
+      return
+    }
+
+    await review.request({
+      ...reviewData,
+      payload: nextConfig,
+      save: async (config) => {
+        const saved = await doc.save((revision) => updateCorrelationConfig(config, revision))
+
+        if (!saved) return { saved: false }
+        toast.success("Webhook adapters saved")
+        setOpen(null)
+
+        return { saved: true }
+      },
+    })
   }
 
   const handleDelete = async (name: string) => {
@@ -172,6 +202,8 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
       <CardContent className="space-y-2">
         {isAdmin && locked ? <p className="text-xs text-muted-foreground">Save or cancel the correlation settings before you change adapters.</p> : null}
         {open ? null : <SavedUnread draft={doc} />}
+        {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+        {review.dialog}
         <p className="text-xs text-muted-foreground">
           Generic webhook endpoints at{" "}
           <code className="px-1 py-0.5 bg-muted rounded">
@@ -215,6 +247,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
           isNew={editing.kind === "add"}
           busy={doc.busy}
           saveBlocked={doc.saveBlocked}
+          onEdit={review.close}
           onSubmit={(adapter) => persist(withAdapter(adapter))}
           alerts={(adapter) => (
             <CorrelationAlerts draft={doc} mine={{ ...base, webhook_adapters: withAdapter(adapter) }} onLoad={handleLoad} />
@@ -348,6 +381,7 @@ function AdapterDialog({
   isNew,
   busy,
   saveBlocked,
+  onEdit,
   onSubmit,
   alerts,
 }: {
@@ -358,11 +392,18 @@ function AdapterDialog({
   isNew: boolean
   busy: boolean
   saveBlocked: boolean
+  onEdit?: () => void
   onSubmit: (a: WebhookAdapter) => Promise<void>
   alerts: (a: WebhookAdapter) => ReactNode
 }) {
   const id = useId()
   const [form, setForm] = useState<WebhookAdapter>(initial)
+
+  const editForm = (next: WebhookAdapter) => {
+    onEdit?.()
+    setForm(next)
+  }
+
   const [refused, setRefused] = useState<string[]>([])
   const errors = validateAdapter(form, existingNames, isNew)
   const auth = form.auth
@@ -400,7 +441,7 @@ function AdapterDialog({
             label="Name"
             hint="URL path segment and the adapter's source: lowercase letters, digits and hyphens, starting with a letter or digit"
             value={form.name}
-            onChange={(v) => setForm({ ...form, name: v })}
+            onChange={(v) => editForm({ ...form, name: v })}
             disabled={!isNew}
             error={
               !NAME_PATTERN.test(form.name) ? "Must match ^[a-z0-9][a-z0-9-]{0,63}$" : undefined
@@ -410,7 +451,7 @@ function AdapterDialog({
           <Field
             label="Description"
             value={form.description}
-            onChange={(v) => setForm({ ...form, description: v })}
+            onChange={(v) => editForm({ ...form, description: v })}
           />
 
           <div className="flex items-center gap-2">
@@ -418,7 +459,7 @@ function AdapterDialog({
               id={`${id}-enabled`}
               type="checkbox"
               checked={form.enabled}
-              onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+              onChange={(e) => editForm({ ...form, enabled: e.target.checked })}
               className="h-3 w-3"
             />
             <Label htmlFor={`${id}-enabled`}>
@@ -431,7 +472,7 @@ function AdapterDialog({
             <Select
               value={form.auth.type}
               onValueChange={(v) => {
-                if (v === "hmac" || v === "bearer" || v === "none") setForm({ ...form, auth: defaultAuth(v) })
+                if (v === "hmac" || v === "bearer" || v === "none") editForm({ ...form, auth: defaultAuth(v) })
               }}
             >
               <SelectTrigger id={`${id}-auth`} aria-labelledby={`${id}-auth-label`} className="h-8">
@@ -464,7 +505,7 @@ function AdapterDialog({
                   hint={`A controller environment variable starting with ${SECRET_ENV_PREFIX}, holding at least 32 bytes. Only the name is saved here.`}
                   value={auth.secret_env ?? ""}
                   onChange={(v) =>
-                    setForm({
+                    editForm({
                       ...form,
                       auth: { ...auth, secret_env: v },
                     })
@@ -474,7 +515,7 @@ function AdapterDialog({
                   label="Header"
                   value={auth.header}
                   onChange={(v) =>
-                    setForm({
+                    editForm({
                       ...form,
                       auth: { ...auth, header: v },
                     })
@@ -488,7 +529,7 @@ function AdapterDialog({
             <div className="text-xs font-medium mb-2">Field mappings (JSONPath)</div>
             <FieldMapEditor
               value={form.fields}
-              onChange={(fields) => setForm({ ...form, fields })}
+              onChange={(fields) => editForm({ ...form, fields })}
             />
           </div>
 
@@ -498,13 +539,13 @@ function AdapterDialog({
               label="root_path"
               hint='Optional; iterate a JSON array (e.g. "$.alerts[*]")'
               value={form.root_path ?? ""}
-              onChange={(v) => setForm({ ...form, root_path: v || null })}
+              onChange={(v) => editForm({ ...form, root_path: v || null })}
             />
             <Field
               label="default_vector"
               hint="Fallback when vector field is missing or not in vector_map"
               value={form.default_vector ?? ""}
-              onChange={(v) => setForm({ ...form, default_vector: v || null })}
+              onChange={(v) => editForm({ ...form, default_vector: v || null })}
             />
             <Field
               label="confidence_scale"
@@ -512,14 +553,14 @@ function AdapterDialog({
               value={form.confidence_scale?.toString() ?? ""}
               onChange={(v) => {
                 const n = v === "" ? null : Number(v)
-                setForm({ ...form, confidence_scale: Number.isNaN(n) ? null : n })
+                editForm({ ...form, confidence_scale: Number.isNaN(n) ? null : n })
               }}
             />
             <Field
               label="source_id_prefix"
               hint='Prefix for extracted source_id (e.g. "radware-")'
               value={form.source_id_prefix ?? ""}
-              onChange={(v) => setForm({ ...form, source_id_prefix: v || null })}
+              onChange={(v) => editForm({ ...form, source_id_prefix: v || null })}
             />
 
             <div className="mt-3">
@@ -531,7 +572,7 @@ function AdapterDialog({
                 className="mt-1 text-xs font-mono h-20"
                 value={vectorMapToText(form.vector_map)}
                 onChange={(e) =>
-                  setForm({ ...form, vector_map: textToVectorMap(e.target.value) })
+                  editForm({ ...form, vector_map: textToVectorMap(e.target.value) })
                 }
                 placeholder="UDP_FLOOD=udp_flood&#10;SYN_FLOOD=syn_flood"
               />

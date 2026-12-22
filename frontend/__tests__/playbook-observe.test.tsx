@@ -9,7 +9,7 @@ import { OBSERVING_LIVE_REPORTS_NOTE } from "@/components/dashboard/playbook-obs
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import { REQUEST_OUTCOME_UNKNOWN_MESSAGE, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type EventPreview, type ObserveSwitchReport, type PreviewRule } from "@/lib/api"
-import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const PLAYBOOKS = "/v1/config/playbooks"
@@ -352,13 +352,16 @@ describe("switching to observe", () => {
       return json(saved)
     })
 
-    const dialog = await screen.findByRole("alertdialog", { name: 'Switch "edge" to observe?' })
+    const dialog = await screen.findByRole("dialog", { name: 'Switch "edge" to observe?' })
     expect(sent).toHaveLength(1)
     expect(sent[0].check_only).toBe(true)
     expect(sent[0]).not.toHaveProperty("confirm_takeover")
     expect(sent[0].playbooks[0].mode).toBe("observe")
 
     const inside = within(dialog)
+    expect(inside.getByRole("region", { name: "What will be sent" })).toBeVisible()
+    expect(inside.getByText('Playbook "edge" stops enforcing.')).toBeVisible()
+    expect(inside.getByRole("region", { name: "Switch details" })).toBeVisible()
     expect(inside.getAllByText("soft").length).toBeGreaterThan(0)
     expect(inside.getAllByText("catch-all").length).toBeGreaterThan(0)
     expect(inside.getByText(/Some or all of these reports may match no enforced playbook/)).toBeVisible()
@@ -372,7 +375,7 @@ describe("switching to observe", () => {
     await waitFor(() => expect(sent).toHaveLength(2))
     expect(sent[1].confirm_takeover).toEqual([{ playbook: "edge", takes_over: "catch-all", action: "discard" }])
     expect(sent[1]).not.toHaveProperty("check_only")
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(await screen.findByText("1 playbook observes only and installs no rules.")).toBeVisible()
   })
 
@@ -388,6 +391,7 @@ describe("switching to observe", () => {
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "renamed" } })
     fireEvent.click(screen.getByRole("radio", { name: /^Observe/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
     expect(await screen.findByText(MIXED_SWITCH_MESSAGE)).toBeVisible()
     const calls = controller.calls("PUT", PLAYBOOKS)
     expect(calls).toHaveLength(1)
@@ -395,7 +399,7 @@ describe("switching to observe", () => {
     expect(screen.getByLabelText("Name")).toHaveValue("renamed")
   })
 
-  it("saves a new observing playbook without a takeover dialog", async () => {
+  it("saves a new observing playbook without a takeover confirmation", async () => {
     const loaded = file([playbook("edge")])
     setupConfig(loaded)
     let savedBody: PutBody | null = null
@@ -410,8 +414,11 @@ describe("switching to observe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add playbook" }))
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "new_observe" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    expect(await screen.findByRole("dialog")).toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Switch details" })).not.toBeInTheDocument()
+    confirmSaveReview()
     await waitFor(() => expect(savedBody?.playbooks.map((entry) => entry.mode)).toEqual(["enforce", "observe"]))
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
   it("shows the controller refusal for a second switch and keeps the draft", async () => {
@@ -433,7 +440,7 @@ describe("switching to observe", () => {
     expect(calls).toHaveLength(1)
     expect(parsePut(calls[0].body).check_only).toBe(true)
     expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 
   it("shows the controller refusal for mixed edits and keeps the draft", async () => {
@@ -489,11 +496,11 @@ describe("switching to observe", () => {
       return json(saved)
     })
 
-    let dialog = await screen.findByRole("alertdialog", { name: 'Switch "edge" to observe?' })
+    let dialog = await screen.findByRole("dialog", { name: 'Switch "edge" to observe?' })
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
     fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
     await screen.findByText("What may take over changed before the save. Review the new list and confirm again.")
-    dialog = screen.getByRole("alertdialog")
+    dialog = screen.getByRole("dialog")
     expect(within(dialog).getAllByText("wide").length).toBeGreaterThan(0)
     expect(within(dialog).getAllByText("catch-all").length).toBeGreaterThan(0)
     expect(within(dialog).getByText("Could not check the active rules recorded under this name.")).toBeVisible()
@@ -511,7 +518,7 @@ describe("switching to observe", () => {
       { playbook: "edge", takes_over: "catch-all", action: "discard" },
       { playbook: "edge", takes_over: "wide", action: "blackhole" },
     ])
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
   it("closes on Escape and returns focus to the playbook save control", async () => {
@@ -523,10 +530,10 @@ describe("switching to observe", () => {
     })
 
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     expect(dialog).toHaveAccessibleName('Switch "edge" to observe?')
     fireEvent.keyDown(document.activeElement ?? dialog, { key: "Escape" })
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(screen.getByRole("button", { name: /Save all/ })).toHaveFocus()
   })
 
@@ -542,7 +549,7 @@ describe("switching to observe", () => {
     })
 
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText("Could not check the active rules recorded under this name.")).toBeVisible()
     expect(within(dialog).queryByText(/0 active/)).not.toBeInTheDocument()
     expect(within(dialog).queryByText(/No active rules/)).not.toBeInTheDocument()
@@ -570,12 +577,12 @@ describe("switching to observe", () => {
       return json(saved)
     })
 
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     const box = within(dialog).getByRole("checkbox", { name: /catch-all/ })
     fireEvent.click(box)
     expect(box).toBeChecked()
     fireEvent.keyDown(dialog, { key: "Escape" })
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "60" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     expect(await screen.findByText(MIXED_SWITCH_MESSAGE)).toBeVisible()
@@ -583,7 +590,7 @@ describe("switching to observe", () => {
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "120" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(sent.filter((body) => body.check_only)).toHaveLength(3))
-    const reopened = await screen.findByRole("alertdialog")
+    const reopened = await screen.findByRole("dialog")
     expect(within(reopened).getByRole("checkbox", { name: /catch-all/ })).not.toBeChecked()
   })
 
@@ -605,7 +612,7 @@ describe("switching to observe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
     controller.route("GET", PLAYBOOKS, () => json({
       ...file([playbook("edge"), playbook("soft"), playbook("catch-all")], revision),
@@ -616,7 +623,7 @@ describe("switching to observe", () => {
       window.dispatchEvent(new Event("focus"))
     })
     await waitFor(() => expect(controller.calls("GET", PLAYBOOKS).length).toBeGreaterThan(reads))
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(screen.queryByText("This configuration changed while you were editing.") !== null).toBe(conflict)
   })
 
@@ -644,7 +651,7 @@ describe("switching to observe", () => {
     expect(parsePut(controller.calls("PUT", PLAYBOOKS)[0].body).check_only).toBe(true)
     expect(screen.getByRole("radio", { name: "Observe" })).toBeChecked()
     expect(screen.getByLabelText("Step 1 TTL (seconds)")).toHaveValue(61)
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
 
     if (reason === "file_changed") expect(screen.getByRole("button", { name: "Reload configuration" })).toBeVisible()
     else expect(screen.getByText("Saving is off until you load the newer version.")).toBeVisible()
@@ -760,14 +767,14 @@ describe("switching to observe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
     fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
     await waitFor(() => expect(sent).toHaveLength(2))
     await act(async () => {
       await deliverPlaybooks?.({ ...loaded, loaded_at: "2026-12-22T08:05:00Z" })
     })
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     await act(async () => pending.resolve(json({
       code: "validation_failed", error: "validation failed", details: { errors: ["switch refused now"] },
     }, 400)))
@@ -796,14 +803,14 @@ describe("switching to observe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
     fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
     await waitFor(() => expect(sent).toHaveLength(2))
     await act(async () => {
       await deliverPlaybooks?.({ ...loaded, loaded_at: "2026-12-22T08:05:00Z" })
     })
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     await act(async () => pending.reject(new Error(REQUEST_OUTCOME_UNKNOWN_MESSAGE)))
     expect(await screen.findByText(REQUEST_OUTCOME_UNKNOWN_MESSAGE)).toBeVisible()
     expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
@@ -828,7 +835,7 @@ describe("switching to observe", () => {
     await waitFor(() => expect(controller.calls("GET", PLAYBOOKS).length).toBeGreaterThan(reads))
     expect(screen.getByRole("button", { name: "YAML" })).toBeEnabled()
     await act(async () => pending.resolve(json({ ...loaded, observe_switches: [switchReport()] })))
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
   it("describes traffic consequences, wraps long names, and focuses the scroll region", async () => {
@@ -848,7 +855,7 @@ describe("switching to observe", () => {
     })
 
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     expect(dialog).toHaveAccessibleName(`Switch "${longName}" to observe?`)
     expect(within(dialog).getByRole("heading", { name: `Switch "${longName}" to observe?` }).className).toContain("[overflow-wrap:anywhere]")
     expect(within(dialog).getByText("100 active rules recorded under this name.")).toBeVisible()
@@ -873,7 +880,7 @@ describe("switching to observe", () => {
     })
 
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument()
     const details = within(dialog).getByRole("region", { name: "Switch details" })
     expect(details).toHaveAttribute("tabindex", "0")
@@ -893,7 +900,7 @@ describe("switching to observe", () => {
     })
 
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText("None identified. 1 active rule can't be matched to a playbook.")).toBeVisible()
     expect(within(dialog).queryByText(/No active rules recorded/)).not.toBeInTheDocument()
   })
@@ -915,10 +922,10 @@ describe("switching to observe", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
-    const dialog = await screen.findByRole("alertdialog")
+    const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /catch-all/ }))
     fireEvent.click(within(dialog).getByRole("button", { name: "Save switch to observe" }))
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(await screen.findByText("This configuration changed while you were editing.")).toBeVisible()
     expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
     await waitFor(() => expect(screen.getByRole("button", { name: "Form" })).toHaveFocus())
@@ -939,6 +946,7 @@ describe("switching to enforce", () => {
     expect(screen.getByText(/Enforce applies this playbook to new reports; an attack already running gets no rule if its detector keeps sending the same event ID/)).toBeVisible()
     fireEvent.click(screen.getByRole("radio", { name: /^Enforce/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
     expect(await screen.findByText('playbook[1] ("edge") can never be selected: playbook[0] comes first')).toBeVisible()
     expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1)
     expect(parsePut(controller.calls("PUT", PLAYBOOKS)[0].body).check_only).toBeUndefined()

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type ReactNode } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 import { AlertTriangle } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -8,7 +8,7 @@ import type { ConfigDraft } from "@/hooks/use-config-draft"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
-import { diffLines } from "@/lib/config-revision"
+import { diffLines, type DiffLine } from "@/lib/config-revision"
 
 /** A draft as text. Typed secrets are left out of `text` and named in `retype`. */
 export interface DraftText {
@@ -190,24 +190,96 @@ function ReviewBody({ busy, before, newer, mine, note, onLoad }: {
   )
 }
 
-function Version({ title, before, text }: { title: string; before: string; text: string }) {
+type VersionRow = { line: DiffLine } | { omitted: number }
+
+function visibleRows(lines: DiffLine[], context: number) {
+  const keep = new Set<number>()
+
+  lines.forEach((line, index) => {
+    if (!line.change) return
+
+    keep.add(index)
+
+    for (const direction of [-1, 1]) {
+      let unchanged = 0
+
+      for (let cursor = index + direction; cursor >= 0 && cursor < lines.length && unchanged < context; cursor += direction) {
+        keep.add(cursor)
+
+        if (!lines[cursor].change) unchanged++
+      }
+    }
+  })
+
+  const rows: VersionRow[] = []
+  let hidden = false
+  let cursor = 0
+
+  while (cursor < lines.length) {
+    if (keep.has(cursor)) {
+      rows.push({ line: lines[cursor] })
+      cursor++
+      continue
+    }
+
+    let count = 0
+
+    while (cursor < lines.length && !keep.has(cursor)) {
+      count++
+      cursor++
+    }
+
+    hidden = true
+    rows.push({ omitted: count })
+  }
+
+  return { rows, hidden }
+}
+
+export function Version({ title, before, text, context, showAll = true, onShowAllChange }: {
+  title: string
+  before: string
+  text: string
+  context?: number
+  showAll?: boolean
+  onShowAllChange?: (showAll: boolean) => void
+}) {
+  const lines = useMemo(() => diffLines(before, text), [before, text])
+  const collapsed = useMemo(() => context === undefined || showAll ? { rows: lines.map((line) => ({ line })), hidden: false } : visibleRows(lines, context), [context, lines, showAll])
+
   return (
     <section aria-label={title} className="min-w-0 space-y-1">
-      <h3 className="font-medium">{title}</h3>
-      <pre tabIndex={0} aria-label={title} className="max-h-80 overflow-auto rounded-md border bg-muted/40 py-2 font-mono text-xs">
-        {diffLines(before, text).map((line, index) => {
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-medium">{title}</h3>
+        {context !== undefined && (collapsed.hidden || showAll) ? (
+          <Button type="button" variant="outline" size="sm" onClick={() => onShowAllChange?.(!showAll)}>
+            {showAll ? "Show changes only" : "Show all lines"}
+          </Button>
+        ) : null}
+      </div>
+      <pre tabIndex={0} aria-label={title} className="max-h-80 max-w-full overflow-auto rounded-md border bg-muted/40 py-2 font-mono text-xs">
+        {collapsed.rows.map((row, index) => {
+          if ("omitted" in row) {
+            return (
+              <span key={index} className="block select-none bg-muted/30 px-3 text-xs italic text-muted-foreground">
+                … {row.omitted} unchanged {row.omitted === 1 ? "line" : "lines"} hidden
+              </span>
+            )
+          }
+
+          const { line } = row
           const Line = line.change === "added" ? "ins" : line.change === "removed" ? "del" : "span"
 
           return (
             <Line
               key={index}
               className={
-                line.change === "added" ? "block bg-warning/15 pr-3 no-underline"
-                  : line.change === "removed" ? "block select-none pr-3 text-muted-foreground"
-                    : "block pr-3"
+                line.change === "added" ? "block min-w-0 whitespace-pre-wrap break-words bg-warning/15 pr-3 no-underline"
+                  : line.change === "removed" ? "block min-w-0 select-none whitespace-pre-wrap break-words pr-3 text-muted-foreground"
+                    : "block min-w-0 whitespace-pre-wrap break-words pr-3"
               }
             >
-              <span aria-hidden="true" className="inline-block w-5 select-none text-center">
+              <span className="inline-block w-5 select-none text-center">
                 {line.change === "added" ? "+" : line.change === "removed" ? "−" : ""}
               </span>
               {line.text}

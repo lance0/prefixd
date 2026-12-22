@@ -1,7 +1,7 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
-import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const path = "/v1/config/playbooks"
@@ -113,20 +113,24 @@ it("locks the order and form fields during a pending save", async () => {
   source.focus()
   source.setSelectionRange(2, 4)
   fireEvent.click(button("Save all"))
-  expect(source).toHaveFocus()
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  confirmSaveReview()
   expect([source.selectionStart, source.selectionEnd]).toEqual([2, 4])
-  fireEvent.click(button("Move second up"))
-  expect(button("Move second up").compareDocumentPosition(source) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
+  const hiddenButton = (name: string) => screen.getByRole("button", { name, hidden: true })
+  fireEvent.click(hiddenButton("Move second up"))
+  expect(hiddenButton("Move second up").compareDocumentPosition(source) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
   fireEvent.change(source, { target: { value: "late" } })
   expect(source).toHaveValue("sensor")
   expect(source).toHaveAttribute("readonly")
   expect(screen.getByLabelText("Step 1 TTL (seconds)")).toHaveAttribute("readonly")
 
-  for (const name of ["Add playbook", "Remove playbook second", "Add step", "Remove step 1", "Done", "YAML"]) {
-    expect(button(name)).toBeDisabled()
+  expect(screen.getByText("Add playbook").closest("button")).toBeDisabled()
+
+  for (const name of ["Remove playbook second", "Add step", "Remove step 1", "Done", "YAML"]) {
+    expect(hiddenButton(name)).toBeDisabled()
   }
 
-  fireEvent.click(button("Saving…"))
+  fireEvent.click(within(screen.getAllByRole("dialog").at(-1)!).getByRole("button", { name: "Saving…" }))
   await waitFor(() => expect(controller.calls("PUT", path)).toHaveLength(1))
   pending.resolve(json({}))
   await waitFor(() => expect(source).not.toBeInTheDocument())
@@ -144,12 +148,13 @@ it("locks YAML during a pending save and reloads the submitted draft", async () 
   editor.focus()
   editor.setSelectionRange(7, 7)
   fireEvent.click(button("Apply"))
-  expect(editor).toHaveFocus()
+  expect(screen.getByRole("dialog")).toBeInTheDocument()
+  confirmSaveReview()
   expect(editor.selectionStart).toBe(7)
   fireEvent.change(editor, { target: { value: "playbooks: []" } })
   expect(editor).toHaveValue(value)
   expect(editor).toHaveAttribute("readonly")
-  expect(button("Form")).toBeDisabled()
+  expect(screen.getByRole("button", { name: "Form", hidden: true })).toBeDisabled()
   pending.resolve(json({}))
   await waitFor(() => expect(editor).not.toBeInTheDocument())
   expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/name: renamed/)
@@ -169,6 +174,7 @@ it.each(["form", "yaml"])("unlocks %s after a refused pending save", async (view
   const value = (name: string) => yaml ? JSON.stringify({ playbooks: [{ ...base, name }] }) : name
   fireEvent.change(field, { target: { value: value("submitted") } })
   fireEvent.click(button(yaml ? "Apply" : "Save all"))
+  confirmSaveReview()
   expect(field).toHaveAttribute("readonly")
   pending.resolve(json({ code: "validation_failed", error: "Refused" }, 400))
   await waitFor(() => expect(field).not.toHaveAttribute("readonly"))
@@ -193,6 +199,7 @@ it("stays in YAML after Apply refreshes the file", async () => {
   const editor = await openYaml()
   fireEvent.change(editor, { target: { value: JSON.stringify({ playbooks: [{ ...base, name: "changed" }] }) } })
   fireEvent.click(button("Apply"))
+  confirmSaveReview()
   await waitFor(() => expect(editor).not.toBeInTheDocument())
   expect(button("YAML")).toHaveAttribute("aria-pressed", "true")
   expect(screen.getByLabelText("Playbooks YAML")).toHaveDisplayValue(/changed/)
@@ -208,11 +215,13 @@ it("sends the same Apply payload with or without a form round trip", async () =>
   const editor = await openYaml()
   fireEvent.change(editor, { target: { value } })
   fireEvent.click(button("Apply"))
+  confirmSaveReview()
   await screen.findByRole("alert")
   fireEvent.click(button("Form"))
   expect(button("Form")).toHaveAttribute("aria-pressed", "true")
   fireEvent.click(button("YAML"))
   fireEvent.click(button("Apply"))
+  confirmSaveReview()
   await waitFor(() => expect(controller.calls("PUT", path)).toHaveLength(2))
   const [direct, switched] = controller.calls("PUT", path).map((request) => JSON.parse(request.body ?? ""))
   expect(switched).toStrictEqual(direct)

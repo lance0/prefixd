@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import type { AlertingDestination } from "@/lib/api"
-import { deferred, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -120,6 +120,7 @@ it("discards an in-flight test result when configuration is saved", async () => 
   fireEvent.click(screen.getByRole("button", { name: "Edit" }))
   fireEvent.click(screen.getByRole("checkbox", { name: "mitigation.created" }))
   fireEvent.click(screen.getByRole("button", { name: "Save" }))
+  confirmSaveReview()
   await screen.findByRole("button", { name: "Edit" })
   pending.resolve(json({ results: [{ index: 1, destination: "slack", status: "error", error: "obsolete test failure" }] }))
   await settle()
@@ -150,6 +151,7 @@ describe("alerting panel options", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
     fireEvent.click(screen.getByRole("checkbox", { name: "mitigation.created" }))
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
 
     expect(await screen.findByText(guidance)).toBeVisible()
   })
@@ -190,6 +192,7 @@ describe("alerting panel operational incidents", () => {
     expect(toggle).toBeChecked()
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
     expect(body.destinations[0].operations).toBe(true)
@@ -218,6 +221,7 @@ describe("alerting panel operational incidents", () => {
 
     fireEvent.click(toggle)
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
     expect(body.destinations[0]).not.toHaveProperty("operations")

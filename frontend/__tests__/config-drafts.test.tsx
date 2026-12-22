@@ -10,7 +10,7 @@ import { CommandPalette } from "@/components/dashboard/command-palette"
 import { UserMenu } from "@/components/user-menu"
 import { diffLines } from "@/lib/config-revision"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
-import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -219,6 +219,7 @@ describe.each(editors)("$name", (editor) => {
     await draftIn(editor)
     documents.set(path, "rev-b", editor.body(values.theirs))
     fireEvent.click(editor.save())
+    confirmSaveReview()
 
     expect(await screen.findByText(CHANGED)).toBeInTheDocument()
     await waitFor(() => expect(screen.getByText("Saving is off until you load the newer version.")).toBeInTheDocument())
@@ -241,6 +242,7 @@ describe.each(editors)("$name", (editor) => {
 
     type(editor, values.mine)
     fireEvent.click(editor.save())
+    confirmSaveReview()
     await waitFor(() => expect(saves(path)).toHaveLength(2))
     expect(saves(path).map((body) => body.revision)).toEqual(["rev-a", "rev-b"])
     expect(editor.saved(saves(path)[1])).toBe(values.mine)
@@ -255,6 +257,7 @@ describe.each(editors)("$name", (editor) => {
     const lockedNow = () => field.matches(":disabled, [readonly]")
     expect(lockedNow()).toBe(false)
     fireEvent.click(editor.save())
+    confirmSaveReview()
     expect(lockedNow()).toBe(true)
     await waitFor(() => expect(saves(path)).toHaveLength(1))
     expect(lockedNow()).toBe(true)
@@ -283,6 +286,7 @@ describe.each(editors)("$name", (editor) => {
     let down = true
     controller.route("GET", path, () => down ? failure(503) : answer())
     fireEvent.click(editor.save())
+    confirmSaveReview()
 
     expect(await screen.findByText("Saving is off until the newer version can be read.")).toBeInTheDocument()
     expect(editor.field()).toHaveDisplayValue(values.mine)
@@ -319,6 +323,7 @@ describe.each(editors)("$name", (editor) => {
       return json({ ...editor.body(values.mine), loaded_at: "2026-12-21T09:00:00Z", events: [], revision: "rev-b" })
     })
     fireEvent.click(editor.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", path)).toHaveLength(2))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     await settle()
@@ -334,6 +339,7 @@ describe.each(editors)("$name", (editor) => {
     controller.route("PUT", path, saved)
     controller.route("GET", path, () => down ? failure(503) : saved())
     fireEvent.click(editor.save())
+    confirmSaveReview()
     expect(await screen.findByText(read)).toBeInTheDocument()
     expect(saves(path)).toHaveLength(1)
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
@@ -356,6 +362,7 @@ describe("reads and saves", () => {
     documents.set(CORRELATION, "rev-b", settings.body("222"))
     controller.route("GET", CORRELATION, () => json({ config: correlation(222), loaded_at: "x", revision: "rev-b" }))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
 
     old.resolve(json({ config: correlation(300), loaded_at: "x", revision: "rev-a" }))
@@ -371,6 +378,7 @@ describe("reads and saves", () => {
       return failure(504, "gateway timeout")
     })
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
     expect(screen.getByText(/the newer version may be your own save/)).toBeInTheDocument()
     expect(settings.save()).toBeDisabled()
@@ -380,6 +388,7 @@ describe("reads and saves", () => {
     await draftIn(settings)
     documents.set(CORRELATION, "rev-b", settings.body("222"))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText("Review the newer version")).toBeInTheDocument()
     expect(screen.queryByText(/may be your own save/)).not.toBeInTheDocument()
   })
@@ -387,6 +396,7 @@ describe("reads and saves", () => {
   it("saves an HMAC adapter's variable name back with a settings change", async () => {
     await draftIn(settings)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(saves(CORRELATION)).toHaveLength(1))
     expect(saves(CORRELATION)[0].config.webhook_adapters[0].auth.secret_env).toBe("PREFIXD_WEBHOOK_RADWARE_SECRET")
     await settle()
@@ -417,6 +427,7 @@ describe("a file edited on disk", () => {
       return json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" })
     })
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     expect(await screen.findByText("This configuration file was edited on disk.")).toBeInTheDocument()
     expect(alerting.save()).toBeDisabled()
 
@@ -434,6 +445,7 @@ describe("a file edited on disk", () => {
     controller.route("PUT", ALERTING, () => conflict("file_changed"))
     controller.route("POST", "/v1/config/reload", () => json({ code: "config_invalid", error: "alerting.yaml is invalid", details: {} }, 422))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
     expect(await screen.findByText(/alerting\.yaml is invalid/)).toBeInTheDocument()
     expect(screen.getByText("This configuration file was edited on disk.")).toBeInTheDocument()
@@ -451,6 +463,7 @@ describe("a file edited on disk", () => {
     await draftIn(alerting)
     controller.route("PUT", ALERTING, () => conflict("restart_required"))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeInTheDocument()
     expect(alerting.save()).toBeDisabled()
     const restart = () => screen.queryByText("The controller must be restarted to load this configuration.")
@@ -489,6 +502,7 @@ describe("a file edited on disk", () => {
     controller.route("PUT", ALERTING, () => conflict("file_changed"))
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: waiting, timestamp: "x" }))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     const refusal = "This configuration file was edited on disk."
     expect(await screen.findByText(refusal)).toBeInTheDocument()
     await waitFor(() => expect(button("Reload configuration")).toBeEnabled())
@@ -517,6 +531,7 @@ describe("the draft in the review", () => {
     fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://hooks.example.net/typed-secret" } })
     documents.set(ALERTING, "rev-b", alerting.body("#theirs"))
     fireEvent.click(alerting.save())
+    confirmSaveReview()
     const { mine } = await openReview()
     expect(mine).toHaveTextContent("webhook_url: (typed secret, not shown)")
     expect(mine).not.toHaveTextContent("typed-secret")
@@ -594,6 +609,7 @@ describe("removing", () => {
     fireEvent.click(await screen.findByRole("button", { name }))
     documents.set(CORRELATION, "rev-b", { config: correlation(300, 2, "changed") })
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
+    confirmSaveReview()
     expect(await screen.findByText(/changed while you were confirming/)).toBeInTheDocument()
     expect(saves(CORRELATION)[0].revision).toBe("rev-a")
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
@@ -644,6 +660,7 @@ describe("someone else signing in", () => {
     await draftBehindAuth()
     controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(settings.field()).toHaveDisplayValue("300"))
     expect(saves(CORRELATION)).toHaveLength(0)
   })
@@ -654,6 +671,7 @@ describe("someone else signing in", () => {
     const checks = controller.calls("GET", "/v1/auth/me").length
     controller.route("GET", "/v1/auth/me", () => slow.promise)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
     controller.route("GET", "/v1/auth/me", () => json(operatorResponse("admin", "bob")))
     fireEvent.focus(window)
@@ -688,6 +706,7 @@ describe("someone else signing in", () => {
     const checks = controller.calls("GET", "/v1/auth/me").length
     controller.route("GET", "/v1/auth/me", () => slow.promise)
     fireEvent.click(settings.save())
+    confirmSaveReview()
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(checks + 1))
     app.rerender(<p>Another page</p>)
     slow.resolve(json(operatorResponse("admin")))
@@ -699,6 +718,7 @@ describe("someone else signing in", () => {
     await draftBehindAuth()
     controller.route("GET", "/v1/auth/me", () => failure(503))
     fireEvent.click(settings.save())
+    confirmSaveReview()
     expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
     expect(saves(CORRELATION)).toHaveLength(0)
     expect(settings.field()).toHaveDisplayValue("111")

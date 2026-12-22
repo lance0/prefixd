@@ -11,11 +11,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
-import { useConfigDraft } from "@/hooks/use-config-draft"
+import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
 import { toYaml } from "@/lib/config-revision"
+import { alertingReview, configSignature } from "@/lib/config-change-review"
 import { ConfigAlerts, HIDDEN_SECRET, type DraftText } from "@/components/dashboard/config-alerts"
+import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { apiErrorMessage, getAlertingConfig, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
@@ -408,6 +410,18 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   const [draftEvents, setDraftEvents] = useState<string[] | null>(null)
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
   const [addingType, setAddingType] = useState<DestType | null>(null)
+  const saveButton = useRef<HTMLButtonElement>(null)
+
+  const draftPayload = draft !== null && draftEvents !== null
+    ? { destinations: draft.map(stripDraftId), events: draftEvents }
+    : data ? { destinations: data.destinations, events: data.events } : null
+
+  const review = useConfigSaveReview<{ destinations: AlertingDestination[]; events: string[] }>({
+    staleKey: `${data?.revision ?? ""}\u0000${base?.revision ?? ""}`,
+    draftKey: configSignature(draftPayload),
+  })
+
+  useReloadBoundary(review.close)
 
   const configIdentity = JSON.stringify(data)
   useEffect(() => {
@@ -456,23 +470,41 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   }, [follow, initDraft])
 
   const handleSave = async () => {
-    if (!draft || !draftEvents) return
-    testGeneration.current += 1
-    setTestResults(null)
-    setTestError(null)
+    if (!draft || !draftEvents || !base) return
+    const payload = { destinations: draft.map(stripDraftId), events: draftEvents }
+    const reviewData = alertingReview({ destinations: base.destinations, events: base.events }, payload)
+
+    if (!reviewData.changed) {
+      review.noChange()
+
+      return
+    }
 
     try {
-      const saved = await doc.save((revision) => updateAlertingConfig({
-        destinations: draft.map(stripDraftId),
-        events: draftEvents,
-        revision,
-      }))
+      await review.request({
+        ...reviewData,
+        payload,
+        returnFocus: saveButton,
+        save: async (next) => {
+          testGeneration.current += 1
+          setTestResults(null)
+          setTestError(null)
 
-      if (!saved) return
-      // Results name positions in the configuration that was just replaced.
-      setTestResults(null)
-      discardDraft()
-      toast.success("Alerting config saved and reloaded")
+          const saved = await doc.save((revision) => updateAlertingConfig({
+            destinations: next.destinations,
+            events: next.events,
+            revision,
+          }))
+
+          if (!saved) return { saved: false }
+          // Results name positions in the configuration that was just replaced.
+          setTestResults(null)
+          discardDraft()
+          toast.success("Alerting config saved and reloaded")
+
+          return { saved: true }
+        },
+      })
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to save alerting config")
 
@@ -625,6 +657,8 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
 
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-3 disabled:pointer-events-none">
+      {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+      {review.dialog}
       {/* Action bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -670,7 +704,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
               <Undo2 className="h-3.5 w-3.5 mr-1.5" />
               Discard
             </Button>
-            <Button size="sm" onClick={handleSave} disabled={!hasChanges || doc.saveBlocked}>
+            <Button ref={saveButton} size="sm" onClick={handleSave} disabled={!hasChanges || doc.saveBlocked}>
               <Save className="h-3.5 w-3.5 mr-1.5" />
               {busy ? "Saving…" : "Save"}
             </Button>
