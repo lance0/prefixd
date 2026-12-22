@@ -142,7 +142,7 @@ impl Budget {
             .ok_or(INVALID)?;
         if matches!(
             name.rsplit(':').next(),
-            Some("rt" | "counter" | "bgp-peer" | "instance-rib" | "filter-information")
+            Some("rt" | "counter" | "policer" | "bgp-peer" | "instance-rib" | "filter-information")
         ) {
             self.rows += 1;
         }

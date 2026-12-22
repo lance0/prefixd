@@ -148,29 +148,74 @@ pub(super) fn epoch(clock: &Reply, bgp: &Reply, cfg: &Config) -> Check<Epoch> {
 }
 
 #[derive(Debug, PartialEq)]
-struct Route {
-    state: State,
-    term: String,
+enum Programming {
+    Settled,
+    QueuedAdd,
+    QueuedChange,
+    Refused,
 }
-type Routes = BTreeMap<String, Route>;
+
+#[derive(Debug, PartialEq)]
+struct Route {
+    state: Programming,
+    term: String,
+    police_mbps: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Selector {
+    pub host: IpAddr,
+    pub protocol: Option<u8>,
+    pub port: Option<u16>,
+}
+
+impl Selector {
+    pub fn family(self) -> usize {
+        usize::from(self.host.is_ipv6())
+    }
+
+    // The request always has a protocol and a single destination port.
+    fn covers(self, request: Self) -> bool {
+        self.host == request.host
+            && (self.protocol.is_none() || self.protocol == request.protocol)
+            && (self.port.is_none() || self.port == request.port)
+    }
+}
+
+type Routes = BTreeMap<Selector, Route>;
 
 // Only the exact spelling qualified on this build is meaningful. An unfamiliar
 // selector could conceal the expected path, so it cannot prove a gap.
-fn selector(s: &str, family: usize) -> Check<String> {
-    let (host, port) = s.split_once(",*,proto=17,dstport=").ok_or(BAD)?;
-    let ip: IpAddr = host
-        .strip_suffix("/128")
-        .unwrap_or(host)
-        .parse()
-        .map_err(|_| BAD)?;
-    let port = port.parse::<u16>().map_err(|_| BAD)?;
-    let suffix = if family == 1 { "/128" } else { "" };
-    require(
-        port > 0
-            && ip.is_ipv6() == (family == 1)
-            && s == format!("{ip}{suffix},*,proto=17,dstport={port}"),
-    )?;
-    Ok(s.to_owned())
+fn selector(s: &str, family: usize) -> Check<Selector> {
+    let (host, rest) = s.split_once(",*").ok_or(BAD)?;
+    let addr = if family == 1 {
+        host.strip_suffix("/128").ok_or(BAD)?
+    } else {
+        host
+    };
+    let ip: IpAddr = addr.parse().map_err(|_| BAD)?;
+    require(ip.is_ipv6() == (family == 1) && ip.to_string() == addr)?;
+    let (proto, port) = match rest.split_once(",dstport=") {
+        Some((proto, raw)) => {
+            let port = raw.parse::<u16>().map_err(|_| BAD)?;
+            require(port > 0 && raw == port.to_string())?;
+            (proto, Some(port))
+        }
+        None => (rest, None),
+    };
+    let protocol = match proto {
+        "" if port.is_none() => None,
+        ",proto=1" if family == 0 && port.is_none() => Some(1),
+        ",proto=58" if family == 1 && port.is_none() => Some(58),
+        ",proto=6" => Some(6),
+        ",proto=17" => Some(17),
+        _ => return Err(BAD),
+    };
+    Ok(Selector {
+        host: ip,
+        protocol,
+        port,
+    })
 }
 
 fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
@@ -182,10 +227,15 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
         return Err("ambiguous_origin");
     }
     let communities = child(path, "communities")?;
-    require(
-        communities.children().filter(Node::is_element).count() == 1
-            && text(communities, "extended-community")? == "traffic-rate:0:0",
-    )?;
+    require(communities.children().filter(Node::is_element).count() == 1)?;
+    // These are the captured shipped rates, not a general Junos rounding rule.
+    let (police_mbps, action) = match text(communities, "extended-community")? {
+        "traffic-rate:0:0" => (None, "discard,count"),
+        "traffic-rate:0:125000" => (Some(1), "rate-limit 1000kbps,count"),
+        "traffic-rate:0:625000" => (Some(5), "rate-limit 5000kbps,count"),
+        "traffic-rate:0:1250000" => (Some(10), "rate-limit 10000kbps,count"),
+        _ => return Err(BAD),
+    };
     let term = text(rt, "rt-prefix-length")?;
     let tsi = rt.children().filter(|n| n.has_tag_name("tsi"));
     require(
@@ -208,7 +258,7 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
                 && krt.is_none()
                 && text(path, "hidden-reason")? == "Rejected by import policy",
         )?;
-        State::Refused
+        Programming::Refused
     } else {
         require(
             active == 1
@@ -217,20 +267,23 @@ fn route(rt: Tag<'_>, peer: IpAddr, peer_id: Ipv4Addr) -> Check<Route> {
                 && !path.children().any(|n| n.has_tag_name("hidden-reason")),
         )?;
         match krt {
-            Some("KRT queued (pending) add" | "KRT queued (pending) change") => State::Pending,
-            Some("KRT in dfwd;\nAction(s): discard,count")
-                if term
-                    .strip_prefix("term:")
-                    .is_some_and(|t| t.parse::<u32>().is_ok()) =>
+            Some("KRT queued (pending) add") => Programming::QueuedAdd,
+            Some("KRT queued (pending) change") => Programming::QueuedChange,
+            Some(line)
+                if line.strip_prefix("KRT in dfwd;\nAction(s): ") == Some(action)
+                    && term
+                        .strip_prefix("term:")
+                        .is_some_and(|t| t.parse::<u32>().is_ok()) =>
             {
-                State::Installed
+                Programming::Settled
             }
-            _ => State::Unknown,
+            _ => return Err("inconsistent_programming"),
         }
     };
     Ok(Route {
         state,
         term: term.into(),
+        police_mbps,
     })
 }
 
@@ -270,7 +323,12 @@ fn routes(
     })
 }
 
-type Entries = Option<BTreeSet<String>>;
+#[derive(Debug, Default, PartialEq)]
+struct Filter {
+    counters: BTreeSet<Selector>,
+    policers: BTreeMap<Selector, u8>,
+}
+type Entries = Option<Filter>;
 fn filter(wire: &Reply, family: usize, targeted: bool) -> Check<Entries> {
     reply(wire, FILTER, "firewall-information", |n| {
         let mut result = None;
@@ -281,17 +339,35 @@ fn filter(wire: &Reply, family: usize, targeted: bool) -> Check<Entries> {
                 continue;
             }
             require(result.is_none())?;
-            let mut names = BTreeSet::new();
+            let mut entries = Filter::default();
             for c in item
                 .children()
                 .filter(|n| n.is_element() && !n.has_tag_name("filter-name"))
             {
-                require(
-                    c.has_tag_name("counter")
-                        && names.insert(selector(text(c, "counter-name")?, family)?),
-                )?;
+                if c.has_tag_name("counter") {
+                    require(
+                        entries
+                            .counters
+                            .insert(selector(text(c, "counter-name")?, family)?),
+                    )?;
+                } else {
+                    require(c.has_tag_name("policer"))?;
+                    let (rate, name) = text(c, "policer-name")?.split_once('_').ok_or(BAD)?;
+                    let mbps = match rate {
+                        "1M" => 1,
+                        "5M" => 5,
+                        "10M" => 10,
+                        _ => return Err(BAD),
+                    };
+                    require(
+                        entries
+                            .policers
+                            .insert(selector(name, family)?, mbps)
+                            .is_none(),
+                    )?;
+                }
             }
-            result = Some(names);
+            result = Some(entries);
         }
         Ok(result)
     })
@@ -327,29 +403,85 @@ pub(super) fn sample(data: &[Reply], guard: &Epoch, cfg: &Config) -> Snapshot {
         require(
             paths
                 .iter()
-                .filter(|(_, p)| p.state == State::Refused)
+                .filter(|(_, p)| p.state == Programming::Refused)
                 .eq(hidden.iter()),
         )?;
         let entries = filter(&data[1], i, false)?;
         require(entries == filter(&data[start + 2], i, true)?)?;
+        // Reconcile the entire table before excluding even one unrelated key.
+        if let Some(filter) = &entries {
+            require(
+                filter.counters.iter().all(|k| paths.contains_key(k))
+                    && filter.policers.keys().all(|k| filter.counters.contains(k)),
+            )?;
+        }
+        for (key, route) in &paths {
+            let present = entries.as_ref().is_some_and(|f| f.counters.contains(key));
+            let policer = entries.as_ref().and_then(|f| f.policers.get(key)).copied();
+            // The shipped ICMP playbook only qualified protocol-only discard.
+            if matches!(key.protocol, Some(1 | 58)) {
+                require(route.police_mbps.is_none() && policer.is_none())?;
+            }
+            match route.state {
+                Programming::Settled => require(present && policer == route.police_mbps)?,
+                Programming::Refused => require(!present)?,
+                // The filter can still hold the old action at this same key.
+                Programming::QueuedAdd | Programming::QueuedChange => (),
+            }
+        }
         Ok(Family { paths, entries })
     }))
 }
 
 impl Snapshot {
-    pub fn lookup(&self, family: usize, key: &str) -> (State, &'static str) {
-        let f = match &self.0[family] {
+    pub(super) fn lookup(&self, key: Selector) -> (State, &'static str) {
+        let f = match &self.0[key.family()] {
             Ok(f) => f,
             Err(reason) => return (State::Unknown, reason),
         };
-        let present = f.entries.as_ref().is_some_and(|set| set.contains(key));
-        match f.paths.get(key).map(|r| r.state) {
-            Some(State::Installed) if present => (State::Installed, "dfwd_and_filter"),
-            Some(State::Pending) => (State::Pending, "queued"),
-            Some(State::Refused) if !present => (State::Refused, "import_policy"),
-            None if !present => (State::Missing, "absent_from_rib"),
-            _ => (State::Unknown, "inconsistent_programming"),
+        // Only two less-specific forms are admitted. Neither term numbers nor
+        // counter order establish which action a packet would encounter first.
+        for protocol in [None, key.protocol] {
+            let wider = Selector {
+                protocol,
+                port: None,
+                ..key
+            };
+            if f.paths
+                .get(&wider)
+                .is_some_and(|r| r.state != Programming::Refused)
+            {
+                return (State::Unknown, "possibly_shadowed");
+            }
         }
+        match f.paths.get(&key) {
+            None => (State::Missing, "absent_from_rib"),
+            Some(r) if r.police_mbps.is_some() => (State::Unknown, "different_action"),
+            Some(r) => match r.state {
+                Programming::Settled => (State::Installed, "dfwd_and_filter"),
+                Programming::QueuedAdd | Programming::QueuedChange => (State::Pending, "queued"),
+                Programming::Refused => (State::Refused, "import_policy"),
+            },
+        }
+    }
+
+    pub(super) fn skipped(
+        &self,
+        family: usize,
+        requests: &[Option<Selector>],
+    ) -> Check<[usize; 2]> {
+        let table = self.0[family].as_ref().map_err(|e| *e)?;
+        let mut counts = [0, 0];
+        for (key, route) in &table.paths {
+            if !requests
+                .iter()
+                .flatten()
+                .any(|request| key.covers(*request))
+            {
+                counts[usize::from(route.police_mbps.is_some())] += 1;
+            }
+        }
+        Ok(counts)
     }
 }
 
