@@ -1,0 +1,343 @@
+//! A single ban against loaded policy. No admission, repository or speaker calls.
+use super::*;
+use crate::api::error::UniqueJson;
+use crate::config::present;
+use crate::correlation::PlaybookCorrelationOverride;
+use crate::domain::{AttackVector, OperatorRole};
+use crate::policy::{self, Attempt};
+use axum::{
+    extract::{FromRequest, Request},
+    http::header,
+    middleware::Next,
+    response::Response,
+};
+use tokio::time::{Duration, Instant};
+
+const NOTICE: &str = "Policy and current checks only. Ingest checks again.";
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    event: SampleBan,
+    policy: LoadedPolicy,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum LoadedPolicy {
+    Loaded {},
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct SampleBan {
+    source: String,
+    victim_ip: String,
+    vector: AttackVector,
+    #[serde(default, deserialize_with = "present")]
+    pps: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    bps: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(max_items = 256)]
+    top_dst_ports: Option<Vec<u16>>,
+    #[serde(default, deserialize_with = "present")]
+    #[schema(max_items = 64)]
+    top_src_ports: Option<Vec<u16>>,
+    #[serde(default, deserialize_with = "present")]
+    confidence: Option<f32>,
+}
+
+impl SampleBan {
+    fn normalize(self) -> crate::error::Result<AttackEvent> {
+        validate_string_len(&self.source, "source", MAX_STRING_LEN)?;
+        validate_string_len(&self.victim_ip, "victim_ip", 64)?;
+        validate_event_destination(&self.victim_ip)?;
+        validate_confidence(self.confidence)?;
+        validate_top_src_ports(self.top_src_ports.as_deref())?;
+        if self.source.trim().is_empty()
+            || self.source.contains('\0')
+            || self.pps.is_some_and(|n| n < 0)
+            || self.bps.is_some_and(|n| n < 0)
+            || self.top_dst_ports.as_ref().map_or(0, Vec::len)
+                + self.top_src_ports.as_ref().map_or(0, Vec::len)
+                > 256
+        {
+            return Err(PrefixdError::InvalidRequest(
+                "invalid source or port count".into(),
+            ));
+        }
+        Ok(AttackEvent::from_input(AttackEventInput {
+            source: self.source,
+            victim_ip: self.victim_ip,
+            vector: self.vector,
+            bps: self.bps,
+            pps: self.pps,
+            confidence: self.confidence,
+            top_src_ports: self.top_src_ports,
+            top_dst_ports: self.top_dst_ports,
+            action: "ban".into(),
+            timestamp: Utc::now(),
+            event_id: None,
+            raw_details: None,
+        }))
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+struct EventPreview {
+    notice: &'static str,
+    pop: String,
+    mode: &'static str,
+    read_at: DateTime<Utc>,
+    playbooks_version: String,
+    inventory_match_version: String,
+    inventory: InventoryMatch,
+    policy: PolicyPreview,
+    not_checked: &'static [&'static str],
+}
+
+#[derive(Serialize, ToSchema)]
+struct InventoryMatch {
+    status: &'static str,
+    customer_id: Option<String>,
+    service_id: Option<String>,
+}
+
+#[derive(Default, Serialize, ToSchema)]
+struct PolicyPreview {
+    status: &'static str,
+    attempts: Vec<Attempt>,
+    rules: Vec<PreviewRule>,
+    omitted_dst_ports: Vec<u16>,
+    correlation_enabled: bool,
+    corroborating_only: bool,
+    thresholds: Option<PlaybookCorrelationOverride>,
+    static_checks: &'static str,
+    code: Option<ApiErrorCode>,
+}
+
+fn version(data: &impl Serialize) -> crate::error::Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(data)?)))
+}
+
+#[derive(Serialize, ToSchema)]
+struct PreviewRule {
+    selection: PolicySelection,
+    match_criteria: MatchCriteria,
+    action_type: ActionType,
+    rate_bps: Option<u64>,
+    ttl_seconds: u32,
+    unban_hold_seconds: u32,
+}
+
+pub(crate) async fn deadline(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let until = Instant::now() + Duration::from_secs(5);
+    let Ok(epoch) = state.fence.epoch() else {
+        return AppError(PrefixdError::Standby).into_response();
+    };
+    let Ok(mut response) =
+        tokio::time::timeout_at(until, crate::auth::inspection(next.run(request))).await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if Instant::now() >= until
+        || state.is_shutting_down()
+        || state.fence.ensure_epoch(epoch).is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    response.headers_mut().remove(header::SET_COOKIE);
+    response
+}
+
+/// Explain one sample ban against loaded playbooks. Policy and current checks only. Ingest checks again.
+#[utoipa::path(post, path = "/v1/events/preview", tag = "events", request_body = PreviewRequest,
+    responses(
+        (status = 200, description = "Policy and current checks only. Ingest checks again.", body = EventPreview),
+        (status = 400, description = "Invalid sample, unsupported policy or preview limit exceeded"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Operator access to this POP required"),
+        (status = 413, description = "Body too large"),
+        (status = 429, description = "Preview busy or rate limited; see Retry-After"),
+        (status = 503, description = "Controller, snapshot or authentication unavailable, or deadline elapsed")
+    )
+)]
+pub(crate) async fn preview_event(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    require_role(&principal, OperatorRole::Operator)?;
+    let Ok(_permit) = state.event_preview_slots.try_acquire() else {
+        return Ok(crate::api::ratelimit::rate_limited(1, true));
+    };
+    let invalid = |message: &str| {
+        Ok(super::configuration::validation_failed(vec![
+            message.into(),
+        ]))
+    };
+    let sample = match UniqueJson::<PreviewRequest>::from_request(request, &state).await {
+        Ok(UniqueJson(PreviewRequest {
+            event,
+            policy: LoadedPolicy::Loaded {},
+        })) => event,
+        Err(response) if response.status() == StatusCode::PAYLOAD_TOO_LARGE => return Ok(response),
+        Err(_) => return invalid("expected one sample ban and policy.kind loaded"),
+    };
+    let Ok(event) = sample.normalize() else {
+        return invalid("invalid sample ban");
+    };
+    let response = match explain(&state, event).await {
+        Ok(report) => Json(report).into_response(),
+        Err(PrefixdError::InvalidRequest(message)) => return invalid(&message),
+        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
+    use axum::body::HttpBody;
+    if response.body().size_hint().lower() > 1024 * 1024 {
+        return invalid("preview exceeds 1 MiB");
+    }
+    Ok(response)
+}
+
+async fn explain(state: &AppState, event: AttackEvent) -> crate::error::Result<EventPreview> {
+    let settings = &state.settings;
+    let destination = validate_event_destination(&event.victim_ip)?;
+    let prefix = EventScope::for_destination(&destination) == EventScope::Prefix;
+    let read_at = Utc::now();
+    let (books, correlation, corroborating_only, context, owned) = {
+        let books = state.playbooks.read().await;
+        if books.playbooks.len() > 256 {
+            return Err(PrefixdError::InvalidRequest(
+                "preview exceeds 256 playbooks".into(),
+            ));
+        }
+        let correlation = state.correlation_config.read().await;
+        let inventory = state.inventory.read().await;
+        let (context, owned) =
+            policy::resolve_inventory(&inventory, &destination, &event.victim_ip)?;
+        let corroborating_only =
+            correlation.source_mode(&event.source) == crate::correlation::SourceMode::Corroborating;
+        // Don't copy the adapter list or the source map to compute three thresholds.
+        let defaults = crate::correlation::CorrelationConfig {
+            enabled: correlation.enabled,
+            min_sources: correlation.min_sources,
+            confidence_threshold: correlation.confidence_threshold,
+            confidence_decay_half_life_seconds: correlation.confidence_decay_half_life_seconds,
+            ..Default::default()
+        };
+        (books.clone(), defaults, corroborating_only, context, owned)
+    };
+    let inventory = InventoryMatch {
+        status: if owned {
+            "owned"
+        } else if prefix {
+            "prefix_conflict"
+        } else {
+            "unowned"
+        },
+        customer_id: context.as_ref().map(|c| c.customer_id.clone()),
+        service_id: context.as_ref().and_then(|c| c.service_id.clone()),
+    };
+    let mut report = EventPreview {
+        notice: NOTICE,
+        pop: settings.pop.clone(),
+        mode: settings.mode.as_str(),
+        read_at,
+        playbooks_version: version(&books)?,
+        inventory_match_version: version(&(
+            &inventory,
+            context.as_ref().map(|c| &c.allowed_ports),
+        ))?,
+        inventory,
+        policy: PolicyPreview {
+            status: "not_reached",
+            correlation_enabled: correlation.enabled,
+            corroborating_only,
+            static_checks: "refused",
+            ..Default::default()
+        },
+        not_checked: &[
+            "quotas",
+            "safelist",
+            "pause",
+            "existing_rules",
+            "pending_rules",
+            "diversions",
+            "correlation_group",
+            "detector_credentials",
+            "duplicates",
+            "speaker",
+            "router",
+        ],
+    };
+    let policy = &mut report.policy;
+    if corroborating_only {
+        policy.code = Some(ApiErrorCode::ValidationFailed);
+        return Ok(report);
+    }
+    if prefix
+        && let Err(error) =
+            crate::guardrails::check_detector_prefix(&settings.guardrails, &event.source)
+    {
+        policy.code = Some(error.code());
+        return Ok(report);
+    }
+    if !owned {
+        policy.code = Some(ApiErrorCode::NotOwned);
+        return Ok(report);
+    }
+    let engine = PolicyEngine::for_detector(books, settings);
+    let result = engine.evaluate_with_trace(&event, context.as_ref(), Some(&mut policy.attempts));
+    if let Some(n) = policy.attempts.last().and_then(|a| a.selected) {
+        let gate = engine.selected_gate(n);
+        policy.thresholds = Some(PlaybookCorrelationOverride {
+            min_sources: Some(correlation.effective_min_sources(gate)),
+            confidence_threshold: Some(correlation.effective_confidence_threshold(gate)),
+            confidence_decay_half_life_seconds: Some(correlation.effective_decay_half_life(gate)),
+        });
+    }
+    let mut decision = match result {
+        Ok(d) => d,
+        Err(e @ PrefixdError::InvalidRequest(_)) => return Err(e),
+        Err(e) => {
+            policy.status = if matches!(e, PrefixdError::NoPlaybookFound(_)) {
+                "no_match"
+            } else {
+                "refused"
+            };
+            policy.code = Some(e.code());
+            return Ok(report);
+        }
+    };
+    policy.status = "selected";
+    let checks = policy::apply_default_scope(settings, &event, Some(&mut decision))
+        .and_then(|_| policy::check_candidates(settings, &event, &decision));
+    if let Err(error) = checks {
+        policy.code = Some(error.code());
+    } else {
+        policy.static_checks = "passed";
+    }
+    policy.omitted_dst_ports = decision.omitted_dst_ports;
+    policy.rules = decision
+        .intents
+        .into_iter()
+        .map(|selected| {
+            let intent = selected.intent;
+            PreviewRule {
+                selection: selected.selection,
+                match_criteria: intent.match_criteria,
+                action_type: intent.action_type,
+                rate_bps: intent.action_params.rate_bps,
+                ttl_seconds: intent.ttl_seconds,
+                unban_hold_seconds: intent.unban_hold_seconds,
+            }
+        })
+        .collect();
+    Ok(report)
+}

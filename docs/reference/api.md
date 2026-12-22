@@ -215,6 +215,66 @@ for an ingest token and `webhook:<adapter>` for an HMAC adapter, as actor type
 `detector`, with the source in `details.source`. An Admin's claim is recorded
 as that Admin, actor type `operator`.
 
+### Preview an attack event
+
+`POST /v1/events/preview` explains one sample ban against the playbooks
+loaded at this POP. **Policy and current checks only. Ingest checks again.**
+It doesn't save an event, refresh a session, stamp a token or call the speaker.
+An Operator or Admin session or token can preview. Viewer sessions and ingest
+tokens can't. As elsewhere, `mtls` trusts a verified client as Admin and `none`
+grants anonymous Admin access.
+
+```json
+{
+  "event": {
+    "source": "sample",
+    "victim_ip": "203.0.113.10",
+    "vector": "udp_flood",
+    "top_dst_ports": [53, 123],
+    "bps": 5000000
+  },
+  "policy": {"kind": "loaded"}
+}
+```
+
+Supply `source`, `victim_ip` and `vector`. Optional fields are `pps`, `bps`,
+`confidence`, `top_src_ports` and `top_dst_ports`, as for
+[ingest](#ingest-attack-event). Omit unknown measurements: zero is a measured
+value. Send at most 256 ports combined, including at most 64 source ports.
+Use a host or a canonical prefix. Don't send an event ID, action, timestamp,
+raw payload, scope or inventory overrides. Draft policy isn't supported.
+
+A `200` response is a report, even when the sample fails a check. It names
+the POP, mode and read start. `playbooks_version` and `inventory_match_version`
+are content hashes of the loaded playbooks and the matched inventory inputs,
+not a revision of all controller settings.
+
+- `inventory` reports `owned` with customer and optional service, `unowned`
+  for a host or `prefix_conflict` when one owner can't be established.
+- `policy.status` is `not_reached`, `no_match`, `refused` or `selected`.
+  Each entry in `attempts` lists the vector, fallback reason and playbooks in
+  file order. `failed` gives the first unmet condition. `selected` wins;
+  a later match is `shadowed` by that one-based position, and other later
+  entries are `not_reached`. A second attempt explains an amplification
+  fallback. `rules` gives the first step's matches and actions in admission
+  order, rates, TTLs and unban holds. Selection indices start at zero.
+  Check `omitted_dst_ports` for incomplete coverage.
+- `policy.static_checks` reports whether configuration checks passed or
+  refused the sample. Read `code` for the reason. A selected rule can still
+  fail a check. `correlation_enabled` and the selected playbook's effective
+  `thresholds` describe configuration, not corroboration. If `corroborating_only`
+  is true, that source can't submit a ban, even with correlation disabled.
+- `not_checked` lists quotas, safelist, pause, existing and pending rules,
+  diversions, correlation group, detector credentials, duplicates, speaker
+  and router. The sample source doesn't grant permission to ingest.
+
+Invalid input, more than 256 loaded playbooks or generated rules, or a report
+over 1 MiB returns `400`. A request over 1 MiB returns `413`. Authentication
+and permission failures return `401` and `403`. Two previews can run at once;
+a third or a rate-limited request gets `429` with `Retry-After` in seconds.
+Standby, lost ownership, an unavailable snapshot or a five-second timeout
+returns `503`.
+
 ### Ingest Attack Event
 
 ```http
@@ -6003,6 +6063,7 @@ or a probe:
 | Class | Requests |
 |-------|----------|
 | `ingest` | `POST /v1/events`, `POST /v1/events/batch` |
+| `preview` | `POST /v1/events/preview` |
 | `signals` | `POST /v1/signals/*` |
 | `mutation` | Every other `POST`, `PUT` and `DELETE`, including withdrawals |
 | `read` | `GET` requests, including `GET /v1/health/detail` |
@@ -6011,7 +6072,7 @@ or a probe:
 
 The client is the TCP peer address; IPv6 peers share one bucket per /64.
 Clients behind a reverse proxy share the proxy's bucket for each class.
-Responses carry no rate-limit headers.
+Only event preview sends `Retry-After` on `429`.
 
 The two `/v1/auth/oidc/` routes redirect to `/login?sso_error=rate_limited`
 instead. Other routes return:

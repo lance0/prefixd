@@ -333,6 +333,26 @@ fn doctor_routes(
         ))
 }
 
+fn event_preview_routes(
+    state: &Arc<AppState>,
+    auth_layer: AuthLayer<impl tower_sessions::SessionStore + Clone>,
+) -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/v1/events/preview",
+            post(handlers::event_preview::preview_event),
+        )
+        .layer(auth_layer.read_only())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::auth::strip_cookie_for_bearer,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            handlers::event_preview::deadline,
+        ))
+}
+
 fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
     state: &Arc<AppState>,
     auth_layer: AuthLayer<S>,
@@ -342,7 +362,8 @@ fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
         .merge(api_routes(state));
     with_sessions(router, state, auth_layer.clone())
         .merge(health_detail_routes(state, auth_layer.clone()))
-        .merge(doctor_routes(state, auth_layer))
+        .merge(doctor_routes(state, auth_layer.clone()))
+        .merge(event_preview_routes(state, auth_layer))
 }
 
 /// Create the production router with PostgreSQL session store

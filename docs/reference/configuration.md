@@ -294,7 +294,7 @@ http:
     burst: 500              # Burst capacity
 ```
 
-> **Note:** Rate limiting is always on; omitted keys use the defaults above. Each request class (`ingest`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
+> **Note:** Rate limiting is always on; omitted keys use the defaults above. Each request class (`ingest`, `preview`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
 
 The client is the TCP peer address. The default Compose stack doesn't publish
 port 8080, so prefixd sees two clients: nginx, which carries detectors and CLI

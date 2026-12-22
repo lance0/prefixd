@@ -13,6 +13,23 @@ The generic webhook adapter lets you integrate any detector or telemetry system 
 
 See ADR 020 for design rationale.
 
+## Check what an event would do
+
+Use an Operator or Admin token, not the detector token. Send the normalized
+event, not the webhook payload. Replace `sample` with the adapter name and
+use a victim in your inventory.
+
+```sh
+curl --fail-with-body "$PREFIXD_URL/v1/events/preview" \
+  -H "Authorization: Bearer $PREFIXD_TOKEN" \
+  --json '{"event":{"source":"sample","victim_ip":"203.0.113.10","vector":"udp_flood","top_dst_ports":[53]},"policy":{"kind":"loaded"}}'
+```
+
+Read `policy.attempts` to see which playbook won and why earlier ones failed.
+Check `policy.rules` and `policy.omitted_dst_ports` before enabling the detector.
+[Preview](../../reference/api.md#preview-an-attack-event) doesn't save or
+announce anything. **Policy and current checks only. Ingest checks again.**
+
 ## End-to-end example: Radware DefensePro
 
 This walkthrough integrates a hypothetical Radware DefensePro alert stream. Radware posts signed JSON with an HMAC-SHA256 signature in the `X-Signature-SHA256` header.
