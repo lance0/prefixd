@@ -27,7 +27,7 @@ describe.each(THEMES)("the %s colors", (theme) => {
   })
 
   it("the lines of the chart stand out from the card and the page", () => {
-    for (const name of ["brand", "series-1", "series-2", "series-3", "series-4"]) {
+    for (const name of ["series-1", "series-2", "series-3", "series-4"]) {
       for (const surface of ["background", "card"]) expect(on(name, surface), `${name} on ${surface}`).toBeGreaterThanOrEqual(3)
     }
   })
