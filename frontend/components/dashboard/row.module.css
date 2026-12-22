@@ -20,9 +20,17 @@
   padding: 14px 0;
   row-gap: 4px;
   box-shadow: inset 0 -1px var(--track);
-  /* With hundreds of rules, only the rows on screen take part in the tick every second. */
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 52px;
+}
+
+/* With hundreds of rules, only the rows on screen take part in the tick every second. The margin keeps
+   the focus outline, which containment would cut off. */
+@supports (overflow-clip-margin: 4px) {
+  .row {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 52px;
+    overflow: clip;
+    overflow-clip-margin: 4px;
+  }
 }
 
 .row:hover {
@@ -54,7 +62,7 @@ label.hit {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 24px;
+  min-height: 24px;
   vertical-align: top;
   cursor: pointer;
 }

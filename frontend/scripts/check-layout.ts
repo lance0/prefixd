@@ -258,7 +258,7 @@ try {
       if (rows < least) defects.push(`${rows} list rows, expected at least ${least}`)
       defects.push(...await measurePopups(page))
 
-      if (width === 1440 && rows > 0) {
+      if (width === WIDTHS.at(-1) && rows > 0) {
         shifted += 1
 
         if (!await shiftIsSeen(page, width, defects)) defects.push("the check did not notice a cell that was shifted on purpose")
