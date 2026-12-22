@@ -49,7 +49,7 @@ export function GroupsTab() {
 
       if (newVector !== "all") params.set("vector", newVector)
       const query = params.toString()
-      router.replace(`/correlation${query ? `?${query}` : ""}`, { scroll: false })
+      router.replace(`/correlation/groups${query ? `?${query}` : ""}`, { scroll: false })
     },
     [router],
   )

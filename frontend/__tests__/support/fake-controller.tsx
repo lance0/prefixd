@@ -2,7 +2,7 @@ import { type ReactElement, type ReactNode } from "react"
 import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime"
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime"
-import { Toaster, toast } from "sonner"
+import { Toaster } from "@/components/ui/toast"
 import { SWRConfig, useSWRConfig, type ScopedMutator, type SWRConfiguration } from "swr"
 import { afterEach, beforeEach, vi } from "vitest"
 import { AuthProvider } from "@/hooks/use-auth"
@@ -133,8 +133,6 @@ export function useFakeController(): FakeController {
   })
 
   afterEach(async () => {
-    // Toasts live in a module-wide queue that a new Toaster replays; retire this test's.
-    toast.dismiss()
     aborted.abort()
     // Let aborted requests settle and leave the API client's request cache.
     await act(async () => {})
@@ -143,6 +141,9 @@ export function useFakeController(): FakeController {
 
   return controller
 }
+
+/** Finds a message where people see it. An urgent one is also in a hidden alert that announces it. */
+export const inToast = { selector: "[data-slot='toast'] *" }
 
 /** Lets settled responses reach React: resolved fetches, SWR updates and effects. */
 export async function settle() {

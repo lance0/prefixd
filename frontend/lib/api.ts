@@ -965,6 +965,14 @@ export interface HealthResponse {
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */
   observing_playbooks?: string[]
+  /** Whether detectors add and extend rules; additive, absent from older controllers. */
+  automation?: {
+    state: "active" | "paused" | "unknown"
+    paused_at?: string
+    /** `paused_by` and `reason` are only sent to operators and administrators. */
+    paused_by?: string
+    reason?: string
+  }
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
 }

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-library/react"
 import type { ReactNode } from "react"
 import useSWR, { SWRConfig, type Key } from "swr"
 import { WebSocketProvider, useWebSocketContext } from "@/components/websocket-provider"
-import { ConnectionStatus } from "@/components/connection-status"
+import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroupsPaginated, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
@@ -126,7 +126,7 @@ async function mountProvider() {
 const openSockets = () => FakeWebSocket.instances.filter((socket) => socket.readyState <= FakeWebSocket.OPEN)
 
 function toasts() {
-  return [...document.querySelectorAll("[data-sonner-toast]")]
+  return [...document.querySelectorAll("[data-slot='toast']")]
 }
 
 describe("WebSocketProvider server frames", () => {
@@ -147,7 +147,6 @@ describe("WebSocketProvider server frames", () => {
   })
 
   it("keeps HTTP data polling when the origin cannot establish a feed", async () => {
-    // The browser supplies ResizeObserver for Radix's tooltip arrow measurement.
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [], count: 0 }))
     controller.route("GET", "/v1/events", () => json({ events: [], count: 0 }))
@@ -168,7 +167,7 @@ describe("WebSocketProvider server frames", () => {
       return connection
     }, {
       wrapper: ({ children }: { children: ReactNode }) => (
-        <app.wrapper><WebSocketProvider>{children}</WebSocketProvider></app.wrapper>
+        <app.wrapper><WebSocketProvider>{children}<LivePanel /></WebSocketProvider></app.wrapper>
       ),
     })
 
@@ -176,12 +175,12 @@ describe("WebSocketProvider server frames", () => {
     const socket = FakeWebSocket.instances[0]
     act(() => socket.onerror?.())
     expect(result.current.connectionState).toBe("polling")
-    render(<ConnectionStatus state={result.current.connectionState} />)
-    expect(screen.getByText("Polling")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveAccessibleName(/Next.js alone needs a WebSocket upgrade proxy/)
-    act(() => screen.getByRole("status").focus())
+    const word = screen.getByRole("button", { name: "Polling" })
+    expect(word).toBeVisible()
+    expect(screen.getByRole("status")).toHaveTextContent(/Next.js alone needs a WebSocket upgrade proxy/)
+    fireEvent.click(word)
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    expect(screen.getByRole("tooltip")).toHaveTextContent(/Next.js alone needs a WebSocket upgrade proxy/)
+    expect(screen.getByRole("dialog", { name: "Connection to the controller" })).toHaveTextContent(/Next.js alone needs a WebSocket upgrade proxy/)
     await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
 
     for (const path of ["mitigations", "events", "stats", "health", "signal-groups"]) {
@@ -197,11 +196,12 @@ describe("WebSocketProvider server frames", () => {
     const health = deferred<Response>()
     let reads = 0
     controller.route("GET", "/v1/health", () => reads++ === 0 ? json({ status: "ok" }) : health.promise)
+    controller.route("GET", "/v1/health/detail", () => health.promise)
     const app = appWrapper({ withoutAuth: true })
 
     const { result } = renderHook(() => useWebSocketContext(), {
       wrapper: ({ children }: { children: ReactNode }) => (
-        <app.wrapper><WebSocketProvider>{children}</WebSocketProvider></app.wrapper>
+        <app.wrapper><WebSocketProvider>{children}<LivePanel /></WebSocketProvider></app.wrapper>
       ),
     })
 
@@ -217,14 +217,14 @@ describe("WebSocketProvider server frames", () => {
     act(() => FakeWebSocket.instances[1].open())
     expect(result.current.isConnected).toBe(true)
     // Live also needs a recent API response; the last one here is 16 seconds old.
-    render(<ConnectionStatus state={result.current.connectionState} />)
-    expect(screen.getByText("Stale")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Stale" })).toBeVisible()
     await act(async () => {
       health.resolve(json({ status: "ok" }))
       await vi.advanceTimersByTimeAsync(0)
     })
-    expect(screen.getByText("Live")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveAccessibleName(/HTTP polling also remains active/)
+    fireEvent.click(screen.getByRole("button", { name: "Live" }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByRole("dialog", { name: "Connection to the controller" })).toHaveTextContent(/The page also asks every 5 seconds/)
   })
 
   it.each(["none", "mtls"])("does not request session preferences in %s mode", async (mode) => {
@@ -416,7 +416,7 @@ describe("WebSocketProvider server frames", () => {
     expect(result.current.lastMessage).toEqual(frame)
     expect(invalidatedKeys(preferenceReads)).toEqual([cacheKeys[0], cacheKeys[1], "stats"])
     const toast = await screen.findByText(title)
-    expect(toast.closest("[data-sonner-toast]")).toHaveAttribute("data-type", toastKind)
+    expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", toastKind)
   })
 
   it("refreshes paginated mitigation reads through the shared cache on mutations and resync", async () => {
@@ -480,7 +480,7 @@ describe("WebSocketProvider server frames", () => {
 
     expect(invalidatedKeys(preferenceReads)).toEqual(cacheKeys.slice(0, 10))
     const toast = await screen.findByText("Refreshing live data after missed updates")
-    expect(toast.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "info")
+    expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", "info")
   })
 
   it("toasts an incident open and resolve, and stays silent when a cause clears", async () => {
@@ -502,7 +502,7 @@ describe("WebSocketProvider server frames", () => {
     await settle()
     expect(invalidatedKeys(preferenceReads)).toEqual(["health-detail"])
     const opened = await screen.findByText("Operations incident opened or changed")
-    expect(opened.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "warning")
+    expect(opened.closest("[data-slot='toast']")).toHaveAttribute("data-type", "warning")
 
     fetches.clear()
     act(() => socket.receive({ type: "operations_incident", incident: { ...incident, causes: ["speaker_observation"] } }))
@@ -515,11 +515,10 @@ describe("WebSocketProvider server frames", () => {
     await settle()
     expect(healthReads()).toBeGreaterThan(0)
     const resolved = await screen.findByText("Operations incident resolved")
-    expect(resolved.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "success")
-    // Sonner can render late, so count once the resolve toast is visible: the
-    // cleared cause must not have raised a second warning.
-    expect(screen.getAllByText("Operations incident opened or changed")).toHaveLength(1)
-    expect(toasts()).toHaveLength(2)
+    expect(resolved.closest("[data-slot='toast']")).toHaveAttribute("data-type", "success")
+    // One message about the incident at a time: "resolved" takes the place of "opened".
+    expect(screen.queryByText("Operations incident opened or changed")).not.toBeInTheDocument()
+    expect(toasts()).toHaveLength(1)
   })
 
   it.each(["diversion_updated", "scrubber_updated"] as const)("refreshes scrubber resources for %s without changing ordinary mitigation state", async (type) => {

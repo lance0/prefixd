@@ -1,9 +1,9 @@
 "use client"
 
-import { useRef, useState, type FormEvent, type RefObject } from "react"
+import { useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { RefreshCw, ShieldPlus } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   Dialog,
   DialogContent,
@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
@@ -449,8 +450,8 @@ interface FlowSpecRuleDialogProps {
   canSourceOnly?: boolean
   /** Mitigate now: start from the first general playbook for a chosen attack vector. */
   fromPlaybook?: boolean
-  /** Opened without a trigger (shortcut, palette, deep link): focus here on close. */
-  fallbackFocus?: RefObject<HTMLElement | null>
+  /** Opened without a trigger (shortcut, search, link): focus here on close. */
+  fallbackFocus?: () => HTMLElement | null
 }
 
 /**
@@ -664,7 +665,10 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       reset()
       navigating.current = true
       onOpenChange(false)
-      router.push(`/mitigations/${mitigation.mitigation_id}`)
+      const href = `/mitigations/${mitigation.mitigation_id}`
+
+      // The form can be open over a page with unsaved changes.
+      if (confirmLeave(href)) router.push(href)
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to create rule")
       // The controller's reason, verbatim: it names the guardrail that refused the rule.
@@ -803,7 +807,6 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       }}
     >
       <DialogContent
-        className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-lg"
         initialFocus={() => {
           const active = document.activeElement
           navigating.current = false
@@ -817,7 +820,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           if (navigating.current) return false
 
           const opener = returnFocus.current
-          const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.current
+          const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.()
 
           return target ?? null
         }}

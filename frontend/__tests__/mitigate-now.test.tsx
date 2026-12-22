@@ -4,8 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { playbookPrefill } from "@/components/dashboard/flowspec-rule-dialog"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
-import { useState } from "react"
-import { CommandPalette } from "@/components/dashboard/command-palette"
+import { useState, type ReactNode } from "react"
+import { usePermissions } from "@/hooks/use-permissions"
+import { AddRuleForms } from "@/components/dashboard/add-rule"
+import { Search } from "@/components/dashboard/search"
+import { openAddRule } from "@/lib/add-rule"
 import type { ConfigPlaybook, Mitigation } from "@/lib/api"
 import { appWrapper, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
@@ -32,7 +35,7 @@ const created: Mitigation = {
 const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView")
 
 beforeEach(() => {
-  // cmdk scrolls the highlighted command into view.
+  // Search scrolls the marked line into view.
   Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() })
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
@@ -55,7 +58,7 @@ async function openAs(role: "admin" | "operator" | "viewer", url = "/mitigations
   const initialSearch = new URL(url, "http://dashboard.test").searchParams.get("ip")
   let handles!: ReturnType<typeof renderApp>
   await act(async () => {
-    handles = renderApp(<MitigationsContentLive initialSearch={initialSearch} />, { url })
+    handles = renderApp(<><MitigationsContentLive initialSearch={initialSearch} /><AddRuleForms /></>, { url })
   })
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
   await settle()
@@ -353,20 +356,22 @@ describe("mitigate now", { timeout: 10_000 }, () => {
   })
 })
 
-function MitigationsWithShortcuts() {
-  const [paletteOpen, setPaletteOpen] = useState(false)
-  useKeyboardShortcuts({ canMitigate: true, onCommandPalette: () => setPaletteOpen(true) })
+function Shortcuts({ children }: { children?: ReactNode }) {
+  const [searchOpen, setSearchOpen] = useState(false)
+  const { canWithdraw } = usePermissions()
+  useKeyboardShortcuts({ canAddRule: canWithdraw, onSearch: () => setSearchOpen(true) })
 
   return <>
-    <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} canMitigate />
-    <MitigationsContentLive />
+    <Search open={searchOpen} onOpenChange={setSearchOpen} />
+    {children}
+    <AddRuleForms />
   </>
 }
 
 describe("mitigate now shortcut", () => {
-  it.each(["n", "palette"])("reopens from %s without resetting the search or adding history", async (trigger) => {
+  it.each(["n", "search"])("reopens from %s without resetting the search or adding history", async (trigger) => {
     signIn(controller, "credentials", operatorResponse("operator"))
-    const { router } = renderApp(<MitigationsWithShortcuts />, { url: "/mitigations" })
+    const { router } = renderApp(<Shortcuts><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
     await screen.findByRole("button", { name: "Mitigate now" })
     const search = screen.getByLabelText("Search mitigations")
     fireEvent.change(search, { target: { value: "203.0.113.10" } })
@@ -376,7 +381,7 @@ describe("mitigate now shortcut", () => {
         fireEvent.keyDown(window, { key: "n" })
       } else {
         fireEvent.keyDown(window, { key: "k", ctrlKey: true })
-        fireEvent.click(await screen.findByRole("option", { name: /Mitigate now/ }))
+        fireEvent.click(await screen.findByRole("option", { name: /Add rule/ }))
       }
 
       const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
@@ -389,24 +394,32 @@ describe("mitigate now shortcut", () => {
     expect(router.replace).not.toHaveBeenCalled()
   })
 
-  it("navigates from another page", () => {
-    const app = appWrapper({ withoutAuth: true, url: "/events" })
-    renderHook(() => useKeyboardShortcuts({ canMitigate: true }), { wrapper: app.wrapper })
+  it("opens on another page without leaving it", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    const { router } = renderApp(<Shortcuts><main><h1 tabIndex={-1}>Reports</h1></main></Shortcuts>, { url: "/events" })
+    await settle()
     fireEvent.keyDown(window, { key: "n" })
-    expect(app.handles.router.push).toHaveBeenCalledWith("/mitigations?mitigate=true")
+    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    expect(router.push).not.toHaveBeenCalled()
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    // Nothing opened it and this page has no Add rule button.
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Reports" })).toHaveFocus())
   })
 
-  it("does nothing for a viewer", () => {
-    const app = appWrapper({ withoutAuth: true, url: "/events" })
-    renderHook(() => useKeyboardShortcuts({ canMitigate: false }), { wrapper: app.wrapper })
+  it("does nothing for a viewer", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    const { router } = renderApp(<Shortcuts />, { url: "/events" })
+    await settle()
     fireEvent.keyDown(window, { key: "n" })
-    expect(app.handles.router.push).not.toHaveBeenCalled()
+    await settle()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(router.push).not.toHaveBeenCalled()
   })
 })
 
 async function renderShortcutPage() {
   signIn(controller, "credentials", operatorResponse("operator"))
-  const handles = renderApp(<MitigationsWithShortcuts />, { url: "/mitigations" })
+  const handles = renderApp(<Shortcuts><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
   await screen.findByRole("button", { name: "Mitigate now" })
   await settle()
 
@@ -425,7 +438,7 @@ describe("mitigate now dialog stacking and focus", () => {
     fireEvent.keyDown(cancel, shortcut)
     await act(async () => {})
 
-    expect(screen.queryByRole("option", { name: /Mitigate now/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /Add rule/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
     expect(screen.getByRole("dialog", { name: "Create FlowSpec rule" })).toBeInTheDocument()
   })
@@ -435,46 +448,49 @@ describe("mitigate now dialog stacking and focus", () => {
     await renderShortcutPage()
 
     fireEvent.click((await screen.findAllByRole("button", { name: "Withdraw mitigation" }))[0])
-    const alert = await screen.findByRole("alertdialog", { name: "Withdraw mitigation" })
-    const cancel = within(alert).getByRole("button", { name: "Cancel" })
+    const alert = await screen.findByRole("alertdialog", { name: /^Withdraw the rule for / })
+    const cancel = within(alert).getByRole("button", { name: "Keep rule" })
 
     act(() => cancel.focus())
     fireEvent.keyDown(cancel, { key: "n" })
     await act(async () => {})
 
     expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
-    expect(screen.getByRole("alertdialog", { name: "Withdraw mitigation" })).toBeInTheDocument()
+    expect(screen.getByRole("alertdialog", { name: /^Withdraw the rule for / })).toBeInTheDocument()
   })
 
-  it("falls back to the mitigate link on /mitigations before the page subscribes", () => {
-    const app = appWrapper({ withoutAuth: true, url: "/mitigations" })
-    renderHook(() => useKeyboardShortcuts({ canMitigate: true }), { wrapper: app.wrapper })
-    window.history.replaceState({}, "", "/mitigations?status=active&ip=203.0.113.10#top")
+  it.each(["n", "search"])("keeps a request from %s that comes before the forms are there", async (trigger) => {
+    signIn(controller, "credentials", operatorResponse("operator"))
 
-    try {
+    if (trigger === "n") {
+      const app = appWrapper({ withoutAuth: true, url: "/mitigations" })
+      const early = renderHook(() => useKeyboardShortcuts({ canAddRule: true }), { wrapper: app.wrapper })
       fireEvent.keyDown(window, { key: "n" })
-      expect(app.handles.router.replace).toHaveBeenCalledWith(
-        "/mitigations?status=active&ip=203.0.113.10&mitigate=true#top",
-        { scroll: false },
-      )
+      early.unmount()
       expect(app.handles.router.push).not.toHaveBeenCalled()
-    } finally {
-      window.history.replaceState({}, "", "/")
+      expect(app.handles.router.replace).not.toHaveBeenCalled()
+    } else {
+      const early = renderApp(<Search open onOpenChange={vi.fn()} />, { url: "/mitigations" })
+      await settle()
+      fireEvent.click(screen.getByRole("option", { name: /Add rule/ }))
+      expect(early.router.push).not.toHaveBeenCalled()
+      expect(early.router.replace).not.toHaveBeenCalled()
+      early.unmount()
     }
+
+    renderApp(<AddRuleForms />, { url: "/mitigations?ip=203.0.113.10" })
+    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
   })
 
-  it("falls back to the mitigate link from the palette before the page subscribes", () => {
-    window.history.replaceState({}, "", "/mitigations?ip=203.0.113.10")
-
-    try {
-      const { router } = renderApp(<CommandPalette open onOpenChange={vi.fn()} canMitigate />, { withoutAuth: true, url: "/mitigations" })
-      fireEvent.click(screen.getByRole("option", { name: /Mitigate now/ }))
-
-      expect(router.replace).toHaveBeenCalledWith("/mitigations?ip=203.0.113.10&mitigate=true", { scroll: false })
-      expect(router.push).not.toHaveBeenCalled()
-    } finally {
-      window.history.replaceState({}, "", "/")
-    }
+  it("does not show a form to the next person", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    const first = renderApp(<AddRuleForms />, { url: "/events" })
+    act(() => openAddRule())
+    expect(await screen.findByRole("dialog", { name: "Mitigate now" })).toBeInTheDocument()
+    first.unmount()
+    renderApp(<AddRuleForms />, { url: "/events" })
+    await settle()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 
   it("returns focus to the invoking control after n closes", async () => {
@@ -492,12 +508,12 @@ describe("mitigate now dialog stacking and focus", () => {
     await waitFor(() => expect(filter).toHaveFocus())
   })
 
-  it("focuses the page Mitigate now button after the palette opens the dialog", async () => {
+  it("focuses the page Mitigate now button after Search opens the dialog", async () => {
     await renderShortcutPage()
     const button = screen.getByRole("button", { name: "Mitigate now" })
 
     fireEvent.keyDown(window, { key: "k", ctrlKey: true })
-    fireEvent.click(await screen.findByRole("option", { name: /Mitigate now/ }))
+    fireEvent.click(await screen.findByRole("option", { name: /Add rule/ }))
     const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
     fireEvent.keyDown(dialog, { key: "Escape" })
 

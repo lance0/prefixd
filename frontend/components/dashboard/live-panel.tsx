@@ -1,0 +1,143 @@
+"use client"
+
+import Link from "next/link"
+import { useState } from "react"
+import { Fact, Facts } from "@/components/dashboard/facts"
+import { useTimeFormat } from "@/components/time-zone-provider"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
+import { useHealthDetail } from "@/hooks/use-api"
+import { useDataFreshness } from "@/hooks/use-data-freshness"
+import { useWebSocket, type ConnectionState } from "@/hooks/use-websocket"
+import type { HealthResponse } from "@/lib/api"
+import { controllerNow } from "@/lib/controller-clock"
+import { formatRelative } from "@/lib/format"
+import type { DataFreshness, FreshnessState } from "@/lib/freshness"
+import { cn } from "@/lib/utils"
+
+const WORD: Record<FreshnessState, string> = {
+  connecting: "Connecting", live: "Live", polling: "Polling", stale: "Stale", offline: "No answer",
+}
+
+function feedText(state: ConnectionState): string {
+  switch (state) {
+    case "connected":
+      return "Realtime feed connected. The page also asks every 5 seconds."
+    case "connecting":
+      return "Connecting to the realtime feed. The page asks every 5 seconds while this tab is visible."
+    case "polling":
+    case "disconnected":
+    case "error":
+      return "Realtime feed unavailable, so new events are not announced. The page asks every 5 seconds while this tab is visible. Next.js alone needs a WebSocket upgrade proxy for /v1/ws/feed, such as nginx."
+  }
+}
+
+/** "12s ago", measured from the browser's receipt of the last successful answer. */
+const ago = (ageMs: number) => formatRelative(0, ageMs)
+
+function dataText({ state, ageMs }: DataFreshness): string {
+  const last = ageMs === null ? "no successful API response yet" : `last successful API response ${ago(ageMs)}`
+
+  switch (state) {
+    case "connecting":
+      return "Waiting for the first API response."
+    case "live":
+    case "polling":
+      return `Data is current; ${last}.`
+    case "stale":
+      return `Data on screen may be out of date: ${last}.`
+    case "offline":
+      return `API requests are failing; data on screen is out of date: ${last}.`
+  }
+}
+
+function speakerText(health: HealthResponse, formatClock: (value: number) => string): string {
+  const speaker = health.speaker
+
+  if (!speaker) return "Unknown"
+  const readAt = Date.parse(speaker.daemon?.observed_at ?? "")
+
+  switch (speaker.daemon?.status) {
+    case "observed": {
+      const state = speaker.daemon.ready === false ? "not ready, " : ""
+
+      return `${speaker.backend}, ${state}${Number.isNaN(readAt) ? "read time unknown" : `last read ${formatClock(readAt)}`}`
+    }
+
+    case "error":
+      return `${speaker.backend}, last read failed`
+    default:
+      return `${speaker.backend}, reports no health of its own`
+  }
+}
+
+function routersText({ router_sessions: router }: HealthResponse): string {
+  if (router?.status === "no_peers") return "None configured"
+
+  if (router?.status !== "observed" || router.configured === undefined || router.established === undefined) return "Unknown"
+  const enabled = router.configured - (router.disabled ?? 0)
+
+  return `${router.established} of ${enabled} connected${router.disabled ? `, ${router.disabled} disabled` : ""}`
+}
+
+function databaseText({ database }: HealthResponse): string {
+  return database === "connected" ? "Connected" : "Not connected"
+}
+
+function automationText({ automation }: HealthResponse): string {
+  if (automation?.state === "active") return "On"
+
+  return automation?.state === "paused" ? "Paused" : "Unknown"
+}
+
+function incidentText({ operations }: HealthResponse): string {
+  switch (operations?.status) {
+    case "ok":
+      return "No open incident"
+    case "degraded":
+      return "Incident open"
+    case "not_evaluated":
+      return "Not evaluated"
+    case "unknown":
+      return operations.reason === "not_confirmed" ? "Not confirmed yet" : "Unknown"
+    default:
+      return "Unknown"
+  }
+}
+
+/** The word at the top of every page that says how current it is, and what is behind it. */
+export function LivePanel() {
+  const [open, setOpen] = useState(false)
+  const { connectionState } = useWebSocket()
+  const freshness = useDataFreshness(connectionState)
+  const { data, error, isStale } = useHealthDetail()
+  const { formatClock } = useTimeFormat()
+  const word = WORD[freshness.state]
+  const old = freshness.state === "stale" || freshness.state === "offline"
+  // An old answer says nothing about now.
+  const health = error || isStale || old ? undefined : data
+  const know = (read: (health: HealthResponse) => string) => (health ? read(health) : "Unknown")
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger className={cn("min-h-10 rounded-sm text-muted-foreground hover:text-ink phone:min-h-11", old && "font-semibold text-act hover:text-act")}>
+        {word}
+      </PopoverTrigger>
+      <span role="status" className="sr-only">{old || freshness.state === "polling" ? `${word}. ${feedText(connectionState)}` : word}</span>
+      <PopoverContent aria-label="Connection to the controller">
+        <Facts>
+          <Fact label="Updated">
+            {freshness.ageMs === null ? "Never" : `${ago(freshness.ageMs)}, ${formatClock(controllerNow() - freshness.ageMs)}`}
+          </Fact>
+          <Fact label="Speaker">{know((current) => speakerText(current, formatClock))}</Fact>
+          <Fact label="Routers">{know(routersText)}</Fact>
+          <Fact label="Database">{know(databaseText)}</Fact>
+          <Fact label="Automation">{know(automationText)}</Fact>
+          <Fact label="Incident check">{know(incidentText)}</Fact>
+        </Facts>
+        <p className="mt-3 text-sm text-muted-foreground">{dataText(freshness)} {feedText(connectionState)}</p>
+        <p className="mt-3 text-sm text-muted-foreground">A connected router is not proof that it applies a rule.</p>
+        <Link href="/admin" onClick={() => setOpen(false)} className="mt-2 flex min-h-10 items-center hover:underline phone:min-h-11">System details</Link>
+      </PopoverContent>
+    </Popover>
+  )
+}

@@ -21,7 +21,7 @@ export function PageHeader({ title, note, description, back, actions, meta }: Pa
   const sentence = note ?? description
 
   return (
-    <header data-slot="page-header" className="pt-10 pb-6 phone:pt-6 phone:pb-4">
+    <header data-slot="page-header" className="mb-0 pt-10 pb-6 in-data-section:pt-6 phone:pt-6 phone:pb-4">
       {back ? (
         <Link href={back.href} className="mb-2 inline-flex items-center gap-2 text-muted-foreground hover:text-foreground">
           <ArrowLeft className="size-4" aria-hidden="true" />

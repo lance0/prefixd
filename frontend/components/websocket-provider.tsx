@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react"
 import useSWR, { useSWRConfig, type Arguments } from "swr"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
@@ -250,19 +250,25 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
             if (showToast) {
               if (message.type === "mitigation_created" && message.mitigation) {
                 toast.error(`Mitigation Created: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`
+                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
+                  subject: message.mitigation.mitigation_id,
+                  brief: true,
                 })
               } else if (message.type === "mitigation_updated" && message.mitigation) {
                 toast.warning(`Mitigation Updated: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`
+                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
+                  subject: message.mitigation.mitigation_id,
+                  brief: true,
                 })
               } else if (message.type === "mitigation_withdrawn" && message.mitigation_id) {
                 toast.success(`Mitigation Withdrawn`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`
+                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
+                  subject: message.mitigation_id,
                 })
               } else if (message.type === "mitigation_expired" && message.mitigation_id) {
                 toast.info(`Mitigation Expired`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`
+                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
+                  subject: message.mitigation_id,
                 })
               }
             }
@@ -286,9 +292,9 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
             if (raise && shouldShowOperationsToast(incident.status, prefs)) {
               if (incident.status === "resolved") {
-                toast.success("Operations incident resolved", { description: `POP ${incident.pop}` })
+                toast.success("Operations incident resolved", { subject: "operations", description: `POP ${incident.pop}` })
               } else {
-                toast.warning("Operations incident opened or changed", { description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
+                toast.warning("Operations incident opened or changed", { subject: "operations", brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
               }
             }
           }

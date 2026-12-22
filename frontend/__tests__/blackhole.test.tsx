@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { ActionBadge } from "@/components/dashboard/action-badge"
+import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
@@ -139,7 +140,7 @@ describe("blackhole creation", () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<MitigationsContentLive />, { url: "/mitigations" }).router
+      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
     const trigger = await screen.findByRole("button", { name: "Blackhole a host" })
     act(() => trigger.focus())

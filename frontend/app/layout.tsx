@@ -5,7 +5,7 @@ import "./globals.css"
 import { SWRProvider } from "@/components/swr-provider"
 import { AuthProvider } from "@/hooks/use-auth"
 import { ThemeProvider } from "@/components/theme-provider"
-import { Toaster } from "@/components/ui/sonner"
+import { Toaster } from "@/components/ui/toast"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 
 // Downloaded at build time and served by us. It keeps 0 and O, and 1 and l, apart in addresses.

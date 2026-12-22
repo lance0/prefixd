@@ -3,7 +3,7 @@
 import { useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { Ban, RefreshCw } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import {
   Dialog,
   DialogContent,
@@ -15,6 +15,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { apiErrorMessage, createBlackhole, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE } from "@/lib/api"
 
 // The controller caps blackholes at blackhole.max_ttl_seconds (3600 by default).
@@ -72,7 +73,10 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
 
       reset()
       onOpenChange(false)
-      router.push(`/mitigations/${mitigation.mitigation_id}`)
+      const href = `/mitigations/${mitigation.mitigation_id}`
+
+      // The form can be open over a page with unsaved changes.
+      if (confirmLeave(href)) router.push(href)
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to create blackhole")
       setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
@@ -91,7 +95,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
         if (!next) reset()
       }}
     >
-      <DialogContent className="bg-card sm:max-w-lg">
+      <DialogContent>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-sm">

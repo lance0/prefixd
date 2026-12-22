@@ -61,11 +61,11 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
     <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) onCancel() }}>
       <DialogContent
         showCloseButton={false}
-        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden p-0"
+        className="flex max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-3xl flex-col gap-0 overflow-hidden p-0 phone:p-0"
         finalFocus={() => [returnFocus?.current, fallbackFocus?.current, opener].find(usableFocus) ?? null}
       >
         <DialogHeader className="shrink-0 space-y-1 border-b p-4 text-left">
-          <DialogTitle className="[overflow-wrap:anywhere] text-base sm:text-lg">{title}</DialogTitle>
+          <DialogTitle>{title}</DialogTitle>
           <DialogDescription>Review what will change. Nothing is sent until you confirm. Secret values are hidden.</DialogDescription>
         </DialogHeader>
         <div role="region" aria-label="Configuration changes" tabIndex={0} className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto p-4 outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -83,7 +83,7 @@ function SaveReviewDialog<P>({ active, onCancel, onConfirm }: {
             <SwitchConfirmationSection reports={switchReports} notice={switchNotice} onConfirmationsChange={setConfirmations} />
           ) : null}
         </div>
-        <DialogFooter className="shrink-0 border-t p-4">
+        <DialogFooter className="static m-0 shrink-0 p-4 phone:m-0">
           <Button type="button" variant="outline" size="sm" onClick={onCancel} disabled={busy}>Cancel</Button>
           <Button type="button" size="sm" disabled={busy || (hasSwitch && confirmations === null)} onClick={() => { onConfirm(hasSwitch ? confirmations ?? [] : []) }}>
             {busy ? <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}

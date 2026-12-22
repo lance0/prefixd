@@ -1,33 +1,23 @@
 "use client"
 
 import { useEffect, useCallback, useRef } from "react"
-import { usePathname, useRouter } from "next/navigation"
-import { requestMitigateNow } from "@/lib/mitigate-now"
+import { useRouter } from "next/navigation"
+import { openAddRule } from "@/lib/add-rule"
+import { ALL_PAGES } from "@/lib/navigation"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 
 /** Pages opened by `g` and a letter. */
-const GO_TO = new Map([
-  ["o", "/"],
-  ["m", "/mitigations"],
-  ["e", "/events"],
-  ["r", "/correlation"],
-  ["a", "/audit-log"],
-  ["i", "/inventory"],
-  ["c", "/config"],
-  ["h", "/ip-history"],
-])
+const GO_TO = new Map(ALL_PAGES.flatMap(({ key, href }) => (key ? [[key, href] as const] : [])))
 
 interface KeyboardShortcutsOptions {
-  onCommandPalette?: () => void
-  onToggleSidebar?: () => void
+  onSearch?: () => void
   onToggleHelp?: () => void
-  /** Whether `n` opens Mitigate now; viewers cannot create mitigations. */
-  canMitigate?: boolean
+  /** Whether `n` opens Add rule; viewers cannot add rules. */
+  canAddRule?: boolean
 }
 
-export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onToggleHelp, canMitigate = false }: KeyboardShortcutsOptions = {}) {
+export function useKeyboardShortcuts({ onSearch, onToggleHelp, canAddRule = false }: KeyboardShortcutsOptions = {}) {
   const router = useRouter()
-  const pathname = usePathname()
   const gPressedRef = useRef(false)
   const gTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -47,25 +37,16 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
       }
 
       // The modal owns keyboard interaction, including when a child control
-      // moves focus into a portal. The palette must not stack a second form.
+      // moves focus into a portal. Search must not stack a second form.
       if (document.querySelector(':is([role="dialog"], [role="alertdialog"], [role="menu"])[data-open]')) {
         gPressedRef.current = false
 
         return
       }
 
-      // Cmd/Ctrl + K for command palette
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
+      if (((e.metaKey || e.ctrlKey) && e.key === "k") || (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey)) {
         e.preventDefault()
-        onCommandPalette?.()
-
-        return
-      }
-
-      // Cmd/Ctrl + B for sidebar toggle
-      if ((e.metaKey || e.ctrlKey) && e.key === "b") {
-        e.preventDefault()
-        onToggleSidebar?.()
+        onSearch?.()
 
         return
       }
@@ -77,11 +58,9 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
         return
       }
 
-      // n for Mitigate Now, for roles that can create a mitigation
-      if (canMitigate && e.key === "n" && !e.metaKey && !e.ctrlKey) {
+      if (canAddRule && e.key === "n" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
-
-        if (confirmLeave("/mitigations")) requestMitigateNow(pathname, router)
+        openAddRule()
 
         return
       }
@@ -119,7 +98,7 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
         }
       }
     },
-    [router, pathname, onCommandPalette, onToggleSidebar, onToggleHelp, canMitigate],
+    [router, onSearch, onToggleHelp, canAddRule],
   )
 
   useEffect(() => {

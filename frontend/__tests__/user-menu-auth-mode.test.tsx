@@ -1,12 +1,13 @@
-import { act, type MouseEvent } from "react"
-import { describe, expect, it } from "vitest"
+import { act } from "react"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { fireEvent, screen, waitFor } from "@testing-library/react"
-import { toast, type Action } from "sonner"
+import { ThemeProvider } from "next-themes"
+import { toast, type ToastOptions } from "@/components/ui/toast"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { RequireAuth } from "@/components/require-auth"
 import { UserMenu } from "@/components/user-menu"
 import { useAuth } from "@/hooks/use-auth"
-import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeController, type Deferred } from "./support/fake-controller"
+import { deferred, failure, inToast, json, operatorResponse, renderApp, settle, useFakeController, type Deferred } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -32,16 +33,25 @@ async function openMenu() {
 
   // jsdom does not synthesize a native button click from Enter.
   if (fireEvent.keyDown(trigger, { key: "Enter" })) fireEvent.click(trigger)
-  // Let the auth-loading render's effect cleanup run, and finish any sonner
-  // dismissal frames left by the previous test, before a toast can exist.
   await settle()
-  await act(async () => {
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-  })
 }
 
-/** Lets the request settle and sonner's 0 ms update timer render the toast. */
+/** The menu without a name on it, for a person without an account here. */
+async function openUnnamedMenu() {
+  const trigger = await screen.findByRole("button", { name: "Menu" })
+  fireEvent.click(trigger)
+
+  return trigger
+}
+
+async function openUnnamedPreferences() {
+  const trigger = await openUnnamedMenu()
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Preferences" }))
+
+  return trigger
+}
+
+/** Lets the request settle and the message render. */
 async function settleLogout(response: Deferred<Response>, result: Response | Error) {
   await act(async () => {
     if (result instanceof Error) response.reject(result)
@@ -54,18 +64,17 @@ async function settleLogout(response: Deferred<Response>, result: Response | Err
   })
 }
 
-/** The Retry callback sonner holds for the sign-out error, as a stale toast would still run it. */
+const shown = vi.spyOn(toast, "error")
+
+afterEach(() => { shown.mockClear() })
+
+/** The Retry of the sign-out error, as a stale message would still run it. */
 function retryCallback() {
-  const entry = toast.getHistory().find((item) => item.id === "logout-failed")
+  const options: ToastOptions | undefined = shown.mock.lastCall?.[1]
 
-  if (!entry || !("action" in entry)) throw new Error("no sign-out error toast")
+  if (options?.subject !== "logout-failed" || !options.action) throw new Error("no sign-out error message")
 
-  // SAFETY: UserMenu always passes Retry as a sonner Action object, never a React node.
-  const action = entry.action as Action
-  // SAFETY: the Retry handler reads only preventDefault from its event.
-  const click = { preventDefault: () => {} } as MouseEvent<HTMLButtonElement>
-
-  return () => action.onClick(click)
+  return options.action.onClick
 }
 
 interface AuthProbeHandle {
@@ -91,10 +100,10 @@ describe("operator menu authentication mode", () => {
     session({ mode })
     const response = deferred<Response>()
     controller.route("GET", pending === "health" ? "/v1/health" : "/v1/auth/me", () => response.promise)
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await settle()
     expect(screen.getByRole("status", { name: "Loading operator menu" })).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Preferences" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Menu" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Operator menu for alice" })).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/preferences")).toHaveLength(0)
 
@@ -102,7 +111,7 @@ describe("operator menu authentication mode", () => {
       ? json({ status: "ok", version: "test", auth_mode: mode })
       : json(operatorResponse("admin", "alice"))))
     expect(await screen.findByRole("button", {
-      name: mode === "none" ? "Preferences" : "Operator menu for alice",
+      name: mode === "none" ? "Menu" : "Operator menu for alice",
     })).toBeInTheDocument()
     expect(screen.queryByRole("status", { name: "Loading operator menu" })).not.toBeInTheDocument()
   })
@@ -114,7 +123,7 @@ describe("operator menu authentication mode", () => {
     { label: "auth is loading", mode: "credentials", health: "ok", auth: "pending" },
   ] as const)("hides a retained named operator when $label", async ({ mode, health, auth }) => {
     session({ mode, health, auth })
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await waitFor(() => expect(controller.calls("GET", "/v1/health")).toHaveLength(1))
     await settle()
     expect(screen.queryByRole("button", { name: "Operator menu for alice" })).not.toBeInTheDocument()
@@ -125,7 +134,7 @@ describe("operator menu authentication mode", () => {
 
   it("removes account preferences but keeps browser display settings when mode becomes none", async () => {
     session({})
-    const { mutate } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    const { mutate } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Preferences" }))
     expect(await screen.findByRole("dialog", { name: "Preferences" })).toBeInTheDocument()
@@ -141,7 +150,7 @@ describe("operator menu authentication mode", () => {
 
   it("preserves named sign out in credentials mode", async () => {
     session({ mode: "credentials" })
-    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    const { router } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
@@ -158,7 +167,7 @@ describe("operator menu authentication mode", () => {
     session({ mode: "credentials" })
     const response = deferred<Response>()
     controller.route("POST", "/v1/auth/logout", () => response.promise)
-    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    const { router } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
@@ -169,7 +178,7 @@ describe("operator menu authentication mode", () => {
       expect(router.push).toHaveBeenCalledWith("/login")
       expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
     } else {
-      expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
+      expect(screen.getByText("Sign-out did not finish", inToast)).toBeInTheDocument()
       expect(screen.getByRole("button", { name: "Operator menu for alice" })).toBeInTheDocument()
       expect(router.push).not.toHaveBeenCalled()
     }
@@ -185,7 +194,7 @@ describe("operator menu authentication mode", () => {
 
       return logoutCalls === 1 ? first.promise : second.promise
     })
-    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    const { router } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
@@ -213,7 +222,7 @@ describe("operator menu authentication mode", () => {
 
       return logoutCalls === 1 ? first.promise : second.promise
     })
-    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    const { router } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
@@ -224,8 +233,7 @@ describe("operator menu authentication mode", () => {
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
     await settleLogout(second, failure(502, "bad gateway"))
 
-    // A toast sonner has started removing stays mounted for its exit animation.
-    expect(screen.getByText("Sign-out did not finish").closest("[data-sonner-toast]")).toHaveAttribute("data-removed", "false")
+    expect(screen.getByText("Sign-out did not finish", inToast).closest("[data-slot='toast']")).not.toHaveAttribute("data-ending-style")
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument()
     expect(router.push).not.toHaveBeenCalled()
   })
@@ -234,12 +242,12 @@ describe("operator menu authentication mode", () => {
     session({ mode: "credentials" })
     const first = deferred<Response>()
     controller.route("POST", "/v1/auth/logout", () => first.promise)
-    const { unmount } = renderApp(<TimeZoneProvider><UserMenu /><AuthProbe /></TimeZoneProvider>)
+    const { unmount } = renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /><AuthProbe /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
     await settleLogout(first, failure(503, "session lookup timed out"))
-    expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
+    expect(screen.getByText("Sign-out did not finish", inToast)).toBeInTheDocument()
     const staleRetry = retryCallback()
 
     if (change === "unmount") {
@@ -254,8 +262,6 @@ describe("operator menu authentication mode", () => {
     await act(async () => staleRetry())
     await settle()
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1)
-    expect(toast.getToasts().some((item) => item.id === "logout-failed")).toBe(false)
-    // Sonner keeps a dismissed toast on screen for its exit animation.
     await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
   })
 
@@ -263,7 +269,7 @@ describe("operator menu authentication mode", () => {
     session({ mode: "credentials" })
     const response = deferred<Response>()
     controller.route("POST", "/v1/auth/logout", () => response.promise)
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1))
@@ -272,12 +278,11 @@ describe("operator menu authentication mode", () => {
     await act(async () => response.resolve(failure(503, "session lookup timed out")))
     await settle()
     expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
-    expect(toast.getToasts().some((item) => item.id === "logout-failed")).toBe(false)
   })
 
   it("restores focus to the named menu after closing preferences", async () => {
     session({})
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await openMenu()
     fireEvent.click(await screen.findByRole("menuitem", { name: "Preferences" }))
     expect(await screen.findByText("Quiet hours (UTC)")).toBeInTheDocument()
@@ -287,9 +292,8 @@ describe("operator menu authentication mode", () => {
 
   it("keeps browser preferences available after health fails", async () => {
     session({ health: "failed" })
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
-    const trigger = await screen.findByRole("button", { name: "Preferences" })
-    fireEvent.click(trigger)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
+    await openUnnamedPreferences()
     expect(await screen.findByRole("dialog", { name: "Preferences" })).toBeInTheDocument()
     expect(screen.getByRole("combobox", { name: "Display timezone" })).toBeInTheDocument()
     expect(screen.queryByText("Quiet hours (UTC)")).not.toBeInTheDocument()
@@ -298,8 +302,8 @@ describe("operator menu authentication mode", () => {
 
   it.each([false, true])("keeps dashboard preferences mounted while retrying failed health (recovered: %s)", async (recovered) => {
     session({ health: "failed" })
-    const { mutate } = renderApp(<TimeZoneProvider><RequireAuth><UserMenu /></RequireAuth></TimeZoneProvider>)
-    fireEvent.click(await screen.findByRole("button", { name: "Preferences" }))
+    const { mutate } = renderApp(<TimeZoneProvider><RequireAuth><UserMenu onShortcuts={vi.fn()} /></RequireAuth></TimeZoneProvider>)
+    await openUnnamedPreferences()
     const dialog = await screen.findByRole("dialog", { name: "Preferences" })
     const timeZone = screen.getByRole("combobox", { name: "Display timezone" })
     timeZone.focus()
@@ -326,42 +330,43 @@ describe("operator menu authentication mode", () => {
     expect(timeZone).toHaveFocus()
     fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.getByRole("button", {
-      name: recovered ? "Operator menu for alice" : "Preferences",
+      name: recovered ? "Operator menu for alice" : "Menu",
     })).toHaveFocus())
   })
 
   it("does not grant dashboard access to an anonymous user after health fails or retries", async () => {
     session({ health: "failed", operator: false })
-    const { router, mutate } = renderApp(<RequireAuth><UserMenu /></RequireAuth>)
+    const { router, mutate } = renderApp(<RequireAuth><UserMenu onShortcuts={vi.fn()} /></RequireAuth>)
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
-    expect(screen.queryByRole("button", { name: "Preferences" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Menu" })).not.toBeInTheDocument()
     const response = deferred<Response>()
     controller.route("GET", "/v1/health", () => response.promise)
     let revalidation: Promise<unknown> | undefined
     await act(async () => { revalidation = mutate()("health") })
     await waitFor(() => expect(controller.calls("GET", "/v1/health")).toHaveLength(2))
-    expect(screen.queryByRole("button", { name: "Preferences" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Menu" })).not.toBeInTheDocument()
     await act(async () => {
       response.resolve(failure(503))
       await revalidation
     })
-    expect(screen.queryByRole("button", { name: "Preferences" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Menu" })).not.toBeInTheDocument()
   })
 
   it("has no named controls without an authenticated operator", async () => {
     session({ operator: false })
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(1))
     await settle()
-    expect(screen.getByRole("button", { name: "Preferences" })).toBeInTheDocument()
+    await openUnnamedMenu()
+    expect(await screen.findByRole("menuitem", { name: "Preferences" })).toBeInTheDocument()
+    expect(screen.queryByRole("menuitem", { name: "Sign out" })).not.toBeInTheDocument()
     expect(screen.queryByText("alice")).not.toBeInTheDocument()
   })
 
   it.each(["none", "mtls"])("offers browser preferences without an account in %s mode", async (mode) => {
     session({ mode, operator: false })
-    renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
-    const trigger = await screen.findByRole("button", { name: "Preferences" })
-    fireEvent.click(trigger)
+    renderApp(<TimeZoneProvider><UserMenu onShortcuts={vi.fn()} /></TimeZoneProvider>)
+    const trigger = await openUnnamedPreferences()
     expect(await screen.findByRole("dialog", { name: "Preferences" })).toBeInTheDocument()
     expect(screen.getByRole("combobox", { name: "Display timezone" })).toBeInTheDocument()
     expect(screen.queryByText("Quiet hours (UTC)")).not.toBeInTheDocument()
@@ -369,5 +374,23 @@ describe("operator menu authentication mode", () => {
     expect(screen.queryByText("Sign out")).not.toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Preferences" }), { key: "Escape" })
     await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
+  it.each([["a named operator", "credentials"], ["nobody in particular", "none"]])("offers theme and shortcuts to %s", async (_, mode) => {
+    vi.stubGlobal("matchMedia", (media: string) => ({ media, matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} }))
+    session({ mode })
+    const onShortcuts = vi.fn()
+    renderApp(<ThemeProvider attribute="class" defaultTheme="system" enableSystem><TimeZoneProvider><UserMenu onShortcuts={onShortcuts} /></TimeZoneProvider></ThemeProvider>)
+
+    if (mode === "none") await openUnnamedMenu()
+    else await openMenu()
+    expect(await screen.findByRole("menuitemradio", { name: "System" })).toBeChecked()
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Dark" }))
+    expect(document.documentElement).toHaveClass("dark")
+    expect(screen.getByRole("menuitemradio", { name: "Dark" })).toBeChecked()
+    fireEvent.click(screen.getByRole("menuitem", { name: "Keyboard shortcuts" }))
+    expect(onShortcuts).toHaveBeenCalledOnce()
+    document.documentElement.className = ""
+    localStorage.removeItem("theme")
   })
 })

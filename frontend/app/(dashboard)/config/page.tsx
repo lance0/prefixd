@@ -2,14 +2,12 @@
 
 import { useState } from "react"
 import { useSWRConfig } from "swr"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { useTimeFormat } from "@/components/time-zone-provider"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { useConfigSettings, useConfigPlaybooks } from "@/hooks/use-api"
+import { useConfigPlaybooks } from "@/hooks/use-api"
 import { reloadConfiguration } from "@/hooks/use-config-draft"
 import { apiErrorMessage, reloadStatus, reloadStatusClass, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -22,12 +20,10 @@ import { ObservingPlaybooksSummary } from "@/components/dashboard/playbook-obser
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
 
-const TABS = ["settings", "playbooks", "alerting"] as const
+const TABS = ["playbooks", "alerting"] as const
 
 export default function ConfigPage() {
-  const { formatTime } = useTimeFormat()
   const [activeTab, setActiveTab] = useTabParam(TABS)
-  const { data: settingsData, error: settingsError, mutate: mutateSettings } = useConfigSettings()
   const playbooksResponse = useConfigPlaybooks()
   const { data: playbooksData, error: playbooksError, mutate: mutatePlaybooks } = playbooksResponse
   const { mutate } = useSWRConfig()
@@ -60,7 +56,7 @@ export default function ConfigPage() {
     <div className="space-y-6">
       <PageHeader
         title="Configuration"
-        description={canEditPlaybooks ? "Settings, playbooks and alerting for this controller." : "Running controller configuration (read-only)."}
+        description={canEditPlaybooks ? "Playbooks and alerting for this controller." : "Playbooks and alerting of this controller (read-only)."}
         actions={
           <>
             {reloadResult && (
@@ -91,7 +87,6 @@ export default function ConfigPage() {
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
-          <TabsTrigger value="settings">Settings</TabsTrigger>
           <TabsTrigger value="playbooks">
             Playbooks
             {playbooksData ? (
@@ -100,34 +95,6 @@ export default function ConfigPage() {
           </TabsTrigger>
           <TabsTrigger value="alerting">Alerting</TabsTrigger>
         </TabsList>
-
-        <TabsContent value="settings" className="mt-4">
-          {settingsError ? (
-            <div className="rounded-md border bg-card">
-              <ErrorState
-                title="Unable to load settings"
-                detail={apiErrorMessage(settingsError, "The controller keeps its running configuration; retry, or check that it is reachable.")}
-                onRetry={() => { void mutateSettings() }}
-              />
-            </div>
-          ) : !settingsData ? (
-            <div className="rounded-md border bg-card"><LoadingRows label="Loading settings" /></div>
-          ) : (
-            <Card>
-              <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-                <CardTitle className="font-mono">prefixd.yaml</CardTitle>
-                <span className="text-xs text-muted-foreground tabular-nums">
-                  Loaded {formatTime(settingsData.loaded_at)}
-                </span>
-              </CardHeader>
-              <CardContent>
-                <pre className="max-h-[600px] overflow-auto whitespace-pre-wrap rounded-md bg-muted/50 p-4 font-mono text-xs">
-                  {JSON.stringify(settingsData.settings, null, 2)}
-                </pre>
-              </CardContent>
-            </Card>
-          )}
-        </TabsContent>
 
         <TabsContent value="playbooks" keepMounted={playbooksDirty || undefined} hidden={activeTab !== "playbooks"} className="mt-4 space-y-3">
           {!playbooksData && playbooksError ? (

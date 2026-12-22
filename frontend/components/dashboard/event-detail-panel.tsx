@@ -13,7 +13,7 @@ import { Field, FieldList } from "./field"
 import { ConfidenceBar } from "./confidence-bar"
 import type { Event } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import { useReducedMotion } from "@/hooks/use-reduced-motion"
 import { isConfidence } from "@/lib/confidence"
@@ -57,7 +57,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
 
   const copyToClipboard = async (text: string, field: string) => {
     if (!(await copyText(text))) {
-      toast.error("Copy failed — clipboard unavailable")
+      toast.error("Copy failed — clipboard unavailable", { subject: "copy" })
 
       return
     }

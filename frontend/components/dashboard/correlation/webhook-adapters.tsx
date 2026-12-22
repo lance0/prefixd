@@ -1,7 +1,7 @@
 "use client"
 
 import { useId, useRef, useState, type ReactNode } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { copyText } from "@/lib/clipboard"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -338,9 +338,9 @@ function AdapterRow({
             aria-label="Copy endpoint"
             onClick={async () => {
               if (await copyText(endpoint)) {
-                toast.success("Endpoint copied")
+                toast.success("Endpoint copied", { subject: "copy" })
               } else {
-                toast.error("Copy failed — clipboard unavailable")
+                toast.error("Copy failed — clipboard unavailable", { subject: "copy" })
               }
             }}
             className="p-1 hover:bg-muted rounded"
@@ -433,7 +433,7 @@ function AdapterDialog({
 
   return (
     <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) requestClose() }}>
-      <DialogContent finalFocus={finalFocus} className="max-w-2xl max-h-[85vh] overflow-y-auto">
+      <DialogContent finalFocus={finalFocus} className="max-w-2xl">
         <DialogHeader>
           <DialogTitle className="text-sm">
             {isNew ? "New webhook adapter" : `Edit ${initial.name}`}

@@ -1,22 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, screen, waitFor } from "@testing-library/react"
-import { ControllerHealthBanner } from "@/components/dashboard/controller-health-banner"
-import { TopBar } from "@/components/dashboard/top-bar"
-import { Dialog } from "@/components/ui/dialog"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { ControllerStrip } from "@/components/dashboard/controller-strip"
+import { Shell } from "@/components/dashboard/shell"
 import { WebSocketProvider } from "@/components/websocket-provider"
-import { useHealthDetail } from "@/hooks/use-api"
 import type { HealthResponse } from "@/lib/api"
+import { recordApiResponse } from "@/lib/freshness"
 import { deferred, failure, json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 let served: HealthResponse | undefined
 let monotonic = 1000
-
-function Banner() {
-  const { data: health, error, isStale, receiptAge } = useHealthDetail()
-
-  return <ControllerHealthBanner health={health} error={error} isStale={isStale} receiptAge={receiptAge} />
-}
 
 beforeEach(() => {
   monotonic = 1000
@@ -24,7 +17,7 @@ beforeEach(() => {
   served = {
     status: "healthy", mode: "enforced", version: "test", pop: "test", uptime_seconds: 10,
     bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" },
-    auth_mode: "none", bgp_session_up: false,
+    auth_mode: "credentials", bgp_session_up: false,
     speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } },
   }
   controller.route("GET", "/v1/health/detail", () => {
@@ -42,21 +35,21 @@ function lease(state: NonNullable<NonNullable<HealthResponse["speaker"]>["lease"
 }
 
 async function show() {
-  const view = renderApp(<Banner />, { withoutAuth: true })
+  const view = renderApp(<ControllerStrip />, { withoutAuth: true })
   await waitFor(() => expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(1))
   await settle()
 
   return view
 }
 
-describe("controller health banner", () => {
-  it("mounts exactly one warning inside the top bar using health detail", async () => {
+describe("controller strip", () => {
+  it("mounts exactly one warning inside the page header using health detail", async () => {
     signIn(controller, "none", null)
     served!.status = "standby"
     // Leave the independent realtime transport connecting while HTTP answers.
     vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
-    renderApp(<WebSocketProvider><Dialog><TopBar /></Dialog></WebSocketProvider>)
-    await waitFor(() => expect(screen.getByLabelText("Controller warning")).toHaveTextContent("Controller standby"))
+    renderApp(<WebSocketProvider><Shell>Page</Shell></WebSocketProvider>)
+    await waitFor(() => expect(screen.getByLabelText("Controller warning")).toHaveTextContent("Standby. This controller cannot change rules."))
     const banner = screen.getByLabelText("Controller warning")
     expect(banner.closest("header")).toBeInTheDocument()
     expect(screen.getAllByLabelText("Controller warning")).toHaveLength(1)
@@ -102,18 +95,19 @@ describe("controller health banner", () => {
   it.each([
     [undefined, "Operations incident state is unavailable."],
     ["read_failed", "Operations incident state is unavailable."],
-    ["not_confirmed", "Operations state is not confirmed: evidence is missing or still being confirmed."],
+    ["not_confirmed", "Operations state is not confirmed: evidence is missing or still being confirmed. Oldest pending withdrawal: 120 s."],
   ] as const)("tells an unconfirmed evaluation apart from a failed read: %s", async (reason, text) => {
+    served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 120 }
     served!.operations = { status: "unknown", reason, incident: null }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent(new RegExp(`^${text.replace(".", "\\.")}$`))
+    expect(screen.getByRole("status").textContent).toBe(text)
   })
 
   it("names an old pending withdrawal while evaluation is unconfirmed", async () => {
     served!.withdrawal_backlog = { status: "observed", pending: 2, oldest_age_seconds: 150.4 }
     served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent(/^Operations state is not confirmed: evidence is missing or still being confirmed\. Oldest pending withdrawal: 150s\.$/)
+    expect(screen.getByRole("status")).toHaveTextContent(/^Operations state is not confirmed: evidence is missing or still being confirmed\. Oldest pending withdrawal: 150 s\.$/)
   })
 
   it("keeps an enforcement warning ahead of an open operations incident", async () => {
@@ -162,7 +156,7 @@ describe("controller health banner", () => {
       ],
     }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2 are not connected. Active rules are not applied there.")
+    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1 and 192.0.2.2 are not connected. Active rules are not applied there.")
   })
 
   it("shows a lease expiry before a down router", async () => {
@@ -192,7 +186,7 @@ describe("controller health banner", () => {
       down: Array.from({ length: 32 }, (_, index) => ({ peer: `192.0.2.${index + 1}`, state: "active" })),
     }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5, 192.0.2.6, 192.0.2.7, 192.0.2.8, 192.0.2.9, 192.0.2.10, 192.0.2.11, 192.0.2.12, 192.0.2.13, 192.0.2.14, 192.0.2.15, 192.0.2.16, 192.0.2.17, 192.0.2.18, 192.0.2.19, 192.0.2.20, 192.0.2.21, 192.0.2.22, 192.0.2.23, 192.0.2.24, 192.0.2.25, 192.0.2.26, 192.0.2.27, 192.0.2.28, 192.0.2.29, 192.0.2.30, 192.0.2.31, 192.0.2.32, 3 more are not connected.")
+    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5, 192.0.2.6, 192.0.2.7, 192.0.2.8, 192.0.2.9, 192.0.2.10, 192.0.2.11, 192.0.2.12, 192.0.2.13, 192.0.2.14, 192.0.2.15, 192.0.2.16, 192.0.2.17, 192.0.2.18, 192.0.2.19, 192.0.2.20, 192.0.2.21, 192.0.2.22, 192.0.2.23, 192.0.2.24, 192.0.2.25, 192.0.2.26, 192.0.2.27, 192.0.2.28, 192.0.2.29, 192.0.2.30, 192.0.2.31, 192.0.2.32, and 3 more are not connected.")
   })
 
   it.each([
@@ -324,22 +318,22 @@ describe("controller health banner", () => {
     served!.mode = mode
     lease("renewal_failing", 40)
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Controller standby")
-    expect(screen.getByRole("status")).not.toHaveTextContent(/Dry-run|s left/)
+    expect(screen.getByRole("status")).toHaveTextContent("Standby. This controller cannot change rules.")
+    expect(screen.getByRole("status")).not.toHaveTextContent(/Dry run|s left/)
   })
 
   it.each(["expired", "not_renewing"] as const)("prioritizes dry-run over %s", async state => {
     served!.mode = "dry-run"
     lease(state)
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Dry-run mode. This controller sends no routing changes.")
+    expect(screen.getByRole("status")).toHaveTextContent("Dry run. This controller sends no routing changes.")
     expect(screen.getByRole("status")).not.toHaveTextContent(/expired|not renewing/)
   })
 
   it("shows dry-run even without a lease", async () => {
     served!.mode = "dry-run"
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Dry-run mode")
+    expect(screen.getByRole("status")).toHaveTextContent("Dry run.")
   })
 
   it("keeps missing mode unknown", async () => {
@@ -372,7 +366,7 @@ describe("controller health banner", () => {
   it("counts down from receipt age, clamps at zero, then marks a stalled read stale", async () => {
     lease("renewal_failing", 12)
     vi.useFakeTimers()
-    renderApp(<Banner />, { withoutAuth: true })
+    renderApp(<ControllerStrip />, { withoutAuth: true })
     await act(() => vi.advanceTimersByTimeAsync(0))
     expect(screen.getByRole("status")).toHaveTextContent("about 12 s left")
     controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
@@ -388,7 +382,7 @@ describe("controller health banner", () => {
     expect(screen.getByRole("status")).not.toHaveTextContent("s left")
     vi.setSystemTime(new Date("2000-01-01T00:00:00Z"))
     act(() => vi.advanceTimersByTime(5000))
-    expect(screen.getByRole("status")).toHaveTextContent("Controller health is stale")
+    expect(screen.getByRole("status")).toHaveTextContent(/^The controller has not answered for 20 seconds\. This page shows what was true at \d\d:\d\d:\d\d UTC\.$/)
   })
 
   it.each(["live", "renewal_failing", "expired"] as const)("replaces cached %s state on error and clears the warning after recovery", async state => {
@@ -411,7 +405,123 @@ describe("controller health banner", () => {
     const view = await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
     monotonic += 20000
-    view.rerender(<Banner />)
+    // Another request answered, so only health is old.
+    recordApiResponse(true)
+    view.rerender(<ControllerStrip />)
     expect(screen.getByRole("status")).toHaveTextContent("Controller health is stale")
+  })
+
+  it("leads with the most serious of several warnings and lists the others in order", async () => {
+    served!.mode = "dry-run"
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = { status: "observed", configured: 2, disabled: 0, established: 1, down: [{ peer: "192.0.2.1", state: "active", description: "edge2" }] }
+    served!.automation = { state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }
+    served!.operations = {
+      status: "degraded",
+      incident: { incident_id: "incident-1", pop: "test", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(/^Dry run\. This controller sends no routing changes\.$/)
+    fireEvent.click(screen.getByRole("button", { name: "3 more warnings" }))
+    const items = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem")
+    expect(items.map((item) => item.querySelector("strong")?.textContent?.replace(/ since.*/, ""))).toEqual([
+      "Router edge2 is not connected.", "Automation is paused.", "Operations incident open",
+    ])
+  })
+
+  it("orders every kind of warning by how serious it is", async () => {
+    served = {
+      ...served!, status: "standby", mode: undefined, auth_mode: "none",
+      reasons: [{ code: "database_unavailable", message: "" }],
+      automation: { state: "unknown" },
+      operations: { status: "unknown", reason: "read_failed", incident: null },
+    }
+    lease("expired", 0)
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Standby.")
+    fireEvent.click(screen.getByRole("button", { name: "5 more warnings" }))
+    const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
+    expect(texts).toEqual([
+      "Controller operation mode is unknown. Refresh health before acting.",
+      "Injection lease expired. Leased mitigations may no longer be active.",
+      "Whether automation is paused is unknown. Detectors may be adding nothing.",
+      "Operations incident state is unavailable.",
+      "Authentication disabled. Anyone who can reach this page has full access.",
+    ])
+  })
+
+  it("lists every reason for degraded once, without those that a more exact warning names", async () => {
+    served!.status = "degraded"
+    served!.reasons = ["lease_expired", "router_session_down", "database_unavailable", "daemon_not_ready", "future_one", "future_two"].map((code) => ({ code, message: "" }))
+    served!.router_sessions = { status: "observed", configured: 1, disabled: 0, established: 0, down: [{ peer: "192.0.2.1", state: "active" }] }
+    lease("expired", 0)
+    await show()
+    fireEvent.click(screen.getByRole("button", { name: "4 more warnings" }))
+    const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
+    expect(texts).toEqual([
+      "Router 192.0.2.1 is not connected. Active rules are not applied there.",
+      "Active mitigation count could not be read.",
+      "The speaker daemon reported not ready.",
+      "Controller health is degraded.",
+    ])
+  })
+
+  it.each([
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }, /you can still act\. Paused by alice at 21 Dec( 2026)? 02:00:00 UTC: maintenance\.$/],
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z" }, /you can still act\. Paused at 21 Dec( 2026)? 02:00:00 UTC\.$/],
+    [{ state: "paused" }, /^Automation is paused\. Detectors add and extend nothing\. Existing rules still end on time, and you can still act\.$/],
+    [{ state: "unknown" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
+    [{ state: "future" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
+  ])("says what is known about paused automation: %j", async (automation, text) => {
+    controller.route("GET", "/v1/health/detail", () => json({ ...served, automation }))
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(text)
+  })
+
+  it.each([undefined, { state: "active" as const }])("says nothing about automation when it is %j", async (automation) => {
+    served!.automation = automation
+    await show()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+  })
+
+  it("always says that authentication is disabled", async () => {
+    served!.auth_mode = "none"
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Authentication disabled. Anyone who can reach this page has full access.")
+  })
+
+  it("leaves an evaluation that is not confirmed yet to the Live panel", async () => {
+    served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 119 }
+    served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
+    await show()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+  })
+
+  it("does not announce text that only counts", async () => {
+    served!.operations = {
+      status: "degraded",
+      incident: { incident_id: "incident-1", pop: "test", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
+    }
+    await show()
+    const spoken = screen.getByRole("status").cloneNode(true)
+
+    if (!(spoken instanceof HTMLElement)) throw new Error("no element")
+    spoken.querySelectorAll("[aria-hidden='true']").forEach((node) => node.remove())
+    expect(spoken).toHaveTextContent(/^Operations incident open since .+: pending withdrawals\.$/)
+    expect(spoken).not.toHaveTextContent("ago")
+  })
+
+  it("does not repeat old warnings while the controller does not answer", async () => {
+    served!.mode = "dry-run"
+    served!.auth_mode = "none"
+    vi.useFakeTimers()
+    renderApp(<ControllerStrip />, { withoutAuth: true })
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole("status")).toHaveTextContent("Dry run.")
+    controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
+    act(() => vi.advanceTimersByTime(185_000))
+    expect(screen.getByRole("status")).toHaveTextContent("The controller has not answered for 3 minutes.")
+    expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 })

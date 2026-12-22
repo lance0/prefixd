@@ -4,7 +4,7 @@ import { formatConfidence } from "@/lib/confidence"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
-import { CommandPalette } from "@/components/dashboard/command-palette"
+import { Search } from "@/components/dashboard/search"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
 import { CacheTab } from "@/components/dashboard/correlation/cache-tab"
 import type { Event } from "@/lib/api"
@@ -90,19 +90,18 @@ describe("confidence display callers", () => {
     expect(screen.queryByText(/automatic mitigation applied/)).not.toBeInTheDocument()
   })
 
-  it("preserves zero and missing confidence in command palette event results", async () => {
-    // cmdk measures its list with ResizeObserver in a browser.
+  it("preserves zero and missing confidence in the reports that Search finds", async () => {
     const observer = class { observe() {} unobserve() {} disconnect() {} }
     const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView")
     Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() })
     vi.stubGlobal("ResizeObserver", observer)
 
     try {
-      renderApp(<CommandPalette open onOpenChange={vi.fn()} />, { withoutAuth: true })
-      // Search once results have loaded, as an operator would.
+      signIn(controller, "credentials", operatorResponse("viewer"))
+      renderApp(<Search open onOpenChange={vi.fn()} />)
+      fireEvent.change(screen.getByRole("combobox", { name: "Search" }), { target: { value: "203.0.113" } })
       await waitFor(() => expect(controller.calls("GET", "/v1/events")).toHaveLength(1))
       await settle()
-      fireEvent.change(screen.getByPlaceholderText("Search mitigations, events, pages…"), { target: { value: "203.0.113" } })
 
       for (const label of ["95%", "0%", "Unavailable", "Invalid"]) {
         expect(await screen.findByText(label)).toBeInTheDocument()

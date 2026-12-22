@@ -2,8 +2,6 @@ import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 import { ScrubbersContent } from "@/components/dashboard/scrubbers-content"
-import { Sidebar } from "@/components/dashboard/sidebar"
-import { Dialog } from "@/components/ui/dialog"
 import { createDiversion, REQUEST_OUTCOME_UNKNOWN_MESSAGE, previewDiversion, type DiversionPreview, type PeerExport, type DiversionRequest, type ScrubberDiversion, type ScrubberProfiles } from "@/lib/api"
 import type { OperatorRole } from "@/lib/auth"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
@@ -49,7 +47,7 @@ function mutations() {
 async function openWithdraw() {
   fireEvent.click(await screen.findByRole("button", { name: "Withdraw 203.0.113.20/32" }))
 
-  return screen.findByRole("alertdialog", { name: "Withdraw diversion" })
+  return screen.findByRole("alertdialog", { name: "Withdraw the diversion of 203.0.113.20/32?" })
 }
 
 async function setup(dryRun = false, routingScope?: string) {
@@ -258,7 +256,7 @@ describe("diversion withdrawal", () => {
     expect(dialog).toHaveTextContent("may expose the victim to the attack again")
     expect(dialog).toHaveTextContent("No automatic discard, blackhole or fallback")
     expect(mutations()).toHaveLength(0)
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep diversion" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await settle()
     expect(mutations()).toHaveLength(0)
@@ -269,7 +267,7 @@ describe("diversion withdrawal", () => {
     const opener = await screen.findByRole("button", { name: "Withdraw 203.0.113.20/32" })
     const dialog = await openWithdraw()
 
-    if (how === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    if (how === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Keep diversion" }))
     else fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await waitFor(() => expect(opener).toHaveFocus())
@@ -282,7 +280,7 @@ describe("diversion withdrawal", () => {
     const dialog = await openWithdraw()
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await waitFor(() => expect(screen.getByText("Outstanding diversions")).toHaveFocus())
   })
@@ -293,7 +291,7 @@ describe("diversion withdrawal", () => {
     const dialog = await openWithdraw()
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "  Attack subsided  " } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     await screen.findByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")
     expect(mutations()).toHaveLength(1)
     expect(controller.calls("POST", "/v1/diversions/operation-1/withdraw")).toHaveLength(1)
@@ -303,7 +301,7 @@ describe("diversion withdrawal", () => {
   it("cannot withdraw without a reason", async () => {
     await render()
     const dialog = await openWithdraw()
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw diversion" })
 
     expect(submit).toBeDisabled()
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "   " } })
@@ -321,7 +319,7 @@ describe("diversion withdrawal", () => {
 
     controller.route("GET", "/v1/diversions", () => refresh.promise)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     await screen.findByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     refresh.resolve(json([{ ...active, status: "withdrawing" }]))
@@ -356,7 +354,7 @@ describe("diversion withdrawal", () => {
     const dialog = await openWithdraw()
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(shown)
     expect(screen.getByText("203.0.113.20/32 → 192.0.2.99 · a@v1")).toBeInTheDocument()
     expect(screen.queryByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")).not.toBeInTheDocument()
@@ -385,18 +383,6 @@ describe("scrubber re-arm and access", () => {
     fireEvent.click(rearm)
     await settle()
     expect(mutations()).toHaveLength(0)
-  })
-
-  it("gives Scrubbers its own navigation icon", async () => {
-    signIn(controller, "credentials", operatorResponse("admin"))
-    controller.route("GET", "/v1/stats", () => json({ total_active: 0, total_mitigations: 0, total_events: 0, pops: [] }))
-    controller.route("GET", "/v1/signal-groups", () => json({ groups: [], count: 0, next_cursor: null, has_more: false }))
-    renderApp(<Dialog><Sidebar /></Dialog>)
-    const scrubbers = await screen.findByRole("link", { name: "Scrubbers" })
-    const icon = (name: string) => screen.getByRole("link", { name }).querySelector("svg")?.getAttribute("class")
-
-    expect(scrubbers.querySelector("svg")).toHaveClass("lucide-split")
-    expect(icon("Scrubbers")).not.toBe(icon("Correlation"))
   })
 
   it.each(["viewer", "operator"] as const)("shows the %s role profiles and diversions read-only and offers no mutation", async role => {

@@ -1,8 +1,9 @@
 import { useRef, useState, type ReactNode } from "react"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
-import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
-import { deferred } from "./support/fake-controller"
+import { WithdrawConfirmDialog, WithdrawnRule } from "@/components/dashboard/withdraw-confirm-dialog"
+import type { Event, Mitigation } from "@/lib/api"
+import { deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 type TriggerState = "present" | "removed" | "disabled"
 
@@ -27,7 +28,7 @@ function Harness({ onConfirm, onClose, trigger = "present", ...rest }: HarnessPr
     <WithdrawConfirmDialog
       open={open}
       onClose={() => { onClose?.(); setOpen(false) }}
-      title="Withdraw mitigation"
+      title="Withdraw the rule for 203.0.113.10?"
       description="Request withdrawal for 203.0.113.10/32."
       reasonPlaceholder="e.g., Attack subsided"
       pendingStatus="Waiting for the controller..."
@@ -48,7 +49,7 @@ function setup(props: HarnessProps) {
 async function open() {
   fireEvent.click(screen.getByRole("button", { name: "Open" }))
 
-  return screen.findByRole("alertdialog", { name: "Withdraw mitigation" })
+  return screen.findByRole("alertdialog", { name: "Withdraw the rule for 203.0.113.10?" })
 }
 
 function reason(dialog: HTMLElement) {
@@ -64,6 +65,12 @@ async function closed() {
 }
 
 describe("WithdrawConfirmDialog", () => {
+  it("starts in the reason", async () => {
+    setup({ onConfirm: vi.fn() })
+    const dialog = await open()
+    await waitFor(() => expect(reason(dialog)).toHaveFocus())
+  })
+
   it("sends one confirmation and cannot be dismissed while it is pending", async () => {
     const pending = deferred<boolean>()
     const onConfirm = vi.fn(() => pending.promise)
@@ -73,19 +80,19 @@ describe("WithdrawConfirmDialog", () => {
     const dialog = await open()
 
     fireEvent.change(reason(dialog), { target: { value: "Attack subsided" } })
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
 
     fireEvent.click(submit)
     fireEvent.click(submit)
     expect(onConfirm).toHaveBeenCalledTimes(1)
     expect(onConfirm).toHaveBeenCalledWith("Attack subsided")
-    expect(within(dialog).getByRole("button", { name: "Withdrawing…" })).toBeDisabled()
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdrawing…" })).toHaveAttribute("aria-disabled", "true")
+    expect(within(dialog).getByRole("button", { name: "Keep rule" })).toBeDisabled()
     expect(reason(dialog)).toBeDisabled()
     expect(within(dialog).getByRole("status")).toHaveTextContent("Waiting for the controller...")
 
     escape()
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep rule" }))
     await act(async () => {})
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.getByRole("alertdialog")).toBeInTheDocument()
@@ -106,13 +113,13 @@ describe("WithdrawConfirmDialog", () => {
     const dialog = await open()
 
     fireEvent.change(reason(dialog), { target: { value: "False positive" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
-    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeEnabled())
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeEnabled())
     expect(screen.getByRole("alertdialog")).toBeInTheDocument()
     expect(onClose).not.toHaveBeenCalled()
     expect(reason(dialog)).toHaveValue("False positive")
     expect(reason(dialog)).toBeEnabled()
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+    expect(within(dialog).getByRole("button", { name: "Keep rule" })).toBeEnabled()
     expect(within(dialog).getByRole("status")).toHaveTextContent("")
   })
 
@@ -123,7 +130,7 @@ describe("WithdrawConfirmDialog", () => {
     let dialog = await open()
 
     fireEvent.change(reason(dialog), { target: { value: "Attack subsided" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await closed()
     expect(onClose).toHaveBeenCalledTimes(1)
     await waitFor(() => expect(screen.getByRole("heading", { name: "Fallback" })).toHaveFocus())
@@ -132,13 +139,13 @@ describe("WithdrawConfirmDialog", () => {
     // and Cancel returns focus to the opener again.
     dialog = await open()
     expect(reason(dialog)).toHaveValue("")
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep rule" }))
     await closed()
     await waitFor(() => expect(screen.getByRole("button", { name: "Open" })).toHaveFocus())
   })
 
   it.each([
-    ["Cancel", (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))],
+    ["Keep rule", (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("button", { name: "Keep rule" }))],
     ["Escape", () => escape()],
   ])("returns focus to the opener after %s", async (_, dismiss) => {
     const onClose = vi.fn()
@@ -157,7 +164,7 @@ describe("WithdrawConfirmDialog", () => {
     const dialog = await open()
 
     view.rerender({ trigger: state })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep rule" }))
     await closed()
     await waitFor(() => expect(screen.getByRole("heading", { name: "Fallback" })).toHaveFocus())
   })
@@ -187,7 +194,7 @@ describe("WithdrawConfirmDialog", () => {
 
     setup({ onConfirm })
     const dialog = await open()
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
 
     expect(reason(dialog)).toBeRequired()
     expect(submit).toBeDisabled()
@@ -211,7 +218,7 @@ describe("WithdrawConfirmDialog", () => {
 
     setup({ onConfirm })
     const dialog = await open()
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
 
     // 512 two-byte characters fill the limit exactly; one more passes a
     // 1,024-character check but not the API's byte check.
@@ -226,5 +233,53 @@ describe("WithdrawConfirmDialog", () => {
     expect(submit).toBeDisabled()
     fireEvent.click(submit)
     expect(onConfirm).not.toHaveBeenCalled()
+  })
+})
+
+describe("what a withdrawal does", () => {
+  const controller = useFakeController()
+  const now = Date.now()
+
+  const report: Event = {
+    event_id: "event-1", external_event_id: null, action: "ban", source: "fastnetmon",
+    event_timestamp: new Date(now - 60_500).toISOString(), ingested_at: new Date(now - 60_500).toISOString(),
+    victim_ip: "203.0.113.10", vector: "udp_flood", protocol: 17, bps: 2_400_000_000, pps: null, top_dst_ports_json: "[53]", confidence: 0.9,
+  }
+
+  const rule: Mitigation = {
+    mitigation_id: "rule-1", scope_hash: "scope", status: "active", customer_id: null, service_id: null, pop: "test",
+    victim_ip: "203.0.113.10", vector: "udp_flood", action_type: "police", rate_bps: 50_000_000, dst_prefix: "203.0.113.10/32",
+    protocol: 17, dst_ports: [53], created_at: report.ingested_at, updated_at: report.ingested_at,
+    expires_at: new Date(now + 13.5 * 60_000).toISOString(), withdrawn_at: null, triggering_event_id: "event-1", last_event_id: "event-1",
+    reason: "", acknowledged_at: null, acknowledged_by: null,
+  }
+
+  async function text(events: Event[], shown: Mitigation = rule) {
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, next_cursor: null, has_more: false }))
+    const { container } = renderApp(<WithdrawnRule rule={shown} />, { withoutAuth: true })
+    await settle()
+
+    return container.textContent?.replaceAll("\u00a0", " ")
+  }
+
+  it("names the rule, the last report and its size, and when the rule ends by itself", async () => {
+    const said = await text([report])
+    expect(said).toContain("prefixd stops asking routers to do this: Limit UDP port 53 to 50 Mbps.")
+    expect(said).toContain("The attack was last reported 1 minute ago at 2.4 Gbps, so expect that traffic again.")
+    expect(said).toContain("The rule may still be active on the router until the deletion is confirmed.")
+    expect(said).toContain("Left alone, it ends in 13 min.")
+  })
+
+  it.each([
+    ["its last report is not loaded", [{ ...report, event_id: "other" }]],
+    ["its last report is an unban", [{ ...report, action: "unban" as const }]],
+  ])("claims no report when %s", async (_, events) => {
+    const said = await text(events)
+    expect(said).toContain("If the attack goes on, expect that traffic again.")
+    expect(said).not.toContain("last reported")
+  })
+
+  it("says nothing about an end that has passed", async () => {
+    expect(await text([], { ...rule, expires_at: new Date(now - 1000).toISOString() })).not.toContain("Left alone")
   })
 })

@@ -12,6 +12,11 @@ export function reportsCover({ events, has_more }: ReportPage, since: number): b
   return !has_more || (oldest !== undefined && Date.parse(oldest.ingested_at) < since)
 }
 
+/** The latest report behind a rule, if it is loaded. An unban is not a report of an attack. */
+export function reportOf(rule: Pick<Mitigation, "last_event_id">, events: Event[] | undefined): Event | undefined {
+  return events?.find(({ event_id, action }) => event_id === rule.last_event_id && action === "ban")
+}
+
 /** Storing a report and what follows from it take one request, which is no longer than this. */
 const ONE_REQUEST_MS = 5_000
 

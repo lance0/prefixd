@@ -3,6 +3,7 @@ import { Suspense } from "react"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { FlowSpecRuleDialog, toRequest, validateRule, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
@@ -268,7 +269,7 @@ describe("manual rule dialog", () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<MitigationsContentLive />, { url: "/mitigations" }).router
+      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
     const trigger = await screen.findByRole("button", { name: "Create FlowSpec rule" })
     act(() => trigger.focus())

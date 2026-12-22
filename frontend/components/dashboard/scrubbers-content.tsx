@@ -333,11 +333,13 @@ export function ScrubbersContent() {
     <WithdrawConfirmDialog
       open={!!withdrawTarget}
       onClose={() => { setWithdrawTarget(null); setWithdrawError("") }}
-      title="Withdraw diversion"
-      description={<>
+      title={`Withdraw the diversion of ${withdrawTarget?.rule.nlri.dst_prefix ?? "this address"}?`}
+      submitLabel="Withdraw diversion"
+      keepLabel="Keep diversion"
+      description={<p>
         Request withdrawal of the diversion matching <span className="font-mono font-semibold">{withdrawTarget && describeMatch(withdrawTarget)}</span>{withdrawTarget?.return_rule ? <> and its return leg <span className="font-mono font-semibold">{describeNlri(withdrawTarget.return_rule.nlri)}</span></> : null} to scrubber target <span className="font-mono font-semibold">{withdrawTarget && describeTarget(withdrawTarget.rule)}</span> via profile <span className="font-mono">{withdrawTarget?.profile.id}@{withdrawTarget?.profile.revision}</span>.
-        Withdrawal returns attack traffic to ordinary routing and may expose the victim to the attack again. No automatic discard, blackhole or fallback replaces it. The request and reason are recorded in the audit log.
-      </>}
+        This may expose the victim to the attack again. No automatic discard, blackhole or fallback replaces it. The request and reason are recorded in the audit log.
+      </p>}
       reasonPlaceholder="e.g., Attack subsided"
       pendingStatus="Waiting for the controller to record the withdrawal..."
       onConfirm={confirmWithdraw}

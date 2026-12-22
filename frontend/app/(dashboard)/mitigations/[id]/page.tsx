@@ -27,8 +27,8 @@ import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dia
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
 import { apiErrorMessage, formatRoutingScope, liveMitigationStatus, getIncidentReport, isNotFound, type Mitigation } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
-import { toast } from "sonner"
-import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
+import { toast } from "@/components/ui/toast"
+import { WithdrawConfirmDialog, WithdrawnRule, withdrawTitle } from "@/components/dashboard/withdraw-confirm-dialog"
 import { usePermissions } from "@/hooks/use-permissions"
 import { formatConfidence } from "@/lib/confidence"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
@@ -124,7 +124,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
 
   const copyToClipboard = async (text: string, field: string) => {
     if (!(await copyText(text))) {
-      toast.error("Copy failed — clipboard unavailable")
+      toast.error("Copy failed — clipboard unavailable", { subject: "copy" })
 
       return
     }
@@ -525,14 +525,8 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
       <WithdrawConfirmDialog
         open={showWithdrawDialog}
         onClose={resetWithdrawDialog}
-        title="Withdraw mitigation"
-        description={<>
-          Request withdrawal for <span className="font-mono font-semibold">{mitigation.dst_prefix || mitigation.victim_ip}</span>
-          {mitigation.vpn_scope ? <> in <span className="font-mono">{formatRoutingScope(mitigation.vpn_scope)}</span></> : null}
-          {mitigation.src_prefix ? <> from source <span className="font-mono">{mitigation.src_prefix}</span></> : null}
-          {" "}({mitigation.action_type}).
-          Local completion is recorded in the audit log. Router convergence and traffic filtering are not verified here.
-        </>}
+        title={withdrawTitle(mitigation)}
+        description={<WithdrawnRule rule={mitigation} />}
         reasonPlaceholder="e.g., False positive, attack subsided"
         pendingStatus="Waiting for local withdrawal completion..."
         confirmDisabled={withdrawal.confirmDisabled}

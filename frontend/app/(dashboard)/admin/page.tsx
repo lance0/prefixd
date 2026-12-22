@@ -10,7 +10,7 @@ import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-sessi
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
-import { useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
+import { useConfigSettings, useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
 import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
@@ -89,6 +89,57 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
+
+/** The configuration that the controller runs, without its secrets. Loaded when somebody opens it. */
+function RunningSettings() {
+  const { formatTime } = useTimeFormat()
+  const contentId = useId()
+  const [open, setOpen] = useState(false)
+
+  return (
+    <section aria-labelledby={`${contentId}-title`} className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id={`${contentId}-title`} className="text-sm font-semibold">Running settings</h2>
+        <Button variant="outline" size="sm" aria-expanded={open} aria-controls={contentId} onClick={() => setOpen(!open)}>
+          {open ? "Hide" : "Show"} running settings
+        </Button>
+      </div>
+      <div id={contentId}>{open ? <SettingsText formatTime={formatTime} /> : null}</div>
+    </section>
+  )
+}
+
+function SettingsText({ formatTime }: { formatTime: (value: string) => string }) {
+  const { data, error, mutate } = useConfigSettings()
+
+  if (error) {
+    return (
+      <Card>
+        <ErrorState
+          title="Unable to load settings"
+          detail={apiErrorMessage(error, "The controller keeps its running configuration; retry, or check that it is reachable.")}
+          onRetry={() => { void mutate() }}
+        />
+      </Card>
+    )
+  }
+
+  if (!data) return <Card><LoadingRows label="Loading settings" /></Card>
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+        <CardTitle className="font-mono">prefixd.yaml</CardTitle>
+        <span className="text-xs text-muted-foreground tabular-nums">Loaded {formatTime(data.loaded_at)}</span>
+      </CardHeader>
+      <CardContent>
+        <pre tabIndex={0} aria-label="Running settings" className="max-h-[600px] overflow-auto whitespace-pre-wrap rounded-md bg-muted/50 p-4 font-mono text-xs">
+          {JSON.stringify(data.settings, null, 2)}
+        </pre>
+      </CardContent>
+    </Card>
+  )
+}
 
 const USER_HEADINGS = ["Username", "Role", "Created", "Created by", "Last login"] as const
 const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
@@ -448,6 +499,8 @@ export default function AdminPage() {
               </Card>
             )}
           </section>
+
+          <RunningSettings />
         </TabsContent>
 
         {/* Safelist Tab */}

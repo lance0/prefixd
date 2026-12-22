@@ -190,8 +190,8 @@ describe("the draft in the review", () => {
 
 describe("leaving with unsaved changes", () => {
   it.each([
-    ["playbooks", "/config?tab=playbooks", editors[0], "Settings"],
-    ["alerting", "/config?tab=alerting", editors[1], "Settings"],
+    ["playbooks", "/config?tab=playbooks", editors[0], "Alerting"],
+    ["alerting", "/config?tab=alerting", editors[1], "Playbooks"],
   ])("keeps the %s draft while another tab is open", async (_name, url, editor, other) => {
     renderApp(<LiveSearchParams url={url}><ConfigPage /></LiveSearchParams>, { url })
     await editor.open()
