@@ -2469,6 +2469,89 @@ export async function updatePlaybooks(playbooks: ConfigPlaybook[], revision: str
   })
 }
 
+/** One made-up ban. Leave out what the detector would not report: zero is a measured value. */
+export interface SampleBan {
+  source: string
+  victim_ip: string
+  vector: string
+  bps?: number
+  pps?: number
+  confidence?: number
+  top_dst_ports?: number[]
+  top_src_ports?: number[]
+}
+
+export type PreviewPolicy = { kind: "loaded" } | { kind: "draft"; playbooks: ConfigPlaybook[] }
+
+export interface PreviewAttempt {
+  vector: string
+  fallback_reason: "no_matching_playbook" | "no_reflector_ports" | null
+  /** One-based position of the winner. */
+  selected: number | null
+  entries: {
+    playbook: string
+    result: "failed" | "selected" | "shadowed" | "not_reached"
+    /** The first condition the sample did not meet. */
+    failure: string | null
+    shadowed_by: number | null
+  }[]
+}
+
+export interface PreviewRule {
+  match_criteria: {
+    scope?: VpnScopeSnapshot
+    dst_prefix: string
+    src_prefix?: string
+    protocol: number | null
+    dst_ports: number[]
+    src_ports?: number[]
+    fragment?: FragmentMatch
+    packet_length?: PacketLengthRange
+    tcp_flags?: TcpFlagsMatch
+  }
+  action_type: string
+  rate_bps: number | null
+  ttl_seconds: number
+  unban_hold_seconds: number
+  /** Configuration checks for a new rule only. */
+  check: "passed" | "refused" | "not_run"
+  code: string | null
+}
+
+export interface EventPreview {
+  notice: string
+  pop: string
+  mode: string
+  read_at: string
+  playbooks_version: string
+  inventory: {
+    status: "owned" | "unowned" | "prefix_conflict"
+    customer_id: string | null
+    service_id: string | null
+  }
+  policy: {
+    /** Which playbooks the controller tested. */
+    kind: PreviewPolicy["kind"]
+    status: "not_reached" | "no_match" | "refused" | "selected"
+    attempts: PreviewAttempt[]
+    rules: PreviewRule[]
+    omitted_dst_ports: number[]
+    correlation_enabled: boolean
+    corroborating_only: boolean
+    thresholds: { min_sources: number; confidence_threshold: number } | null
+    code: string | null
+  }
+  not_checked: string[]
+}
+
+/** Explains a sample ban. The controller saves and sends nothing. */
+export async function previewEvent(event: SampleBan, policy: PreviewPolicy): Promise<EventPreview> {
+  return fetchApi<EventPreview>("/v1/events/preview", {
+    method: "POST",
+    body: JSON.stringify({ event, policy }),
+  })
+}
+
 // Timeseries
 
 export interface TimeseriesBucket {

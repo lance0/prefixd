@@ -167,10 +167,13 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   const hasChanges = text !== initialYaml
 
   const { playbooks: parsed, error, fitsForm: compatible } = useMemo(() => parseYaml(text), [text])
-  const allErrors = error ? [error] : parsed ? validatePlaybooks(parsed) : []
+  const allErrors = useMemo(() => error ? [error] : parsed ? validatePlaybooks(parsed) : [], [error, parsed])
   const transferable = compatible && !allErrors.length && parsed ? parsed : null
 
-  useLayoutEffect(() => onDraft?.(transferable), [onDraft, transferable])
+  useLayoutEffect(() => {
+    onDraft?.({ save: !allErrors.length && parsed ? parsed : null, errors: allErrors, transfer: transferable })
+    // Every edit counts, even one that leaves the same error.
+  }, [allErrors, onDraft, parsed, text, transferable])
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const handleDiscard = useCallback(() => {

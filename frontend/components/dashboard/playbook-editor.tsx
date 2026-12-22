@@ -16,12 +16,21 @@ import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRu
 import { toYaml } from "@/lib/config-revision"
 import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
 
-const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
+export const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
+
+export interface EditorDraft {
+  /** Exactly what Save would send, or null while the draft is invalid. */
+  save: ConfigPlaybook[] | null
+  /** Why `save` is null. */
+  errors: string[]
+  /** What the other view can open without losing anything, or null. */
+  transfer: ConfigPlaybook[] | null
+}
 
 export interface EditorProps {
   seed?: ConfigPlaybook[]
-  onDraft?: (current: ConfigPlaybook[] | null) => void
+  onDraft?: (draft: EditorDraft) => void
   playbooks: ConfigPlaybook[]
   onDirtyChange?: (dirty: boolean) => void
   /** Resolves to false when a conflict refused the save, which `alerts` explains. */
@@ -439,7 +448,10 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
 
-  useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
+  useLayoutEffect(() => {
+    const problems = invalidFloor ? ["A minimum rate must be digits only", ...errors] : errors
+    onDraft?.({ save: problems.length ? null : apiDraft, errors: problems, transfer: invalidFloor ? null : apiDraft })
+  }, [apiDraft, errors, invalidFloor, onDraft])
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
