@@ -2843,7 +2843,9 @@ impl RepositoryTrait for Repository {
                     .await?
                     .rows_affected();
                     if removed == 0 {
-                        // Somebody else removed rows: fewer are kept than known.
+                        // Somebody else removed them all. The old count would cost
+                        // the next inserts their own rows.
+                        kept = 0;
                         break;
                     }
                     kept -= removed as i64;

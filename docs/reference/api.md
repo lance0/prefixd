@@ -444,17 +444,6 @@ unconfirmed`, and `outcome_mitigation_ids` stays empty. If
 the refusal came before storage, the same event ID can be sent again and can
 renew the rule again.
 
-### Observed rules in a ban's answer
-
-When a playbook [observes](configuration.md#observe-a-playbook-before-enforcing-it),
-the answer to a ban can contain `observed`: what each matching one would have
-done, in the format of [observed rules](#list-observed-rules). None of these rules
-exists. `status`, `mitigation_ids` and `rules` still describe only what prefixd
-really did. The field is absent when no observing playbook matched or nothing was
-recorded. `POST /v1/events` and the FastNetMon adapter return it. Refusals, and
-the results of batches, Alertmanager and generic webhooks, do not; list their
-observed rules instead.
-
 ### Interrupted ban retries
 
 Ban deduplication is per source and external `event_id`. A final outcome or

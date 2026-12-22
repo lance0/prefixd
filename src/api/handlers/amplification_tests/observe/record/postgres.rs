@@ -330,7 +330,7 @@ async fn the_cap_and_the_age_limit_hold() {
         assert_eq!(removed.unwrap(), expected);
     }
     let kept = repo.insert_observed_rules(&added, Some(MAX_OBSERVED_RULES), None);
-    kept.await.unwrap();
+    assert_eq!(kept.await.unwrap(), 2_048, "the table was empty");
     assert_eq!(
         count(&pool).await,
         2_049,
