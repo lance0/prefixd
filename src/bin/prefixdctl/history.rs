@@ -169,6 +169,9 @@ page_parser!(parse_audit, entries, Value);
 page_parser!(parse_signal_groups, groups, Value);
 page_parser!(parse_mitigations, mitigations, MitigationResponse);
 
+#[path = "router_check.rs"]
+pub(super) mod router_check;
+
 /// `mitigations list` without paging flags reads only what it always has.
 pub(super) fn parse_unpaged_mitigations(
     body: &[u8],

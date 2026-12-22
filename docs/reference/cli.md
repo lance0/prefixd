@@ -26,6 +26,38 @@ paths once per selector, for example `IPv4 skipped: discard=0 police=5`.
 A failed table check reports `unknown` instead of counts. No other router
 addresses appear in the summary. `--json` keeps the result array on stdout.
 
+To check current intent without a rule file, use matching builds and a
+controller newer than 0.30.0. The reader has no controller client.
+
+```bash
+set -o pipefail
+prefixdctl --token-file "$HOME/.prefixd-ops-cli.token" mitigations list --router-check |
+  prefixd-router-check --config router.json --rules - --json
+```
+
+`--router-check` takes no filters, paging flags or `--format`. It reads
+`/v1/health/detail` and `/v1/mitigations` with Viewer access or higher.
+It requires an enforced, non-standby controller and requests one page of
+up to 1,000 active or legacy escalated rows for its exact POP. It includes
+only unexpired rows from enforced admission with an explicit null
+`withdrawal_pending`. A pending withdrawal, a different POP, a simulation
+or an unknown origin cannot yield a missing rule. Unsupported matches and
+actions stay in the list as `unsupported`, including police and multi-port rules.
+
+The CLI refuses an incomplete page, missing withdrawal information or more
+than 512 eligible rows before printing anything. It writes a versioned JSON
+object to stdout, not the ordinary list array. Pipe it directly. `--rules -`
+accepts only this format. It prints the POP and list request start (UTC) on
+stderr and adds `mitigation_id` to each result. File input keeps its old output.
+
+Use synchronized clocks. The reader refuses empty input, an unrecognized
+object, a future timestamp, a list aged 30 seconds or more, or any expired
+row. It checks time again before and after the router read. A valid empty
+list reports `no live rules to check`. These refusals exit 3 with no results.
+The list is not a lock or proof of export. Intent can change during the read,
+and a same-key replacement can match an older installation. Recheck the ID
+before acting.
+
 ## Installation
 
 The CLI is built alongside the daemon:
@@ -613,6 +645,9 @@ prefixdctl mitigations list --status active --customer acme
 # Limit results
 prefixdctl mitigations list --limit 50
 
+# Produce input only for the one-shot router reader (see prefixd-router-check)
+prefixdctl mitigations list --router-check
+
 # Every active mitigation, however many there are
 prefixdctl mitigations list --status active --all
 
@@ -620,7 +655,7 @@ prefixdctl mitigations list --status active --all
 prefixdctl -f json mitigations list
 ```
 
-Without `--cursor` or `--all`, `list` prints one page and does not say whether
+Without `--cursor`, `--all` or `--router-check`, `list` prints one page and does not say whether
 more rows exist. See [read more than one page](#read-more-than-one-page).
 
 `--status` names the statuses this version writes: `active`, `expired` and

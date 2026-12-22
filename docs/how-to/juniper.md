@@ -288,7 +288,7 @@ direct external BGP session over IPv4. It checks whether Junos reports the
 rule in `dfwd` and the dynamic filter, not whether packets reached a receiver.
 It cannot distinguish two installations of the same rule.
 
-Build `cargo build --locked --bin prefixd-router-check` on a machine with
+Build `cargo build --locked --bin prefixdctl --bin prefixd-router-check` on a machine with
 OpenSSH at `/usr/bin/ssh`. Enable NETCONF over SSH on port 830 and assign
 this class to a dedicated key-only account:
 
@@ -325,7 +325,25 @@ the router's BGP address (`local`):
 }
 ```
 
-Save `rules.json` with 1 to 512 rules. Each input file must fit in 1 MiB.
+For live rules, point `prefixdctl` at the enforced controller for this
+router's POP. Verify the direct peer pair yourself: the list cannot tell
+which router should receive each rule. Use a Viewer session or an Operator
+token. Give the credential only to the left side of the pipe:
+
+```bash
+set -o pipefail
+target/debug/prefixdctl --token-file "$HOME/.prefixd-ops-cli.token" mitigations list --router-check |
+  target/debug/prefixd-router-check --config router.json --rules - --json
+```
+
+Check the POP and list time on stderr. Each result includes a mitigation
+ID. These are [live intents](../reference/cli.md#prefixd-router-check),
+not confirmed exports. A withdrawal or replacement can race the read.
+List again before acting. An empty list says nothing about router health
+or withdrawal success.
+
+For a manual check instead, save `rules.json` with 1 to 512 rules.
+Each input must fit in 1 MiB.
 
 ```json
 [
@@ -362,7 +380,8 @@ and 4,096 inventory rows per reply.
 
 Exit 0 means all installed. Exit 1 means missing or refused. Exit 2 takes
 precedence over 1 for unknown, pending or unsupported. Exit 3 means a usage,
-input or connection error. The check makes no changes to prefixd or the router.
+input or connection error, including no live rules or a stale list.
+The check makes no changes to prefixd or the router.
 
 ## 7. Unblock it
 

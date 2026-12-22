@@ -41,6 +41,17 @@ restoring the original policy. Keep management outside the test path.
    hidden path, no active path or matching term and both ports passing.
    Withdraw the new ID, restore the policy and repeat the baseline.
 
+On **vJunos-router 25.4R1.12 only**, after [reader setup](juniper.md#check-udp-discard-with-prefixd-router-check),
+run this while each test mitigation is live, once in step 3 and again in
+step 5. Match its ID to `installed` and then the new ID to `refused`.
+Keep the manual withdrawal and receiver checks: an empty list proves neither.
+
+```bash
+set -o pipefail
+prefixdctl --token-file "$HOME/.prefixd-ops-cli.token" mitigations list --router-check |
+  prefixd-router-check --config router.json --rules - --json
+```
+
 Share the [form](router-test.md#blank-result-form), not private output. Remove
 addresses, AS numbers, hostnames, customer names, descriptions and keys.
 One result does not establish support.

@@ -13,6 +13,29 @@ fn config() -> Config {
     serde_json::from_str(r#"{"router":"192.0.2.1","peer":"198.51.100.10","local":"198.51.100.9","user":"observer","key":"/key","known_hosts":"/pins","profile":"vjunos-router-25.4R1.12"}"#).unwrap()
 }
 
+#[test]
+fn live_deadlines_apply_at_read_and_completion() {
+    let start = "2026-12-22T10:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let mut list = LiveRules {
+        schema: router_rules::Schema::V1,
+        pop: "iad1".into(),
+        listed_at: start,
+        rules: vec![router_rules::LiveRule {
+            mitigation_id: uuid::Uuid::from_u128(1),
+            expires_at: start + Duration::from_secs(3),
+            expected: Expected::Unsupported,
+        }],
+    };
+    assert!(list.validate(start - Duration::from_secs(1)).is_err());
+    assert!(list.check_time(start + Duration::from_secs(2)).is_ok());
+    assert!(list.check_time(start + Duration::from_secs(3)).is_err());
+    list.rules[0].expires_at = start + Duration::from_secs(60);
+    assert!(list.check_time(start + Duration::from_secs(29)).is_ok());
+    assert!(list.check_time(start + Duration::from_secs(30)).is_err());
+}
+
 fn pair() -> [Reply; 8] {
     [
         "rib", "firewall", "routes4", "hidden4", "filter4", "routes6", "hidden6", "filter6",

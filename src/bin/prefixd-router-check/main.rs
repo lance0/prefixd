@@ -1,13 +1,17 @@
-//! A one-shot router observation, independent of controller state.
+//! A one-shot router observation. The reader never connects to the controller.
 mod netconf;
 mod observation;
+#[path = "../shared/router_rules.rs"]
+mod router_rules;
 #[cfg(test)]
 mod tests;
 
 use std::{io::Read, net::IpAddr, path::PathBuf, process::ExitCode, time::Duration};
 
+use chrono::Utc;
 use clap::Parser;
 use ipnet::IpNet;
+use router_rules::{Expected, LiveRules};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::timeout;
@@ -18,7 +22,7 @@ struct Args {
     /// Router and SSH settings (JSON).
     #[arg(long)]
     config: PathBuf,
-    /// Array of expected rules (JSON, 1 to 512).
+    /// JSON rule file (1 to 512) or - for prefixdctl mitigations list --router-check.
     #[arg(long)]
     rules: PathBuf,
     #[arg(long)]
@@ -99,6 +103,8 @@ enum State {
 #[derive(Serialize)]
 struct Row {
     rule: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mitigation_id: Option<uuid::Uuid>,
     state: State,
     reason: &'static str,
 }
@@ -106,27 +112,31 @@ struct Row {
 type Check<T> = Result<T, &'static str>;
 
 fn input<T: serde::de::DeserializeOwned>(path: PathBuf) -> Option<T> {
+    decode(std::fs::File::open(path).ok()?)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(reader: impl Read) -> Option<T> {
     let mut bytes = Vec::new();
-    let n = std::fs::File::open(path)
-        .ok()?
-        .take(1_048_577)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let n = reader.take(1_048_577).read_to_end(&mut bytes).ok()?;
     if n > 1_048_576 {
         return None;
     }
     serde_json::from_slice(&bytes).ok()
 }
 
-fn report(rules: &[Rule], result: Check<observation::Snapshot>, json: bool) -> ExitCode {
+fn report(
+    requests: &[Option<observation::Selector>],
+    live: Option<&LiveRules>,
+    result: Check<observation::Snapshot>,
+    json: bool,
+) -> ExitCode {
     let mut code = 0;
-    let mut rows = Vec::with_capacity(rules.len());
-    let requests: Vec<_> = rules.iter().map(Rule::selector).collect();
+    let mut rows = Vec::with_capacity(requests.len());
     if let Ok(snapshot) = &result {
         for family in 0..2 {
             if requests.iter().flatten().any(|key| key.family() == family) {
                 let version = if family == 0 { 4 } else { 6 };
-                match snapshot.skipped(family, &requests) {
+                match snapshot.skipped(family, requests) {
                     Ok([discard, police]) => {
                         eprintln!("IPv{version} skipped: discard={discard} police={police}")
                     }
@@ -135,7 +145,7 @@ fn report(rules: &[Rule], result: Check<observation::Snapshot>, json: bool) -> E
             }
         }
     }
-    for (i, request) in requests.into_iter().enumerate() {
+    for (i, &request) in requests.iter().enumerate() {
         let (state, reason) = match (request, &result) {
             (None, _) => (State::Unsupported, "outside_profile"),
             (_, Err(reason)) => (State::Unknown, *reason),
@@ -148,6 +158,7 @@ fn report(rules: &[Rule], result: Check<observation::Snapshot>, json: bool) -> E
         });
         rows.push(Row {
             rule: i + 1,
+            mitigation_id: live.map(|list| list.rules[i].mitigation_id),
             state,
             reason,
         });
@@ -155,8 +166,14 @@ fn report(rules: &[Rule], result: Check<observation::Snapshot>, json: bool) -> E
     if json {
         println!("{}", serde_json::to_string(&rows).unwrap());
     } else {
+        if live.is_some() {
+            print!("{:<38}", "MITIGATION ID");
+        }
         println!("RULE  STATE         REASON");
         for row in rows {
+            if let Some(id) = row.mitigation_id {
+                print!("{id}  ");
+            }
             println!(
                 "{:<5} {:13} {}",
                 row.rule,
@@ -178,24 +195,75 @@ async fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
-    let (Some(cfg), Some(rules)) = (
-        input::<Config>(args.config).filter(Config::valid),
-        input::<Vec<Rule>>(args.rules).filter(|r| (1..=512).contains(&r.len())),
-    ) else {
-        eprintln!("Invalid configuration or rule file");
-        return ExitCode::from(3);
+    match check(args).await {
+        Ok(code) => code,
+        Err(reason) => {
+            eprintln!("{reason}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+async fn check(args: Args) -> Check<ExitCode> {
+    let cfg = input::<Config>(args.config)
+        .filter(Config::valid)
+        .ok_or("Invalid configuration")?;
+    let live = if args.rules.as_os_str() == "-" {
+        let list: LiveRules = decode(std::io::stdin().lock())
+            .ok_or("Expected a live rule list from prefixdctl mitigations list --router-check")?;
+        list.validate(Utc::now())?;
+        eprintln!("POP {} listed at {}", list.pop, list.listed_at.to_rfc3339());
+        if list.rules.is_empty() {
+            return Err("no live rules to check");
+        }
+        Some(list)
+    } else {
+        None
     };
-    let Ok(Ok(mut connection)) =
-        timeout(Duration::from_secs(10), netconf::Session::connect(&cfg)).await
-    else {
-        eprintln!("NETCONF connection failed");
-        return ExitCode::from(3);
+    let requests: Vec<_> = if let Some(list) = &live {
+        list.rules
+            .iter()
+            .map(|r| match r.expected {
+                Expected::Unsupported => None,
+                Expected::UdpDiscard { host, port } => Some(observation::Selector {
+                    host,
+                    protocol: Some(17),
+                    port: Some(port.get()),
+                }),
+            })
+            .collect()
+    } else {
+        input::<Vec<Rule>>(args.rules)
+            .filter(|r| (1..=512).contains(&r.len()))
+            .ok_or("Invalid rule file")?
+            .iter()
+            .map(Rule::selector)
+            .collect()
     };
+    if live.is_some() && requests.iter().all(Option::is_none) {
+        return Ok(report(
+            &requests,
+            live.as_ref(),
+            Err("outside_profile"),
+            args.json,
+        ));
+    }
+    let mut connection = timeout(Duration::from_secs(10), netconf::Session::connect(&cfg))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("NETCONF connection failed")?;
+    if let Some(list) = &live {
+        list.check_time(Utc::now())?;
+    }
     let result = timeout(
         Duration::from_secs(20),
         observation::observe(&mut connection, &cfg),
     )
     .await
     .unwrap_or(Err("timeout"));
-    report(&rules, result, args.json)
+    if let Some(list) = &live {
+        list.check_time(Utc::now())?;
+    }
+    Ok(report(&requests, live.as_ref(), result, args.json))
 }
