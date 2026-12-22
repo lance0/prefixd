@@ -670,7 +670,7 @@ pub async fn test_alerting(
 #[derive(Serialize, ToSchema)]
 pub struct ConfigCorrelationResponse {
     /// Correlation configuration. An HMAC adapter's `secret_env` is present only
-    /// when it names a `PREFIXD_WEBHOOK_` variable
+    /// when it is a valid `PREFIXD_WEBHOOK_` variable name
     #[schema(value_type = crate::correlation::CorrelationConfig)]
     config: serde_json::Value,
     loaded_at: String,
@@ -721,7 +721,7 @@ pub struct UpdateCorrelationRequest {
     request_body = UpdateCorrelationRequest,
     responses(
         (status = 200, description = "Updated correlation configuration", body = ConfigCorrelationResponse),
-        (status = 400, description = "Validation error, the serialized configuration exceeds 4 MiB, or revision is missing"),
+        (status = 400, description = "Malformed body, validation error, the serialized configuration exceeds 4 MiB, or revision is missing", body = ErrorResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
@@ -743,8 +743,12 @@ pub async fn update_correlation_config(
     let Json(body) = match body {
         Ok(payload) => payload,
         Err(rejection) => {
-            tracing::warn!(target: "prefixd::api::handlers", error = %rejection, "invalid correlation config payload");
-            return Err(StatusCode::BAD_REQUEST);
+            tracing::warn!(target: "prefixd::api::handlers", "invalid correlation config payload");
+            return Ok(validation_failed(vec![
+                rejection
+                    .decode_failure()
+                    .unwrap_or_else(|| "invalid correlation request body".into()),
+            ]));
         }
     };
     if body.revision.is_empty() {

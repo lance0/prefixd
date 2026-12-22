@@ -1414,6 +1414,7 @@ fn adapter_yaml(adapter: &str) -> String {
 }
 
 const LONG_SECRET: &str = "0123456789abcdef0123456789abcdef";
+const PASTED: &str = "PREFIXD_WEBHOOK_GOOD=pasted-secret";
 
 /// Each refused shape, its prefixd.yaml inputs and the text its error carries.
 fn refused_shapes() -> Vec<(&'static str, String, AuthMode, Vec<String>, &'static str)> {
@@ -1450,6 +1451,20 @@ fn refused_shapes() -> Vec<(&'static str, String, AuthMode, Vec<String>, &'stati
             AuthMode::Credentials,
             vec![],
             "PREFIXD_WEBHOOK_",
+        ),
+        (
+            "secret pasted after the variable name",
+            adapter_yaml(&hmac(PASTED)),
+            AuthMode::Credentials,
+            vec![],
+            "'radware': auth.secret_env must be PREFIXD_WEBHOOK_",
+        ),
+        (
+            "secret pasted into a disabled adapter",
+            adapter_yaml(&hmac(PASTED)).replace("    enabled: true", "    enabled: false"),
+            AuthMode::Credentials,
+            vec![],
+            "'radware': auth.secret_env must be PREFIXD_WEBHOOK_",
         ),
         (
             "short secret",
@@ -1524,6 +1539,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         );
         for text in [startup.as_str(), &check.errors.join("\n")] {
             assert!(!text.contains(LONG_SECRET) && !text.contains("short-secret-value"));
+            assert!(!text.contains("pasted-secret"), "{label}: {text}");
         }
 
         // Reload against the same settings and standalone correlation.
@@ -1533,6 +1549,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         let reload = state.reload_config().await.unwrap_err().to_string();
         assert!(reload.contains(wanted), "{label} reload: {reload}");
+        assert!(!reload.contains("pasted-secret"), "{label}: {reload}");
         assert!(
             state.correlation_config.read().await.webhook_adapters.len() == 1,
             "{label}: a refused reload published nothing"
@@ -1586,6 +1603,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label} PUT: {body}");
         assert!(body.contains(wanted), "{label} PUT: {body}");
         assert!(!body.contains(LONG_SECRET) && !body.contains("short-secret-value"));
+        assert!(!body.contains("pasted-secret"), "{label}: {body}");
     }
 
     // Control: the accepted shapes pass the same validation.
@@ -2176,7 +2194,7 @@ async fn an_extending_source_cannot_unban_the_creators_mitigation() {
 /// ingest refusals skip it; enabled, the same adapter is refused.
 #[test]
 fn disabled_adapters_skip_the_ingest_refusals_until_enabled() {
-    let document = "enabled: true\nwebhook_adapters:\n  - name: radware\n    enabled: false\n    auth:\n      type: hmac\n      secret_env: PATH\n      header: X-Signature-SHA256\n    fields:\n      victim_ip: \"$.ip\"\n  - name: lab\n    enabled: false\n    auth:\n      type: none\n    fields:\n      victim_ip: \"$.ip\"\n";
+    let document = "enabled: true\nwebhook_adapters:\n  - name: radware\n    enabled: false\n    auth:\n      type: hmac\n      secret_env: PREFIXD_WEBHOOK_TEST_UNSET\n      header: X-Signature-SHA256\n    fields:\n      victim_ip: \"$.ip\"\n  - name: lab\n    enabled: false\n    auth:\n      type: none\n    fields:\n      victim_ip: \"$.ip\"\n";
     let (mut config, _) = CorrelationConfig::from_yaml(document).unwrap();
     let ingest = prefixd::correlation::IngestAuthorization {
         auth_mode: AuthMode::Credentials,
@@ -2192,7 +2210,11 @@ fn disabled_adapters_skip_the_ingest_refusals_until_enabled() {
         adapter.enabled = true;
     }
     let errors = config.validate(&ingest);
-    for wanted in ["PREFIXD_WEBHOOK_", "fields.source_id", "auth.type none"] {
+    for wanted in [
+        "PREFIXD_WEBHOOK_TEST_UNSET is not set",
+        "fields.source_id",
+        "auth.type none",
+    ] {
         assert!(
             errors.iter().any(|error| error.contains(wanted)),
             "{wanted}: {errors:?}"

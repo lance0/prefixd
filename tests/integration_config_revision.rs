@@ -315,6 +315,27 @@ async fn missing_revision_is_refused_for_every_section_without_writing() {
     assert_eq!(audit_count(&fixture.repo).await, 0);
 }
 
+/// A client that predates revisions sends the correlation config unwrapped.
+#[tokio::test]
+async fn a_malformed_correlation_body_is_explained_without_its_values() {
+    let (dir, fixture) = fixture(AuthMode::None);
+    for (body, reason) in [
+        (json!({"window_seconds": 300}), "missing field `config`"),
+        (
+            json!({"config": {"window_seconds": SEEDED_SECRET}, "revision": "r"}),
+            "config.window_seconds: invalid type or value",
+        ),
+    ] {
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", CORRELATION, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_eq!(response["code"], "validation_failed", "{text}");
+        assert_eq!(response["details"]["errors"], json!([reason]), "{text}");
+        assert!(!text.contains(SEEDED_SECRET), "{text}");
+    }
+    assert!(!dir.path().join("correlation.yaml").exists());
+}
+
 #[tokio::test]
 async fn two_concurrent_saves_from_one_revision_have_one_winner() {
     for path in [PLAYBOOKS, ALERTING, CORRELATION] {
