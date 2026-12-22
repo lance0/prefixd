@@ -238,8 +238,8 @@ grants anonymous Admin access.
 ```
 
 Supply `source`, `victim_ip` and `vector`. Optional fields are `pps`, `bps`,
-`confidence`, `top_src_ports` and `top_dst_ports`, as for
-[ingest](#ingest-attack-event). Omit unknown measurements: zero is a measured
+`confidence`, `top_src_ports` and `top_dst_ports`, with the same
+[refused values](#refused-values) as a ban. Omit unknown measurements: zero is a measured
 value. Send at most 256 ports combined, including at most 64 source ports.
 Use a host or a canonical prefix. Don't send an event ID, action, timestamp,
 raw payload, scope or inventory overrides. Draft policy isn't supported.
@@ -315,8 +315,8 @@ Content-Type: application/json
 | `source` | string | yes | Detector source, for example `fastnetmon`; it must be the source the credential is bound to (see [source binding](#source-binding)) |
 | `victim_ip` | string | yes | IPv4 or IPv6 address under attack, or a canonical CIDR for an opted-in detector prefix event. Stored in canonical form: IPv6 lowercase and zero-compressed, an IPv4-mapped IPv6 host as its IPv4 address. An IPv4-mapped prefix returns 400 |
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
-| `bps` | integer | no | Bits per second |
-| `pps` | integer | no | Packets per second |
+| `bps` | integer | no | Bits per second, zero or more. See [refused values](#refused-values) |
+| `pps` | integer | no | Packets per second, zero or more |
 | `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0. With the shipped settings, a first ban without it returns `awaiting_corroboration` with a `reason` and null `mitigation_id` |
 | `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
@@ -324,8 +324,39 @@ Content-Type: application/json
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
 | `raw_details` | object | no | Raw detector payload for forensics |
 
-Confidence validation applies to ban and unban events, including adapter-mapped
-events after their existing confidence normalization. Generic webhook adapters
+#### Refused values
+
+Every ingest route applies these checks before it stores anything, and
+[event preview](#preview-an-attack-event) applies the ones for fields it
+accepts. The error names the field, not the value.
+
+| Value | Ban | Unban |
+|-------|-----|-------|
+| Blank `source`, or a NUL character in it | `400` | `400` |
+| Event ID over 1024 bytes, or with a NUL | `400` | `400` |
+| Negative `bps` or `pps` | `400` | Stored as null |
+| `confidence` outside 0–1 | `400` | Stored as null |
+| More than 64 `top_src_ports` | `400` | Stored as null |
+| NUL anywhere in `raw_details`, including keys | `400` | `raw_details` is stored as null |
+
+An unban drops these bad values because none of them selects the rules it
+withdraws. Its `vector` does, so that still counts. A value of the wrong JSON
+type, such as `"bps": "high"`, is different: the body can't be decoded, so
+`/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
+Generic webhook mappings instead drop a bad time, size, confidence or port list
+from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
+so a resend would fail the same way. A batch, Alertmanager or generic webhook
+request refuses only the bad item, with code `validation_failed`, and keeps its
+usual status. An adapter's event ID comes from the
+[fields it maps](#retrying-after-a-connection-error). FastNetMon's `raw_details`
+is the whole payload. A generic webhook's is the node that `root_path` matched
+for that event, or the whole payload without a `root_path`. A NUL in a field
+there that prefixd doesn't use counts too. The corroborator route refuses a blank
+`source` and a NUL in any text field. A `source` with leading or trailing spaces
+is accepted as sent and counts as a different source.
+
+Confidence validation includes adapter-mapped events, after their existing
+confidence normalization. Generic webhook adapters
 retain their configured scaling and clamping to 0–1. Rejected confidence does not consume the external event ID; corrected
 retries can use the same ID. Batch ingestion keeps per-item rejection results.
 
@@ -2524,7 +2555,8 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 
 `annotations.bps` and `annotations.pps` must be plain integers. Any other value,
 such as `5G`, `1.5e9` or `100.0`, counts as missing, so the event never reaches a
-playbook's [`min_bps` or `min_pps`](configuration.md#match-criteria).
+playbook's [`min_bps` or `min_pps`](configuration.md#match-criteria). A negative
+integer fails a firing alert with `status: "error"`; a resolved alert ignores it.
 
 Both firing and resolved notifications use the same ID for one firing. A later
 `startsAt` identifies a new firing even when the fingerprint is unchanged.
@@ -2969,6 +3001,8 @@ Content-Type: application/json
 - `400` — `source` is not configured, is configured as `mode=primary`,
   or none of its declared `match_dimensions` were populated on the
   signal.
+- `400` — `source` is blank, or a text field, including `raw_details`,
+  contains a NUL character.
 - `400` — correlation engine is disabled.
 
 **Invariant:** A signal group composed entirely of corroborating

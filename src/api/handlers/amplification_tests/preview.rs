@@ -474,32 +474,12 @@ async fn a_refusal_before_the_rule_checks_leaves_them_not_run() {
 }
 
 #[tokio::test]
-async fn zero_floor_blackhole_and_unusual_input_match_the_ban_route() {
+async fn zero_floor_and_blackhole_match_the_ban_route() {
     let _guard = METRICS_TEST_LOCK.lock().await;
     let f = loaded(|_, books| books.playbooks[0].match_criteria.min_bps = Some(0));
     let mut event = sample();
     event["bps"] = json!(0);
-    parity(&f, event.clone()).await;
-
-    let f = loaded(|_, books| books.playbooks[0].match_criteria.min_bps = Some(0));
-    event["bps"] = json!(-1);
-    let report = preview(&f, &event).await;
-    assert_eq!(
-        report["policy"]["attempts"][0]["entries"][0]["failure"],
-        "min_bps"
-    );
-    let answer = ban_route(&f, event, StatusCode::ACCEPTED).await;
-    assert_eq!(answer["status"], "accepted_no_playbook");
-
-    for (field, value) in [
-        ("bps", json!(-1)),
-        ("pps", json!(-1)),
-        ("source", json!(" ")),
-    ] {
-        let mut event = sample();
-        event[field] = value;
-        parity(&loaded(|_, _| {}), event).await;
-    }
+    parity(&f, event).await;
 
     let f = loaded(|s, books| {
         s.blackhole.enabled = true;
@@ -549,6 +529,9 @@ async fn errors_name_the_problem_without_the_value() {
             edit("source", json!("secret-7".repeat(200))),
             "source exceeds maximum length of 1024 bytes",
         ),
+        (edit("source", json!(" ")), "source must not be blank"),
+        (edit("bps", json!(-77)), "bps must not be negative"),
+        (edit("pps", json!(-77)), "pps must not be negative"),
         (
             edit("source", json!("secret-7\0")),
             "source must not contain a NUL character",

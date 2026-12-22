@@ -129,7 +129,7 @@ use crate::domain::{
     EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation,
     MitigationIntent, MitigationRoute, MitigationStatus, PacketLengthRange, PolicyDecisionRecord,
     PolicySelection, PortCoverage, StoredPolicyDecision, TcpFlagsMatch, find_mitigation_owner,
-    mitigation_rule, validate_confidence, validate_top_src_ports,
+    mitigation_rule,
 };
 use crate::error::{
     ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
@@ -779,18 +779,7 @@ fn clamp_limit(limit: u32) -> u32 {
     limit.min(MAX_PAGE_LIMIT)
 }
 
-const MAX_STRING_LEN: usize = 1024;
-use crate::domain::MAX_USERNAME_LEN;
-fn validate_string_len(value: &str, field: &str, max: usize) -> Result<(), PrefixdError> {
-    if value.len() > max {
-        Err(PrefixdError::InvalidRequest(format!(
-            "{} exceeds maximum length of {} bytes",
-            field, max
-        )))
-    } else {
-        Ok(())
-    }
-}
+use crate::domain::{MAX_STRING_LEN, MAX_USERNAME_LEN, validate_string_len};
 
 /// A withdrawal or a pause records why the operator acted, so its reason must
 /// contain text.
@@ -1062,9 +1051,6 @@ pub async fn ingest_event(
     // Validate input
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
     validate_string_len(&input.victim_ip, "victim_ip", 64).map_err(AppError)?;
-    if let Some(ref eid) = input.event_id {
-        validate_string_len(eid, "event_id", MAX_STRING_LEN).map_err(AppError)?;
-    }
 
     // Reject before branching so a corroborating source cannot use unban here either (ADR 021).
     reject_corroborating_source(&state, grant.source(), &input.action).await?;
@@ -1396,10 +1382,9 @@ pub(crate) async fn handle_unban_with_selection(
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
+    let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(&state, &input.source, &input.action).await?;
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
-    validate_confidence(input.confidence).map_err(AppError)?;
-    validate_top_src_ports(input.top_src_ports.as_deref()).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
@@ -2346,9 +2331,8 @@ async fn admit_ban(
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
+    let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(&state, &input.source, &input.action).await?;
-    validate_confidence(input.confidence).map_err(AppError)?;
-    validate_top_src_ports(input.top_src_ports.as_deref()).map_err(AppError)?;
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
@@ -4930,13 +4914,6 @@ pub async fn ingest_events_batch(
         let validation_err = validate_event_destination(&input.victim_ip)
             .and_then(|_| validate_string_len(&input.source, "source", MAX_STRING_LEN))
             .and_then(|_| validate_string_len(&input.victim_ip, "victim_ip", 64))
-            .and_then(|_| {
-                if let Some(ref eid) = input.event_id {
-                    validate_string_len(eid, "event_id", MAX_STRING_LEN)
-                } else {
-                    Ok(())
-                }
-            })
             .err();
 
         if let Some(err) = validation_err {

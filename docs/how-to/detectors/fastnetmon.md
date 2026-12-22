@@ -6,6 +6,9 @@ Community Edition notify interface. FastNetMon Advanced can also post its JSON
 callback to the [native JSON endpoint](#native-json-endpoint), which also
 maps Advanced total-hostgroup alerts to prefix events (see below).
 
+To see the Community path work on one machine first, with no router, run the
+[FastNetMon starter kit](../../tutorials/fastnetmon-starter.md).
+
 ## Carpet bombing and prefix events
 
 FastNetMon **Advanced** can detect aggregate traffic for a total hostgroup. Its

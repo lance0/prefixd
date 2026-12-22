@@ -23,9 +23,11 @@ on:
       - "Cargo.lock"
       - "Dockerfile"
       - "docker-compose.yml"
+      - "docker-compose.fastnetmon.yml"
       - "lab/**"
       - "!lab/**/*.md"
       - "scripts/prefixd-fastnetmon.sh"
+      - "scripts/fastnetmon-demo.sh"
       - ".github/workflows/interop.yml"
       - ".github/workflows/release*.yml"
       - "scripts/release-*"
@@ -42,9 +44,11 @@ on:
       - "Cargo.lock"
       - "Dockerfile"
       - "docker-compose.yml"
+      - "docker-compose.fastnetmon.yml"
       - "lab/**"
       - "!lab/**/*.md"
       - "scripts/prefixd-fastnetmon.sh"
+      - "scripts/fastnetmon-demo.sh"
       - ".github/workflows/interop.yml"
       - ".github/workflows/release*.yml"
       - "scripts/release-*"
@@ -158,6 +162,14 @@ jobs:
           CLAB: sudo containerlab
           PREFIXD_INTEROP_RECEIPTS: ${{ runner.temp }}/interop-receipts
         run: lab/interop/run-fastnetmon.sh
+
+      # The default builder reuses the FastNetMon image layers the lane just built.
+      - name: Run the FastNetMon starter kit's demo
+        env:
+          BUILDX_BUILDER: default
+          PREFIXD_IMAGE: prefixd:interop
+          PREFIXD_TEST_FASTNETMON: "1"
+        run: python3 scripts/test-compose.py FastNetMonKit
 
       - name: Retain dated receipt
         if: always()
