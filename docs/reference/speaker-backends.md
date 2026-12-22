@@ -849,14 +849,17 @@ local route with no live owner. What happens next depends on the route kind:
 
 After repair, prefixd checks up to 100 candidate hashes in one history read
 and defers the rest to later passes. It compares the newest eight completed
-speaker withdrawals per hash and warns if history is incomplete. A timeout,
-purged history or an older match can leave a rule unattributed. Prefixd logs
+speaker withdrawals per hash and warns about incomplete history only for
+unmatched rules. Before reporting a match it rereads pending withdrawals,
+then active rows, within the same 800 ms budget. A new owner or pending
+withdrawal blocks the warning. If either read fails, prefixd retries on the
+next pass. An admission can still race the final read. A timeout, purged
+history or an older match can leave a rule unattributed. Prefixd logs
 `unknown route in BGP RIB` for every unknown rule on every complete pass.
 It retries unmatched candidates after ten minutes, since an admission and
 withdrawal can both finish between passes. It logs a possible match once
 until the rule changes, stops being a candidate or the controller changes
-epoch. A restart loses that memory. The inventory and history reads aren't
-atomic. Check current ownership before acting.
+epoch. A restart loses that memory. Check current ownership before acting.
 
 Health still reports the daemon's own state, so an unconfirmed add is never
 presented as a successful install.

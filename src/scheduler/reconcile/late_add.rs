@@ -38,9 +38,39 @@ pub(super) struct History {
     cursor: String,
 }
 
+fn same_prefix(a: &str, b: &str) -> bool {
+    a == b
+        || a.parse::<ipnet::IpNet>()
+            .is_ok_and(|net| b.parse() == Ok(net))
+}
+
 fn same_rule(a: &FlowSpecRule, b: &FlowSpecRule) -> bool {
+    // Compare the entire NLRI, including older spellings of IPv6 prefixes.
+    let crate::domain::FlowSpecNlri {
+        scope,
+        dst_prefix,
+        src_prefix,
+        protocol,
+        dst_ports,
+        src_ports,
+        fragment,
+        packet_length,
+        tcp_flags,
+    } = &a.nlri;
     a.owner == b.owner
-        && a.nlri == b.nlri
+        && scope == &b.nlri.scope
+        && same_prefix(dst_prefix, &b.nlri.dst_prefix)
+        && match (src_prefix, &b.nlri.src_prefix) {
+            (Some(a), Some(b)) => same_prefix(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+        && protocol == &b.nlri.protocol
+        && dst_ports == &b.nlri.dst_ports
+        && src_ports == &b.nlri.src_ports
+        && fragment == &b.nlri.fragment
+        && packet_length == &b.nlri.packet_length
+        && tcp_flags == &b.nlri.tcp_flags
         && wire_action(a).is_ok_and(|action| wire_action(b).ok() == Some(action))
         && wire_route_targets(a).is_ok_and(|targets| wire_route_targets(b).ok() == Some(targets))
 }
@@ -85,13 +115,13 @@ impl ReconciliationLoop {
         history.cursor.clone_from(last);
         let deadline = Instant::now() + READ_BUDGET;
         let read = async {
-            self.repo
-                .clone()
-                .for_bounded_reads(deadline)?
+            let repo = self.repo.clone().for_bounded_reads(deadline)?;
+            let rows = repo
                 .completed_flowspec(binding.target_id(), binding.pop(), &hashes)
-                .await
+                .await?;
+            crate::error::Result::Ok((repo, rows))
         };
-        let Ok(Ok(rows)) = tokio::time::timeout_at(deadline, read).await else {
+        let Ok(Ok((repo, rows))) = tokio::time::timeout_at(deadline, read).await else {
             tracing::warn!("FlowSpec withdrawal history unavailable or timed out; no attribution");
             return;
         };
@@ -126,6 +156,30 @@ impl ReconciliationLoop {
                     .or_insert((row.mitigation_id, row.operation_id));
             }
         }
+        // An admission can land between the original ledger and speaker reads.
+        // Recheck once for the batch, without taking the lifecycle mutex.
+        let mut held = HashSet::new();
+        if !matches.is_empty() {
+            let recheck = async {
+                let pop = Some(binding.pop());
+                let mut keys = pending_ownership_keys(&repo.pending_withdrawals(pop).await?)?;
+                for row in repo.active_mitigation_inventory(pop).await? {
+                    keys.insert(MitigationRoute::of(&row).ownership_key());
+                }
+                crate::error::Result::Ok(keys)
+            };
+            let Ok(Ok(keys)) = tokio::time::timeout_at(deadline, recheck).await else {
+                tracing::warn!(
+                    "FlowSpec ownership recheck unavailable or timed out; no attribution"
+                );
+                return;
+            };
+            if turn.ensure().is_err() || Instant::now() >= deadline {
+                return;
+            }
+            held = keys;
+        }
+        incomplete.retain(|hash| !matches.contains_key(hash));
         if !incomplete.is_empty() {
             tracing::warn!(
                 hashes = incomplete.len(),
@@ -139,6 +193,9 @@ impl ReconciliationLoop {
                 .remove(&hash)
                 .expect("requested snapshot key");
             let retry_at = if let Some(&(mitigation_id, operation_id)) = matches.get(&hash) {
+                if held.contains(&ownership_key(&rule)) {
+                    continue;
+                }
                 tracing::warn!(%mitigation_id, %operation_id, nlri_hash = %hash, "unknown FlowSpec rule: possible late add");
                 None
             } else {
@@ -153,6 +210,27 @@ impl ReconciliationLoop {
 mod tests {
     use super::*;
     use crate::domain::{FlowSpecAction, FlowSpecNlri, VpnFlowSpecFamily, VpnFlowSpecIdentity};
+
+    #[test]
+    fn late_add_compares_ipv6_prefixes_by_value() {
+        let frozen = FlowSpecRule::new(
+            FlowSpecNlri {
+                dst_prefix: "2001:0db8:0:0:0:0:0:1/128".into(),
+                src_prefix: Some("2001:0db8:0002::/48".into()),
+                ..Default::default()
+            },
+            FlowSpecAction::discard(),
+        );
+        let mut observed = frozen.clone();
+        observed.nlri.dst_prefix = "2001:db8::1/128".into();
+        observed.nlri.src_prefix = Some("2001:db8:2::/48".into());
+        assert_eq!(frozen.nlri_hash(), observed.nlri_hash());
+        assert!(same_rule(&frozen, &observed));
+        observed.nlri.src_prefix = Some("2001:db8:2::/64".into());
+        assert!(!same_rule(&frozen, &observed));
+        observed.nlri.src_prefix = None;
+        assert!(!same_rule(&frozen, &observed));
+    }
 
     #[test]
     fn late_add_matches_the_wire_scope_action_and_all_targets() {

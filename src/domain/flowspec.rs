@@ -13,7 +13,7 @@ pub enum IpVersion {
 }
 
 /// Unknown keys fail closed: ignoring a match key would widen the rule (ADR 028).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FlowSpecNlri {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -280,7 +280,9 @@ current rule. Treat `prefixd_unknown_local_routes{kind="flowspec"}` as the
 alert even if you see no warning.
 
 1. Check the [local inventory](../reference/api.md#local-flowspec-inventory)
-   and the speaker views [above](#flowspec-not-reaching-router). Confirm the
+   and the speaker views [above](#flowspec-not-reaching-router). For VPN rules,
+   use `--family l3vpn_ipv4_flowspec` or `--family l3vpn_ipv6_flowspec` with
+   `rbgp flowspec received 0.0.0.0`. Confirm the
    POP, backend, target, owner, family, RD, all match components, action and
    route targets against the saved withdrawal and audit history. Check all
    active and escalated rows, including overdue ones, and pending operations
@@ -295,8 +297,9 @@ alert even if you see no warning.
    earlier writes have drained, don't delete by hand. A delayed delete can
    remove a newly admitted rule. Read the speaker and ledger again before
    acting. If the rule has lapsed, skip the delete.
-3. **rustbgpd:** use the operator socket. For a global IPv4 rule, set `MATCH`
-   to the complete listed match and `OWNER` to its verified injection owner:
+3. **rustbgpd:** use the operator socket. List the rule without `--json`.
+   Paste the text inside `match [...]` into `MATCH` and set `OWNER` to the
+   verified injection owner. For a global IPv4 rule:
 
    ```bash
    docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock \

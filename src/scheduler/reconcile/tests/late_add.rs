@@ -352,6 +352,182 @@ async fn late_add_rejects_insufficient_proof() {
     }
 }
 
+async fn seed_history(
+    repo: &MockRepository,
+    binding: &VerifiedSpeakerBinding,
+    ip: &str,
+) -> FlowSpecRule {
+    let mut old = row(binding, ip);
+    let rule = mitigation_rule(&old).unwrap();
+    let mut request =
+        WithdrawalRequest::new(&old, false, "operator", "alice", "test".into(), true).unwrap();
+    request.target_id = Some(binding.target_id());
+    request.completed_at = Some(chrono::Utc::now());
+    old.withdraw(None);
+    repo.insert_mitigation(&old).await.unwrap();
+    repo.insert_withdrawal_for_test(request);
+    rule
+}
+
+#[tokio::test]
+async fn late_add_rechecks_ownership_after_the_speaker_read() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    for case in [
+        "live",
+        "pending",
+        "alias",
+        "pending error",
+        "active error",
+        "undecodable",
+    ] {
+        let logs = CapturedLogs::default();
+        let _capture = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        let repo = Arc::new(MockRepository::new());
+        let binding = binding(&repo).await;
+        let ip = "192.0.2.17/32";
+        let rule = seed_history(&repo, &binding, ip).await;
+        let speaker = Arc::new(PausedActionInventory {
+            inner: action_speaker(0),
+            observed: Default::default(),
+            release: Default::default(),
+        });
+        speaker
+            .inner
+            .inner
+            .announce_leased(&rule, 60, auth())
+            .await
+            .unwrap();
+        let scheduler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_speaker_binding(binding.clone());
+        let turn = scheduler.fence.begin_turn().unwrap();
+        let pass = || async {
+            let mut snapshot = None;
+            scheduler
+                .sync_announcements_with(false, &mut false, &mut snapshot)
+                .await
+                .unwrap();
+            scheduler.report_late_adds(&turn, snapshot.unwrap()).await;
+        };
+
+        // Pause inside list_active, after both original ledger reads.
+        let mut owner = row(&binding, ip);
+        let mut first = Box::pin(pass());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), speaker.observed.notified())
+            .await
+            .unwrap();
+        match case {
+            "live" | "alias" => {
+                if case == "alias" {
+                    owner.match_criteria.dst_ports.push(53);
+                    owner.scope_hash = owner.match_criteria.compute_scope_hash();
+                    let alias = mitigation_rule(&owner).unwrap();
+                    assert_ne!(alias.nlri_hash(), rule.nlri_hash());
+                    assert_eq!(ownership_key(&alias), ownership_key(&rule));
+                }
+                repo.insert_mitigation(&owner).await.unwrap();
+            }
+            "pending" | "undecodable" => {
+                // Isolate the frozen key check: no active row to mask a missed pending read.
+                let mut pending =
+                    WithdrawalRequest::new(&owner, false, "operator", "alice", "test".into(), true)
+                        .unwrap();
+                pending.target_id = Some(binding.target_id());
+                if case == "undecodable" {
+                    pending.rule_json = "not-json".into();
+                }
+                repo.insert_withdrawal_for_test(pending);
+            }
+            "pending error" => repo.fail_pending_reads.store(true, SeqCst),
+            "active error" => repo.fail_active_reads.store(true, SeqCst),
+            _ => unreachable!(),
+        }
+        speaker.release.notify_one();
+        first.await;
+        let text = logs.text();
+        assert!(text.contains("unknown route in BGP RIB"), "{case}");
+        assert!(!text.contains("possible late add"), "{case}: {text}");
+        assert_eq!(repo.history_reads.load(SeqCst), 1);
+        assert_eq!(
+            text.contains("ownership recheck unavailable"),
+            matches!(case, "pending error" | "active error" | "undecodable"),
+            "{case}"
+        );
+        match case {
+            "pending" | "undecodable" => continue,
+            "live" | "alias" => {
+                owner.withdraw(None);
+                repo.update_mitigation(&owner).await.unwrap();
+            }
+            _ => {
+                repo.fail_pending_reads.store(false, SeqCst);
+                repo.fail_active_reads.store(false, SeqCst);
+            }
+        }
+        // Neither a held match nor a failed read can suppress the next pass.
+        speaker.release.notify_one();
+        pass().await;
+        assert_eq!(
+            logs.text().matches("possible late add").count(),
+            1,
+            "{case}"
+        );
+        assert_eq!(repo.history_reads.load(SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn late_add_incomplete_history_only_warns_for_unmatched_rules() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    for matched in [true, false] {
+        let logs = CapturedLogs::default();
+        let _capture = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        let repo = Arc::new(MockRepository::new());
+        let binding = binding(&repo).await;
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let scheduler = controller(repo.clone(), speaker.clone(), binding.clone());
+        let ip = "192.0.2.18/32";
+        let mut rule = seed_history(&repo, &binding, ip).await;
+        for _ in 1..9 {
+            seed_history(&repo, &binding, ip).await;
+        }
+        if !matched {
+            rule.actions = vec![FlowSpecAction::police(500)];
+        }
+        speaker.announce_leased(&rule, 60, auth()).await.unwrap();
+        let mut snapshot = None;
+        scheduler
+            .sync_announcements_with(false, &mut false, &mut snapshot)
+            .await
+            .unwrap();
+        let before = repo.lifecycle_read_counts().1;
+        let turn = scheduler.fence.begin_turn().unwrap();
+        scheduler.report_late_adds(&turn, snapshot.unwrap()).await;
+        assert_eq!(logs.text().contains("history incomplete"), !matched);
+        assert_eq!(logs.text().contains("possible late add"), matched);
+        assert_eq!(
+            repo.lifecycle_read_counts().1 - before,
+            usize::from(matched)
+        );
+    }
+}
+
 #[tokio::test]
 async fn late_add_cap_defers_history_but_not_unknown_warnings() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
