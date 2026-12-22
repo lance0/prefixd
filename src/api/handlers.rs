@@ -5023,14 +5023,19 @@ pub async fn ingest_events_batch(
 }
 
 /// A standby controller (ADR 027) refuses every state-changing API request with
-/// `503`; reads stay available. `api_routes` applies this to its routes.
+/// `503`; reads stay available. `api_routes` applies this to its routes. The
+/// configuration writes check the inserted [`crate::fence::Turn`] again after
+/// they have waited for their locks.
 pub async fn require_active_controller(
     State(state): State<Arc<AppState>>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if !request.method().is_safe() && !state.fence.is_active() {
-        return AppError(PrefixdError::Standby).into_response();
+    if !request.method().is_safe() {
+        match state.fence.begin_turn() {
+            Ok(turn) => request.extensions_mut().insert(turn),
+            Err(error) => return AppError(error).into_response(),
+        };
     }
     next.run(request).await
 }

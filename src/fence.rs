@@ -179,6 +179,13 @@ impl Turn {
         self.fence.ensure_epoch(self.epoch)
     }
 
+    /// For a request about to make its first write: `Standby` while another
+    /// controller holds the fence, `FenceLost` if this one has taken it back.
+    pub fn ensure_request(&self) -> Result<()> {
+        self.fence.ensure_active()?;
+        self.ensure()
+    }
+
     /// Also refuses a turn of another fence, whose equal epoch proves nothing.
     pub fn ensure_for(&self, expected: &Arc<ControllerFence>) -> Result<()> {
         if !Arc::ptr_eq(&self.fence, expected) {

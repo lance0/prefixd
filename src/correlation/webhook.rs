@@ -167,7 +167,11 @@ pub struct WebhookFieldMap {
 pub enum WebhookAuth {
     /// HMAC-SHA256 signature verification. Secret loaded from `secret_env`.
     Hmac {
-        /// Env var name holding the HMAC secret (never serialized in config views).
+        /// Name of the `PREFIXD_WEBHOOK_` environment variable holding the HMAC
+        /// secret. Required in the file and in a `PUT`; a response leaves out a
+        /// name outside that namespace. Missing reads as empty, so validation
+        /// can name the adapter.
+        #[serde(default)]
         secret_env: String,
         /// Request header carrying the hex-encoded HMAC digest.
         #[serde(default = "default_hmac_header")]

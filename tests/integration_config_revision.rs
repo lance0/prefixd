@@ -1126,37 +1126,45 @@ async fn revisions_change_across_a_source_switch_and_inline_sections_are_distinc
     assert_ne!(correlation["config"]["window_seconds"], 123, "{text}");
 }
 
+/// Sends the write from its own thread and runtime, so a blocking open there
+/// cannot stop the deadline here. A timer in the same runtime never fires.
+fn put_within_deadline(app: Router, path: &'static str, body: Value) -> StatusCode {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (status, ..) = runtime.block_on(send(&app, "PUT", path, &[], Some(body)));
+        let _ = sender.send(status);
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("a FIFO blocked the {path} revision check"))
+}
+
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(status.unwrap().success());
+}
+
 #[tokio::test]
 async fn fifo_source_and_target_do_not_block_revision_checks() {
     let dir = tempfile::tempdir().unwrap();
+    let playbooks = dir.path().join("playbooks.yaml");
     std::fs::write(
-        dir.path().join("playbooks.yaml"),
+        &playbooks,
         serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
     )
     .unwrap();
     let fixture = fixture_at(AuthMode::None, dir.path(), settings(AuthMode::None));
     let current = revision(&fixture.app, PLAYBOOKS, &[]).await;
-    let playbooks = dir.path().join("playbooks.yaml");
     std::fs::remove_file(&playbooks).unwrap();
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&playbooks)
-            .status()
-            .unwrap()
-            .success()
-    );
+    make_fifo(&playbooks);
     let body = put_value(
         PLAYBOOKS,
         serde_json::to_value(common::test_playbooks()).unwrap(),
         &current,
     );
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)),
-    )
-    .await
-    .expect("a FIFO source must not block the revision check");
-    assert_eq!(result.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", result.2);
+    let status = put_within_deadline(fixture.app.clone(), PLAYBOOKS, body);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
     let dir = tempfile::tempdir().unwrap();
     let settings = settings(AuthMode::None);
@@ -1168,24 +1176,12 @@ async fn fifo_source_and_target_do_not_block_revision_checks() {
     common::reload::complete(dir.path(), &settings);
     let fixture = fixture_at(AuthMode::None, dir.path(), settings);
     let current = revision(&fixture.app, ALERTING, &[]).await;
-    let alerting_path = dir.path().join("alerting.yaml");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&alerting_path)
-            .status()
-            .unwrap()
-            .success()
-    );
+    make_fifo(&dir.path().join("alerting.yaml"));
     let body = put_value(
         ALERTING,
         json!({"destinations": [], "events": []}),
         &current,
     );
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        send(&fixture.app, "PUT", ALERTING, &[], Some(body)),
-    )
-    .await
-    .expect("a FIFO target must not block the existence check");
-    assert_eq!(result.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", result.2);
+    let status = put_within_deadline(fixture.app.clone(), ALERTING, body);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }

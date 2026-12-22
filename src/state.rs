@@ -587,6 +587,16 @@ impl AppState {
     /// the lifecycle lock is taken first, then the editors' write guards, the
     /// same order the handlers use. Inventory has no editor, so it is parsed before the locks are taken.
     pub async fn reload_config(&self) -> std::result::Result<ReloadReport, ReloadError> {
+        let turn = self.fence.begin_turn()?;
+        self.reload_config_in(&turn).await
+    }
+
+    /// [`Self::reload_config`] for a request that began in `turn`. It publishes
+    /// nothing if that turn ended while it waited for the locks.
+    pub(crate) async fn reload_config_in(
+        &self,
+        turn: &crate::fence::Turn,
+    ) -> std::result::Result<ReloadReport, ReloadError> {
         let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
         let required = |name: &'static str| {
             crate::config::read_required(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
@@ -728,6 +738,7 @@ impl AppState {
         let mut playbooks_loaded_at = self.playbooks_loaded_at.write().await;
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
         let mut alerting_loaded_at = self.alerting_loaded_at.write().await;
+        turn.ensure_request()?;
         let now = Utc::now();
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
@@ -1010,6 +1021,7 @@ mod tests {
         let response = axum::response::IntoResponse::into_response(
             crate::api::handlers::update_alerting_config(
                 State(Arc::clone(&state)),
+                axum::Extension(state.fence.begin_turn().unwrap()),
                 admin,
                 Ok(Json(update)),
             )

@@ -1,5 +1,6 @@
 use crate::api::error::Json;
 use axum::{
+    Extension,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -8,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
 
-use super::ErrorResponse;
+use super::{AppError, ErrorResponse};
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
 use crate::config::{ConfigReadFailure, ConfigWriteError};
-use crate::error::ApiErrorCode;
+use crate::error::{ApiErrorCode, PrefixdError};
+use crate::fence::Turn;
 use crate::state::{ConfigRevisionError, ReloadError};
 
 /// A validation refusal: every per-error message and key path stays under
@@ -99,17 +101,19 @@ pub struct ReloadResponse {
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
         (status = 422, description = "A required file is missing or a configuration file is unreadable or invalid; running configuration unchanged", body = ErrorResponse),
-        (status = 500, description = "Reload failed; running configuration unchanged", body = ErrorResponse)
+        (status = 500, description = "Reload failed; running configuration unchanged", body = ErrorResponse),
+        (status = 503, description = "The controller is in standby or lost the fence before publishing; running configuration unchanged", body = ErrorResponse)
     )
 )]
 pub async fn reload_config(
     State(state): State<Arc<AppState>>,
+    Extension(turn): Extension<Turn>,
     principal: AuthPrincipal,
 ) -> Result<Response, StatusCode> {
     use crate::domain::OperatorRole;
     let _operator = require_role(&principal, OperatorRole::Admin)?;
 
-    match state.reload_config().await {
+    match state.reload_config_in(&turn).await {
         Ok(report) => {
             crate::observability::CONFIG_RELOADS
                 .with_label_values(&["success"])
@@ -127,6 +131,9 @@ pub async fn reload_config(
                 .with_label_values(&["error"])
                 .inc();
             let (status, code) = match e {
+                ReloadError::Internal(e @ (PrefixdError::Standby | PrefixdError::FenceLost)) => {
+                    return Ok(AppError(e).into_response());
+                }
                 ReloadError::Invalid { .. } => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     ApiErrorCode::ConfigInvalid,
@@ -324,11 +331,13 @@ pub struct UpdatePlaybooksRequest {
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
+        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
     )
 )]
 pub async fn update_playbooks(
     State(state): State<Arc<AppState>>,
+    Extension(turn): Extension<Turn>,
     principal: AuthPrincipal,
     body: Result<Json<UpdatePlaybooksRequest>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -374,6 +383,10 @@ pub async fn update_playbooks(
     errors.extend(new_playbooks.check_settings(&state.settings, state.announcer.capabilities()));
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
+    }
+
+    if let Err(error) = turn.ensure_request() {
+        return Ok(AppError(error).into_response());
     }
 
     let old_count = playbooks_guard.playbooks.len();
@@ -492,11 +505,13 @@ pub enum AlertingUpdate {
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
+        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
     )
 )]
 pub async fn update_alerting_config(
     State(state): State<Arc<AppState>>,
+    Extension(turn): Extension<Turn>,
     principal: AuthPrincipal,
     body: Result<Json<AlertingUpdate>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -558,6 +573,10 @@ pub async fn update_alerting_config(
     let errors = new_config.validate();
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
+    }
+
+    if let Err(error) = turn.ensure_request() {
+        return Ok(AppError(error).into_response());
     }
 
     // Atomic save to alerting.yaml
@@ -650,7 +669,8 @@ pub async fn test_alerting(
 
 #[derive(Serialize, ToSchema)]
 pub struct ConfigCorrelationResponse {
-    /// Correlation configuration with webhook and source secrets removed
+    /// Correlation configuration. An HMAC adapter's `secret_env` is present only
+    /// when it names a `PREFIXD_WEBHOOK_` variable
     #[schema(value_type = crate::correlation::CorrelationConfig)]
     config: serde_json::Value,
     loaded_at: String,
@@ -705,11 +725,13 @@ pub struct UpdateCorrelationRequest {
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
-        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse)
+        (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
+        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
     State(state): State<Arc<AppState>>,
+    Extension(turn): Extension<Turn>,
     principal: AuthPrincipal,
     body: Result<Json<UpdateCorrelationRequest>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -750,6 +772,10 @@ pub async fn update_correlation_config(
     let errors = new_config.validate(&state.settings.ingest_authorization());
     if !errors.is_empty() {
         return Ok(validation_failed(errors));
+    }
+
+    if let Err(error) = turn.ensure_request() {
+        return Ok(AppError(error).into_response());
     }
 
     // Atomic save to correlation.yaml
@@ -878,6 +904,7 @@ mod tests {
             let mut guard = state.playbooks.write().await;
             let mut first = Box::pin(update_playbooks(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
@@ -886,6 +913,7 @@ mod tests {
             ));
             let mut second = Box::pin(update_playbooks(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 Ok(ApiJson(UpdatePlaybooksRequest {
                     playbooks: playbooks.playbooks.clone(),
@@ -915,11 +943,13 @@ mod tests {
             };
             let mut first = Box::pin(update_alerting_config(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 request(),
             ));
             let mut second = Box::pin(update_alerting_config(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 request(),
             ));
@@ -945,11 +975,13 @@ mod tests {
             };
             let mut first = Box::pin(update_correlation_config(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 request(),
             ));
             let mut second = Box::pin(update_correlation_config(
                 State(state.clone()),
+                Extension(state.fence.begin_turn().unwrap()),
                 admin.clone(),
                 request(),
             ));
@@ -961,6 +993,106 @@ mod tests {
                 assert_eq!(future.0, StatusCode::CONFLICT, "{future:?}");
                 assert_eq!(future.1["details"]["reason"], "version_changed");
             }
+        }
+    }
+
+    /// Loses the fence, or loses and retakes it, while `request` waits for a
+    /// lock, then returns the answer.
+    async fn lose_fence_while_waiting<G, F, R>(
+        state: &AppState,
+        regain: bool,
+        guard: G,
+        request: F,
+    ) -> (StatusCode, serde_json::Value)
+    where
+        F: Future<Output = Result<R, StatusCode>>,
+        R: IntoResponse,
+    {
+        let mut request = Box::pin(request);
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        state.fence.set(false);
+        if regain {
+            state.fence.set(true);
+        }
+        drop(guard);
+        finish(request).await
+    }
+
+    #[tokio::test]
+    async fn a_request_that_outlives_its_fence_tenure_writes_and_publishes_nothing() {
+        for (regain, code) in [(false, "standby"), (true, "fence_lost")] {
+            let (dir, state) = test_state();
+            let example: Playbooks =
+                crate::config::parse_yaml(include_str!("../../../configs/playbooks.yaml")).unwrap();
+            let turn = || {
+                state.fence.set(true);
+                Extension(state.fence.begin_turn().unwrap())
+            };
+            let mut answers = Vec::new();
+
+            let revision = state.playbooks.read().await.revision.clone();
+            let request = update_playbooks(
+                State(state.clone()),
+                turn(),
+                admin(),
+                Ok(ApiJson(UpdatePlaybooksRequest {
+                    playbooks: example.playbooks.clone(),
+                    revision,
+                })),
+            );
+            let guard = state.playbooks.write().await;
+            answers.push(lose_fence_while_waiting(&state, regain, guard, request).await);
+
+            let revision = state.alerting.read().await.revision.clone();
+            let request = update_alerting_config(
+                State(state.clone()),
+                turn(),
+                admin(),
+                Ok(ApiJson(AlertingUpdate::Valid(UpdateAlertingRequest {
+                    revision,
+                    destinations: vec![],
+                    events: vec![],
+                }))),
+            );
+            let guard = state.alerting.write().await;
+            answers.push(lose_fence_while_waiting(&state, regain, guard, request).await);
+
+            let revision = state.correlation_config.read().await.revision.clone();
+            let request = update_correlation_config(
+                State(state.clone()),
+                turn(),
+                admin(),
+                Ok(ApiJson(UpdateCorrelationRequest {
+                    config: CorrelationConfig::default(),
+                    revision,
+                })),
+            );
+            let guard = state.correlation_config.write().await;
+            answers.push(lose_fence_while_waiting(&state, regain, guard, request).await);
+
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "{code}");
+
+            // Reload waits on its last publication guard, after validating files
+            // that would otherwise replace the empty playbooks.
+            let inventory = serde_saphyr::to_string(&*state.inventory.read().await).unwrap();
+            let settings = serde_saphyr::to_string(&state.settings).unwrap();
+            std::fs::write(dir.path().join("inventory.yaml"), inventory).unwrap();
+            std::fs::write(dir.path().join("prefixd.yaml"), settings).unwrap();
+            example.save(dir.path().join("playbooks.yaml")).unwrap();
+            let guard = state.alerting_loaded_at.write().await;
+            let request = reload_config(State(state.clone()), turn(), admin());
+            answers.push(lose_fence_while_waiting(&state, regain, guard, request).await);
+            assert!(state.playbooks.read().await.playbooks.is_empty(), "{code}");
+
+            for (status, body) in answers {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert_eq!(body["code"], code, "{body}");
+            }
+
+            // Control: the same files publish within one tenure.
+            let request = reload_config(State(state.clone()), turn(), admin());
+            assert_eq!(finish(request).await.0, StatusCode::OK);
+            assert!(!state.playbooks.read().await.playbooks.is_empty());
         }
     }
 }

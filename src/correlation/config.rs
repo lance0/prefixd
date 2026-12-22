@@ -514,7 +514,7 @@ impl CorrelationConfig {
             {
                 if secret_env.trim().is_empty() {
                     errors.push(format!(
-                        "webhook_adapter '{}': auth.secret_env must not be empty for HMAC",
+                        "webhook_adapter '{}': auth.secret_env is required: name a variable starting with {WEBHOOK_SECRET_ENV_PREFIX}",
                         adapter.name
                     ));
                 }
@@ -562,14 +562,22 @@ impl CorrelationConfig {
             .map(|a| {
                 let auth_json = match &a.auth {
                     super::webhook::WebhookAuth::Hmac {
-                        secret_env: _,
+                        secret_env,
                         header,
                         algorithm,
-                    } => serde_json::json!({
-                        "type": "hmac",
-                        "header": header,
-                        "algorithm": algorithm,
-                    }),
+                    } => {
+                        let mut auth = serde_json::json!({
+                            "type": "hmac",
+                            "header": header,
+                            "algorithm": algorithm,
+                        });
+                        // The variable's name is not secret, but anything outside
+                        // the namespace may be a secret pasted in its place.
+                        if secret_env.starts_with(WEBHOOK_SECRET_ENV_PREFIX) {
+                            auth["secret_env"] = secret_env.as_str().into();
+                        }
+                        auth
+                    }
                     super::webhook::WebhookAuth::Bearer => serde_json::json!({ "type": "bearer" }),
                     super::webhook::WebhookAuth::None => serde_json::json!({ "type": "none" }),
                 };
@@ -1287,6 +1295,38 @@ sources:
             confidence_scale: None,
             source_id_prefix: None,
             transforms: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn redacted_names_only_namespaced_secret_variables() {
+        let mut config = CorrelationConfig::default();
+        let mut adapter = webhook_adapter_for_tests();
+        for (secret_env, shown) in [("PREFIXD_WEBHOOK_RADWARE", true), ("pasted-secret", false)] {
+            if let super::super::webhook::WebhookAuth::Hmac {
+                secret_env: env, ..
+            } = &mut adapter.auth
+            {
+                *env = secret_env.into();
+            }
+            config.webhook_adapters = vec![adapter.clone()];
+            let view = config.redacted();
+            assert_eq!(view.to_string().contains(secret_env), shown);
+
+            // The editor sends the view back unchanged.
+            let edited: CorrelationConfig = serde_json::from_value(view).unwrap();
+            let errors = edited.validate_fields();
+            if shown {
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(
+                    serde_json::to_value(&edited).unwrap(),
+                    serde_json::to_value(&config).unwrap()
+                );
+            } else {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert!(errors[0].contains("'radware'") && errors[0].contains("auth.secret_env"));
+                assert!(!errors[0].contains(secret_env));
+            }
         }
     }
 

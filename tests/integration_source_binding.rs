@@ -1256,6 +1256,62 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
     }
 }
 
+/// The dashboard edits what `GET` returns and sends it all back. That works
+/// with an enabled HMAC adapter, and no reply holds the secret's value.
+#[tokio::test]
+async fn a_correlation_get_can_be_edited_and_put_back_with_an_hmac_adapter() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef-round-trip";
+    if !rerun_with(
+        "a_correlation_get_can_be_edited_and_put_back_with_an_hmac_adapter",
+        &[("PREFIXD_WEBHOOK_TEST_ROUND_TRIP", SECRET)],
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = fixture(AuthMode::None).await.state;
+    Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+    state.correlation_config.write().await.webhook_adapters = vec![webhook_adapter(
+        "signed",
+        WebhookAuth::Hmac {
+            secret_env: "PREFIXD_WEBHOOK_TEST_ROUND_TRIP".into(),
+            header: "X-Signature-SHA256".into(),
+            algorithm: "sha256".into(),
+        },
+    )];
+    let app = prefixd::api::create_test_router_with_session_store(
+        state.clone(),
+        tower_sessions::MemoryStore::default(),
+    );
+    let call = |method: &'static str, body: String| {
+        let app = app.clone();
+        async move {
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/config/correlation")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            )
+        }
+    };
+    let (_, mut current) = call("GET", String::new()).await;
+    current["config"]["window_seconds"] = 901.into();
+    let (status, saved) = call("PUT", current.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["config"], current["config"]);
+    let file = std::fs::read_to_string(dir.path().join("correlation.yaml")).unwrap();
+    assert!(file.contains("PREFIXD_WEBHOOK_TEST_ROUND_TRIP") && !file.contains(SECRET));
+}
+
 /// An HMAC adapter's verified signature is its own credential, bound to the
 /// adapter name and audited as `webhook:<adapter>`; `Authorization` is ignored.
 /// The secret must be in the environment, which a test can set only in a child
