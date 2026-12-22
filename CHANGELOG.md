@@ -295,6 +295,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
+  `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
+  announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`
+  counter and [Prometheus warning](docs/how-to/grafana.md#bans-outside-customer-inventory)
+  flag bans that matched no customer and created no rule.
 - **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
   `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
   recorded operation ID and victim address, and accept literal searches.

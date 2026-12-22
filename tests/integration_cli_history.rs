@@ -59,6 +59,80 @@ async fn run(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
     (output.status.code(), stdout, stderr)
 }
 
+#[tokio::test]
+async fn inventory_coverage_reports_only_the_missing_union() {
+    let inventory = json!({"customers": [
+        {"prefixes": ["192.0.2.0/25", "198.51.100.0/24", "2001:db8::/33"]},
+        {"prefixes": ["192.0.2.128/25", "198.51.100.0/25", "198.51.100.0/24"]}
+    ]});
+    let api =
+        serve(Router::new().route("/v1/config/inventory", get(async move || Json(inventory))))
+            .await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let args = ["inventory", "coverage", "--prefixes", path, "--json"];
+    std::fs::write(path, "# export\n192.0.2.0/24 # two halves\n198.51.100.0/23\n2001:db8::/32\n203.0.113.0/25\n203.0.113.128/25\n203.0.113.0/25\n").unwrap();
+    file.as_file()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(90))
+        .unwrap();
+    let (code, stdout, stderr) = run(&api, &args).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["file"], path);
+    assert!(report["age_seconds"].as_u64().unwrap() >= 90);
+    assert_eq!(
+        report["uncovered"],
+        json!(["198.51.101.0/24", "203.0.113.0/24", "2001:db8:8000::/33"])
+    );
+
+    std::fs::write(path, "192.0.2.0/24\n").unwrap();
+    let (code, stdout, stderr) = run(&api, &args[..4]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains(path) && stdout.contains("age:") && stdout.contains("covered"));
+
+    std::fs::write(path, "::/0\n").unwrap();
+    let (code, stdout, _) = run(&api, &args).await;
+    assert_eq!(code, Some(1));
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let gaps = report["uncovered"].as_array().unwrap();
+    assert_eq!(gaps.len(), 33);
+    assert!(gaps.contains(&json!("2001:db8:8000::/33")));
+    assert!(gaps.contains(&json!("8000::/1")));
+
+    std::fs::write(path, "# empty export\n").unwrap();
+    let (code, stdout, stderr) = run(&api, &args).await;
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty() && stderr.contains("no announced prefixes"));
+
+    for bad in ["bad", "192.0.2.1/24", "2001:db8::/129", "192.0.2.0/24 more"] {
+        std::fs::write(path, format!("192.0.2.0/24\n# comment\n{bad}\n")).unwrap();
+        let (code, stdout, stderr) = run(&api, &args).await;
+        assert_eq!(code, Some(1));
+        assert!(
+            stdout.is_empty() && stderr.contains(&format!("{path}:3:")),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inventory_coverage_handles_default_routes_without_enumerating_hosts() {
+    let api = serve(Router::new().route(
+        "/v1/config/inventory",
+        get(async || Json(json!({"customers": []}))),
+    ))
+    .await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    for prefix in ["0.0.0.0/0", "::/0", "10.0.0.0/8", "203.0.113.0/24"] {
+        std::fs::write(path, prefix).unwrap();
+        let (code, stdout, stderr) =
+            run(&api, &["inventory", "coverage", "--prefixes", path]).await;
+        assert_eq!(code, Some(1), "{stderr}");
+        assert_eq!(stdout.lines().last(), Some(prefix));
+    }
+}
+
 /// A row that every listing can show.
 fn row(id: usize) -> Value {
     let uuid = format!("01936b8e-7c4d-7000-8000-{id:012}");

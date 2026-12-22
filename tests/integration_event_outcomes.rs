@@ -177,6 +177,75 @@ async fn refused_event_is_distinguishable_from_a_mitigated_one_and_audited() {
 }
 
 #[tokio::test]
+async fn not_owned_counts_committed_bans_not_attempts() {
+    use prefixd::observability::metrics::{gather_metrics, init_metrics};
+    use std::sync::atomic::Ordering;
+
+    let (state, repo) = state(OperationMode::Enforced);
+    init_metrics("test");
+    let sample = |value: u32| {
+        let metrics = gather_metrics();
+        let expected = format!("prefixd_events_not_owned_total{{source=\"fastnetmon\"}} {value}");
+        assert!(metrics.lines().any(|line| line == expected), "{expected}");
+    };
+    sample(0);
+    let mut ban = event("retry", "198.51.100.1", "udp_flood");
+    ban["source"] = json!("fastnetmon");
+    repo.fail_event_outcomes.store(true, Ordering::SeqCst);
+    assert_eq!(post(&state, ban.clone()).await.0, StatusCode::ACCEPTED);
+    sample(0);
+    repo.fail_event_outcomes.store(false, Ordering::SeqCst);
+    assert_eq!(post(&state, ban.clone()).await.0, StatusCode::ACCEPTED);
+    sample(1);
+    let mut owned = event("owned", "203.0.113.10", "udp_flood");
+    owned["source"] = json!("fastnetmon");
+    let mut missing = ban.clone();
+    missing["event_id"] = json!("second");
+    send(
+        &state,
+        "POST",
+        "/v1/events/batch",
+        Some(json!({"events": [ban, owned, missing]})),
+    )
+    .await;
+    assert_eq!(listed(&state, "second").await["outcome"], "not_owned");
+    assert_eq!(listed(&state, "owned").await["outcome"], "mitigated");
+    sample(2);
+
+    let adapter = json!({
+        "action": "ban", "ip": "198.51.100.3", "alert_scope": "host",
+        "attack_details": {
+            "attack_uuid": "adapter", "attack_severity": "high",
+            "attack_detection_source": "automatic", "attack_direction": "incoming",
+            "attack_protocol": "udp", "host_network": "198.51.100.0/24",
+            "incoming_udp_pps": 50000, "incoming_udp_traffic_bits": 500000000,
+            "total_incoming_pps": 50000, "total_incoming_traffic_bits": 500000000
+        }
+    });
+    for _ in 0..2 {
+        send(
+            &state,
+            "POST",
+            "/v1/signals/fastnetmon",
+            Some(adapter.clone()),
+        )
+        .await;
+        sample(3);
+    }
+
+    post(&state, event("custom", "198.51.100.2", "udp_flood")).await;
+    let metrics = gather_metrics();
+    let samples: Vec<_> = metrics
+        .lines()
+        .filter(|l| l.starts_with("prefixd_events_not_owned_total{"))
+        .collect();
+    assert_eq!(samples.len(), 4);
+    assert!(samples.iter().any(|s| {
+        s.starts_with("prefixd_events_not_owned_total{source=\"other\"} ") && !s.ends_with(" 0")
+    }));
+}
+
+#[tokio::test]
 async fn each_handled_outcome_is_recorded_once() {
     let (state, repo) = state(OperationMode::Enforced);
     let (_, first) = post(&state, event("first", "203.0.113.10", "udp_flood")).await;
