@@ -90,7 +90,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
 
           return false
         }}
-        className="inset-y-0 right-0 left-auto block w-full max-w-lg translate-x-0 translate-y-0 rounded-none border-0 bg-transparent p-0 shadow-none data-open:animate-none data-closed:animate-none sm:max-w-lg"
+        className="inset-y-0 right-0 left-auto block h-dvh max-h-none w-full max-w-lg translate-x-0 translate-y-0 overflow-visible rounded-none border-0 bg-transparent p-0 shadow-none data-open:animate-none data-closed:animate-none phone:p-0"
       >
         <motion.div
           initial={reducedMotion ? false : { x: "100%", opacity: 0.5 }}

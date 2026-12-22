@@ -17,7 +17,7 @@ function ShortcutList({ title, shortcuts }: { title: string; shortcuts: Shortcut
         {shortcuts.map(({ keys, does }) => (
           <div key={keys} className="contents">
             <dt>{does}</dt>
-            <dd className="flex gap-1">{keys.split(" ").map((key) => <kbd key={key} className="kbd">{key}</kbd>)}</dd>
+            <dd className="flex justify-end gap-1">{keys.split(" ").map((key) => <kbd key={key} className="kbd">{key}</kbd>)}</dd>
           </div>
         ))}
       </dl>
