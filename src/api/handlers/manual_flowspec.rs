@@ -596,6 +596,7 @@ pub async fn preview_manual_flowspec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod event_preview;
     use crate::bgp::{
         FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, InjectionLeases,
         LeaseGeneration, LeaseObservation,
@@ -612,6 +613,7 @@ mod tests {
 
     struct NoRpcSpeaker {
         support: FlowSpecMatchSupport,
+        registrations: AtomicUsize,
         calls: AtomicUsize,
     }
 
@@ -644,6 +646,7 @@ mod tests {
             &self,
             _scope: Option<&crate::domain::VpnFlowSpecIdentity>,
         ) -> crate::error::Result<()> {
+            self.registrations.fetch_add(1, SeqCst);
             Ok(())
         }
         async fn announce(
@@ -732,6 +735,7 @@ mod tests {
             let repo = Arc::new(MockRepository::new());
             let speaker = Arc::new(NoRpcSpeaker {
                 support,
+                registrations: AtomicUsize::new(0),
                 calls: AtomicUsize::new(0),
             });
             let state = AppState::new(

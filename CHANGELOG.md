@@ -249,6 +249,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
   expiry. The rule stays in the unknown count. See
   [how to check it before manual removal](docs/how-to/troubleshooting.md#possible-late-flowspec-add).
+- Operators and Admins can [preview a detector event](docs/reference/api.md#preview-an-attack-event)
+  against loaded playbooks with `POST /v1/events/preview` without submitting a ban.
+  Policy and current checks only. Ingest checks again.
 - In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.

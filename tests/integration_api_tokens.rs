@@ -300,7 +300,7 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
-    assert_eq!((count(false), count(true)), (27, 5), "{operations:#?}");
+    assert_eq!((count(false), count(true)), (28, 5), "{operations:#?}");
 
     let credentials = fixture(AuthMode::Credentials);
     let admin = credentials
