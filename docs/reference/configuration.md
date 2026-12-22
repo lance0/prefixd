@@ -2080,6 +2080,30 @@ here. A `rules` step never multiplies source and destination chunks.
 There is no `default_playbook` key; it is refused as an unknown key. Events of
 an unknown vector use the playbook that matches `vector: unknown`.
 
+### Test playbooks in the dashboard
+
+Open **Configuration → Playbooks → Test a sample attack** to see what a change
+would do before you save it.
+
+1. Choose **Your draft** or **Loaded playbooks**. The draft is exactly what
+   **Save all** or **Apply** would send. A draft with errors isn't tested; the
+   panel lists the errors.
+2. Enter the source, the victim and the vector. Add rates, ports or confidence
+   only if the detector reports them. A `0` is a measured value, and an empty
+   field is a missing one.
+3. Press **Test**. The panel names the winning playbook and shows its rules,
+   any ports left out, what wasn't checked, and why each other playbook didn't
+   win.
+
+The result says which playbooks were tested. It goes out of date when you
+change the draft or the sample, switch views, save or reload. Press **Test**
+again.
+
+Nothing is saved or sent. **Policy and current checks only. Ingest checks
+again.** Admins can test a draft or the loaded playbooks. Operators can't save
+playbooks, so they test the loaded ones. Viewers don't see the panel. See
+[what the preview checks](api.md#preview-an-attack-event).
+
 ### Example Playbooks
 
 ```yaml

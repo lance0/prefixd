@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { RefreshCw, Loader2 } from "lucide-react"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
+import { loadedVersion, PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
 
 const TABS = ["settings", "playbooks", "alerting"] as const
@@ -29,7 +30,7 @@ export default function ConfigPage() {
   const playbooksResponse = useConfigPlaybooks()
   const { data: playbooksData, error: playbooksError, mutate: mutatePlaybooks } = playbooksResponse
   const { mutate } = useSWRConfig()
-  const { canReloadConfig, canEditPlaybooks } = usePermissions()
+  const { canReloadConfig, canEditPlaybooks, isOperator } = usePermissions()
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
   const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
@@ -147,18 +148,21 @@ export default function ConfigPage() {
               onDirtyChange={setPlaybooksDirty}
             />
           ) : (
-            playbooksData.playbooks.length === 0 ? (
-              <div className="rounded-md border bg-card">
-                <EmptyState title="No playbooks configured" description="Without playbooks, events are recorded but no mitigation is proposed." />
-              </div>
-            ) : (
-              <>
-                <p className="text-xs text-muted-foreground">First match wins. All specified fields must match.</p>
-                {playbooksData.playbooks.map((playbook) => (
-                  <ReadOnlyPlaybookCard key={playbook.name} playbook={playbook} />
-                ))}
-              </>
-            )
+            <>
+              {isOperator && <PlaybookTest loadedVersion={loadedVersion(playbooksResponse)} />}
+              {playbooksData.playbooks.length === 0 ? (
+                <div className="rounded-md border bg-card">
+                  <EmptyState title="No playbooks configured" description="Without playbooks, events are recorded but no mitigation is proposed." />
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-muted-foreground">First match wins. All specified fields must match.</p>
+                  {playbooksData.playbooks.map((playbook) => (
+                    <ReadOnlyPlaybookCard key={playbook.name} playbook={playbook} />
+                  ))}
+                </>
+              )}
+            </>
           )}
         </TabsContent>
 

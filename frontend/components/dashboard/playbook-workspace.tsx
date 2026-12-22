@@ -9,7 +9,8 @@ import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { getConfigPlaybooks, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
 import { ConfigAlerts } from "./config-alerts"
-import { PlaybookEditor } from "./playbook-editor"
+import { PlaybookEditor, type EditorDraft } from "./playbook-editor"
+import { loadedVersion, PlaybookTest, type PlaybookTestHandle } from "./playbook-test"
 import { PlaybookYamlEditor } from "./playbook-yaml-editor"
 
 type View = "form" | "yaml"
@@ -42,21 +43,25 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   }, [base, start, end])
 
   const [handoff, setHandoff] = useState<{ version: string; seed: ConfigPlaybook[] }>()
-  const current = useRef<ConfigPlaybook[] | null>(null)
+  const current = useRef<EditorDraft | null>(null)
+  const test = useRef<PlaybookTestHandle>(null)
   const [blocked, setBlocked] = useState(false)
   const selected = useRef<HTMLButtonElement>(null)
   const { data: inventory, isLoading } = useConfigInventory()
   const { data: correlation } = useCorrelationConfig()
 
   // Don't copy the entire draft into parent state on every keystroke.
-  const receive = useCallback((draft: ConfigPlaybook[] | null) => {
+  const receive = useCallback((draft: EditorDraft) => {
     current.current = draft
-    setBlocked(draft === null)
+    setBlocked(draft.transfer === null)
+    test.current?.invalidate()
   }, [])
 
   function switchView(target: View) {
-    if (!current.current || target === view || doc.busy) return
-    setHandoff({ version, seed: current.current })
+    const seed = current.current?.transfer
+
+    if (!seed || target === view || doc.busy) return
+    setHandoff({ version, seed })
     onViewChange(target)
   }
 
@@ -116,6 +121,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           ))}
         </div>
       </div>
+      <PlaybookTest ref={test} draft={() => current.current} loadedVersion={loadedVersion(response)} busy={doc.busy} />
       {view === "form" ? (
         <PlaybookEditor key={version} {...props} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />
       ) : (

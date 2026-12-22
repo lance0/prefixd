@@ -291,6 +291,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Test playbooks before you save them.** In **Configuration → Playbooks**,
+  Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-in-the-dashboard)
+  against their draft or the loaded playbooks. The panel shows the winning
+  playbook, its rules and why the others didn't win. Operators can test the
+  loaded playbooks. Nothing is saved or sent, and ingest checks again.
 - The dashboard's playbook, alerting and correlation editors no longer
   overwrite another person's save. After a conflict, or when a newer version
   arrives during an edit, saving stays off and the newer version is shown
