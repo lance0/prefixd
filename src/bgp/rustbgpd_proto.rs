@@ -9,8 +9,9 @@
 //! both assets of the new release, run `sha256sum --check --strict` on them, copy
 //! both here and update this comment.
 //!
-//! The generated stubs follow the pinned release. v0.88.0 is the minimum
-//! daemon, and `RustBgpdAnnouncer::connect` refuses anything older. prefixd never
+//! The generated stubs follow the minimum daemon, v0.88.0, not the newest
+//! qualified release: a field that the minimum lacks must not look available.
+//! `RustBgpdAnnouncer::connect` refuses anything older. prefixd never
 //! sets `ListRoutesRequest.live_paging`: its route walks rely on the version
 //! fence. Peer identity fields are decoded; new optional read-back and replay
 //! RPCs remain unused until a change adopts them. The stubs are compiled only
