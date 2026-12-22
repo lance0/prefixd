@@ -109,7 +109,7 @@ pub struct PlaybookMatch {
 
 /// A written matcher needs a value: an empty `source:` read as "not set" would
 /// widen the playbook to every detector.
-fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -148,24 +148,37 @@ impl PlaybookMatch {
 
     /// Every supplied field must match.
     fn matches(&self, event: &PlaybookQuery<'_>) -> bool {
+        self.first_failure(event).is_none()
+    }
+
+    pub(crate) fn first_failure(&self, event: &PlaybookQuery<'_>) -> Option<&'static str> {
         let equal =
             |wanted: &Option<String>, actual| wanted.is_none() || wanted.as_deref() == actual;
         // A missing value never satisfies a floor, not even a floor of 0.
-        let reaches = |floor: Option<u64>, actual: Option<i64>| {
-            floor.is_none_or(|floor| {
-                actual
-                    .and_then(|actual| u64::try_from(actual).ok())
-                    .is_some_and(|actual| actual >= floor)
-            })
+        let failure = |floor: Option<u64>, actual: Option<i64>, missing, below| {
+            let floor = floor?;
+            match actual {
+                None => Some(missing),
+                Some(n) if u64::try_from(n).is_ok_and(|n| n >= floor) => None,
+                Some(_) => Some(below),
+            }
         };
-        self.vector == event.vector
-            && self.scope == event.scope
-            && (!self.require_top_ports || event.has_ports)
-            && equal(&self.source, Some(event.source))
-            && equal(&self.customer_id, event.customer_id)
-            && equal(&self.service_id, event.service_id)
-            && reaches(self.min_pps, event.pps)
-            && reaches(self.min_bps, event.bps)
+        Some(if self.vector != event.vector {
+            "vector"
+        } else if self.scope != event.scope {
+            "scope"
+        } else if self.require_top_ports && !event.has_ports {
+            "require_top_ports"
+        } else if !equal(&self.source, Some(event.source)) {
+            "source"
+        } else if !equal(&self.customer_id, event.customer_id) {
+            "customer_id"
+        } else if !equal(&self.service_id, event.service_id) {
+            "service_id"
+        } else {
+            return failure(self.min_pps, event.pps, "missing_pps", "min_pps")
+                .or_else(|| failure(self.min_bps, event.bps, "missing_bps", "min_bps"));
+        })
     }
 
     /// Whether every event `later` matches also matches `self`, so an entry
