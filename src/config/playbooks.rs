@@ -932,19 +932,8 @@ impl Playbooks {
 
     /// Save playbooks to a YAML file, creating a .bak backup first.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        self.save_with_bytes(path)
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-    }
-
-    /// Save and return the exact bytes written, for the config revision.
-    pub(crate) fn save_with_bytes<P: AsRef<Path>>(
-        &self,
-        path: P,
-    ) -> std::result::Result<Vec<u8>, crate::config::ConfigWriteError> {
         let yaml = self.to_checked_yaml()?;
-        crate::config::write_config_file(path.as_ref(), &yaml)?;
-        Ok(yaml.into_bytes())
+        Ok(crate::config::write_config_file(path.as_ref(), &yaml)?)
     }
 
     /// What a save writes, after every check a save makes on it.

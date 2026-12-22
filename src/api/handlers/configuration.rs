@@ -91,8 +91,8 @@ pub struct ReloadResponse {
     /// Playbooks that enforced before this reload and now only observe. The file
     /// is the operator's own edit, so a reload reports and never refuses.
     observe_switches: Vec<SwitchReport>,
-    /// The file also changed other playbooks, so a renamed or edited playbook
-    /// that now observes may be missing from `observe_switches`.
+    /// The file switched more than one playbook or also changed others, so
+    /// `observe_switches` may lack a playbook or something that takes over.
     observe_switches_incomplete: bool,
     /// Reload timestamp
     timestamp: String,
@@ -318,9 +318,8 @@ pub async fn get_config_playbooks(
         .playbooks;
     let total_playbooks = playbooks.len();
     let revision = playbooks_guard.revision.clone();
-    drop(playbooks_guard);
-
     let loaded_at = state.playbooks_loaded_at.read().await.to_rfc3339();
+    drop(playbooks_guard);
 
     Ok(Json(ConfigPlaybooksResponse {
         total_playbooks,
@@ -433,20 +432,22 @@ pub async fn update_playbooks(
 
     // Check and report on a snapshot. Every ban's playbook read waits for the
     // write lock, so only the revision check and the write happen under it.
-    let running = {
+    let (running, loaded_at) = {
         let guard = state.playbooks.read().await;
         if let Err(error) =
             state.check_config_revision("playbooks", &revision, &guard, &playbooks_path)
         {
             return Ok(config_revision_refused("playbooks", error));
         }
-        guard.value.clone()
+        // Under the same guard, as a save publishes them.
+        let loaded_at = *state.playbooks_loaded_at.read().await;
+        (guard.value.clone(), loaded_at)
     };
     let mut errors = check_playbooks(&state, &new_playbooks);
     errors.extend(new_playbooks.missing_mode_errors(&running));
     if running.mixes_a_switch(&new_playbooks) {
         errors.push(
-            "a save that moves a playbook to observe, or adds or edits an observing one, cannot change, add, remove, rename or reorder other playbooks; save those edits separately"
+            "Move one enforced playbook to observe at a time, and save policy, name or order changes separately."
                 .into(),
         );
     }
@@ -454,18 +455,19 @@ pub async fn update_playbooks(
         return Ok(validation_failed(errors));
     }
     new_playbooks.normalize_modes();
+    let yaml = match new_playbooks.to_checked_yaml() {
+        Ok(yaml) => yaml,
+        Err(error) => return Ok(config_write_refused("playbooks", error)),
+    };
     let mode_changes = running.mode_changes(&new_playbooks);
     let switches = running.observe_switches(&new_playbooks, &mode_changes);
     let live = read_live_rules(&state, &switches).await;
     let observe_switches = report_switches(switches, &confirm_takeover, live.as_deref());
     if check_only {
-        if let Err(error) = new_playbooks.to_checked_yaml() {
-            return Ok(config_write_refused("playbooks", error));
-        }
         return Ok(Json(ConfigPlaybooksResponse {
             total_playbooks: running.playbooks.len(),
             playbooks: running.with_explicit_modes().playbooks,
-            loaded_at: state.playbooks_loaded_at.read().await.to_rfc3339(),
+            loaded_at: loaded_at.to_rfc3339(),
             revision,
             observe_switches,
         })
@@ -500,12 +502,16 @@ pub async fn update_playbooks(
     }
 
     let old_count = playbooks_guard.playbooks.len();
-    let bytes = match new_playbooks.save_with_bytes(&playbooks_path) {
-        Ok(bytes) => bytes,
-        Err(error) => return Ok(config_write_refused("playbooks", error)),
-    };
+    if let Err(error) = crate::config::write_config_file(&playbooks_path, &yaml) {
+        return Ok(config_write_refused("playbooks", error));
+    }
     playbooks_guard.value = new_playbooks.clone();
-    state.record_config_write("playbooks", &mut playbooks_guard, &bytes, &playbooks_path);
+    state.record_config_write(
+        "playbooks",
+        &mut playbooks_guard,
+        yaml.as_bytes(),
+        &playbooks_path,
+    );
     let revision = playbooks_guard.revision.clone();
     let loaded_at = chrono::Utc::now();
     *state.playbooks_loaded_at.write().await = loaded_at;

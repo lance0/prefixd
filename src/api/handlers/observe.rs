@@ -1,6 +1,7 @@
 //! What the operator hears when a playbook stops enforcing (ADR 044).
 use super::*;
 use crate::config::{ConfirmedTakeover, ObserveSwitch, PlaybookMode};
+use crate::domain::AttackVector;
 use crate::observability::{ActorType, AuditEntry};
 use tokio::time::{Duration, Instant};
 
@@ -30,8 +31,8 @@ pub(crate) struct SwitchReport {
     /// the latest expiry first.
     live_rules: Option<Vec<SwitchedRule>>,
     live_rule_count: Option<usize>,
-    /// Active rules at this POP whose recorded playbook cannot be read, so any
-    /// of them may belong here.
+    /// Active rules at this POP that name no playbook and are not known to be
+    /// manual, so any of them may belong here.
     unattributed_rule_count: Option<usize>,
 }
 
@@ -71,9 +72,15 @@ pub(super) fn report_switches(
         real.collect::<Vec<_>>()
     });
     let live = live.as_deref();
-    let unread =
-        |rule: &&&Mitigation| rule.policy_decision.is_some() && rule.policy_record().is_none();
-    let unattributed_rule_count = live.map(|live| live.iter().filter(unread).count());
+    // Without a record, only this proves a manual rule: it has no vector, and
+    // every detector rule since the first release names its playbook here.
+    let manual = |rule: &Mitigation| {
+        rule.policy_decision.is_none()
+            && rule.vector == AttackVector::Unknown
+            && !rule.reason.contains("(playbook: ")
+    };
+    let unattributed = |rule: &&&Mitigation| rule.policy_record().is_none() && !manual(rule);
+    let unattributed_rule_count = live.map(|live| live.iter().filter(unattributed).count());
     let report = |switch: ObserveSwitch| {
         let rules = live.map(|live| {
             let mut rules: Vec<_> = live

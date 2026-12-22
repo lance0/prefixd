@@ -1386,9 +1386,15 @@ playbooks:
   and on every pass first expires overdue blackholes through the normal
   withdrawal path. It then deletes a local route left behind by a terminal
   blackhole row of this POP, but only when the route exactly matches that
-  row's saved prefix, next hop and communities and no live row or pending
-  withdrawal holds it. The deletion is audited with the reason
-  `orphaned after controller downtime`. Any other route is reported in
+  row's saved prefix, next hop, communities and owner, and no live row or
+  pending withdrawal holds it. Before deleting, reconciliation rereads that
+  exact prefix in the local table under the lifecycle lock. An absent route is
+  already gone and writes no audit; a changed, foreign, expired or ambiguous
+  route, or a failed, partial or timed-out read, leaves it in place. A timed-out
+  read also skips the remaining orphan candidates for that pass, while the rest
+  of the pass still runs. The deletion is audited with the reason
+  `orphaned after controller downtime`.
+  Any other route is reported in
   `prefixd_unknown_local_routes{kind="blackhole"}` and left untouched.
 
 #### Leased blackholes
@@ -1720,9 +1726,11 @@ customer. Such a playbook matches nothing until the inventory has the entry. It
 is a warning because you can update the inventory later.
 
 If the selected playbook's action is refused by a guardrail, the event is
-refused. prefixd does not try the next playbook. The only fallback is from
-`udp_amplification` to [`udp_flood`](#multi-rule-steps-udp-amplification), and
-the `udp_flood` playbooks apply their own matchers to the event.
+refused. prefixd does not try the next playbook, but a
+[smaller rule that already works](#keep-a-working-rule-after-a-refusal) can be
+renewed. The only fallback is from `udp_amplification` to
+[`udp_flood`](#multi-rule-steps-udp-amplification), and the `udp_flood`
+playbooks apply their own matchers to the event.
 
 With correlation enabled, the selected playbook's
 [overrides](#per-playbook-correlation-overrides) gate the event. If a signal
@@ -1803,6 +1811,10 @@ copy that covers its original, do one of these in the same edit:
 - Narrow the original and move it above the copy. Narrowing it where it is
   doesn't help, because the copy still covers it.
 
+To keep the original as an observer after the swap, first save the promoted copy
+without the original. Then add the original back above the copy with
+`mode: observe` in a second save.
+
 **This version does not record what an observing playbook would have done.** To
 see that for one sample event, use the [event preview](api.md#preview-an-attack-event),
 which lists observing playbooks separately. At most eight playbooks can observe
@@ -1814,9 +1826,10 @@ polices, or nothing may match at all. Startup, reload and `--check` warn about
 every observing playbook and name what may take over. They compare matchers
 only, so a warning can name a playbook that no event reaches. A
 [`PUT`](api.md#update-playbooks) that switches a playbook to observe needs a
-confirmation when a discard or blackhole playbook may take over, and can't
-change other playbooks in the same save. In a hand edit, make the switch on its
-own too: a reload can't name a playbook that was also renamed.
+confirmation when a discard or blackhole playbook may take over. Each save can
+move one playbook, and can't change the policy, name or order of enforced ones
+at the same time. In a hand edit, reload after each switch too: a reload can't
+name a playbook that was also renamed.
 
 Changing the mode does not withdraw rules the playbook already created. They
 stay until they expire or are withdrawn. Other events for the same rule can
@@ -1834,23 +1847,25 @@ and says that prefixd does not yet record what an observing playbook would have
 done with live reports. The Administration **Status** tab lists observing
 playbooks from health detail.
 
-Switching an enforced playbook to **Observe** is its own save and moves one
-playbook at a time; the dashboard refuses several switches in one save. If the
-draft has other edits, the dashboard keeps the draft and says to save those
-changes first. Before saving, the dashboard asks the controller to check the switch
-(`check_only`) and shows a confirmation dialog with the playbooks that may
-take over and their actions, whether nothing may match, and the active rules
-that stay up with their expiry. A null rule result says the controller could
-not check, not zero. When a discard or blackhole playbook may take over, the
-operator must tick a confirmation naming that pair; the save sends exactly the
-checked pairs in `confirm_takeover`. If the controller answers `409
+Switching an enforced playbook to **Observe** is its own save. A controller
+that refuses a second switch or a save that also changes another playbook's
+policy, name or order returns `400`; the dashboard shows that message as sent
+and keeps the draft. Before saving, the dashboard asks the controller to check
+the switch (`check_only`) and shows a confirmation dialog with the playbooks
+that may take over and their actions, whether nothing may match, and the active
+rules that stay up with their expiry. A null rule result says the controller
+could not check, not zero. When a discard or blackhole playbook may take over,
+the operator must tick a confirmation naming that pair; the save sends exactly
+the checked pairs in `confirm_takeover`. If the controller answers `409
 takeover_unconfirmed`, the dashboard shows the new list and asks again. Any
 edit or a new configuration revision clears the confirmation.
 
 Switching an observing playbook to **Enforce** applies to new reports. An
 attack already running gets no rule if its detector keeps sending the same
 event ID. If the enforced playbook now covers an existing one, the controller
-refuses the save and the dashboard shows its message.
+refuses the save and the dashboard shows its message. The sample preview lists
+observing playbooks separately and marks a trial `too_large` only when its
+rules exceed the 256-rule preview limit; other refusals show their reason.
 
 This example gives one customer a higher police rate, adds a blackhole when
 FastNetMon reports a very large attack on that customer, and polices everything
@@ -1894,6 +1909,50 @@ A blackhole is a separate rule, so the example works for an attack that ramps
 up: the large event creates the blackhole next to the police rule. Use a floor
 to choose between `police` and `discard`, or between two rates, only when the
 first event already reports the size that should decide.
+
+#### Keep a working rule after a refusal
+
+The selected playbook's rule can also be refused outright, such as a portless
+`discard`, or a blackhole over its quota. The refusal stays the answer, and no
+other playbook is tried. If the ban created and extended nothing, prefixd renews
+the smaller police rule that the attack already earned, so it doesn't expire
+while the attack goes on. The [conditions for a waiting
+playbook](#match-criteria) all apply, with these
+differences:
+
+- The refusal must be about the larger rule itself: its action, TTL, lifetime,
+  ports, match, quota or creation rate, or a blackhole that is disabled or
+  invalid. A safelisted or unowned destination, a denied source or prefix, a
+  pause, a conflict with another rule, a shutdown, a lost fence and any server
+  error renew nothing. In an event with several rules, every refusal must
+  qualify.
+- With correlation on, the smaller playbook's gate counts the open signal group,
+  the cached corroborating signals and this event, each once. If the group
+  or a cached signal ends while prefixd reads them, nothing is renewed.
+  An event refused before correlation isn't stored and joins no group.
+- With correlation off there is no gate, and the rule may have been created
+  without one. The other conditions hold. The rule's last event must still be
+  from the same source and not resolved, because that event's unban is what ends
+  the rule.
+- The rule must match the ports the event reports. If none of them are allowed,
+  or the smaller playbook would now produce a rule for other ports, nothing is
+  renewed.
+
+The playbooks and correlation settings that decided the ban also decide the
+renewal. A change you save meanwhile applies to the next event.
+
+The rule keeps its last event, so an unban that names the larger alert, as
+Alertmanager's does, leaves the rule alone. An unban for the host doesn't name an
+alert: single and batch events, FastNetMon host unbans and generic webhooks still
+withdraw the rule when the larger attack ends.
+
+The answer and the `reject` audit entry name the renewed rule in
+[`details.renewed`](api.md#rule-renewed-after-a-refusal). If the renewal would
+pass `max_lifetime_seconds`, or fails before the database commits it, the rule
+keeps its expiry and the event gets the plain refusal. If the database's reply
+to the commit is lost, the answer is also the plain refusal, but the expiry may
+have moved. The audit entry then has `renewal_unconfirmed` with the mitigation
+ID; check the rule's `expires_at`.
 
 #### Test playbooks before you save them
 

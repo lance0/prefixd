@@ -2675,6 +2675,7 @@ export interface PreviewRule {
 
 export interface ObservedPreview {
   playbook: string
+  /** `too_large` only when its rules exceed the 256-rule preview limit. */
   status: "selected" | "refused" | "too_large"
   code: string | null
   thresholds: {

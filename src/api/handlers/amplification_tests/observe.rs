@@ -326,10 +326,38 @@ async fn an_observing_trial_over_the_preview_limit_is_marked() {
     assert_eq!(observed, expected);
 }
 
-/// Simulations are not live rules, and a record that cannot be read is counted
-/// apart instead of being dropped.
+/// Only the rule limit makes a trial `too_large`. A trial that policy refuses,
+/// here an IPv6 sample under an IPv4-only VPN default, keeps its code.
 #[tokio::test]
-async fn a_switch_report_leaves_out_simulations_and_counts_unreadable_records() {
+async fn a_refused_trial_is_not_called_too_large() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = fixture(OperationMode::Enforced, |settings, playbooks| {
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.bgp = crate::config::parse_yaml(
+            "mode: mock\nlocal_asn: 64500\nrouter_id: 192.0.2.1\ndefault_scope: TRANSIT\nvpn_scopes:\n  TRANSIT: {family: ipv4, rd: '64500:40', route_targets: ['64500:777']}\n",
+        )
+        .unwrap();
+        *playbooks = Playbooks::from_yaml(GATED).unwrap();
+    });
+    let victim = "2001:db8::10";
+    f.state.inventory.write().await.customers[0].prefixes = vec!["2001:db8::/32".into()];
+    let sample = serde_json::json!({
+        "event": {"source": "a", "victim_ip": victim, "vector": "udp_flood"},
+        "policy": {"kind": "loaded"},
+    });
+    let report = preview(&f, &sample).await;
+    let policy = &report["policy"];
+    assert_eq!(policy["status"], "refused", "{report}");
+    let observed = &policy["observed"][0];
+    assert_eq!(observed["status"], "refused", "{report}");
+    assert_eq!(observed["code"], "validation_failed", "{report}");
+    assert_eq!(observed["code"], policy["code"], "{report}");
+}
+
+/// Simulations are not live rules. A rule that no record attributes is counted
+/// apart unless it is a manual one.
+#[tokio::test]
+async fn a_switch_report_leaves_out_simulations_and_counts_unattributed_rules() {
     use crate::domain::StoredPolicyDecision;
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let f = fixture(OperationMode::Enforced, |_, _| {});
@@ -341,6 +369,13 @@ async fn a_switch_report_leaves_out_simulations_and_counts_unreadable_records() 
     unreadable.policy_decision = Some(StoredPolicyDecision::Unreadable(serde_json::json!({})));
     let mut manual = real.clone();
     manual.policy_decision = None;
+    manual.vector = AttackVector::Unknown;
+    manual.reason = "operator request".into();
+    // Admitted before records existed, also by an `unknown` playbook.
+    let mut older = real.clone();
+    older.policy_decision = None;
+    let mut older_unknown = older.clone();
+    older_unknown.vector = AttackVector::Unknown;
     let running = f.state.playbooks.read().await.value.clone();
     set_mode(&f, "udp_flood_police", PlaybookMode::Observe).await;
     let new = f.state.playbooks.read().await.value.clone();
@@ -349,11 +384,62 @@ async fn a_switch_report_leaves_out_simulations_and_counts_unreadable_records() 
         let reports = crate::api::handlers::observe::report_switches(switches.clone(), &[], live);
         serde_json::to_value(&reports[0]).unwrap()
     };
-    let found = report(Some(&[real, simulated, unreadable, manual]));
+    let found = report(Some(&[
+        real,
+        simulated,
+        unreadable,
+        manual,
+        older,
+        older_unknown,
+    ]));
     assert_eq!(found["live_rule_count"], 1);
-    assert_eq!(found["unattributed_rule_count"], 1);
+    assert_eq!(found["unattributed_rule_count"], 3);
     let unread = report(None);
     for field in ["live_rules", "live_rule_count", "unattributed_rule_count"] {
         assert!(unread[field].is_null(), "{field}");
     }
+}
+
+/// A check answers with the list, revision and load time of one moment, also
+/// when another save lands while it reads the live rules.
+#[tokio::test]
+async fn a_check_answers_from_one_snapshot() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(GATED);
+    let app = crate::api::create_test_router(f.state.clone());
+    let loaded_at = *f.state.playbooks_loaded_at.read().await;
+    let (mut books, revision) = {
+        let guard = f.state.playbooks.read().await;
+        let books = guard.value.clone().with_explicit_modes();
+        (books, guard.revision.clone())
+    };
+    books.playbooks[1].mode = Some(PlaybookMode::Observe);
+    let body = serde_json::json!({
+        "playbooks": books.playbooks, "revision": revision, "check_only": true,
+    });
+    let pause = Arc::new(MockPause::default());
+    *f.repo.after_active_read.lock().unwrap() = Some(pause.clone());
+    let save = async {
+        pause.entered.notified().await;
+        let mut guard = f.state.playbooks.write().await;
+        guard.value.playbooks.clear();
+        guard.revision = "later".into();
+        *f.state.playbooks_loaded_at.write().await = loaded_at + chrono::Duration::hours(1);
+        pause.release.notify_one();
+    };
+    let request = Request::put("/v1/config/playbooks")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let both = async { tokio::join!(app.oneshot(request), save) };
+    let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+        .await
+        .expect("the live read is held and released");
+    let bytes = axum::body::to_bytes(response.unwrap().into_body(), 1 << 20).await;
+    let answer: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    assert_eq!(answer["revision"], revision, "{answer}");
+    assert_eq!(answer["total_playbooks"], 2, "{answer}");
+    assert_eq!(answer["loaded_at"], loaded_at.to_rfc3339(), "{answer}");
 }

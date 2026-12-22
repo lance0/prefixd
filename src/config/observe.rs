@@ -86,12 +86,20 @@ impl Playbook {
 
     /// The same name and policy, whatever the modes.
     fn same_except_mode(&self, other: &Self) -> bool {
-        let mode = None;
-        let bare = |book: &Self| Self {
-            mode,
-            ..book.clone()
-        };
-        bare(self) == bare(other)
+        // Without `..`, so a new field has to be placed here.
+        let Self {
+            name,
+            mode: _,
+            match_criteria,
+            correlation,
+            unban_hold_seconds,
+            steps,
+        } = self;
+        *name == other.name
+            && *match_criteria == other.match_criteria
+            && *correlation == other.correlation
+            && *unban_hold_seconds == other.unban_hold_seconds
+            && *steps == other.steps
     }
 
     fn first_action(&self) -> &'static str {
@@ -192,30 +200,23 @@ impl Playbooks {
             .collect()
     }
 
-    /// Whether `new` moves a playbook to observe, or adds or edits an observing
-    /// one, and also changes what the others enforce. A moved playbook could
-    /// then hide behind a rename or an edit, so no report would name it.
+    /// Whether a switch to observe in `new` is not alone. A second one, or a
+    /// rename or edit of an enforced playbook next to a new or edited observing
+    /// one, could hide where a playbook's reports go.
     pub(crate) fn mixes_a_switch(&self, new: &Self) -> bool {
         let known = |book: &Playbook| self.observing().any(|old| old.same_except_mode(book));
         if new.observing().all(known) {
             return false;
         }
-        let enforced = |name: &str| self.enforced_named(name).is_some();
-        let kept: Vec<_> = new
+        let switched = |book: &&Playbook| self.enforced_named(&book.name).is_some();
+        let mut kept = new
             .playbooks
             .iter()
-            .filter(|book| !book.is_observing() || enforced(&book.name))
-            .collect();
-        let running: Vec<_> = self
-            .playbooks
-            .iter()
-            .filter(|b| !b.is_observing())
-            .collect();
-        kept.len() != running.len()
-            || !kept
-                .iter()
-                .zip(&running)
-                .all(|(new, old)| new.same_except_mode(old))
+            .filter(|book| !book.is_observing() || switched(book));
+        let mut running = self.playbooks.iter().filter(|book| !book.is_observing());
+        new.observing().filter(switched).count() > 1
+            || !running.all(|old| kept.next().is_some_and(|new| new.same_except_mode(old)))
+            || kept.next().is_some()
     }
 
     /// Playbooks in both lists whose mode differs, with the new mode. Audit
@@ -238,11 +239,8 @@ impl Playbooks {
         new: &Self,
         changes: &[(String, PlaybookMode)],
     ) -> Vec<ObserveSwitch> {
-        let switched = |book: &Playbook| {
-            let moved =
-                |(name, mode): &(String, _)| *name == book.name && *mode == PlaybookMode::Observe;
-            changes.iter().any(moved)
-        };
+        let switched =
+            |book: &Playbook| changes.contains(&(book.name.clone(), PlaybookMode::Observe));
         let books = self.playbooks.iter().enumerate();
         books
             .filter(|(_, book)| switched(book))

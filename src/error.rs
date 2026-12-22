@@ -691,6 +691,11 @@ pub enum PrefixdError {
     #[error("withdrawal commit outcome unknown")]
     WithdrawalCommitUnknown(#[source] sqlx::Error),
 
+    /// The COMMIT reply of this mitigation's extension was lost, so its expiry may
+    /// have moved.
+    #[error("extension commit outcome unknown for mitigation {0}")]
+    ExtensionCommitUnknown(Uuid),
+
     /// Automatic mitigations are paused at this POP (ADR 039), so this detector
     /// rule was not created or extended. Not a failure: the ban path records the
     /// event as `paused`, or as partial when an earlier rule was admitted.
@@ -736,6 +741,14 @@ pub enum PrefixdError {
     #[error("guardrail violation: {0}")]
     GuardrailViolation(GuardrailError),
 
+    /// A detector ban's refusal, unchanged, with the smaller rule that was
+    /// renewed instead of lapsing. Built last, only for the answer.
+    #[error("{refusal}")]
+    RefusedAndRenewed {
+        refusal: Box<PrefixdError>,
+        renewed: serde_json::Value,
+    },
+
     // Policy errors
     #[error("no playbook found for vector: {0}")]
     NoPlaybookFound(String),
@@ -758,6 +771,9 @@ pub enum PrefixdError {
 
     #[error("{0} RPC deadline exceeded; announcement outcome unconfirmed")]
     BgpAddTimeout(&'static str),
+
+    #[error("{0} RPC read deadline exceeded; no mutation was dispatched")]
+    BgpReadTimeout(&'static str),
 
     #[error("BGP withdrawal failed: {0}")]
     BgpWithdrawalFailed(String),
@@ -941,12 +957,51 @@ impl PrefixdError {
             Self::Database(_)
             | Self::ReadStatementLimit(_)
             | Self::WithdrawalCommitUnknown(_)
+            | Self::ExtensionCommitUnknown(_)
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
                     .to_string()
             }
             _ => self.to_string(),
+        }
+    }
+
+    /// Whether this refused only the rule the event selected, so a smaller rule
+    /// that already works for the same attack may be renewed. Every guardrail
+    /// chooses here: one that protects the destination or denies the source, the
+    /// prefix or the ownership must answer `false`.
+    pub(crate) fn spares_smaller_rule(&self) -> bool {
+        use GuardrailError::*;
+        match self {
+            Self::GuardrailViolation(reason) => match reason {
+                InvalidAction(_)
+                | TtlRequired
+                | TtlOutOfBounds { .. }
+                | LifetimeCapExceeded { .. }
+                | TooManyPorts { .. }
+                | TooManySourcePorts { .. }
+                | InvalidMatch { .. }
+                | FragmentMatchNotAllowed
+                | PacketLengthMatchNotAllowed
+                | TcpFlagsMatchNotAllowed
+                | QuotaExceeded { .. }
+                | NewMitigationRateExceeded { .. }
+                | NoAllowedPorts
+                | DestinationPortsRequired
+                | BlackholeDisabled
+                | InvalidBlackhole { .. } => true,
+                PrefixLengthViolation { .. }
+                | Safelisted { .. }
+                | NotOwned { .. }
+                | SrcPrefixNotAllowed
+                | DetectorPrefixNotAllowed
+                | DetectorPrefixSourceNotAllowed { .. }
+                | PrefixMatchRequiresPorts
+                | PrefixBlackholeNotAllowed
+                | BlackholeSourceNotAllowed { .. } => false,
+            },
+            _ => false,
         }
     }
 
@@ -976,13 +1031,16 @@ impl PrefixdError {
                 ApiErrorCode::LookupUnavailable
             }
             Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
-            Self::StorageUnavailable => ApiErrorCode::StorageUnavailable,
+            Self::StorageUnavailable | Self::ExtensionCommitUnknown(_) => {
+                ApiErrorCode::StorageUnavailable
+            }
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,
             Self::AutomationStateUnavailable(_) => ApiErrorCode::AutomationStateUnavailable,
             Self::DuplicateEvent { .. } => ApiErrorCode::DuplicateEvent,
             Self::GuardrailViolation(error) => guardrail_code(error),
+            Self::RefusedAndRenewed { refusal, .. } => refusal.code(),
             Self::UnsupportedFlowSpecScope { .. } => ApiErrorCode::UnsupportedFlowspecScope,
             Self::NoPlaybookFound(_) => ApiErrorCode::NoPlaybookFound,
             Self::Internal(_)
@@ -995,6 +1053,7 @@ impl PrefixdError {
             | Self::LeaseReadTimeout
             | Self::BgpAnnouncementFailed(_)
             | Self::BgpAddTimeout(_)
+            | Self::BgpReadTimeout(_)
             | Self::BgpWithdrawalFailed(_)
             | Self::BgpSessionError { .. }
             | Self::Migration(_)
@@ -1044,6 +1103,7 @@ fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
 #[cfg(test)]
 mod tests {
     use super::{ApiErrorCode, ConflictCause, ForbiddenCause, PrefixdError, UnauthorizedCause};
+    use crate::domain::{FlowSpecActionError, FlowSpecMatchError};
     use axum::http::StatusCode;
 
     fn check_dashboard_registry(path: &str, codes: impl Iterator<Item = ApiErrorCode>) {
@@ -1086,6 +1146,113 @@ mod tests {
                     && !code.confirms_withdrawal_refusal(code.status())
             }),
         );
+    }
+
+    /// One row per guardrail. A refusal that protects the destination or denies
+    /// the source, the prefix or the ownership never keeps a smaller rule.
+    #[test]
+    fn each_refusal_reason_decides_whether_a_smaller_rule_is_renewed() {
+        use super::GuardrailError::*;
+        let source_name = String::from("a");
+        let rows = [
+            (InvalidAction(FlowSpecActionError::MissingPoliceRate), true),
+            (TtlRequired, true),
+            (
+                TtlOutOfBounds {
+                    ttl: 1,
+                    min: 2,
+                    max: 3,
+                },
+                true,
+            ),
+            (LifetimeCapExceeded { max_seconds: 1 }, true),
+            (TooManyPorts { count: 2, max: 1 }, true),
+            (TooManySourcePorts { count: 2, max: 1 }, true),
+            (
+                InvalidMatch {
+                    reason: FlowSpecMatchError::RequiresUdp,
+                },
+                true,
+            ),
+            (FragmentMatchNotAllowed, true),
+            (PacketLengthMatchNotAllowed, true),
+            (TcpFlagsMatchNotAllowed, true),
+            (
+                QuotaExceeded {
+                    quota_type: "pop".into(),
+                    current: 1,
+                    max: 1,
+                },
+                true,
+            ),
+            (NewMitigationRateExceeded { current: 1, max: 1 }, true),
+            (NoAllowedPorts, true),
+            (DestinationPortsRequired, true),
+            (BlackholeDisabled, true),
+            (
+                InvalidBlackhole {
+                    reason: "no next hop".into(),
+                },
+                true,
+            ),
+            (
+                PrefixLengthViolation {
+                    len: 24,
+                    min: 32,
+                    max: 32,
+                },
+                false,
+            ),
+            (
+                Safelisted {
+                    ip: "203.0.113.10".into(),
+                },
+                false,
+            ),
+            (
+                NotOwned {
+                    ip: "203.0.113.10".into(),
+                },
+                false,
+            ),
+            (SrcPrefixNotAllowed, false),
+            (DetectorPrefixNotAllowed, false),
+            (
+                DetectorPrefixSourceNotAllowed {
+                    source_name: source_name.clone(),
+                },
+                false,
+            ),
+            (PrefixMatchRequiresPorts, false),
+            (PrefixBlackholeNotAllowed, false),
+            (BlackholeSourceNotAllowed { source_name }, false),
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for (reason, renews) in rows {
+            let error = PrefixdError::GuardrailViolation(reason);
+            codes.insert(error.code().status().as_u16());
+            assert_eq!(error.spares_smaller_rule(), renews, "{error}");
+        }
+        assert_eq!(codes, [422].into());
+        for error in [
+            PrefixdError::ShuttingDown,
+            PrefixdError::Standby,
+            PrefixdError::FenceLost,
+            PrefixdError::AutomationPaused,
+            PrefixdError::AutomationChanged,
+            PrefixdError::BanAdmissionChanged,
+            PrefixdError::StorageUnavailable,
+            PrefixdError::DatabaseBudgetExceeded,
+            PrefixdError::InvalidRequest("bad".into()),
+            PrefixdError::RetiredAtAdmission("another owner".into()),
+            PrefixdError::PendingWithdrawal { route: "blackhole" },
+            PrefixdError::conflict(ConflictCause::DryRunOwner, "simulation"),
+            PrefixdError::Internal("bug".into()),
+            PrefixdError::Config("the speaker cannot carry it".into()),
+            PrefixdError::ExtensionCommitUnknown(uuid::Uuid::nil()),
+        ] {
+            assert!(!error.spares_smaller_rule(), "{error}");
+        }
     }
 
     #[test]

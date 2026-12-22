@@ -2466,6 +2466,8 @@ struct UnicastFake {
     /// rustbgpd's release fence does, and signal `held`.
     holds_unopted: Arc<std::sync::atomic::AtomicBool>,
     held: Arc<tokio::sync::Notify>,
+    /// Return each matching row twice, as an ambiguous multi-path key.
+    duplicate: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The fake daemon's one live generation.
@@ -2696,14 +2698,22 @@ impl pb::rib_service_server::RibService for UnicastFake {
             request.page_token[5..].parse().unwrap()
         };
         let ipv4 = request.afi_safi == pb::AddressFamily::Ipv4Unicast as i32;
-        let family: Vec<_> = self
+        let mut family: Vec<_> = self
             .paths
             .lock()
             .unwrap()
             .iter()
             .filter(|path| path.prefix.contains('.') == ipv4)
+            .filter(|path| {
+                request.prefix_filter.is_empty()
+                    || (path.prefix == request.prefix_filter
+                        && path.prefix_length == request.prefix_filter_length)
+            })
             .cloned()
             .collect();
+        if self.duplicate.load(SeqCst) && family.len() == 1 {
+            family.push(family[0].clone());
+        }
         let routes = family
             .get(index)
             .map(|path| {
@@ -2937,6 +2947,134 @@ async fn blackhole_read_back_pages_to_completion_in_both_families() {
         fake.mode.store(mode, SeqCst);
         assert!(speaker.list_blackholes().await.is_err());
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn blackhole_key_read_uses_an_exact_prefix_filter_and_shared_read_checks() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let routes = seed_blackholes(&speaker).await;
+    assert_eq!(
+        speaker.read_blackhole(&routes[0]).await.unwrap(),
+        BlackholeRouteRead::Same
+    );
+    assert_eq!(
+        speaker.read_blackhole(&routes[2]).await.unwrap(),
+        BlackholeRouteRead::Same
+    );
+    let absent = blackhole("192.0.2.99/32", "192.0.2.66", 1);
+    assert_eq!(
+        speaker.read_blackhole(&absent).await.unwrap(),
+        BlackholeRouteRead::Absent
+    );
+    let listed = fake.listed.lock().unwrap().clone();
+    assert_eq!(listed.len(), 3);
+    for request in [&listed[0], &listed[2]] {
+        assert_eq!(request.neighbor_address, "0.0.0.0");
+        assert_eq!(request.afi_safi, pb::AddressFamily::Ipv4Unicast as i32);
+        assert_eq!(request.prefix_filter_length, 32);
+        assert!(!request.longer_prefixes);
+        assert!(request.accept_releasing);
+        assert!(request.page_size > 0);
+    }
+    assert_eq!(listed[0].prefix_filter, "192.0.2.1");
+    assert_eq!(listed[2].prefix_filter, "192.0.2.99");
+    assert_eq!(listed[1].afi_safi, pb::AddressFamily::Ipv6Unicast as i32);
+    assert_eq!(listed[1].prefix_filter, "2001:db8::1");
+    assert_eq!(listed[1].prefix_filter_length, 128);
+    server.abort();
+}
+#[tokio::test]
+async fn blackhole_key_read_classifies_changed_foreign_expired_unrecognized_and_ambiguous() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let route = blackhole("192.0.2.1/32", "192.0.2.66", 1);
+    speaker
+        .announce_blackhole(&route, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    assert_eq!(
+        speaker.read_blackhole(&route).await.unwrap(),
+        BlackholeRouteRead::Same
+    );
+    let changed = blackhole("192.0.2.1/32", "192.0.2.67", 1);
+    speaker
+        .announce_blackhole(&changed, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    assert_eq!(
+        speaker.read_blackhole(&route).await.unwrap(),
+        BlackholeRouteRead::Changed
+    );
+    let leased = blackhole("192.0.2.5/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
+    speaker
+        .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    assert_eq!(
+        speaker.read_blackhole(&leased).await.unwrap(),
+        BlackholeRouteRead::Same
+    );
+    assert_eq!(
+        speaker
+            .read_blackhole(&leased.clone().with_owner(""))
+            .await
+            .unwrap(),
+        BlackholeRouteRead::Foreign
+    );
+    let expiring = blackhole("192.0.2.2/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
+    speaker
+        .announce_leased_blackhole(&expiring, 60, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    fake.mode.store(LEASE_EXPIRED, SeqCst);
+    assert_eq!(
+        speaker.read_blackhole(&expiring).await.unwrap(),
+        BlackholeRouteRead::Expired
+    );
+    fake.mode.store(0, SeqCst);
+    let unrecognized = blackhole("192.0.2.12/32", "192.0.2.66", 1);
+    speaker
+        .announce_blackhole(&unrecognized, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    fake.mode.store(100, SeqCst);
+    assert_eq!(
+        speaker.read_blackhole(&unrecognized).await.unwrap(),
+        BlackholeRouteRead::Changed
+    );
+    fake.mode.store(0, SeqCst);
+    fake.duplicate.store(true, SeqCst);
+    assert_eq!(
+        speaker.read_blackhole(&route).await.unwrap(),
+        BlackholeRouteRead::Ambiguous
+    );
+    server.abort();
+}
+#[tokio::test]
+async fn blackhole_key_read_rejects_partial_or_malformed_reads() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let route = blackhole("192.0.2.1/32", "192.0.2.66", 1);
+    speaker
+        .announce_blackhole(&route, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    fake.duplicate.store(true, SeqCst);
+    fake.mode.store(ABORT_SECOND_PAGE, SeqCst);
+    assert!(speaker.read_blackhole(&route).await.is_err());
+    fake.mode.store(VERSION_CHANGES, SeqCst);
+    assert!(speaker.read_blackhole(&route).await.is_err());
+    fake.duplicate.store(false, SeqCst);
+    for mode in [WRONG_TOTAL, NO_PAGE_VERSION, LIST_UNIMPLEMENTED] {
+        fake.mode.store(mode, SeqCst);
+        assert!(speaker.read_blackhole(&route).await.is_err(), "mode {mode}");
+    }
+    fake.mode.store(200, SeqCst);
+    let malformed = blackhole("192.0.2.2/32", "192.0.2.66", 1);
+    speaker
+        .announce_blackhole(&malformed, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    assert!(speaker.read_blackhole(&malformed).await.is_err());
     server.abort();
 }
 

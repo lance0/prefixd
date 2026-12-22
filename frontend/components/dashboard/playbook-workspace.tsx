@@ -8,7 +8,7 @@ import { useConfigDraft } from "@/hooks/use-config-draft"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { ApiError, getConfigPlaybooks, serverErrors, updatePlaybooks, type ConfigPlaybook, type ConfigPlaybooksResponse, type ConfirmedTakeover, type ObserveSwitchReport } from "@/lib/api"
 import { conflictReasonOf, toYaml } from "@/lib/config-revision"
-import { hasOtherChangesForObserveSwitch, mixesObserveSave, ONE_OBSERVE_SWITCH, OBSERVE_SWITCH_OWN_SAVE, playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
+import { playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
 import { ConfigAlerts } from "./config-alerts"
 import { ObservingPlaybooksSummary } from "./playbook-observe-summary"
 import { PlaybookEditor, type EditorDraft } from "./playbook-editor"
@@ -118,10 +118,9 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
       const loaded = withExplicitModes(shown.playbooks)
       const switching = playbooksSwitchingToObserve(loaded, playbooks)
 
-      if (switching.length > 1) throw new Error(ONE_OBSERVE_SWITCH)
-
       if (switching.length > 0) {
-        if (hasOtherChangesForObserveSwitch(loaded, playbooks, switching)) throw new Error(OBSERVE_SWITCH_OWN_SAVE)
+        // A second switch or another playbook change is the controller's 400
+        // refusal; let that message reach the editor as sent.
         const revision = doc.base?.revision ?? data.revision
         setChecking(true)
         let checked: ConfigPlaybooksResponse
@@ -148,8 +147,6 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
         return false
       }
-
-      if (mixesObserveSave(loaded, playbooks)) throw new Error(OBSERVE_SWITCH_OWN_SAVE)
 
       if (!(await doc.save((revision) => updatePlaybooks(playbooks, revision)))) return false
       setRound((previous) => previous + 1)

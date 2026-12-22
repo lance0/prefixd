@@ -5078,6 +5078,13 @@ impl prefixd::bgp::BlackholeSpeaker for CreationSpeaker {
     async fn list_blackholes(&self) -> prefixd::error::Result<prefixd::bgp::BlackholeInventory> {
         self.inner.list_blackholes().await
     }
+
+    async fn read_blackhole(
+        &self,
+        route: &prefixd::bgp::BlackholeRoute,
+    ) -> prefixd::error::Result<prefixd::bgp::BlackholeRouteRead> {
+        self.inner.read_blackhole(route).await
+    }
 }
 
 #[async_trait::async_trait]

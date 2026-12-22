@@ -285,8 +285,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Set `mode: observe` on a playbook to keep it out of every real decision.
   Before a switch to observe, prefixd names the playbooks that may take over,
   or that nothing may match, and lists the live rules that stay. A save needs a
-  confirmation when a discard or blackhole playbook may take over, and can't
-  change other playbooks at the same time. The event
+  confirmation when a discard or blackhole playbook may take over, and moves
+  one playbook at a time without other changes to enforced ones. The event
   preview shows what an observing playbook would send. This version does not
   record what it would have done with real events.
 - **Choose observe or enforce for a playbook in the dashboard.** In
@@ -294,15 +294,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
   counts observing playbooks and notes that live reports are not recorded yet.
-  Switching to observe moves one playbook at a time; a save with several
-  switches is refused. The switch checks the takeover list first, shows what may take over,
-  whether nothing may match, and the active rules that stay with their expiry,
-  and asks for a confirmation for each discard or blackhole takeover. A
+  A save that makes a second switch or changes another playbook is refused by
+  the controller, and the dashboard shows that message and keeps the draft.
+  The switch checks the takeover list first, shows what may take over, whether
+  nothing may match, and the active rules that stay with their expiry, and asks
+  for a confirmation for each discard or blackhole takeover. A
   `takeover_unconfirmed` reply shows the new list and asks again; edits and new
   revisions clear the confirmation. Switching to enforce explains that new
   reports only apply and shows the controller's coverage refusal. The sample
-  preview lists observing playbooks separately after the real result and marks
-  trials over the rule limit as too large. The Administration **Status** tab
+  preview lists observing playbooks separately after the real result; it marks
+  a trial too large only when its rules exceed the 256-rule preview limit, and
+  shows other refusals with their reason. The Administration **Status** tab
   lists observing playbooks.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
@@ -744,6 +746,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A working rule no longer expires because a larger rule was refused.** When
+  an attack grew into a playbook whose rule was refused, such as a portless
+  `discard` or a blackhole over its quota, the smaller police rule ran out while
+  the attack went on. prefixd now
+  [renews it](docs/reference/configuration.md#keep-a-working-rule-after-a-refusal)
+  if current policy would still produce it. The refusal keeps its status, `code`
+  and `error`; `details.renewed` in the answer and the audit entry names the
+  rule. If the database doesn't confirm the renewal, the audit entry has
+  `renewal_unconfirmed` instead.
+- **Orphan blackhole cleanup verifies the exact local route before deleting it.**
+  A blackhole withdrawn while reconciliation walked the speaker inventory could
+  be deleted and audited a second time. Cleanup now rereads that one local
+  path under the lifecycle lock before dispatch: an identical route is deleted
+  and audited once, an absent route is already gone with no audit, and a
+  changed, foreign, expired or ambiguous route is left untouched. A failed,
+  partial or timed-out read deletes nothing and retries on the next pass; a
+  timed-out read also skips the remaining orphan candidates for that pass,
+  while the rest of the pass still runs.
 - **TTL expiry no longer waits for a long FlowSpec or blackhole repair pass to
   finish.** During a long repair pass, a due-expiry check runs between repair
   candidates at most once per second outside the lifecycle lock. Orphan cleanup
