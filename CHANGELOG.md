@@ -11,9 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
   18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
-  the base file. The first full `up` recreates the database container.
-  [Move to 18 separately](docs/how-to/upgrading.md#postgresql-16-to-18);
-  changing the selector alone does not migrate data.
+  the base file. The first full `up` recreates the database container. The move
+  lists extra databases, roles, settings, extensions and schemas and stops
+  before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
+  shows how to carry roles and settings before the restore. Changing the
+  selector alone does not migrate data.
 - **[Check expiry before migration 033](docs/how-to/upgrading.md#corroboration-and-migration-033).**
   The next new report must meet the current corroboration gate. Older
   passes do not identify the policy that earned them.

@@ -26,6 +26,9 @@ elif [[ ${PREFIXD_PG_RESTORE:-} == 1 ]]; then
     touch "$root/.restoring"
     docker-enforce-initdb.sh </dev/null
     gosu postgres pg_ctl -w start -o "-c listen_addresses=''"
+    if [[ -s /tmp/prefixd-pre-restore.sql ]]; then
+        gosu postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd < /tmp/prefixd-pre-restore.sql
+    fi
     pg_restore --exit-on-error --single-transaction -U prefixd -d prefixd
     gosu postgres pg_ctl -w stop
     mv "$root/.restoring" "$root/.restored"

@@ -28,12 +28,45 @@ case "$args" in
             for _ in $(seq 300); do [[ -e "$FAKE_LOG.release" ]] && break; sleep 0.1; done
         fi
         echo "name: prefixd"
+        echo "services:"
+        echo "  postgres:"
+        echo "    environment:"
+        echo "      POSTGRES_DB: prefixd"
+        if [[ -n "${FAKE_PGDATA:-}" ]]; then
+            echo "      PGDATA: $FAKE_PGDATA"
+        fi
+        echo "    image: postgres:16.16-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
         echo "    volumes:"
         if [[ -n "${FAKE_CUSTOM_STORAGE:-}" && "$args" != *"-f docker-compose.yml"* ]]; then
             echo "      - type: bind"
+            echo "        source: /custom/storage"
+            echo "        target: /var/lib/postgresql/data"
         else
             echo "      - type: volume"
-        fi ;;
+            echo "        source: postgres-data"
+            echo "        target: /var/lib/postgresql/data"
+            echo "        volume:"
+            echo "          nocopy: true"
+        fi
+        echo "      - type: volume"
+        echo "        source: postgres-data"
+        echo "        target: /pg16"
+        echo "        read_only: true"
+        echo "      - type: volume"
+        echo "        source: postgres18-data"
+        echo "        target: /pg18"
+        echo "        read_only: true"
+        if [[ -n "${FAKE_INIT_MOUNT:-}" && "$args" != *"-f docker-compose.yml"* ]]; then
+            echo "      - type: bind"
+            echo "        source: /project/init.sql"
+            echo "        target: /docker-entrypoint-initdb.d/proof.sql"
+            echo "        read_only: true"
+        fi
+        echo "volumes:"
+        echo "  postgres-data:"
+        echo "    name: prefixd_postgres-data"
+        echo "  postgres18-data:"
+        echo "    name: prefixd_postgres18-data" ;;
     "compose"*"config --services"*)
         # The script must ask what .env alone selects.
         [[ -z "${COMPOSE_PROFILES+set}" ]] || { echo "shell COMPOSE_PROFILES leaked" >&2; exit 98; }
@@ -577,6 +610,17 @@ class EnvFile(Harness):
         self.assertEqual(
             self.env_file().read_text(), "POSTGRES_PASSWORD=kept\nCOMPOSE_PROFILES=rustbgpd\n"
         )
+
+    def test_init_mount_is_not_custom_storage(self):
+        result = self.run_script("env", "rustbgpd", init_mount="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.env_file().read_text()
+        self.assertRegex(
+            text,
+            r"^POSTGRES_PASSWORD=[0-9a-f]{64}\nCOMPOSE_PROFILES=rustbgpd\n"
+            r"PREFIXD_POSTGRES_MAJOR=18\n$",
+        )
+        self.assertIn("Recorded PREFIXD_POSTGRES_MAJOR=18", result.stdout)
 
     def test_selector_preserved_existing_volume_unset_and_failures(self):
         for fake in ("pg_volume", "pg18_volume"):

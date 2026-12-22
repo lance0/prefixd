@@ -6,6 +6,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import time
@@ -126,6 +127,17 @@ class PostgresCompose(unittest.TestCase):
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(reason, refused.stderr)
         self.assertIn("PostgreSQL 16 to 18", refused.stderr)
+
+    def run_before(self, **extra_env):
+        return subprocess.run(
+            ["bash", "-ec", BEFORE],
+            cwd=self.root,
+            env={**self.env, "HOME": str(self.root), **extra_env},
+            text=True,
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
 
     def postgres_override(self, settings):
         self.override.write_text(
@@ -503,6 +515,116 @@ class PostgresCompose(unittest.TestCase):
             "-ec",
             "test -s /var/lib/postgresql/failed.*/18/docker/PG_VERSION",
         )
+
+    def test_move_refuses_extra_cluster_state_before_dump(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        self.sql("create role app_reader login")
+        self.sql("grant select on proof to app_reader")
+        self.sql("alter role app_reader set statement_timeout = '30s'")
+        self.sql("alter database prefixd set work_mem = '5555kB'")
+        self.sql("alter system set maintenance_work_mem = '7777kB'")
+        self.sql("create database extra")
+        self.sql("create schema hidden")
+        self.sql("create extension pgcrypto")
+        result = self.run_before()
+        self.assertNotEqual(result.returncode, 0)
+        text = result.stderr
+        self.assertIn("This PostgreSQL cluster has more than the prefixd database:", text)
+        for line in (
+            "database extra",
+            "role app_reader",
+            "ALTER SYSTEM maintenance_work_mem = '7777kB'",
+            "setting role app_reader = statement_timeout=30s",
+            "setting database prefixd = work_mem=5555kB",
+            "extension pgcrypto",
+            "schema hidden",
+        ):
+            self.assertIn(line, text)
+        self.assertEqual(list(self.root.glob("prefixd-pg16.*/final.dump")), [])
+        self.assertEqual(self.sql("select value from proof"), "orig")
+
+    def test_move_carries_roles_and_settings_before_restore(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        self.sql("create role app_reader login")
+        self.sql("grant select on proof to app_reader")
+        self.sql("alter role app_reader set statement_timeout = '30s'")
+        self.sql("alter database prefixd set work_mem = '5555kB'")
+        self.sql("alter system set maintenance_work_mem = '7777kB'")
+        result = self.run_before(PREFIXD_CARRY_EXTRAS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup_lines = [
+            line for line in result.stdout.splitlines() if line.startswith(str(self.root))
+        ]
+        self.assertTrue(backup_lines, result.stdout)
+        backup = Path(backup_lines[-1])
+        (backup / "pre-restore.sql").write_text(
+            "CREATE ROLE app_reader LOGIN PASSWORD 'example-password';\n"
+            "ALTER ROLE app_reader SET statement_timeout = '30s';\n"
+            "ALTER DATABASE prefixd SET work_mem = '5555kB';\n"
+            "ALTER SYSTEM SET maintenance_work_mem = '7777kB';\n"
+        )
+        guide(
+            self.root,
+            self.env,
+            "rustbgpd",
+            BEFORE[BEFORE.index("extras()") : BEFORE.index("backup=")],
+            f"backup={shlex.quote(str(backup))}",
+            SELECT,
+            RESTORE,
+        )
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+        self.assertEqual(self.sql("select value from proof"), "orig")
+        self.assertEqual(
+            self.sql("select rolcanlogin from pg_roles where rolname = 'app_reader'"), "t"
+        )
+        self.assertEqual(
+            self.sql("select has_table_privilege('app_reader', 'public.proof', 'SELECT')"), "t"
+        )
+        self.assertEqual(
+            self.sql(
+                "select array_to_string(setconfig, ',') from pg_db_role_setting s "
+                "join pg_roles r on r.oid = s.setrole "
+                "where r.rolname = 'app_reader' and s.setdatabase = 0"
+            ),
+            "statement_timeout=30s",
+        )
+        self.assertEqual(
+            self.sql(
+                "select array_to_string(setconfig, ',') from pg_db_role_setting "
+                "where setdatabase = (select oid from pg_database where datname = 'prefixd') "
+                "and setrole = 0"
+            ),
+            "work_mem=5555kB",
+        )
+        self.assertEqual(self.sql("show maintenance_work_mem"), "7777kB")
+
+    def test_fresh_bootstrap_with_init_script_gets_18_and_runs_it(self):
+        self.project()
+        init = self.root / "init.sql"
+        init.write_text("CREATE TABLE proof AS SELECT 'initialized' AS value;")
+        init.chmod(0o644)
+        self.postgres_override('volumes: ["./init.sql:/docker-entrypoint-initdb.d/proof.sql:ro"]')
+        subprocess.run(
+            ["scripts/compose-bootstrap.sh", "env", "rustbgpd"],
+            cwd=self.root,
+            env=self.env,
+            check=True,
+            timeout=60,
+        )
+        self.assertIn("PREFIXD_POSTGRES_MAJOR=18\n", self.dotenv.read_text())
+        self.compose("up", "-d", "--wait", "postgres")
+        self.assertEqual(self.sql("show server_version_num")[:2], "18")
+        self.assertEqual(self.sql("select value from proof"), "initialized")
 
     def test_shell_survives_failed_backup(self):
         self.project()

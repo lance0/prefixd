@@ -231,16 +231,64 @@ GoBGP's, can outlive their TTL.
 
 ```bash
 controller=prefixd-rustbgpd
+extras() {
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
+SELECT line FROM (
+  SELECT 'database ' || datname AS line
+  FROM pg_database
+  WHERE datname NOT IN ('prefixd', 'postgres') AND NOT datistemplate
+  UNION ALL
+  SELECT 'role ' || rolname
+  FROM pg_roles
+  WHERE rolname <> 'prefixd' AND rolname NOT LIKE 'pg\_%' ESCAPE '\'
+  UNION ALL
+  SELECT 'ALTER SYSTEM ' || trim(line)
+  FROM regexp_split_to_table(
+         coalesce(pg_read_file('postgresql.auto.conf', 0, 100000, true), ''), E'\n') AS line
+  WHERE trim(line) <> '' AND trim(line) NOT LIKE '#%'
+  UNION ALL
+  SELECT concat_ws(' ', 'setting',
+         CASE WHEN s.setdatabase = 0 THEN NULL ELSE 'database ' || d.datname END,
+         CASE WHEN s.setrole = 0 THEN NULL ELSE 'role ' || r.rolname END,
+         '=', cfg)
+  FROM pg_db_role_setting s
+  LEFT JOIN pg_database d ON d.oid = s.setdatabase
+  LEFT JOIN pg_roles r ON r.oid = s.setrole
+  CROSS JOIN LATERAL unnest(s.setconfig) AS cfg
+  WHERE s.setdatabase <> 0 OR s.setrole <> 0
+  UNION ALL
+  SELECT 'extension ' || extname
+  FROM pg_extension
+  WHERE extname <> 'plpgsql'
+  UNION ALL
+  SELECT 'schema ' || nspname
+  FROM pg_namespace
+  WHERE nspname NOT IN ('public', 'tower_sessions', 'pg_catalog', 'information_schema', 'pg_toast')
+    AND nspname NOT LIKE 'pg\_%' ESCAPE '\'
+) found
+ORDER BY line;
+SQL
+}
 rows() {
   docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
 SELECT max(version) FROM schema_migrations;
-SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM public.%I t ORDER BY 2',
-              tablename, tablename)
-FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE "C" \gexec
+SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM %I.%I t ORDER BY 2',
+              schemaname || '.' || tablename, schemaname, tablename)
+FROM pg_tables
+WHERE schemaname IN ('public', 'tower_sessions')
+ORDER BY schemaname, tablename COLLATE "C" \gexec
 SQL
 }
 backup=$(mktemp -d "$HOME/prefixd-pg16.XXXXXXXX") &&
 echo "$backup" &&
+extras > "$backup/extras" &&
+if test -s "$backup/extras" && test -z "${PREFIXD_CARRY_EXTRAS:-}"; then
+  echo "This PostgreSQL cluster has more than the prefixd database:" >&2
+  sed 's/^/  /' "$backup/extras" >&2
+  echo "The move stopped before the dump; read PostgreSQL 16 to 18 before restarting." >&2
+  false
+fi &&
+: > "$backup/pre-restore.sql" &&
 docker compose stop "$controller" &&
 rows > "$backup/before" &&
 docker compose exec -T postgres pg_dump -Fc -U prefixd prefixd > "$backup/final.dump" &&
@@ -248,12 +296,35 @@ test -s "$backup/final.dump" &&
 docker compose stop postgres
 ```
 
+**If the list is not empty.** Staying on 16 is fine. Roles, role or database
+settings and `ALTER SYSTEM` settings carry over by writing their SQL into
+`$backup/pre-restore.sql` before the restore block; the restore runs that file
+before `pg_restore`, so a listed role exists before grants and ownership. For
+example (documentation values; use the role's real attributes and password):
+
+```sql
+CREATE ROLE app_reader LOGIN PASSWORD 'example-password';
+ALTER ROLE app_reader SET statement_timeout = '30s';
+ALTER DATABASE prefixd SET work_mem = '32MB';
+ALTER SYSTEM SET maintenance_work_mem = '1GB';
+```
+
+Other databases, schemas besides `public` and `tower_sessions`, and extensions
+are not carried automatically: move other databases by hand, verify a listed
+schema's data after the restore, and confirm an extension exists in the 18
+image, or stay on 16. After handling every listed line, export
+`PREFIXD_CARRY_EXTRAS=1` and run the Move block again; it creates a fresh
+backup directory, so write `$backup/pre-restore.sql` in that directory before
+the restore block.
+
 Set `PREFIXD_POSTGRES_MAJOR=18` in `.env` (one line, not exported). The
 one-off restore has no TCP listener. It marks the new volume complete only
 after the transaction succeeds and the temporary server stops.
 
 ```bash
-docker compose run --rm --no-deps -T -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump" &&
+docker compose run --rm --no-deps -T \
+  -v "$backup/pre-restore.sql:/tmp/prefixd-pre-restore.sql:ro" \
+  -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump" &&
 docker compose up -d --wait postgres &&
 rows > "$backup/after" &&
 cmp "$backup/before" "$backup/after"
@@ -262,7 +333,11 @@ cmp "$backup/before" "$backup/after"
 **If restore failed**, keep 18 selected and all controllers stopped. Wait
 for the one-off container to exit. Set the failed copy aside without deleting
 it, fix the cause, then repeat the restore block above with the same dump.
-Do not retry an old dump if a controller has run since the backup.
+Do not retry an old dump if a controller has run since the backup. An old 18
+copy from a previous move after Go back is also still present; the first
+restore refuses with `Restore requires a source and an unused destination`.
+Run this block to set it aside, then repeat the restore block with the fresh
+dump.
 
 ```bash
 docker compose stop postgres &&
