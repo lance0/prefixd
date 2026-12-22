@@ -1863,10 +1863,10 @@ failed without a rule. Observed rules raise no alert.
 
 prefixd keeps at most 200,000 rows for each POP, and none older than 30 days. The
 oldest go first, and `oldest_kept` in the list says how far back it reaches. A row
-takes about 1.1 kB with its indexes, up to 1.9 kB after an unban marked it, so
+takes about 1.1 kB with its indexes, up to 2 kB after an unban marked it, so
 the table stays below about 400 MB for each POP. There is one row for each rule: a
 detector that sends one ban per second to one observing playbook with one rule
-adds 86,400 rows, or 95 to 165 MB, per day, and fills the table in a little over
+adds 86,400 rows, or 100 to 170 MB, per day, and fills the table in a little over
 two days. More playbooks and rules multiply that. Nothing else reads the table,
 so you can also delete rows yourself at any time.
 
