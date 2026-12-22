@@ -1003,7 +1003,42 @@ async fn preview_text_shows_the_match_the_rules_and_what_was_not_checked() {
     ] {
         assert!(text.contains(expected), "{expected}\n---\n{text}");
     }
+    // This report has no `disallowed_dst_ports`, like one from an older controller.
+    assert!(!text.contains("does not allow"), "{text}");
     assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn preview_text_names_the_inventory_for_ports_it_does_not_allow() {
+    const LIST: &str = "\nPorts this service does not allow in the inventory: 80, 123\n";
+    const REFUSED: &str = "\nThe inventory allows none of the sample's destination ports for this service.\n\
+        prefixd refuses such a ban. It never makes a rule for all ports instead.\n";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("request.json");
+    std::fs::write(&file, r#"{"policy":{"kind":"draft"}}"#).unwrap();
+    let args = ["events", "preview", "--file", file.to_str().unwrap()];
+    for (mut policy, exit, refused) in [
+        (json!({}), 0, false),
+        (
+            json!({"status": "refused", "code": "no_allowed_ports", "rules": []}),
+            1,
+            true,
+        ),
+        (
+            json!({"status": "refused", "code": "too_many_ports", "rules": []}),
+            1,
+            false,
+        ),
+    ] {
+        policy["disallowed_dst_ports"] = json!([80, 123]);
+        let body = preview_report(policy).to_string();
+        let (api, _) = preview_controller(StatusCode::OK, body).await;
+        let (code, stdout, stderr) = run(&api, &args).await;
+        assert_eq!(code, Some(exit), "{stderr}");
+        assert!(stdout.contains(LIST), "{stdout}");
+        assert!(stdout.contains("\nPorts left out: 9999\n"), "{stdout}");
+        assert_eq!(stdout.contains(REFUSED), refused, "{stdout}");
+    }
 }
 
 #[tokio::test]

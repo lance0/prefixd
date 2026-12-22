@@ -35,6 +35,9 @@ struct Policy {
     attempts: Vec<Attempt>,
     rules: Vec<Rule>,
     omitted_dst_ports: Vec<u16>,
+    /// Missing from a controller older than this field.
+    #[serde(default)]
+    disallowed_dst_ports: Vec<u16>,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<Value>,
@@ -272,13 +275,25 @@ impl Report {
         for (i, rule) in policy.rules.iter().enumerate() {
             let _ = writeln!(out, "  {}. {}", i + 1, human_text(&rule.text()));
         }
+        let list = |ports: &[u16]| {
+            let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+            ports.join(", ")
+        };
         if !policy.omitted_dst_ports.is_empty() {
-            let ports: Vec<String> = policy
-                .omitted_dst_ports
-                .iter()
-                .map(u16::to_string)
-                .collect();
-            let _ = writeln!(out, "\nPorts left out: {}", ports.join(", "));
+            let _ = writeln!(out, "\nPorts left out: {}", list(&policy.omitted_dst_ports));
+        }
+        if !policy.disallowed_dst_ports.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nPorts this service does not allow in the inventory: {}",
+                list(&policy.disallowed_dst_ports)
+            );
+        }
+        if policy.code.as_deref() == Some("no_allowed_ports") {
+            out.push_str(
+                "\nThe inventory allows none of the sample's destination ports for this service.\n\
+                 prefixd refuses such a ban. It never makes a rule for all ports instead.\n",
+            );
         }
         let _ = writeln!(
             out,

@@ -157,7 +157,11 @@ struct PolicyPreview {
     status: &'static str,
     attempts: Vec<Attempt>,
     rules: Vec<PreviewRule>,
+    /// Allowed destination ports beyond the limit of eight, in sample order.
     omitted_dst_ports: Vec<u16>,
+    /// The sample's destination ports that the service's `allowed_ports` in the
+    /// inventory removed, sorted. Empty when the playbook step does not use them.
+    disallowed_dst_ports: Vec<u16>,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<PlaybookCorrelationOverride>,
@@ -395,6 +399,9 @@ async fn explain(
     }
     let engine = PolicyEngine::for_detector(books, settings);
     let result = engine.evaluate_with_trace(&event, context.as_ref(), Some(&mut policy.attempts));
+    if let Some(attempt) = policy.attempts.last_mut() {
+        policy.disallowed_dst_ports = std::mem::take(&mut attempt.disallowed_dst_ports);
+    }
     if let Some(n) = policy.attempts.last().and_then(|a| a.selected) {
         let gate = engine.selected_gate(n);
         policy.thresholds = Some(PlaybookCorrelationOverride {

@@ -18,6 +18,10 @@ pub(crate) struct Attempt {
     fallback_reason: Option<PolicyFallback>,
     entries: Vec<MatchEntry>,
     pub selected: Option<usize>,
+    /// Reported destination ports the service does not allow, sorted. The
+    /// preview reports them once, for the attempt that decided.
+    #[serde(skip)]
+    pub disallowed_dst_ports: Vec<u16>,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -181,7 +185,7 @@ impl PolicyEngine {
         vector: AttackVector,
         scope: EventScope,
         fallback_reason: Option<PolicyFallback>,
-        trace: Option<&mut Vec<Attempt>>,
+        mut trace: Option<&mut Vec<Attempt>>,
     ) -> Result<Option<PolicyDecision>> {
         let dst_prefix = destination.to_string();
         let ports = event.top_dst_ports();
@@ -198,7 +202,7 @@ impl PolicyEngine {
             bps: event.bps,
         };
         let preview = trace.is_some();
-        let playbook = if let Some(trace) = trace {
+        let playbook = if let Some(trace) = trace.as_deref_mut() {
             let mut selected = None;
             let entries = self
                 .playbooks
@@ -229,6 +233,7 @@ impl PolicyEngine {
                 fallback_reason,
                 entries,
                 selected,
+                disallowed_dst_ports: Vec::new(),
             });
             selected.map(|n| &self.playbooks.playbooks[n - 1])
         } else {
@@ -313,7 +318,10 @@ impl PolicyEngine {
             }));
         }
 
-        let eligible = self.compute_port_intersection(ports, context, vector);
+        let (eligible, disallowed) = self.compute_port_intersection(ports, context, vector);
+        if let Some(attempt) = trace.and_then(|attempts| attempts.last_mut()) {
+            attempt.disallowed_dst_ports = canonical_ports(&disallowed);
+        }
         // An empty intersection must not turn explicit detector ports into a wildcard.
         if has_ports && eligible.is_empty() {
             return Err(PrefixdError::GuardrailViolation(
@@ -592,24 +600,24 @@ impl PolicyEngine {
         })
     }
 
+    /// The event's destination ports the service allows, then the ones it does not.
     fn compute_port_intersection(
         &self,
-        mut event_ports: Vec<u16>,
+        event_ports: Vec<u16>,
         context: Option<&IpContext>,
         vector: AttackVector,
-    ) -> Vec<u16> {
+    ) -> (Vec<u16>, Vec<u16>) {
         let Some(context) = context else {
-            return event_ports;
+            return (event_ports, Vec::new());
         };
         let allowed = match vector {
             AttackVector::UdpFlood | AttackVector::UdpAmplification => &context.allowed_ports.udp,
             AttackVector::SynFlood | AttackVector::AckFlood => &context.allowed_ports.tcp,
-            _ => return event_ports,
+            _ => return (event_ports, Vec::new()),
         };
-        if !allowed.is_empty() {
-            event_ports.retain(|port| allowed.contains(port));
-        }
         event_ports
+            .into_iter()
+            .partition(|port| allowed.is_empty() || allowed.contains(port))
     }
 }
 
@@ -1024,7 +1032,7 @@ mod tests {
 
         let result =
             engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
-        assert_eq!(result, vec![53]);
+        assert_eq!(result, (vec![53], vec![80, 443]));
     }
 
     #[test]
@@ -1037,7 +1045,7 @@ mod tests {
 
         let result =
             engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
-        assert!(result.is_empty());
+        assert_eq!(result, (vec![], vec![80, 443]));
     }
 
     #[test]
@@ -1050,7 +1058,7 @@ mod tests {
 
         let result =
             engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
-        assert_eq!(result, [53, 80, 443]);
+        assert_eq!(result, (vec![53, 80, 443], vec![]));
     }
 
     #[test]
@@ -1063,7 +1071,7 @@ mod tests {
 
         let result =
             engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
-        assert!(result.is_empty());
+        assert_eq!(result, (vec![], vec![]));
     }
 
     #[test]
@@ -1129,7 +1137,7 @@ mod tests {
 
         let result =
             engine.compute_port_intersection(event_ports, Some(&context), AttackVector::SynFlood);
-        assert_eq!(result, vec![80, 443]);
+        assert_eq!(result, (vec![80, 443], vec![8080]));
     }
 
     #[test]
@@ -1140,7 +1148,7 @@ mod tests {
         let event_ports = vec![53, 80, 443];
 
         let result = engine.compute_port_intersection(event_ports, None, AttackVector::UdpFlood);
-        assert_eq!(result, [53, 80, 443]);
+        assert_eq!(result, (vec![53, 80, 443], vec![]));
     }
 
     #[test]

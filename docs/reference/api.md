@@ -273,7 +273,15 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
   entries are `not_reached`. A second attempt explains an amplification
   fallback. `rules` gives the first step's matches and actions in admission
   order, rates, TTLs and unban holds. Selection indices start at zero.
-  Check `omitted_dst_ports` for incomplete coverage.
+- `omitted_dst_ports` and `disallowed_dst_ports` list the sample's destination
+  ports that no rule covers. `omitted_dst_ports` holds allowed ports over the
+  [limit of eight](#destination-ports-and-splitting).
+  `disallowed_dst_ports` holds, sorted and without repeats, the ports that the
+  service's [allowed ports](configuration.md#allowed-ports) for the protocol
+  leave out. It is empty when the step doesn't use the reported destination
+  ports, as with a `rules` step or a blackhole. If no reported port is allowed,
+  the sample is `refused` with the code `no_allowed_ports`. Ingest refuses such a
+  ban with `422` too, and never makes a rule for all ports instead.
 - Each rule has a `check` of `passed` or `refused`, with the reason in its
   `code`. These configuration checks are for new rules. If the rule already
   exists, ingest may still extend it even when the check is `refused`. Ingest
