@@ -20,7 +20,7 @@ async fn run(stage: Stage, scheduler: &ReconciliationLoop) -> anyhow::Result<()>
         Stage::Flow | Stage::Blackhole => scheduler.reconcile().await,
         Stage::Orphan => {
             scheduler
-                .sync_blackholes_with(&mut false, &mut false, &mut None)
+                .sync_blackholes_with(&mut false, &mut false, &mut None, None)
                 .await
         }
     }
@@ -243,7 +243,7 @@ async fn failed_safety_withdrawal_is_not_an_add_attempt() {
         let mut retry = false;
         assert!(
             scheduler
-                .sync_blackholes_with(&mut true, &mut retry, &mut None)
+                .sync_blackholes_with(&mut true, &mut retry, &mut None, None)
                 .await
                 .is_err()
         );
@@ -431,8 +431,12 @@ async fn malformed_pending_key_after_inventory_blocks_forced_add() {
     {
         let mut forced = true;
         let mut observe = None;
-        let mut pass =
-            std::pin::pin!(scheduler.sync_blackholes_with(&mut forced, &mut failed, &mut observe));
+        let mut pass = std::pin::pin!(scheduler.sync_blackholes_with(
+            &mut forced,
+            &mut failed,
+            &mut observe,
+            None
+        ));
         assert!(futures_util::poll!(&mut pass).is_pending());
         for ip in ["192.0.2.9", "192.0.2.10"] {
             let mut request = WithdrawalRequest::new(

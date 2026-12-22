@@ -756,6 +756,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TTL expiry no longer waits for a long repair pass to finish.** While a
+  reconciliation pass repairs FlowSpec, blackhole or orphan candidates, a
+  due-expiry check runs between candidates at most once per second outside the
+  lifecycle lock. A failed check stops further checks for that pass and pauses
+  expiry ticks until the next normal pass.
 - A background add or delete now spends at most 30 seconds waiting on the
   speaker, including retries. A queued withdrawal no longer waits through
   three separate 30-second timeouts for one change.

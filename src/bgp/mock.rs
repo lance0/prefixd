@@ -600,6 +600,10 @@ pub struct FaultyBlackholes {
     pub fail_reads: std::sync::atomic::AtomicBool,
     /// Every blackhole read accepts the request and never answers.
     pub mute_reads: std::sync::atomic::AtomicBool,
+    /// The next plain or leased blackhole add waits for `release_add`.
+    pub block_adds: std::sync::atomic::AtomicBool,
+    pub add_entered: tokio::sync::Notify,
+    pub release_add: tokio::sync::Notify,
     /// Every FlowSpec read fails.
     pub fail_flowspec_reads: std::sync::atomic::AtomicBool,
     pub fail_flowspec_deletes: std::sync::atomic::AtomicBool,
@@ -638,6 +642,8 @@ pub struct FaultyBlackholes {
     pub leased_flowspec_adds: std::sync::atomic::AtomicUsize,
     /// The owner every FlowSpec delete passed, in order.
     pub flowspec_delete_owners: std::sync::Mutex<Vec<String>>,
+    /// The destination prefix every FlowSpec delete passed, in order.
+    pub flowspec_delete_prefixes: std::sync::Mutex<Vec<String>>,
     /// The next FlowSpec add waits for `release_flowspec_add`.
     pub block_flowspec_adds: std::sync::atomic::AtomicBool,
     pub flowspec_add_entered: tokio::sync::Notify,
@@ -671,6 +677,15 @@ impl FaultyBlackholes {
         {
             self.flowspec_add_entered.notify_one();
             self.release_flowspec_add.notified().await;
+        }
+    }
+    async fn pause_add(&self) {
+        if self
+            .block_adds
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.add_entered.notify_one();
+            self.release_add.notified().await;
         }
     }
 
@@ -824,6 +839,10 @@ impl FlowSpecWriter for FaultyBlackholes {
             .lock()
             .unwrap()
             .push(rule.owner.clone());
+        self.flowspec_delete_prefixes
+            .lock()
+            .unwrap()
+            .push(rule.nlri.dst_prefix.clone());
         if self
             .fail_flowspec_deletes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -831,6 +850,16 @@ impl FlowSpecWriter for FaultyBlackholes {
             return Err(PrefixdError::BgpWithdrawalFailed("delete failed".into()));
         }
         self.pause_delete().await;
+        use std::sync::atomic::Ordering::SeqCst;
+        let fault = self.withdraw_fault.load(SeqCst);
+        if fault == 2 {
+            self.inner.withdraw(rule, turn).await?;
+        }
+        if fault != 0 {
+            return Err(PrefixdError::BgpWithdrawalFailed(
+                "delete outcome unknown".into(),
+            ));
+        }
         self.reply(self.inner.withdraw(rule, turn).await)
     }
 }
@@ -868,6 +897,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
+        self.pause_add().await;
         self.reply(self.inner.announce_blackhole(route, auth).await)
     }
     async fn announce_leased_blackhole(
@@ -887,6 +917,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
+        self.pause_add().await;
         self.leased_reply(
             self.inner
                 .announce_leased_blackhole(route, lease_seconds, auth)

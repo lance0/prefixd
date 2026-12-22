@@ -772,12 +772,16 @@ the first step's `ttl_seconds` and, for a blackhole step,
 accepted and warned about; the hold then lasts until expiry.
 
 While the active controller runs, a one-second check withdraws rules for this
-POP from the speaker whose expiry is at or before now. Normally a rule is
-withdrawn from the speaker within about two seconds of its expiry. A running
-reconciliation pass, the lifecycle mutex, database lock and statement waits, and
-the speaker call or retry can still delay it. A failed read or delete pauses the
-check until the next normal pass; a failed save leaves that row for the next
-pass. Standby does not check.
+POP from the speaker whose expiry is at or before now. A long reconciliation
+pass also runs that check between repair candidates, at most once per second
+and outside the lifecycle mutex, so slow repairs do not hold expiry until the
+pass ends. Normally a rule is withdrawn from the speaker within about two
+seconds of its expiry. The lifecycle mutex, database lock and statement waits,
+and the speaker call or retry can still delay it; a rule that expires during a
+speaker call is withdrawn at the next repair boundary or expiry tick. A failed
+read or delete stops further checks for that pass and pauses expiry ticks until
+the next normal pass; a failed save leaves that row for the next pass. Standby
+does not check.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.

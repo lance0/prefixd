@@ -28,6 +28,25 @@ struct ExpiryTick {
     pause_ticks: bool,
 }
 
+struct PassExpiry<'a> {
+    failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+    paused: bool,
+    last_check: chrono::DateTime<chrono::Utc>,
+}
+
+impl<'a> PassExpiry<'a> {
+    fn new(
+        failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        Self {
+            failed_attempts,
+            paused: false,
+            last_check: now,
+        }
+    }
+}
+
 enum ExpiryRun<'a> {
     FullPass {
         failed_attempts: Option<&'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
@@ -373,10 +392,10 @@ impl ReconciliationLoop {
                     }
                 }
             }
-            let mut expiry_paused = false;
             let mut failed_expiry_attempts =
                 HashSet::<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>::new();
-            self.record_run_with(Some(&mut failed_expiry_attempts))
+            let mut expiry_paused = self
+                .record_run_with(Some(&mut failed_expiry_attempts))
                 .await;
             let mut interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + self.interval,
@@ -402,9 +421,10 @@ impl ReconciliationLoop {
                         return;
                     }
                     _ = interval.tick() => {
-                        expiry_paused = false;
                         failed_expiry_attempts.clear();
-                        self.record_run_with(Some(&mut failed_expiry_attempts)).await;
+                        expiry_paused = self
+                            .record_run_with(Some(&mut failed_expiry_attempts))
+                            .await;
                     }
                     // A lost lease is re-added at once, not on the next poll.
                     _ = async {
@@ -413,9 +433,10 @@ impl ReconciliationLoop {
                             None => std::future::pending().await,
                         }
                     } => {
-                        expiry_paused = false;
                         failed_expiry_attempts.clear();
-                        self.record_run_with(Some(&mut failed_expiry_attempts)).await;
+                        expiry_paused = self
+                            .record_run_with(Some(&mut failed_expiry_attempts))
+                            .await;
                     }
                     // Ready pass, lease, fence and shutdown branches go before this
                     // branch; a long expiry run cannot skip the next normal pass.
@@ -458,11 +479,18 @@ impl ReconciliationLoop {
     async fn record_run_with(
         &self,
         failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
-    ) {
+    ) -> bool {
         let Ok(turn) = self.fence.begin_turn() else {
-            return;
+            return false;
         };
-        let result = self.reconcile_in(&turn, failed_expiry_attempts).await;
+        let mut local_failed_attempts = HashSet::new();
+        let failed_attempts = match failed_expiry_attempts {
+            Some(failed_attempts) => failed_attempts,
+            None => &mut local_failed_attempts,
+        };
+        let mut pass_expiry = PassExpiry::new(failed_attempts, self.clock().now());
+        let result = self.reconcile_in(&turn, &mut pass_expiry).await;
+        let paused = pass_expiry.paused;
         if let Some(state) = &self.state {
             super::operations::reconciliation(state, &turn, result.is_ok());
         }
@@ -476,18 +504,57 @@ impl ReconciliationLoop {
         crate::observability::metrics::RECONCILIATION_RUNS
             .with_label_values(&[status])
             .inc();
+        paused
     }
 
     /// Run one reconciliation cycle (for testing)
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
-        self.reconcile_in(&turn, None).await
+        let mut failed_attempts = HashSet::new();
+        let mut pass_expiry = PassExpiry::new(&mut failed_attempts, self.clock().now());
+        self.reconcile_in(&turn, &mut pass_expiry).await
+    }
+
+    async fn expire_between_repairs(&self, pass_expiry: &mut PassExpiry<'_>) -> anyhow::Result<()> {
+        if pass_expiry.paused {
+            return Ok(());
+        }
+        let now = self.clock().now();
+        if now.signed_duration_since(pass_expiry.last_check)
+            < chrono::Duration::seconds(EXPIRY_TICK_INTERVAL.as_secs() as i64)
+        {
+            return Ok(());
+        }
+        pass_expiry.last_check = now;
+        match self.expire_due_now(pass_expiry.failed_attempts).await {
+            Ok(tick) => {
+                if tick.pause_ticks {
+                    pass_expiry.paused = true;
+                }
+            }
+            Err(error) => {
+                if matches!(
+                    error.downcast_ref::<crate::error::PrefixdError>(),
+                    Some(
+                        crate::error::PrefixdError::Standby | crate::error::PrefixdError::FenceLost
+                    )
+                ) {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    %error,
+                    "expiry check during repairs failed; skipping expiry checks until the next reconciliation pass"
+                );
+                pass_expiry.paused = true;
+            }
+        }
+        Ok(())
     }
 
     async fn reconcile_in(
         &self,
         turn: &Turn,
-        failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+        pass_expiry: &mut PassExpiry<'_>,
     ) -> anyhow::Result<()> {
         let export_epoch = self.state.as_ref().map(|_| turn.epoch());
         self.verified_speaker_binding()?;
@@ -501,38 +568,62 @@ impl ReconciliationLoop {
         let mut blackholes = None;
         let mut unknowns = None;
         // Each stage is independent; a speaker failure must not stop expiry or health updates.
-        for (stage, result) in [
-            ("leased intent", self.observe_leased_intent().await),
-            (
-                "withdrawals",
-                self.expire_mitigations_with(failed_expiry_attempts).await,
-            ),
-            (
-                "signal groups",
-                self.repo.expire_signal_groups().await.map_err(Into::into),
-            ),
-            ("corroborator cache", self.sweep_corroborator_cache().await),
-            ("confidence", self.refresh_decayed_confidence().await),
-            (
-                "announcements",
-                self.sync_announcements_with(readd, &mut flowspec_readd_failed, &mut unknowns)
-                    .await,
-            ),
-            (
-                "blackholes",
-                self.sync_blackholes_with(
-                    &mut blackhole_readd,
-                    &mut blackhole_readd_failed,
-                    &mut blackholes,
-                )
-                .await,
-            ),
-        ] {
-            if let Err(error) = result {
-                tracing::warn!(stage, error = %error, "reconciliation stage failed");
-                failure = Some(error);
-            }
+        // Losing the fence ends the pass so no later stage can select with a new turn.
+        macro_rules! run_stage {
+            ($stage:literal, $result:expr) => {
+                let result: anyhow::Result<()> = $result;
+                if let Err(error) = result {
+                    tracing::warn!(stage = $stage, error = %error, "reconciliation stage failed");
+                    if matches!(
+                        error.downcast_ref::<crate::error::PrefixdError>(),
+                        Some(
+                            crate::error::PrefixdError::Standby
+                                | crate::error::PrefixdError::FenceLost
+                        )
+                    ) {
+                        if (flowspec_readd_failed || blackhole_readd_failed)
+                            && let Some(lease) = lease.as_ref()
+                        {
+                            lease.retry_readd();
+                        }
+                        return Err(error);
+                    }
+                    failure = Some(error);
+                }
+            };
         }
+        run_stage!("leased intent", self.observe_leased_intent().await);
+        run_stage!(
+            "withdrawals",
+            self.expire_mitigations_with(Some(&mut *pass_expiry.failed_attempts))
+                .await
+        );
+        run_stage!(
+            "signal groups",
+            self.repo.expire_signal_groups().await.map_err(Into::into)
+        );
+        run_stage!("corroborator cache", self.sweep_corroborator_cache().await);
+        run_stage!("confidence", self.refresh_decayed_confidence().await);
+        run_stage!(
+            "announcements",
+            self.sync_announcements_with(
+                readd,
+                &mut flowspec_readd_failed,
+                &mut unknowns,
+                Some(&mut *pass_expiry),
+            )
+            .await
+        );
+        run_stage!(
+            "blackholes",
+            self.sync_blackholes_with(
+                &mut blackhole_readd,
+                &mut blackhole_readd_failed,
+                &mut blackholes,
+                Some(&mut *pass_expiry),
+            )
+            .await
+        );
         // A partial re-add stays pending, so the next pass re-adds everything again.
         if (flowspec_readd_failed || blackhole_readd_failed)
             && let Some(lease) = lease
@@ -1075,7 +1166,7 @@ impl ReconciliationLoop {
 
     #[cfg(test)]
     async fn sync_announcements(&self) -> anyhow::Result<()> {
-        self.sync_announcements_with(false, &mut false, &mut None)
+        self.sync_announcements_with(false, &mut false, &mut None, None)
             .await
     }
 
@@ -1086,6 +1177,7 @@ impl ReconciliationLoop {
         readd: bool,
         readd_failed: &mut bool,
         unknowns: &mut Option<late_add::Snapshot>,
+        mut expiry: Option<&mut PassExpiry<'_>>,
     ) -> anyhow::Result<()> {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
@@ -1209,6 +1301,9 @@ impl ReconciliationLoop {
         // Upsert only uniquely owned missing or differing-attribute intent.
         let mut failures = RepairFailures::default();
         for candidate in &active {
+            if let Some(pass_expiry) = expiry.as_mut() {
+                self.expire_between_repairs(pass_expiry).await?;
+            }
             let forced = readd && !candidate.action_params.injection_owner.is_empty();
             let mut fail = |error| failures.record(&turn, forced, error);
             // A non-FlowSpec row fails its own repair; other rows still repair.
@@ -1649,6 +1744,7 @@ impl ReconciliationLoop {
         readd: &mut bool,
         readd_failed: &mut bool,
         observe: &mut Option<Vec<(uuid::Uuid, ipnet::IpNet)>>,
+        mut expiry: Option<&mut PassExpiry<'_>>,
     ) -> anyhow::Result<()> {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
@@ -1744,6 +1840,9 @@ impl ReconciliationLoop {
         let mut complete = true;
         let mut unknown = 0.0;
         for route in &inventory.routes {
+            if let Some(pass_expiry) = expiry.as_mut() {
+                self.expire_between_repairs(pass_expiry).await?;
+            }
             // Another owner's row is reported, never modified, even at a key we hold.
             let ours = route.owner().is_empty() || route.owner() == our_owner;
             if ours && owned.contains(&identity(&route.prefix())) {
@@ -1781,6 +1880,9 @@ impl ReconciliationLoop {
         }
 
         for (key, candidate) in &desired {
+            if let Some(pass_expiry) = expiry.as_mut() {
+                self.expire_between_repairs(pass_expiry).await?;
+            }
             let forced = *readd
                 && candidate
                     .action_params
@@ -4095,7 +4197,7 @@ mod tests {
                 let error = if case == "replay" {
                     let mut readd_failed = false;
                     let error = reconciler
-                        .sync_announcements_with(true, &mut readd_failed, &mut None)
+                        .sync_announcements_with(true, &mut readd_failed, &mut None, None)
                         .await
                         .unwrap_err();
                     assert!(readd_failed, "{case} dscp {dscp}");
@@ -7897,7 +7999,7 @@ mod tests {
                         reconciler.sync_announcements().await
                     } else {
                         reconciler
-                            .sync_blackholes_with(&mut false, &mut false, &mut None)
+                            .sync_blackholes_with(&mut false, &mut false, &mut None, None)
                             .await
                     }
                 });
@@ -9654,6 +9756,447 @@ mod tests {
         println!("DUE EXPIRY PLAN\n{text}");
         assert!(text.contains("idx_mitigations_expires"), "{text}");
         assert!(text.contains("rows=200"), "{text}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_during_slow_flowspec_repairs_runs_before_the_second_add() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        repo.insert_mitigation(&expiring).await.unwrap();
+        for ip in ["192.0.2.2", "192.0.2.3"] {
+            let future = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            repo.insert_mitigation(&future).await.unwrap();
+        }
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        speaker.block_deletes.store(true, SeqCst);
+        let started = tokio::time::Instant::now();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 1,
+            "first slow FlowSpec add",
+        )
+        .await;
+        harness.clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle_expiry_loop().await;
+        assert_eq!(speaker.all_deletes(), 0);
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Active);
+
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        speaker.release_flowspec_add.notify_one();
+        wait_for(
+            || speaker.all_deletes() == 1,
+            "FlowSpec expiry withdrawal before the second add",
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert_eq!(
+            speaker.flowspec_adds.load(SeqCst),
+            1,
+            "withdrawal starts before the second add"
+        );
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Active);
+        speaker.release_delete.notify_one();
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 2,
+            "second FlowSpec add",
+        )
+        .await;
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Expired);
+        speaker.release_flowspec_add.notify_one();
+        settle_expiry_loop().await;
+        assert_eq!(
+            speaker.flowspec_adds.load(SeqCst),
+            2,
+            "the expired rule is not re-added by the same pass"
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_during_slow_blackhole_repairs_runs_before_the_second_add() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let mut expiring = blackhole_row("192.0.2.1");
+        expiring.created_at = start - chrono::Duration::seconds(30);
+        expiring.updated_at = expiring.created_at;
+        expiring.expires_at = start + chrono::Duration::seconds(5);
+        repo.insert_mitigation(&expiring).await.unwrap();
+        for ip in ["192.0.2.2", "192.0.2.3"] {
+            let mut future = blackhole_row(ip);
+            future.created_at = start - chrono::Duration::seconds(30);
+            future.updated_at = future.created_at;
+            future.expires_at = start + chrono::Duration::seconds(300);
+            repo.insert_mitigation(&future).await.unwrap();
+        }
+        speaker.block_adds.store(true, SeqCst);
+        speaker.block_deletes.store(true, SeqCst);
+        let started = tokio::time::Instant::now();
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.pop = "test".into();
+        settings.bgp.mode = crate::config::BgpMode::Mock;
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.mode = crate::config::OperationMode::Enforced;
+        settings.blackhole = blackhole_config("192.0.2.66", "64512:1");
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let fence = crate::fence::fixture::fence();
+        let state = AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
+        )
+        .unwrap()
+        .with_fence(fence.clone())
+        .unwrap()
+        .with_clock(clock.clone())
+        .unwrap();
+        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, fence)
+            .with_app_state(state.clone());
+        let (shutdown, rx) = broadcast::channel(1);
+        let task = tokio::spawn(async move { reconciler.run(rx).await });
+        settle_expiry_loop().await;
+        let harness = ExpiryHarness {
+            state,
+            clock,
+            shutdown,
+            task,
+        };
+
+        wait_for(
+            || speaker.adds.load(SeqCst) == 1,
+            "first slow blackhole add",
+        )
+        .await;
+        harness.clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle_expiry_loop().await;
+        assert_eq!(speaker.all_deletes(), 0);
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Active);
+
+        speaker.block_adds.store(true, SeqCst);
+        speaker.release_add.notify_one();
+        wait_for(
+            || speaker.all_deletes() == 1,
+            "blackhole expiry withdrawal before the second add",
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert_eq!(
+            speaker.adds.load(SeqCst),
+            1,
+            "withdrawal starts before the second add"
+        );
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Active);
+        speaker.release_delete.notify_one();
+        wait_for(|| speaker.adds.load(SeqCst) == 2, "second blackhole add").await;
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Expired);
+        speaker.release_add.notify_one();
+        settle_expiry_loop().await;
+        assert_eq!(
+            speaker.adds.load(SeqCst),
+            2,
+            "the expired blackhole is not re-added by the same pass"
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_expiry_during_repairs_is_tried_once_per_pass_with_one_budget() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let due: Vec<_> = ["192.0.2.1", "192.0.2.2"]
+            .into_iter()
+            .map(|ip| expiry_rule(ip, start + chrono::Duration::seconds(5)))
+            .collect();
+        for expiring in &due {
+            repo.insert_mitigation(expiring).await.unwrap();
+        }
+        for ip in ["192.0.2.3", "192.0.2.4"] {
+            let future = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            repo.insert_mitigation(&future).await.unwrap();
+        }
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        speaker.block_deletes.store(true, SeqCst);
+        // An ambiguous delete after its pause. The second due row would cost
+        // another full budget if the check retried in this pass.
+        speaker.withdraw_fault.store(1, SeqCst);
+        let started = tokio::time::Instant::now();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 1,
+            "first slow FlowSpec add",
+        )
+        .await;
+        harness.clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle_expiry_loop().await;
+        speaker.release_flowspec_add.notify_one();
+        wait_for(|| speaker.all_deletes() == 1, "first silent expiry delete").await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        harness.clock.advance(chrono::Duration::seconds(30));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle_expiry_loop().await;
+        speaker.block_deletes.store(true, SeqCst);
+        speaker.release_delete.notify_one();
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 2,
+            "repair after the failed expiry",
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(40));
+        assert_eq!(
+            speaker.all_deletes(),
+            1,
+            "the failed expiry and the next due row are not retried in this pass"
+        );
+        assert_eq!(
+            repo.expiry_reads.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let pending = repo.pending_withdrawals(None).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mitigation_id, due[0].mitigation_id);
+        assert_eq!(status(&repo, &due[1]).await, MitigationStatus::Active);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operator_withdrawal_queued_during_an_add_runs_before_expiry() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let operator_rule = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        let future = expiry_rule("192.0.2.3", start + chrono::Duration::seconds(300));
+        for rule in [&expiring, &operator_rule, &future] {
+            repo.insert_mitigation(rule).await.unwrap();
+        }
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 1,
+            "slow FlowSpec add",
+        )
+        .await;
+        harness.clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let operator = {
+            let started = started.clone();
+            let state = harness.state.clone();
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            let operator_rule = operator_rule.clone();
+            tokio::spawn(async move {
+                started.notify_one();
+                let _guard = state.mitigation_lock.lock().await;
+                let request = request_withdrawal(
+                    repo.as_ref(),
+                    &operator_rule,
+                    false,
+                    "operator",
+                    "alice",
+                    "investigated".into(),
+                    true,
+                    None,
+                )
+                .await
+                .unwrap();
+                let turn = state.fence.begin_turn().unwrap();
+                execute_withdrawal(
+                    repo.as_ref(),
+                    speaker.as_ref(),
+                    false,
+                    &request,
+                    None,
+                    RetryPolicy::Durable,
+                    &turn,
+                )
+                .await
+                .unwrap();
+            })
+        };
+        started.notified().await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        speaker.release_flowspec_add.notify_one();
+        wait_for(
+            || speaker.flowspec_delete_prefixes.lock().unwrap().len() == 2,
+            "operator and expiry withdrawals",
+        )
+        .await;
+        operator.await.unwrap();
+        let order = speaker.flowspec_delete_prefixes.lock().unwrap().clone();
+        assert_eq!(order, ["192.0.2.2/32", "192.0.2.1/32"]);
+        assert_eq!(
+            status(&repo, &operator_rule).await,
+            MitigationStatus::Withdrawn
+        );
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Expired);
+        assert_eq!(speaker.flowspec_adds.load(SeqCst), 1);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_lost_during_between_repair_check_stops_later_adds() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let future = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        for rule in [&expiring, &future] {
+            repo.insert_mitigation(rule).await.unwrap();
+        }
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        let harness =
+            start_expiry_harness(repo.clone(), speaker.clone(), 30, start, fence.clone()).await;
+        wait_for(
+            || speaker.flowspec_adds.load(SeqCst) == 1,
+            "first slow FlowSpec add",
+        )
+        .await;
+        harness.clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let hook_fence = fence.clone();
+        *repo.on_expiry_read.lock().unwrap() = Some(Box::new(move || hook_fence.set(false)));
+        speaker.release_flowspec_add.notify_one();
+        wait_for(|| !fence.is_active(), "fence lost during expiry check").await;
+        settle_expiry_loop().await;
+        assert_eq!(
+            speaker.flowspec_adds.load(SeqCst),
+            1,
+            "no repair starts after the fence is lost during the check"
+        );
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Active);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_withdrawal_is_not_re_added_by_the_same_forced_readd_pass() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        let mut expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        expiring.action_params.injection_owner = LEASE_OWNER.into();
+        let mut future = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        future.action_params.injection_owner = LEASE_OWNER.into();
+        repo.insert_mitigation(&expiring).await.unwrap();
+        repo.insert_mitigation(&future).await.unwrap();
+        speaker.block_flowspec_adds.store(true, SeqCst);
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_clock(clock.clone())
+        .with_lease(lease);
+        let task = tokio::spawn({
+            let reconciler_clock = clock.clone();
+            async move {
+                let mut failed = HashSet::new();
+                let mut pass = PassExpiry::new(&mut failed, reconciler_clock.now());
+                let mut readd_failed = false;
+                let result = reconciler
+                    .sync_announcements_with(true, &mut readd_failed, &mut None, Some(&mut pass))
+                    .await;
+                (result.is_ok(), pass.paused)
+            }
+        });
+        wait_for(
+            || speaker.leased_flowspec_adds.load(SeqCst) == 1,
+            "first forced leased add",
+        )
+        .await;
+        clock.advance(chrono::Duration::seconds(10));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle_expiry_loop().await;
+        speaker.release_flowspec_add.notify_one();
+        let (ok, _) = task.await.unwrap();
+        assert!(ok);
+        assert_eq!(
+            speaker.leased_flowspec_adds.load(SeqCst),
+            1,
+            "the forced re-add skips the row the check withdrew"
+        );
+        assert_eq!(speaker.all_deletes(), 1);
+        assert_eq!(status(&repo, &expiring).await, MitigationStatus::Expired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn thousand_fast_repairs_in_one_second_make_no_extra_due_reads() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let start = chrono::Utc::now();
+        for index in 0..1000 {
+            let ip = format!("10.0.{}.{}", index / 256, index % 256);
+            let mitigation = expiry_rule(&ip, start + chrono::Duration::seconds(300));
+            repo.insert_mitigation(&mitigation).await.unwrap();
+        }
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_clock(clock.clone());
+        let mut failed = HashSet::new();
+        let mut pass = PassExpiry::new(&mut failed, clock.now());
+        let mut readd_failed = false;
+        reconciler
+            .sync_announcements_with(false, &mut readd_failed, &mut None, Some(&mut pass))
+            .await
+            .unwrap();
+        assert_eq!(speaker.flowspec_adds.load(SeqCst), 1000);
+        assert_eq!(
+            repo.expiry_reads.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "fast repairs inside one second do not probe due expiry"
+        );
     }
 
     #[cfg(feature = "test-utils")]
