@@ -8,6 +8,7 @@ import type { ConfigDraft } from "@/hooks/use-config-draft"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
+import { CONFIG_CONFLICT_COPY } from "@/lib/config-conflict"
 import { diffLines, type DiffLine } from "@/lib/config-revision"
 
 /** A draft as text. Typed secrets are left out of `text` and named in `retype`. */
@@ -45,18 +46,18 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
         </Notice>
       ) : conflict === "file_changed" ? (
         <Notice
-          title="This configuration file was edited on disk."
+          title={CONFIG_CONFLICT_COPY.file_changed.title}
           action={canReloadConfig ? (
             <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { void draft.reload() }}>
               Reload configuration
             </Button>
           ) : null}
         >
-          Saving is off until the controller reloads the file. Your draft stays here.
+          {CONFIG_CONFLICT_COPY.file_changed.description}
         </Notice>
       ) : conflict === "restart_required" ? (
         <Notice
-          title="The controller must be restarted to load this configuration."
+          title={CONFIG_CONFLICT_COPY.restart_required.title}
           action={(
             <div className="flex flex-wrap gap-2">
               {canReloadConfig ? (
@@ -70,8 +71,9 @@ export function ConfigAlerts<T>({ draft, toText, mine, note, onLoad }: {
             </div>
           )}
         >
-          Restart the controller, or put the alerting configuration in <code className="font-mono">alerting.yaml</code> and
-          reload. Your draft stays here.
+          {CONFIG_CONFLICT_COPY.restart_required.beforeFile}
+          <code className="font-mono">{CONFIG_CONFLICT_COPY.restart_required.file}</code>
+          {CONFIG_CONFLICT_COPY.restart_required.afterFile}
         </Notice>
       ) : null}
       {problem ? (

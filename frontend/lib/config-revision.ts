@@ -3,6 +3,8 @@ import { ApiError } from "@/lib/api"
 
 export type ConflictReason = "version_changed" | "file_changed" | "restart_required"
 
+export const REVIEW_REVISION_CHANGED_MESSAGE = "The configuration changed while you were confirming. Review the newer version before saving again."
+
 /** The controller's conflict reason; unknown or missing reasons mean a newer version. */
 export function conflictReasonOf(error: Error): ConflictReason | null {
   if (!(error instanceof ApiError) || error.code !== "conflict_config_revision") return null

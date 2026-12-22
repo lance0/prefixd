@@ -5,14 +5,13 @@ import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import type { ConfirmedTakeover, ObserveSwitchReport } from "@/lib/api"
+import { REVIEW_REVISION_CHANGED_MESSAGE } from "@/lib/config-revision"
 import { Version } from "./config-alerts"
 import { SwitchConfirmationSection } from "./playbook-switch-dialog"
 
 type SaveOutcome =
   | { saved: boolean }
   | { switchReports: ObserveSwitchReport[]; switchNotice: string; switchError?: string }
-
-export const REVIEW_REVISION_CHANGED_MESSAGE = "The configuration changed while you were confirming. Review the newer version before saving again."
 
 interface SaveReviewRequest<P> {
   changed: boolean

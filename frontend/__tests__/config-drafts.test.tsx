@@ -704,6 +704,39 @@ describe("removing", () => {
     expect(button(name)).toBeEnabled()
   })
 
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s explains a file_changed conflict and offers Reload", async (name, item) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => conflict("file_changed"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText("This configuration file was edited on disk.")).toBeVisible()
+    expect(screen.getByText("Saving is off until the controller reloads the file. Your draft stays here.")).toBeVisible()
+    expect(button("Reload configuration")).toBeVisible()
+    expect(screen.queryByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`)).not.toBeInTheDocument()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s explains a restart_required conflict and offers Reload", async (name) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => conflict("restart_required"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeVisible()
+    expect(screen.getByText("Restart the controller, or put the alerting configuration in alerting.yaml and reload. Your draft stays here.")).toBeVisible()
+    expect(button("Reload configuration")).toBeVisible()
+  })
+
+  it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s tells the operator when an unknown removal left the version unchanged", async (name, item) => {
+    configTab()
+    controller.route("PUT", CORRELATION, () => failure(504, "gateway timeout"))
+    fireEvent.click(await screen.findByRole("button", { name }))
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
+    confirmSaveReview()
+    expect(await screen.findByText(`The controller did not confirm the removal. Check whether "${item}" is still there.`)).toBeVisible()
+    expect(screen.queryByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`)).not.toBeInTheDocument()
+  })
+
   it.each([["Remove", "fastnetmon"], ["Remove adapter", "radware"]])("%s tells the operator when the removal outcome is unknown", async (name, item) => {
     configTab()
     controller.route("PUT", CORRELATION, () => {

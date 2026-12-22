@@ -8,6 +8,11 @@ import { refreshConfiguration } from "@/hooks/use-api"
 import { reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"
 import { conflictReasonOf, type ConflictReason } from "@/lib/config-revision"
 
+export interface SaveFailure<T> {
+  reason: ConflictReason | null
+  latest: T | null
+}
+
 export interface ConfigDraft<T> {
   /** The version the open draft started from; null while nothing is being edited. */
   base: T | null
@@ -29,7 +34,11 @@ export interface ConfigDraft<T> {
   start: () => void
   end: () => void
   /** True once saved, false when refused by a conflict; throws any other failure. */
-  save: (put: (revision: string) => Promise<T>, from?: T) => Promise<boolean>
+  save: (
+    put: (revision: string) => Promise<T>,
+    from?: T,
+    onFailure?: (failure: SaveFailure<T>) => void,
+  ) => Promise<boolean>
   /** Records a conflict or unknown result from a check-only request that wrote nothing; true when refused by a conflict. */
   refuse: (cause: unknown) => Promise<boolean>
   retry: () => Promise<void>
@@ -118,8 +127,8 @@ export function useConfigDraft<T extends { revision: string }>(
   const start = useCallback(() => { if (data) reset(data) }, [data])
   const end = useCallback(() => reset(null), [])
 
-  /** Reads the controller's version, never a cached copy. Returns whether it answered. */
-  const latest = async () => {
+  /** Reads the controller's version, never a cached copy. */
+  const latest = async (): Promise<T | null> => {
     setReading(true)
 
     try {
@@ -129,17 +138,17 @@ export function useConfigDraft<T extends { revision: string }>(
       // An unchanged revision says nothing about the file on disk or a pending restart.
       setRefused((reason) => reason === "version_changed" || next?.revision !== base?.revision ? null : reason)
 
-      return true
+      return next ?? null
     } catch (cause) {
       setProblem(asError(cause))
 
-      return false
+      return null
     } finally {
       setReading(false)
     }
   }
 
-  const recordFailure = async (cause: unknown, wrote: boolean): Promise<ConflictReason | null> => {
+  const recordFailure = async (cause: unknown, wrote: boolean): Promise<SaveFailure<T>> => {
     const failure = asError(cause)
     const reason = conflictReasonOf(failure)
     const unknown = requestOutcomeUnknown(failure)
@@ -148,12 +157,16 @@ export function useConfigDraft<T extends { revision: string }>(
 
     if (unknown && wrote) setMaybeOwn(true)
 
-    if (reason || unknown) await latest()
+    const latestVersion = reason || unknown ? await latest() : null
 
-    return reason
+    return { reason, latest: latestVersion }
   }
 
-  const save = async (put: (revision: string) => Promise<T>, from?: T) => {
+  const save = async (
+    put: (revision: string) => Promise<T>,
+    from?: T,
+    onFailure?: (failure: SaveFailure<T>) => void,
+  ) => {
     const source = from ?? base
 
     if (!source?.revision || saveBlocked || saving || reading) return false
@@ -188,9 +201,11 @@ export function useConfigDraft<T extends { revision: string }>(
       return true
     } catch (cause) {
       const failure = asError(cause)
-      const reason = await recordFailure(failure, true)
+      const result = await recordFailure(failure, true)
 
-      if (!reason) throw failure
+      onFailure?.(result)
+
+      if (!result.reason) throw failure
 
       return false
     } finally {
@@ -200,7 +215,7 @@ export function useConfigDraft<T extends { revision: string }>(
 
   const settle = async (outcome: ReloadResponse) => {
     // A save reads the result itself.
-    if (!base || saving || !(await latest())) return
+    if (!base || saving || (await latest()) === null) return
     setRefused(outcome.restart_required.some((key) => key.split(".")[0] === section) ? "restart_required" : null)
   }
 
@@ -238,7 +253,7 @@ export function useConfigDraft<T extends { revision: string }>(
     start,
     end,
     save,
-    refuse: async (cause: unknown) => (await recordFailure(cause, false)) !== null,
+    refuse: async (cause: unknown) => (await recordFailure(cause, false)).reason !== null,
     retry: async () => { await latest() },
     reload,
   }
