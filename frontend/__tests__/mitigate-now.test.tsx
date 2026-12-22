@@ -316,6 +316,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
       window.dispatchEvent(new Event("focus"))
     })
     await waitFor(() => expect(controller.calls("GET", "/v1/config/playbooks").length).toBeGreaterThan(reads))
+    expect(await dialog.findByText(/The playbook match changed after fields were filled/)).toBeVisible()
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
     expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("Choose action…")
     expect(dialog.getByLabelText(/^TTL/)).toHaveValue("650")
