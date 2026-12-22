@@ -149,9 +149,9 @@ repeated anomaly ID is a duplicate. `fields.confidence` reads an optional
 `anomaly.confidence` number if one is present; the published JSON object sample
 does not contain it, so prefixd counts confidence as 0.0. The sample's
 `severity` field is peak traffic divided by the threshold and is deliberately
-not mapped as confidence. The shipped playbooks have no `unknown` confidence
-override, so `confidence_threshold: 0.0` is what lets this dry-run sample reach
-a rule; change it before leaving dry-run.
+not mapped as confidence. The shipped `unknown_conservative` playbook has no
+correlation override, so `confidence_threshold: 0.0` is what lets this dry-run
+sample reach a rule; change it before leaving dry-run.
 
 ## 3. Preview one sample
 
