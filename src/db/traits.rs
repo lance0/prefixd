@@ -523,6 +523,16 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<u64>;
 
     async fn list_observed_rules(&self, params: &ObservedListParams) -> Result<ObservedPage>;
+
+    async fn observed_totals(
+        &self,
+        pop: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        playbook: Option<&str>,
+        now: DateTime<Utc>,
+        observing: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::domain::ObservedTotals>;
     /// Record an accepted speaker mutation using the turn's completion allowance.
     /// With a lifecycle budget, `fence` is checked before COMMIT; without one,
     /// the write follows `insert_audit` and checks no fence, as before budgets.

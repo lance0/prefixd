@@ -5,6 +5,8 @@ use crate::db::{ObservedListParams, Repository, RepositoryTrait};
 use crate::domain::MAX_OBSERVED_RULES;
 use sqlx::PgPool;
 
+mod totals;
+
 const APP: &str = "observed-writer";
 
 async fn small_pool(pool: &PgPool, connections: u32) -> PgPool {
@@ -153,15 +155,19 @@ async fn postgres_marks_the_rows_the_rule_selects() {
 }
 
 async fn listed(state: &Arc<AppState>, query: &str) -> Value {
+    read_report(state, &format!("/rules{query}")).await
+}
+
+async fn read_report(state: &Arc<AppState>, suffix: &str) -> Value {
+    let app = crate::api::create_test_router(state.clone());
+    let request = axum::http::Request::get(format!("/v1/playbooks/observations{suffix}"));
+    get_report(&app, request).await
+}
+
+async fn get_report(app: &axum::Router, request: axum::http::request::Builder) -> Value {
     use tower::ServiceExt;
-    let path = format!("/v1/playbooks/observations/rules{query}");
-    let request = axum::http::Request::get(path)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = crate::api::create_test_router(state.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
+    let request = request.body(axum::body::Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
@@ -231,17 +237,17 @@ async fn stuck_and_canceled_listings_take_no_connection_from_a_ban() {
         .execute(&mut *lock)
         .await
         .unwrap();
-    let list = || {
+    let read = |suffix: &'static str| {
         let state = state.clone();
-        tokio::spawn(async move { listed(&state, "").await })
+        tokio::spawn(async move { read_report(&state, suffix).await })
     };
-    let (gone, stuck) = (list(), list());
+    let (gone, stuck) = (read("/rules"), read(""));
     let waiting = async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
                  WHERE wait_event_type = 'Lock' AND query LIKE '%FROM observed_rules%'
-                   AND pid <> pg_backend_pid()",
+                   AND application_name = 'observed-writer' AND pid <> pg_backend_pid()",
             )
             .fetch_one(&pool)
             .await
@@ -253,7 +259,10 @@ async fn stuck_and_canceled_listings_take_no_connection_from_a_ban() {
         }
     };
     soon(waiting).await;
-    assert_eq!(listed(&state, "").await["http"], 503);
+    for suffix in ["/rules", ""] {
+        let full = tokio::time::timeout(Wait::from_secs(1), read_report(&state, suffix));
+        assert_eq!(full.await.expect("no wait for a permit")["http"], 503);
+    }
     gone.abort();
     assert!(gone.await.unwrap_err().is_cancelled());
     let answer = post_event(&state, "b1").await;
@@ -261,10 +270,13 @@ async fn stuck_and_canceled_listings_take_no_connection_from_a_ban() {
     let pop = state.settings.pop.clone();
     assert_eq!(repo.count_active_flowspec_by_pop(&pop).await.unwrap(), 1);
     assert!(!stuck.is_finished(), "the ban ran while a listing waited");
-    // The statement timeout ends the other one.
+    // Both reports time out on the locked table.
+    let list = read("/rules");
     assert_eq!(soon(stuck).await.unwrap()["http"], 503);
+    assert_eq!(soon(list).await.unwrap()["http"], 503);
     lock.rollback().await.unwrap();
     assert_eq!(listed(&state, "").await["http"], 200);
+    assert_eq!(read_report(&state, "").await["http"], 200);
 }
 
 async fn post_event(state: &Arc<AppState>, id: &str) -> Value {

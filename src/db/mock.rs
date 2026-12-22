@@ -42,6 +42,7 @@ pub struct MockRepository {
     /// Every unban replay write fails, as an unavailable database does.
     pub fail_unban_records: std::sync::atomic::AtomicBool,
     pub observed_rules: Mutex<Vec<crate::domain::ObservedRule>>,
+    pub observed_totals: Mutex<crate::domain::ObservedTotals>,
     /// The next writes of observed rules fail, this many of them.
     pub fail_observed_writes: Mutex<usize>,
     /// Runs before the next live read for an observation.
@@ -523,6 +524,7 @@ impl MockRepository {
             fail_unban_records: Default::default(),
             fail_event_outcomes: Default::default(),
             observed_rules: Default::default(),
+            observed_totals: Default::default(),
             fail_observed_writes: Default::default(),
             #[cfg(test)]
             before_observation: Default::default(),
@@ -1980,6 +1982,18 @@ impl RepositoryTrait for MockRepository {
         times.truncate(crate::domain::OBSERVED_BATCH as usize);
         stored.retain(|row| (times.binary_search(&(row.observed_at, row.sequence))).is_err());
         Ok(times.len() as u64)
+    }
+
+    async fn observed_totals(
+        &self,
+        _pop: &str,
+        _start: chrono::DateTime<Utc>,
+        _end: chrono::DateTime<Utc>,
+        _playbook: Option<&str>,
+        _now: chrono::DateTime<Utc>,
+        _observing: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::domain::ObservedTotals> {
+        Ok(self.observed_totals.lock().unwrap().clone())
     }
 
     async fn list_observed_rules(

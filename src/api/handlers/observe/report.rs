@@ -1,7 +1,7 @@
 //! Reading what observing playbooks would have done (ADR 044).
 use super::super::*;
 use crate::db::ObservedListParams;
-use crate::domain::{ObservedResult, ObservedRule};
+use crate::domain::{ObservedResult, ObservedRule, ObservedTotals};
 use tokio::time::{Duration, Instant};
 
 /// Each statement ends half a second earlier, so 3 seconds.
@@ -97,11 +97,6 @@ pub async fn list_observed_rules(
         Err(error) => return Ok(AppError(error).into_response()),
     };
     let limit = clamp_limit(query.limit.unwrap_or(100));
-    // Neither queues for a turn nor shares a connection with real work.
-    let busy = || Ok(AppError(PrefixdError::StorageUnavailable).into_response());
-    let Ok(_slot) = state.observer.lists.try_acquire() else {
-        return busy();
-    };
     let params = ObservedListParams {
         limit: limit + 1,
         before,
@@ -112,18 +107,13 @@ pub async fn list_observed_rules(
         event_id: query.event_id,
         result: query.result,
     };
-    let deadline = Instant::now() + LIST_LIMIT;
-    let list = async {
-        let repo = state.observer.repo.clone().for_bounded_reads(deadline)?;
+    let page = match report(&state, |repo| async move {
         repo.list_observed_rules(&params).await
-    };
-    let page = match tokio::time::timeout_at(deadline, list).await {
-        Ok(Ok(page)) => page,
-        Ok(Err(error)) => {
-            log_server_error(&error, "observed rule listing");
-            return busy();
-        }
-        Err(_) => return busy(),
+    })
+    .await
+    {
+        Ok(page) => page,
+        Err(error) => return Ok(error.into_response()),
     };
     let mut observations = page.rows;
     let has_more = observations.len() > limit as usize;
@@ -139,6 +129,121 @@ pub async fn list_observed_rules(
         has_more,
         oldest_kept: page.oldest_kept,
         not_checked: NOT_CHECKED,
+    })
+    .into_response())
+}
+
+// Neither report queues for a turn or shares a connection with real work.
+async fn report<T, F: Future<Output = crate::error::Result<T>> + Send>(
+    state: &AppState,
+    read: impl FnOnce(Arc<dyn crate::db::RepositoryTrait>) -> F + Send,
+) -> Result<T, AppError> {
+    let busy = || AppError(PrefixdError::StorageUnavailable);
+    let _slot = state.observer.lists.try_acquire().map_err(|_| busy())?;
+    let deadline = Instant::now() + LIST_LIMIT;
+    let work = async {
+        let repo = state.observer.repo.clone().for_bounded_reads(deadline)?;
+        read(repo).await
+    };
+    tokio::time::timeout_at(deadline, work)
+        .await
+        .map_err(|_| busy())?
+        .map_err(|error| {
+            log_server_error(&error, "observed rule report");
+            busy()
+        })
+}
+
+#[derive(Deserialize)]
+pub struct TotalsQuery {
+    playbook: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TotalsResponse {
+    pop: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    #[serde(flatten)]
+    totals: ObservedTotals,
+    not_checked: Vec<&'static str>,
+}
+
+/// Compare proposed new rules with actual event outcomes at this POP
+#[utoipa::path(
+    get,
+    path = "/v1/playbooks/observations",
+    tag = "events",
+    params(
+        ("playbook" = Option<String>, Query, description = "Exact recorded name, 1 to 128 bytes without NUL"),
+        ("start" = Option<String>, Query, description = "Inclusive RFC3339 start, default seven days before end"),
+        ("end" = Option<String>, Query, description = "Exclusive RFC3339 end, default now"),
+    ),
+    responses(
+        (status = 200, description = "Newest 100 policy versions, not enforcement evidence", body = TotalsResponse),
+        (status = 400, description = "Invalid window or name", body = ErrorResponse),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Viewer role required"),
+        (status = 503, description = "Observation reads busy or timed out", body = ErrorResponse)
+    )
+)]
+pub async fn observed_totals(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Query(query): Query<TotalsQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    require_auth(&principal)?;
+    let refuse =
+        |message: &str| Ok(AppError(PrefixdError::InvalidRequest(message.into())).into_response());
+    if let Some(name) = &query.playbook
+        && (name.trim().is_empty() || name.len() > 128 || name.contains('\0'))
+    {
+        return refuse("invalid playbook filter; expected 1 to 128 bytes without NUL");
+    }
+    let parse = |value: Option<&str>| {
+        value
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()
+            .map(|date| date.map(|d| d.to_utc()))
+    };
+    let (Ok(start), Ok(end)) = (parse(query.start.as_deref()), parse(query.end.as_deref())) else {
+        return refuse("expected RFC3339 timestamps");
+    };
+    let now = state.clock.now();
+    let end = end.unwrap_or(now);
+    let start = start.unwrap_or_else(|| end - chrono::Duration::days(7));
+    if start >= end {
+        return refuse("start must precede end");
+    }
+    let pop = &state.settings.pop;
+    let books = &state.playbooks;
+    let totals = match report(&state, |repo| async move {
+        let observing = books
+            .read()
+            .await
+            .observing()
+            .map(|book| (book.name.clone(), book.policy_hash()))
+            .collect();
+        repo.observed_totals(pop, start, end, query.playbook.as_deref(), now, &observing)
+            .await
+    })
+    .await
+    {
+        Ok(totals) => totals,
+        Err(error) => return Ok(error.into_response()),
+    };
+    Ok(Json(TotalsResponse {
+        pop: pop.clone(),
+        start,
+        end,
+        totals,
+        not_checked: [
+            NOT_CHECKED,
+            &["max_lifetime_across_repeats", "started_before_window"],
+        ]
+        .concat(),
     })
     .into_response())
 }

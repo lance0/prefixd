@@ -14,7 +14,9 @@ pub(crate) use record::Observer;
 pub(super) use record::drain;
 pub use record::run_observer;
 pub(super) use record::{Evidence, Extension, ObservedBan, Observing, without_payload};
-pub use report::{__path_list_observed_rules, list_observed_rules};
+pub use report::{
+    __path_list_observed_rules, __path_observed_totals, list_observed_rules, observed_totals,
+};
 
 const READ_LIMIT: Duration = Duration::from_secs(1);
 const MAX_LIVE_RULES: usize = 100;

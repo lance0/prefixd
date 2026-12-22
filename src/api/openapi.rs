@@ -68,6 +68,7 @@ use crate::error::ApiErrorCode;
         super::handlers::bulk_withdraw_mitigations,
         super::handlers::bulk_acknowledge_mitigations,
         super::handlers::list_events,
+        super::handlers::observed_totals,
         super::handlers::list_observed_rules,
         super::handlers::list_audit,
         super::handlers::get_stats,
@@ -554,6 +555,7 @@ mod tests {
             ("/v1/mitigations", "victim_ip"),
             ("/v1/signal-groups", "vector"),
             ("/v1/signals/corroborator/cache", "source"),
+            ("/v1/playbooks/observations", "playbook"),
         ] {
             let operation = &doc["paths"][path]["get"];
             assert_eq!(
