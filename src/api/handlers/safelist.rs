@@ -695,6 +695,16 @@ mod tests {
         assert!(fx.speaker.routes().await.is_empty());
         // Audited as a system withdrawal with its reason and operation ID.
         let entry = fx.audit(&victim).await;
+        let alert = fx
+            .state
+            .alerting
+            .read()
+            .await
+            .lock_notified()
+            .pop()
+            .unwrap();
+        assert_eq!(alert.actor_type.as_deref(), Some(entry.actor_type.as_str()));
+        assert_eq!(alert.actor_id, entry.actor_id);
         assert!(matches!(
             entry.actor_type,
             crate::observability::ActorType::System

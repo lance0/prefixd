@@ -82,6 +82,7 @@ describe("other rules from this event", () => {
     await act(async () => {
       window.dispatchEvent(new Event("focus"))
     })
+
     const refreshed = screen.getByTestId("sibling-rules")
     expect(await within(refreshed).findByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
     expect(within(refreshed).getByRole("link", { name: "UDP dst 80" })).toBeInTheDocument()
@@ -96,11 +97,9 @@ describe("other rules from this event", () => {
     await act(async () => {
       window.dispatchEvent(new Event("focus"))
     })
-    await settle()
-    await settle()
 
     const card = await screen.findByTestId("sibling-rules")
-    expect(within(card).getByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
+    expect(await within(card).findByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
     expect(within(card).queryByRole("list")).not.toBeInTheDocument()
     expect(within(card).queryByText("Each rule is withdrawn on its own.")).not.toBeInTheDocument()
   })

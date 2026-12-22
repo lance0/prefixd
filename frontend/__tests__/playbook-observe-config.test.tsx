@@ -735,7 +735,7 @@ describe("switching to observe", () => {
       window.dispatchEvent(new Event("focus"))
     })
     await waitFor(() => expect(controller.calls("GET", PLAYBOOKS).length).toBeGreaterThan(reads))
-    expect(screen.getByRole("button", { name: "YAML" })).toBeEnabled()
+    await waitFor(() => expect(screen.getByRole("button", { name: "YAML" })).toBeEnabled())
     await act(async () => pending.resolve(json({ ...loaded, observe_switches: [switchReport()] })))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })

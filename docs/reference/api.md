@@ -1278,6 +1278,83 @@ They appear only in the audit log; see [event refusal audit](#event-refusal-audi
 
 ---
 
+### Reported Attack Rates
+
+```http
+GET /v1/events/rates?window=60m
+Authorization: Bearer <token>
+```
+
+What detectors reported over time, for charts: one value per attack and step,
+not the traffic a router measured. `window` is `15m` (default), `30m` or `60m`;
+anything else gets `400`. Every window has 60 equal steps of 15, 30 or 60
+seconds, aligned to the clock. The last one contains `generated_at` and is still
+running. Viewers can read it; a detector token gets `403`.
+
+```json
+{
+  "pop": "iad1",
+  "generated_at": "2026-01-18T10:29:30.250Z",
+  "start": "2026-01-18T09:30:00Z",
+  "end": "2026-01-18T10:30:00Z",
+  "window_seconds": 3600,
+  "step_seconds": 60,
+  "hold_seconds": 900,
+  "series": [
+    {
+      "victim_ip": "203.0.113.10",
+      "vector": "udp_flood",
+      "last_report_at": "2026-01-18T10:28:10Z",
+      "bps": [null, 1200000000],
+      "pps": [null, 800000]
+    }
+  ],
+  "other": null,
+  "total": { "bps": [null, 1200000000], "pps": [null, 800000] },
+  "series_count": 1,
+  "has_more": false
+}
+```
+
+The example shows two of the 60 values in each list.
+
+- **A value repeats** until the source's next report, its unban or 15 minutes
+  (`hold_seconds`), because many detectors report an attack once.
+  `last_report_at` is the newest report with a rate from any source: later
+  values repeat an earlier report. A step keeps only its highest report, and
+  that value is what repeats, also when the source sent a lower one later in the
+  same step, even after an unban.
+- **`null` is not zero.** It means that no report counts in that step. A
+  reported `0` stays `0`. `bps` and `pps` are separate, and a missing one is
+  never calculated from the other.
+- **One attack is one victim and one vector.** `udp_flood` and
+  `udp_amplification` of a victim are the same attack, as for an unban, and
+  `vector` is the name in the report with the highest `bps` shown, or the
+  highest `pps` if there is no `bps`; the newest wins a tie. A prefix and a host
+  inside it are separate attacks, and so is `unknown`, so `total` can count the
+  same traffic twice.
+- **Sources are not added up.** The value of a step is the highest report of
+  each source in it, and then the highest source. Two sources that each see a
+  part of an attack therefore show less than the sum.
+- **An unban** ends the values of its source for the victim and vector;
+  `unknown` ends every vector. This also applies to an unban that names one
+  event ID, such as a resolved Alertmanager alert. The step keeps a report that
+  came before the unban in the same step.
+- **Time is when prefixd stored the event** (`ingested_at`), not the detector's
+  `timestamp`, so a late report counts when it arrives. After the controller's
+  clock steps back, events stored ahead of it wait until it catches up.
+- `series` has at most 8 attacks, the highest `bps` first, then `pps`. `other`
+  adds up the rest, with their number in `series`, or is null. `total` covers
+  all `series_count` attacks.
+- `pop` is the controller that answered. Like [List Events](#list-events), the
+  values cover every event in its database, also those of other POPs.
+
+An answer is reused for 5 seconds, so `generated_at` can be that old. A read
+takes at most 3 seconds and shares the [limit of two
+reads](#list-observed-rules) with the observation reports. When it fails, all
+requests that waited for it get `503 storage_unavailable`, never a partial
+answer; try again.
+
 ### Observed Playbook Totals
 
 ```http
@@ -1456,7 +1533,7 @@ Not checked, in any row:
 | `rule_end_after_unban` | Whether the reported unban would have ended the rule |
 | `speaker`, `router` | Whether the rule would be accepted, installed or effective |
 
-Two reads (lists or totals) can run at a time, each for at most 3 seconds. Another one, and one that
+Two reads (lists, totals or [attack rates](#reported-attack-rates)) can run at a time, each for at most 3 seconds. Another one, and one that
 takes longer, gets `503 storage_unavailable`; try again. `400` names an invalid
 filter, `limit` or cursor.
 

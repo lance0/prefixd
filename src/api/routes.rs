@@ -96,6 +96,7 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             get(handlers::list_events).post(handlers::ingest_event),
         )
         .route("/v1/events/batch", post(handlers::ingest_events_batch))
+        .route("/v1/events/rates", get(handlers::attack_rates))
         .route(
             "/v1/mitigations",
             get(handlers::list_mitigations).post(handlers::create_mitigation),

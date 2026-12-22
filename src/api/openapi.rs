@@ -68,6 +68,7 @@ use crate::error::ApiErrorCode;
         super::handlers::bulk_withdraw_mitigations,
         super::handlers::bulk_acknowledge_mitigations,
         super::handlers::list_events,
+        super::handlers::attack_rates,
         super::handlers::observed_totals,
         super::handlers::list_observed_rules,
         super::handlers::list_audit,
@@ -123,6 +124,7 @@ use crate::error::ApiErrorCode;
         schemas(
             EventResponse,
             super::handlers::EventRuleOutcome,
+            super::handlers::ChartWindow,
             super::handlers::RuleOutcome,
             AnnouncementOutcome,
             CreateMitigationRequest,
@@ -605,6 +607,25 @@ mod tests {
             missing.is_empty() && unrouted.is_empty(),
             "routes missing from OpenAPI: {missing:?}\nOpenAPI operations with no route: {unrouted:?}"
         );
+    }
+
+    /// A type used only in a parameter is not collected by itself.
+    #[test]
+    fn every_schema_reference_resolves() {
+        fn check(value: &serde_json::Value, doc: &serde_json::Value) {
+            if let Some(target) = value.get("$ref").and_then(|target| target.as_str()) {
+                let found = doc.pointer(target.trim_start_matches('#'));
+                assert!(found.is_some(), "{target} is not in the document");
+            }
+            match value {
+                serde_json::Value::Object(map) => map.values().for_each(|v| check(v, doc)),
+                serde_json::Value::Array(list) => list.iter().for_each(|v| check(v, doc)),
+                _ => {}
+            }
+        }
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(doc.pointer("/components/schemas/ErrorResponse").is_some());
+        check(&doc, &doc);
     }
 
     #[test]

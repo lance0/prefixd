@@ -359,7 +359,9 @@ prefixd POSTs the alert as JSON with `Content-Type: application/json` and
   "customer_id": "cust_example",
   "vector": "udp_flood",
   "action_type": "discard",
-  "pop": "iad1"
+  "pop": "iad1",
+  "actor_type": "detector",
+  "actor_id": "fastnetmon"
 }
 ```
 
@@ -610,8 +612,39 @@ mitigation's alerts say so: the title starts with `Dry Run: `, the message ends
 with `— dry run, not announced`, and the generic webhook JSON adds
 `"dry_run": true`. Chat, incident and webhook payloads carry the same marker in
 their details, and Opsgenie adds a `dry-run` tag, so an operator cannot mistake
-a simulation for an announced rule. Alerts do not say who acted or whether a
-router enforced the rule.
+a simulation for an announced rule. Alerts do not prove router enforcement.
+
+### Who created or ended a mitigation
+
+`source` stays `prefixd`. The optional `actor_type` and `actor_id` identify
+the action in this alert. A withdrawal names whoever requested it, even if
+the controller restarted before completing it. Look up the mitigation ID in
+the audit log for the original creator.
+
+| `actor_type` | `actor_id` |
+|---|---|
+| `operator` | Audit name for a manual action, such as `alice` or `token:noc`. |
+| `detector` | Bound source from the audit entry's `details.source`, even when an administrator submitted the event. A held unban keeps that source when the hold ends. |
+| `system` | `scheduler` for TTL expiry, `safelist-recheck` for a safelist match, `source-safety-recheck` for source protection, or `inventory-recheck` for lost destination ownership. |
+
+For an older pending withdrawal without a saved detector source, the alert
+uses the recorded audit actor. Test and operational alerts omit both fields.
+Chat shows `By alice (operator)`, `By fastnetmon (detector)` or
+`By scheduler (system)`. Slack includes the same information in the
+screen-reader fallback. Opsgenie close notes end with `By alice (operator).`
+The mitigation ID still pairs the incident with its resolution.
+
+Generic webhooks, PagerDuty custom details and Opsgenie details keep names
+searchable. For example, `jane.doe@example.org` stays `jane.doe@example.org`.
+prefixd removes control characters and limits names to 1,024 UTF-8 bytes,
+the maximum event source length. Treat names as untrusted text when forwarding
+them to another service.
+
+Chat formatting applies only to the displayed name. Slack uses plain text,
+Teams escapes Markdown and Telegram uses HTML-escaped code. Discord and
+Slack's fallback replace embedded backticks with `ˋ` inside code spans.
+Discord shortens a long name with `…` if the label would exceed the
+1,024-character field limit.
 
 ## Rules prefixd enforces
 
@@ -776,9 +809,6 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   destinations still receive the alert. Alerts waiting in memory are lost when
   the controller restarts. A durable outbox with retry and dead-letter
   visibility is planned.
-- **No actor in the payload.** Alerts do not say which operator, detector or
-  controller task caused the change. Use the audit log; naming the origin and
-  actor in alerts is planned.
 - **Trigger and resolve ordering is best effort.** For PagerDuty and Opsgenie,
   a withdrawal, expiry or `operations.recovered` stops pending retries of that
   mitigation's or incident's trigger at the same destination, and the resolve

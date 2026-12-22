@@ -295,6 +295,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
+  Chat shows who acted, for example `By alice (operator)`. Webhooks and
+  incident details include `actor_type` and `actor_id` with searchable names.
+  A retried withdrawal keeps the original requester.
 - **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
   `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
   recorded operation ID and victim address, and accept literal searches.
@@ -334,6 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /v1/playbooks/observations` shows which events each policy would have
   acted on by outcome, why it refused others, and how many new rules it would
   have added and for how long. The default window is seven days.
+- **[Read reported attack rates over time](docs/reference/api.md#reported-attack-rates).**
+  `GET /v1/events/rates` gives the `bps` and `pps` that detectors reported for
+  the last 15, 30 or 60 minutes in 60 steps: the eight highest attacks, the rest
+  added up and the total. A report counts until the next one, an unban or 15
+  minutes. These are detector reports, not measured traffic.
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
