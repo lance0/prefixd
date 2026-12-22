@@ -54,6 +54,12 @@ pub fn build_message(alert: &Alert) -> String {
         String::new(),
     ];
 
+    if let Some(actor) = alert.actor_label() {
+        lines.push(format!(
+            "<b>Actor:</b> <code>{}</code>",
+            html_escape(&actor)
+        ));
+    }
     if alert.dry_run {
         lines.push("<b>Mode:</b> dry run, not announced".to_string());
     }

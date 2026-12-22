@@ -229,7 +229,7 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
     if let Some(ref pop) = alert.pop {
         details.insert("pop".into(), serde_json::json!(pop));
     }
-    super::operations_details(alert, |key, value| {
+    super::provider_details(alert, |key, value| {
         details.insert(key.into(), value);
     });
 
@@ -245,9 +245,14 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
 }
 
 pub fn build_close_payload(alert: &Alert) -> serde_json::Value {
+    let mut note = format!("{}: {}", alert.title, alert.message);
+    if let Some(actor) = alert.actor_label() {
+        note.push_str(" — Actor: ");
+        note.push_str(&actor);
+    }
     serde_json::json!({
         "source": alert.source,
-        "note": format!("{}: {}", alert.title, alert.message),
+        "note": note,
     })
 }
 

@@ -359,7 +359,9 @@ prefixd POSTs the alert as JSON with `Content-Type: application/json` and
   "customer_id": "cust_example",
   "vector": "udp_flood",
   "action_type": "discard",
-  "pop": "iad1"
+  "pop": "iad1",
+  "actor_type": "detector",
+  "actor_id": "fastnetmon"
 }
 ```
 
@@ -610,8 +612,32 @@ mitigation's alerts say so: the title starts with `Dry Run: `, the message ends
 with `— dry run, not announced`, and the generic webhook JSON adds
 `"dry_run": true`. Chat, incident and webhook payloads carry the same marker in
 their details, and Opsgenie adds a `dry-run` tag, so an operator cannot mistake
-a simulation for an announced rule. Alerts do not say who acted or whether a
-router enforced the rule.
+a simulation for an announced rule. Alerts do not prove router enforcement.
+
+### Who created or ended a mitigation
+
+`source` stays `prefixd`. The optional `actor_type` and `actor_id` identify
+the action in this alert. A withdrawal names whoever requested it, even if
+the controller restarted before completing it. Look up the mitigation ID in
+the audit log for the original creator.
+
+| `actor_type` | `actor_id` |
+|---|---|
+| `operator` | Audit name for a manual action, such as `alice` or `token:noc`. |
+| `detector` | Bound source from the audit entry's `details.source`, even when an administrator submitted the event. A held unban keeps that source when the hold ends. |
+| `system` | `scheduler` for TTL expiry, `safelist-recheck` for a safelist match, `source-safety-recheck` for source protection, or `inventory-recheck` for lost destination ownership. |
+
+For an older pending withdrawal without a saved detector source, the alert
+uses the recorded audit actor. Test and operational alerts omit both fields.
+Chat shows the actor alongside the message. PagerDuty and Opsgenie include
+the fields in their details; Opsgenie puts the actor in the close note.
+The mitigation ID still pairs the incident with its resolution.
+
+Names longer than 64 characters end with `…` after the first 64. To prevent
+mentions and links, prefixd percent-encodes UTF-8 bytes outside letters,
+numbers, spaces, hyphens and underscores, except for the colon in `token:`.
+For example, `noc@example.org` appears as `noc%40example%2Eorg`. Treat
+decoded names as untrusted text.
 
 ## Rules prefixd enforces
 
@@ -776,9 +802,6 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   destinations still receive the alert. Alerts waiting in memory are lost when
   the controller restarts. A durable outbox with retry and dead-letter
   visibility is planned.
-- **No actor in the payload.** Alerts do not say which operator, detector or
-  controller task caused the change. Use the audit log; naming the origin and
-  actor in alerts is planned.
 - **Trigger and resolve ordering is best effort.** For PagerDuty and Opsgenie,
   a withdrawal, expiry or `operations.recovered` stops pending retries of that
   mitigation's or incident's trigger at the same destination, and the resolve

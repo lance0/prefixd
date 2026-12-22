@@ -35,6 +35,9 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
         }),
     ];
 
+    if let Some(actor) = alert.actor_label() {
+        fields.push(serde_json::json!({"type": "plain_text", "text": format!("Actor: {actor}")}));
+    }
     if alert.dry_run {
         fields.push(serde_json::json!({
             "type": "mrkdwn",

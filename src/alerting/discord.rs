@@ -25,6 +25,11 @@ pub async fn send(
 pub fn build_payload(alert: &Alert) -> serde_json::Value {
     let mut fields = Vec::new();
 
+    if let Some(actor) = alert.actor_label() {
+        fields.push(
+            serde_json::json!({"name": "Actor", "value": format!("`{actor}`"), "inline": true}),
+        );
+    }
     if alert.dry_run {
         fields.push(
             serde_json::json!({"name": "Mode", "value": "dry run, not announced", "inline": true}),

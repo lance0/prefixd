@@ -29,6 +29,9 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         serde_json::json!({"title": "Event", "value": alert.event_type.to_string()}),
     ];
 
+    if let Some(actor) = alert.actor_label() {
+        facts.push(serde_json::json!({"title": "Actor", "value": actor.replace('_', "\\_")}));
+    }
     if alert.dry_run {
         facts.push(serde_json::json!({"title": "Mode", "value": "dry run, not announced"}));
     }

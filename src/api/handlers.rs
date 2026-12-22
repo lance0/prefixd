@@ -1316,6 +1316,7 @@ async fn persist_new_mitigation(
 async fn publish_mitigation_created(
     state: &AppState,
     mitigation: &Mitigation,
+    actor: &CreationActor,
     response: MitigationResponse,
     turn: &Turn,
 ) {
@@ -1332,7 +1333,9 @@ async fn publish_mitigation_created(
         });
     let alerting = state.alerting.read().await;
     if turn.ensure().is_ok() {
-        alerting.notify(crate::alerting::Alert::mitigation_created(mitigation));
+        alerting.notify(crate::alerting::Alert::mitigation_created(
+            mitigation, actor,
+        ));
     }
 }
 
@@ -1370,16 +1373,13 @@ async fn complete_withdrawal(
     if turn.ensure().is_err() {
         return Ok(mitigation);
     }
-    let (message, alert) = if request.is_expiry() {
+    let message = if request.is_expiry() {
         crate::observability::metrics::MITIGATIONS_EXPIRED
             .with_label_values(&[&mitigation.action_type.to_string(), &mitigation.pop])
             .inc();
-        (
-            crate::ws::WsMessage::MitigationExpired {
-                mitigation_id: mitigation.mitigation_id.to_string(),
-            },
-            crate::alerting::Alert::mitigation_expired(&mitigation),
-        )
+        crate::ws::WsMessage::MitigationExpired {
+            mitigation_id: mitigation.mitigation_id.to_string(),
+        }
     } else {
         crate::observability::metrics::MITIGATIONS_WITHDRAWN
             .with_label_values(&[
@@ -1388,17 +1388,17 @@ async fn complete_withdrawal(
                 request.withdrawn_metric_reason(),
             ])
             .inc();
-        (
-            crate::ws::WsMessage::MitigationWithdrawn {
-                mitigation_id: mitigation.mitigation_id.to_string(),
-            },
-            crate::alerting::Alert::mitigation_withdrawn(&mitigation),
-        )
+        crate::ws::WsMessage::MitigationWithdrawn {
+            mitigation_id: mitigation.mitigation_id.to_string(),
+        }
     };
     let _ = state.ws_broadcast.send(message);
     let alerting = state.alerting.read().await;
     if turn.ensure().is_ok() {
-        alerting.notify(alert);
+        alerting.notify(crate::alerting::Alert::mitigation_ended(
+            &mitigation,
+            request,
+        ));
     }
     drop(alerting);
     Ok(mitigation)
@@ -3426,7 +3426,7 @@ async fn admit_ban(
             let mut mit_response = MitigationResponse::from(&mitigation);
             mit_response.correlation =
                 CorrelationContext::at_admission(&admission_correlation, true);
-            publish_mitigation_created(&state, &mitigation, mit_response, turn).await;
+            publish_mitigation_created(&state, &mitigation, &actor, mit_response, turn).await;
             tracing::info!(
                 mitigation_id = %mitigation.mitigation_id,
                 victim_ip = %mitigation.victim_ip,
@@ -4789,7 +4789,7 @@ pub async fn create_mitigation(
     };
 
     let mut response = MitigationResponse::from(&mitigation);
-    publish_mitigation_created(&state, &mitigation, response.clone(), &turn).await;
+    publish_mitigation_created(&state, &mitigation, &actor, response.clone(), &turn).await;
     response.announcement_outcome = announcement_outcome;
     let status = if announcement_outcome.is_some() {
         StatusCode::ACCEPTED
@@ -4923,13 +4923,14 @@ async fn create_blackhole(
     // Do not hold the inventory RwLock across speaker RPCs. The lifecycle mutex
     // serializes inventory replacement with this admission.
     let inventory = state.inventory.read().await.clone();
+    let actor = CreationActor::Operator(operator_id);
     let admission = match crate::guardrails::admit_manual_blackhole(
         repo.as_ref(),
         &state.settings,
         &inventory,
         intent,
         crate::domain::AttackVector::Unknown,
-        &CreationActor::Operator(operator_id),
+        &actor,
         state.announcer.as_ref(),
         binding,
         state.lease.as_deref(),
@@ -4952,7 +4953,7 @@ async fn create_blackhole(
 
     let mitigation = admission.mitigation;
     let mut response = MitigationResponse::from(&mitigation);
-    publish_mitigation_created(state, &mitigation, response.clone(), turn).await;
+    publish_mitigation_created(state, &mitigation, &actor, response.clone(), turn).await;
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
         unconfirmed = admission.unconfirmed, "created manual blackhole");
     let status = if admission.unconfirmed {
@@ -10759,6 +10760,7 @@ mod unban_hold_tests {
             false,
             crate::fence::fixture::fence(),
         )
+        .with_alerting(f.state.alerting.clone())
         .with_app_state(f.state.clone())
     }
 
@@ -10902,6 +10904,16 @@ mod unban_hold_tests {
         );
         assert_eq!(completion.details["operation_id"], operation_id.to_string());
         assert!(completion.details["deferred_at"].is_string());
+        let alert = f.state.alerting.read().await.lock_notified().pop().unwrap();
+        assert_eq!(
+            alert.event_type,
+            crate::alerting::AlertEventType::MitigationWithdrawn
+        );
+        assert_eq!(alert.actor_type.as_deref(), Some("detector"));
+        assert_eq!(
+            alert.actor_id.as_deref(),
+            completion.details["source"].as_str()
+        );
     }
 
     #[tokio::test]
@@ -10911,6 +10923,18 @@ mod unban_hold_tests {
         assert_eq!(unban(&f, "u1").await.status, "withdrawn");
         assert!(only_row(&f).await.deferred_by.is_none());
         assert_eq!(f.speaker.inner.announced_count().await, 0);
+        let entry = audit(&f)
+            .await
+            .into_iter()
+            .find(|entry| entry.action == "withdraw")
+            .unwrap();
+        let alert = f.state.alerting.read().await.lock_notified().pop().unwrap();
+        assert_eq!(
+            alert.event_type,
+            crate::alerting::AlertEventType::MitigationWithdrawn
+        );
+        assert_eq!(alert.actor_type.as_deref(), Some("detector"));
+        assert_eq!(alert.actor_id.as_deref(), entry.details["source"].as_str());
         f.clock.advance(chrono::Duration::seconds(5));
         assert_eq!(ban(&f, "b2").await.status, "accepted");
         let rows = f
