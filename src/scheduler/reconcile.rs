@@ -12,7 +12,7 @@ use crate::domain::{
     ownership_key,
 };
 use crate::fence::Turn;
-use crate::state::AppState;
+use crate::state::{AppState, ConfigVersion};
 use crate::ws::WsMessage;
 use tokio::sync::RwLock;
 
@@ -149,7 +149,7 @@ pub struct ReconciliationLoop {
     /// state it is that state's fence.
     fence: Arc<crate::fence::ControllerFence>,
     ws_broadcast: Option<broadcast::Sender<WsMessage>>,
-    alerting: Option<Arc<RwLock<Arc<AlertingService>>>>,
+    alerting: Option<Arc<RwLock<ConfigVersion<Arc<AlertingService>>>>>,
     /// Shared application state — used by the ADR 022 confidence-decay
     /// refresh path to read the current correlation config + playbooks
     /// on each tick (so hot-reloads propagate without restart). Optional
@@ -320,7 +320,10 @@ impl ReconciliationLoop {
         self
     }
 
-    pub fn with_alerting(mut self, alerting: Arc<RwLock<Arc<AlertingService>>>) -> Self {
+    pub fn with_alerting(
+        mut self,
+        alerting: Arc<RwLock<ConfigVersion<Arc<AlertingService>>>>,
+    ) -> Self {
         self.alerting = Some(alerting);
         self
     }

@@ -1,7 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 
 /// Adapter secrets live in this namespace, so a configuration change cannot
@@ -306,39 +305,14 @@ impl CorrelationConfig {
 
     /// Save correlation config to a YAML file with atomic write and backup.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
-        let path = path.as_ref();
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("invalid correlation config path"))?;
-        let tmp_path = parent.join(format!(
-            ".{}.tmp-{}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("correlation.yaml"),
-            uuid::Uuid::new_v4()
-        ));
+        self.save_with_bytes(path).map(|_| ())
+    }
 
-        crate::config::backup_config(path)?;
-
+    /// Save and return the exact bytes written, for the config revision.
+    pub(crate) fn save_with_bytes<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>> {
         let yaml = serde_saphyr::to_string(self)?;
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-
-        tmp_file.write_all(yaml.as_bytes())?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
-
-        std::fs::rename(&tmp_path, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp_path);
-        })?;
-
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-
-        Ok(())
+        crate::config::write_config_file(path.as_ref(), &yaml)?;
+        Ok(yaml.into_bytes())
     }
 
     /// Every check, including the ones that read `prefixd.yaml` (ADR 034 §5).

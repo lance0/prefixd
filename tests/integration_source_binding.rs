@@ -1197,7 +1197,7 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
     let mut playbooks = common::test_playbooks();
     playbooks.playbooks[0].steps[0].action = Some(prefixd::config::PlaybookAction::Blackhole);
     playbooks.playbooks[0].steps[0].rate_bps = None;
-    *f.state.playbooks.write().await = playbooks;
+    f.state.playbooks.write().await.value = playbooks;
     let operator = login(&f.app, &f.repo, "ops", OperatorRole::Operator).await;
     let operator_token = f
         .repo
@@ -1495,10 +1495,29 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
             .app
             .clone()
             .oneshot(
+                Request::get("/v1/config/correlation")
+                    .header("cookie", admin.clone().unwrap_or_default())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let request_body = serde_json::json!({
+            "config": config,
+            "revision": current["revision"],
+        });
+        let response = f
+            .app
+            .clone()
+            .oneshot(
                 Request::put("/v1/config/correlation")
                     .header("content-type", "application/json")
                     .header("cookie", admin.clone().unwrap_or_default())
-                    .body(Body::from(serde_json::to_string(&config).unwrap()))
+                    .body(Body::from(serde_json::to_string(&request_body).unwrap()))
                     .unwrap(),
             )
             .await
@@ -2357,7 +2376,7 @@ async fn live_for(repo: &MockRepository, victim: &str) -> Vec<prefixd::domain::M
 #[tokio::test]
 async fn native_fastnetmon_unbans_withdraw_what_the_ban_created() {
     let f = fixture(AuthMode::Credentials).await;
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let fnm = bearer(
         &f.repo
@@ -2701,7 +2720,7 @@ async fn an_ambiguous_delete_stops_the_unban_and_a_resend_finishes_it() {
     assert_eq!(pending, wanted, "both intents are recorded");
 
     // A ban after the 503, of another rule, is not one of the unban's targets.
-    *state.playbooks.write().await =
+    state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let (_, later) = send(
         &app,
@@ -2908,7 +2927,7 @@ async fn a_resend_after_a_failed_outcome_write_withdraws_the_original_targets() 
     let (status, body) = send(&f.app, "/v1/events", auth, &unban).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let later = ban_vectors(&f, auth, victim, &[("i1", "icmp_flood")]).await[0];
 
@@ -2997,7 +3016,7 @@ async fn a_resend_after_a_dropped_unban_withdraws_the_original_targets() {
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
 
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         prefixd::config::Playbooks::from_yaml(VECTOR_PLAYBOOKS).unwrap();
     let later = ban_vectors(&f, auth, victim, &[("i1", "icmp_flood")]).await[0];
 
@@ -3587,7 +3606,7 @@ async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
                     fields.pps = Some("$.pps".into());
                     fields.bps = Some("$.bps".into());
                 }
-                *f.state.playbooks.write().await =
+                f.state.playbooks.write().await.value =
                     Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted_source)).unwrap();
                 // The labels in the bodies still say "bound".
                 *f.state.inventory.write().await = Inventory::new(vec![Customer {
@@ -3646,7 +3665,7 @@ async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
 #[tokio::test]
 async fn a_sender_cannot_claim_the_source_a_playbook_matches() {
     let f = fixture(AuthMode::Credentials).await;
-    *f.state.playbooks.write().await =
+    f.state.playbooks.write().await.value =
         Playbooks::from_yaml(&MATCHERS.replace("SOURCE", "fastnetmon")).unwrap();
     let token = bearer(
         &f.repo
@@ -3680,7 +3699,7 @@ async fn prefix_events_use_the_matchers_and_manual_mitigations_do_not() {
         settings.guardrails.detector_prefix_sources = vec!["fastnetmon".into()];
         settings.guardrails.dst_prefix_minlen = 24;
         let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
-        *f.state.playbooks.write().await =
+        f.state.playbooks.write().await.value =
             Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted)).unwrap();
         let token = bearer(&f.repo.mint_token_for_test(
             "t",

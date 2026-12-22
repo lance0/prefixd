@@ -85,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Load config
     let config = AppConfig::load(&cli.config)?;
+    let startup_config_sources = config.startup_sources();
 
     // Init logging
     init_tracing(
@@ -308,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         cli.config.clone(),
         Some(pool.clone()),
     )?
+    .with_config_sources(&startup_config_sources)?
     .with_speaker_binding(binding)?
     .with_fence(controller_fence)?;
     let state = match lease {

@@ -2139,7 +2139,7 @@ async fn concurrent_bans_share_the_replacement_signal_group() {
     // Independent lifecycle locks force the database, not the controller mutex,
     // to arbitrate. One source cannot resolve the new group between requests.
     let other = TestContext::connect(ctx.state.settings.storage.connection_string.clone()).await;
-    *other.state.correlation_config.write().await =
+    other.state.correlation_config.write().await.value =
         ctx.state.correlation_config.read().await.clone();
     let second = other.router().await;
     let mut lock = ctx.pool.begin().await.unwrap();

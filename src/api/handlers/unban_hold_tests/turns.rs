@@ -247,7 +247,7 @@ async fn key_held_by_another(kind: &str) -> Fixture {
     });
     let lease = Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60));
     f.state = f.state.with_lease(lease).unwrap();
-    *f.state.playbooks.write().await = playbook(kind);
+    f.state.playbooks.write().await.value = playbook(kind);
     let auth = crate::fence::fixture::auth();
     if kind == "blackhole" {
         let route = crate::bgp::BlackholeRoute::new(
@@ -262,7 +262,7 @@ async fn key_held_by_another(kind: &str) -> Fixture {
     } else {
         // The same event, admitted by a controller without a lease.
         let probe = fixture_with(0, 600, adjust);
-        *probe.state.playbooks.write().await = playbook(kind);
+        probe.state.playbooks.write().await.value = playbook(kind);
         let answer = detect(&probe, kind, "probe").await.unwrap();
         let mut created = answer
             .rules
@@ -878,7 +878,7 @@ async fn a_detector_refusal_is_not_counted_by_an_ended_turn() {
                     &f.repo.on_ban_lookup
                 }
                 _ => {
-                    *f.state.playbooks.write().await = playbook("blackhole");
+                    f.state.playbooks.write().await.value = playbook("blackhole");
                     &f.repo.on_ban_lookup
                 }
             };
@@ -1055,7 +1055,7 @@ async fn a_creation_that_outlived_its_turn_in_the_database_stores_nothing() {
                 _ => None,
             };
             if let Some(kind) = kind {
-                *f.state.playbooks.write().await = playbook(kind);
+                f.state.playbooks.write().await.value = playbook(kind);
             }
             let attempt = async || match kind {
                 Some(kind) => match detect(&f, kind, "b1").await {

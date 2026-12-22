@@ -4638,7 +4638,9 @@ GET /v1/config/inventory
 Authorization: Bearer <token>
 ```
 
-Returns customer/service/IP asset data from `inventory.yaml`.
+Returns customer/service/IP asset data from `inventory.yaml`. Inventory is
+read-only through the API; there is no `PUT /v1/config/inventory`. Edit
+`inventory.yaml` and use `POST /v1/config/reload`, or restart.
 
 **Response:**
 
@@ -4667,6 +4669,46 @@ Returns customer/service/IP asset data from `inventory.yaml`.
 }
 ```
 
+### Configuration revisions
+
+The playbook, alerting and correlation editors use an opaque `revision` to
+refuse a stale save. `GET` on each of those three endpoints includes a
+top-level `revision` string, and `PUT` must send the same value back, either
+as a top-level field of the request body (playbooks and alerting) or as the
+`"revision"` field beside `"config"` (correlation).
+
+A revision is an HMAC-SHA256 of the exact YAML bytes that produced the
+running copy, keyed with a random process-local key created at startup. It is
+not a plain hash of the file and the key is never logged. The value is opaque
+and changes on every successful write or reload of changed bytes, and every
+revision changes when the controller restarts. An open editor or script must
+fetch the current `revision` again after a restart; its old value gets one
+`409` and then it must review and retry with the new value. Formatting-only
+hand edits change the bytes and therefore conflict too.
+
+Each `PUT` validates the body shape first, then under the section write lock
+compares the supplied revision with the running revision and the current
+bytes of the source file on disk (for alerting without `alerting.yaml`, that
+is the `prefixd.yaml` bytes loaded as its source). Only then does it validate
+the candidate, merge alerting `***` secrets, save, publish and audit. A
+missing or empty revision returns `400 validation_failed` with
+`details.errors: ["revision is required"]`. A mismatch with the running copy
+or a hand-edited file not yet reloaded returns
+`409 conflict_config_revision` and writes, publishes and audits nothing. A refusal
+never carries the current revision, file content or a secret. A disk read
+failure while checking (missing, unreadable or larger than 4 MiB) is
+`500 internal_error` with a fixed message and also writes nothing; it is
+never treated as "unchanged". A valid hand edit can be adopted with
+`POST /v1/config/reload`; an invalid one must be fixed first.
+
+API `PUT`s and reload are serialized by the section locks. External editors
+do not take those locks, so a hand edit that lands exactly between the
+revision check and the atomic rename can still be overwritten. Use the API or
+an editor that respects the revision to avoid that window. Alerting revisions
+cover the stored file bytes, including inline secrets, never the redacted JSON
+response; `***` sent in a `PUT` is merged only after the revision matches, and
+the new revision describes the merged file.
+
 ### Config Playbooks
 
 ```http
@@ -4690,7 +4732,8 @@ Returns playbook definitions from `playbooks.yaml`.
     }
   ],
   "total_playbooks": 1,
-  "loaded_at": "2026-02-18T12:00:00Z"
+  "loaded_at": "2026-02-18T12:00:00Z",
+  "revision": "3f9c8b2d1a0e4f5d6c7b8a9e0f1d2c3b4a5e6f7d8c9b0a1e2f3d4c5b6a7e8f9"
 }
 ```
 
@@ -4702,6 +4745,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
+  "revision": "3f9c8b2d1a0e4f5d6c7b8a9e0f1d2c3b4a5e6f7d8c9b0a1e2f3d4c5b6a7e8f9",
   "playbooks": [
     {
       "name": "udp_flood_police_first",
@@ -4714,7 +4758,10 @@ Content-Type: application/json
 }
 ```
 
-**Admin only.** Validates, writes to `playbooks.yaml` (with `.bak` backup), and hot-reloads. Returns the updated playbooks response on success.
+**Admin only.** Requires the current `revision` (see
+[configuration revisions](#configuration-revisions)). Validates, writes to
+`playbooks.yaml` (with `.bak` backup), and hot-reloads. Returns the updated
+playbooks response, including the new `revision`, on success.
 
 **Validation rules:**
 - Unique playbook names (max 128 UTF-8 bytes)
@@ -4796,7 +4843,8 @@ Returns configured alert destinations with secrets redacted.
       "operations": true
     }
   ],
-  "events": ["mitigation.created", "mitigation.expired"]
+  "events": ["mitigation.created", "mitigation.expired"],
+  "revision": "7a2d4e6f8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9"
 }
 ```
 
@@ -4817,6 +4865,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
+  "revision": "7a2d4e6f8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
   "destinations": [
     {
       "type": "slack",
@@ -4828,7 +4877,13 @@ Content-Type: application/json
 }
 ```
 
-**Admin only.** Validates, merges redacted secrets (`***`) with existing values, writes to `alerting.yaml` (with `.bak` backup), and hot-reloads the alerting service. Returns the updated config with secrets redacted.
+**Admin only.** Requires the current `revision` (see
+[configuration revisions](#configuration-revisions)). Checks it before
+merging secrets, validates, merges redacted secrets (`***`) with existing
+values, writes to `alerting.yaml` (with `.bak` backup), and hot-reloads the
+alerting service. Returns the updated config with secrets redacted and the new
+`revision`. The revision covers the file bytes including real secrets, so a
+GET response's redacted JSON is not hashed; never derive a revision from it.
 
 **Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `secret`) equals `"***"`, the server carries forward the real secret from the matching existing destination. New destinations must provide actual secrets. A destination may keep an existing `*_env` key, with `"***"` beside it, only when its type, variable name and `events_url`, `url`, `chat_id` or `region` match a running destination. A new or changed `*_env` key returns 400 before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets. A generic destination's redacted `url`, `secret` and header values all come from one uniquely matching running generic destination, matched by `url_env`, by `url`, or, when the URL is also redacted, by being the only inline-URL generic destination. An unresolved or ambiguous match returns 400, so `"***"` is never saved.
 
@@ -4934,7 +4989,8 @@ Returns the correlation engine configuration with secrets redacted. See the [Cor
       }
     ]
   },
-  "loaded_at": "2026-02-22T21:00:00Z"
+  "loaded_at": "2026-02-22T21:00:00Z",
+  "revision": "0c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1"
 }
 ```
 
@@ -4948,18 +5004,25 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-  "enabled": true,
-  "window_seconds": 300,
-  "min_sources": 2,
-  "confidence_threshold": 0.7,
-  "default_weight": 1.0,
-  "sources": {
-    "fastnetmon": { "weight": 1.0, "type": "detector", "mode": "primary" }
+  "revision": "0c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1",
+  "config": {
+    "enabled": true,
+    "window_seconds": 300,
+    "min_sources": 2,
+    "confidence_threshold": 0.7,
+    "default_weight": 1.0,
+    "sources": {
+      "fastnetmon": { "weight": 1.0, "type": "detector", "mode": "primary" }
+    }
   }
 }
 ```
 
-**Admin only.** Validates the config, writes it to `correlation.yaml` (with `.bak` backup), and hot-reloads the in-memory correlation engine. Returns the updated config with secrets redacted.
+**Admin only.** Requires the current `revision` in the wrapper beside `config`
+(see [configuration revisions](#configuration-revisions)). Validates the
+config, writes it to `correlation.yaml` (with `.bak` backup), and hot-reloads
+the in-memory correlation engine. Returns the updated config with secrets
+redacted and the new `revision`.
 
 Validation rules (rejected with 400 on failure):
 - `window_seconds` must be > 0
@@ -4970,7 +5033,7 @@ Validation rules (rejected with 400 on failure):
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
 - Webhook adapter `name` must match `[a-z0-9-]{1,64}` and be unique
 
-**Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp.
+**Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
 **Error response (400):**
 
@@ -5764,6 +5827,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_pair_overlap` | 409 | Victim/source overlaps live or pending intent |
 | `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
+| `conflict_config_revision` | 409 | A configuration write's revision does not match the running copy or its file; nothing was written |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
 | `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 

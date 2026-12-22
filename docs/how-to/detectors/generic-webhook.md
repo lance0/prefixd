@@ -84,13 +84,21 @@ no effect. Apply the change with **Config → Correlation** in the dashboard, or
 send the complete configuration as JSON:
 
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
-curl -K - -X PUT http://prefixd.example.com/v1/config/correlation \
+revision=$(curl -sS http://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") | jq -r .revision)
+jq -n --slurpfile config correlation.json --arg revision "$revision" \
+  '{config: $config[0], revision: $revision}' \
+| curl -X PUT http://prefixd.example.com/v1/config/correlation \
+  -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
   -H 'Content-Type: application/json' \
-  --data-binary @correlation.json
+  --data-binary @-
 ```
 
 The route needs an Admin session or an admin API token in `PREFIXD_TOKEN`.
+The GET's opaque `revision` must accompany the `config` object. A missing
+revision returns `400`; a version or file mismatch, including a controller
+restart, returns `409 conflict_config_revision`. Fetch `GET` again, review the
+new configuration and retry with its current revision.
 
 No restart is required, and the request replaces the whole file rather than
 merging with it. If you edit the file in the volume directly,

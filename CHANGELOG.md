@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Add configuration revisions to every config `PUT`.** `GET
+  /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
+  now return an opaque top-level `revision`, and their `PUT` requests must send
+  it back. Playbooks and alerting take a top-level `revision` field;
+  correlation now takes `{"config": {...}, "revision": "..."}`. Missing
+  revision is `400 validation_failed`; a mismatch with the running copy or a
+  hand-edited file is `409 conflict_config_revision`. Revisions use a random
+  per-process key, so a restart changes every revision and an old draft gets
+  one `409` and must fetch and review the current version. Update the
+  dashboard, scripts and how-to clients, and note that external edits can
+  still race the check-to-rename window. Inventory has no `PUT`. See
+  [configuration revisions](docs/reference/api.md#configuration-revisions) and
+  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer

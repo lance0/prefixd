@@ -393,8 +393,9 @@ that would let an administrator send any controller variable, such as
 can change its events, as long as the destination's type, variable and
 `chat_id`, `events_url`, `region` or generic `url` stay the same.
 
-The same operations are available as `GET` and `PUT /v1/config/alerting`; see
-the [API reference](../reference/api.md#alerting-config).
+The same operations are available as `GET` and `PUT /v1/config/alerting`; the
+`PUT` requires the opaque `revision` returned by `GET`. See the
+[API reference](../reference/api.md#alerting-config).
 
 ## Choose events per destination
 

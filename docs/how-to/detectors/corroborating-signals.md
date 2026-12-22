@@ -46,7 +46,11 @@ file descriptor (`-H @<(...)`, bash), so the token stays off the command line:
 
 ```bash
 python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' \
-  < configs/correlation.yaml \
+  < configs/correlation.yaml > /tmp/correlation.json
+revision=$(curl -sS https://prefixd.example.com/v1/config/correlation \
+    -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") | jq -r .revision)
+jq -n --slurpfile config /tmp/correlation.json --arg revision "$revision" \
+    '{config: $config[0], revision: $revision}' \
 | curl -X PUT https://prefixd.example.com/v1/config/correlation \
     -H @<(printf 'Authorization: Bearer %s\n' "$PREFIXD_TOKEN") \
     -H 'Content-Type: application/json' \
@@ -56,6 +60,10 @@ python3 -c 'import json,sys,yaml; json.dump(yaml.safe_load(sys.stdin), sys.stdou
 The PUT replaces the entire file, so start from the live configuration
 (`GET /v1/config/correlation`) rather than a checkout copy. In Compose that
 copy is not the live `/etc/prefixd/correlation.yaml` in `prefixd-config`.
+`GET` returns an opaque `revision` that the PUT must send beside `config`.
+If the file or running configuration changed, or the controller restarted,
+the PUT returns `409 conflict_config_revision`; fetch the live configuration
+again, review it, and resend with its current revision.
 
 The validator rejects:
 

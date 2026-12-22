@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
-use std::path::PathBuf;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -7,7 +8,10 @@ use tokio::sync::{RwLock, broadcast};
 
 use crate::alerting::AlertingService;
 use crate::bgp::FlowSpecAnnouncer;
-use crate::config::{Inventory, Playbooks, Settings};
+use crate::config::{
+    ConfigReadFailure, ConfigRevisionKey, Inventory, Playbooks, Settings, StartupConfigSource,
+    StartupConfigSources, read_config_bytes, read_optional_config_bytes,
+};
 use crate::correlation::CorrelationConfig;
 use crate::db::RepositoryTrait;
 use crate::domain::{SpeakerTarget, VerifiedSpeakerBinding, binding_mismatch};
@@ -15,11 +19,50 @@ use crate::error::{PrefixdError, Result};
 use crate::ws::WsMessage;
 use sqlx::PgPool;
 
+/// A running config value with the opaque revision produced from its source
+/// bytes. The revision and source are published under the same lock as the
+/// value, so a reader cannot see one without the other.
+pub struct ConfigVersion<T> {
+    pub value: T,
+    pub(crate) revision: String,
+    pub(crate) source: Option<PathBuf>,
+}
+
+impl<T> Deref for ConfigVersion<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> DerefMut for ConfigVersion<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> ConfigVersion<T> {
+    pub(crate) fn new(value: T, revision: String, source: Option<PathBuf>) -> Self {
+        Self {
+            value,
+            revision,
+            source,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfigRevisionError {
+    Conflict,
+    Storage(ConfigReadFailure),
+}
+
 /// Shared application state
 pub struct AppState {
     pub settings: Settings,
     pub inventory: RwLock<Inventory>,
-    pub playbooks: RwLock<Playbooks>,
+    pub playbooks: RwLock<ConfigVersion<Playbooks>>,
     pub repo: Arc<dyn RepositoryTrait>,
     pub announcer: Arc<dyn FlowSpecAnnouncer>,
     pub shutdown_tx: broadcast::Sender<()>,
@@ -32,13 +75,14 @@ pub struct AppState {
     /// Timestamp when playbooks were last loaded/reloaded
     pub playbooks_loaded_at: RwLock<DateTime<Utc>>,
     /// Alerting service for webhook notifications (RwLock for hot-swap on config update)
-    pub alerting: Arc<RwLock<Arc<AlertingService>>>,
+    pub alerting: Arc<RwLock<ConfigVersion<Arc<AlertingService>>>>,
     /// Timestamp when alerting config was last loaded
     pub alerting_loaded_at: RwLock<DateTime<Utc>>,
     /// Correlation engine configuration (RwLock for hot-reload)
-    pub correlation_config: RwLock<CorrelationConfig>,
+    pub correlation_config: RwLock<ConfigVersion<CorrelationConfig>>,
     /// Timestamp when correlation config was last loaded
     pub correlation_loaded_at: RwLock<DateTime<Utc>>,
+    config_revision_key: ConfigRevisionKey,
     /// PostgreSQL pool for metrics (None in tests with MockRepository)
     pub db_pool: Option<PgPool>,
     /// Serializes lifecycle reads, speaker RPCs and commits within one controller.
@@ -75,6 +119,45 @@ pub struct AppState {
     pub safelist_delete_acquired: tokio::sync::Notify,
 }
 
+fn initial_config_version<T>(
+    key: &ConfigRevisionKey,
+    value: T,
+    config_dir: &Path,
+    standalone: &str,
+    inline_fallback: bool,
+    section: &str,
+) -> ConfigVersion<T> {
+    let standalone_path = config_dir.join(standalone);
+    let (bytes, source) = match read_optional_config_bytes(&standalone_path) {
+        Ok(Some(bytes)) => (Some(bytes), Some(standalone_path.clone())),
+        Ok(None) if inline_fallback => {
+            let inline_path = config_dir.join("prefixd.yaml");
+            match read_optional_config_bytes(&inline_path) {
+                Ok(Some(bytes)) => (Some(bytes), Some(inline_path)),
+                Ok(None) => (None, None),
+                Err(_) => (None, Some(inline_path)),
+            }
+        }
+        Ok(None) => (None, None),
+        Err(_) => (None, Some(standalone_path)),
+    };
+    let revision = match bytes {
+        Some(bytes) => key.revision(&bytes),
+        None => key.revision(format!("{section}:no-source").as_bytes()),
+    };
+    ConfigVersion::new(value, revision, source)
+}
+
+fn set_config_source<T>(
+    version: &mut ConfigVersion<T>,
+    key: &ConfigRevisionKey,
+    config_dir: &Path,
+    source: &StartupConfigSource,
+) {
+    version.revision = key.revision(&source.bytes);
+    version.source = Some(config_dir.join(source.file));
+}
+
 impl AppState {
     pub fn new(
         settings: Settings,
@@ -101,9 +184,35 @@ impl AppState {
         settings.http.validate_auth_transport()?;
         let (shutdown_tx, _) = broadcast::channel(1);
         let ws_broadcast = crate::ws::create_broadcast();
+        let config_revision_key = ConfigRevisionKey::random()
+            .map_err(|error| PrefixdError::Internal(error.to_string()))?;
         let alerting = AlertingService::new(settings.alerting.clone());
 
         let correlation_config = settings.correlation.clone();
+        let playbooks = initial_config_version(
+            &config_revision_key,
+            playbooks,
+            &config_dir,
+            "playbooks.yaml",
+            false,
+            "playbooks",
+        );
+        let alerting = initial_config_version(
+            &config_revision_key,
+            alerting,
+            &config_dir,
+            "alerting.yaml",
+            true,
+            "alerting",
+        );
+        let correlation_config = initial_config_version(
+            &config_revision_key,
+            correlation_config,
+            &config_dir,
+            "correlation.yaml",
+            true,
+            "correlation",
+        );
         let scrubber = crate::scrubber::ScrubberController::new(&settings)?;
         let issuer = settings
             .http
@@ -124,6 +233,7 @@ impl AppState {
             alerting_loaded_at: RwLock::new(Utc::now()),
             correlation_config: RwLock::new(correlation_config),
             correlation_loaded_at: RwLock::new(Utc::now()),
+            config_revision_key,
             start_time: Instant::now(),
             inventory_loaded_at: RwLock::new(Utc::now()),
             playbooks_loaded_at: RwLock::new(Utc::now()),
@@ -177,6 +287,94 @@ impl AppState {
         })?;
         state.clock = clock;
         Ok(self)
+    }
+
+    /// Record the exact bytes startup parsed for each editable section.
+    pub fn with_config_sources(
+        mut self: Arc<Self>,
+        sources: &StartupConfigSources,
+    ) -> Result<Arc<Self>> {
+        let state = Arc::get_mut(&mut self).ok_or_else(|| {
+            PrefixdError::Internal("config sources must be installed before sharing state".into())
+        })?;
+        set_config_source(
+            state.playbooks.get_mut(),
+            &state.config_revision_key,
+            &state.config_dir,
+            &sources.playbooks,
+        );
+        set_config_source(
+            state.correlation_config.get_mut(),
+            &state.config_revision_key,
+            &state.config_dir,
+            &sources.correlation,
+        );
+        let alerting = Arc::get_mut(&mut state.alerting)
+            .ok_or_else(|| {
+                PrefixdError::Internal(
+                    "config sources must be installed before sharing state".into(),
+                )
+            })?
+            .get_mut();
+        set_config_source(
+            alerting,
+            &state.config_revision_key,
+            &state.config_dir,
+            &sources.alerting,
+        );
+        Ok(self)
+    }
+
+    pub(crate) fn config_revision_of(&self, bytes: &[u8]) -> String {
+        self.config_revision_key.revision(bytes)
+    }
+
+    /// Check a write's revision against the running copy and the current
+    /// source bytes on disk. Any disk read failure is an error, never
+    /// "unchanged". The caller holds the section's write guard.
+    pub(crate) fn check_config_revision<T>(
+        &self,
+        expected: &str,
+        running: &ConfigVersion<T>,
+        target: &Path,
+    ) -> std::result::Result<(), ConfigRevisionError> {
+        if running.revision != expected {
+            return Err(ConfigRevisionError::Conflict);
+        }
+        match &running.source {
+            Some(source) => {
+                let bytes = read_config_bytes(source).map_err(ConfigRevisionError::Storage)?;
+                if self.config_revision_key.revision(&bytes) != expected {
+                    return Err(ConfigRevisionError::Conflict);
+                }
+                if source != target
+                    && read_optional_config_bytes(target)
+                        .map_err(ConfigRevisionError::Storage)?
+                        .is_some()
+                {
+                    return Err(ConfigRevisionError::Conflict);
+                }
+            }
+            None => {
+                if let Some(bytes) =
+                    read_optional_config_bytes(target).map_err(ConfigRevisionError::Storage)?
+                    && self.config_revision_key.revision(&bytes) != expected
+                {
+                    return Err(ConfigRevisionError::Conflict);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_config_write<T>(
+        &self,
+        version: &mut ConfigVersion<T>,
+        bytes: &[u8],
+        path: &Path,
+    ) {
+        version.revision = self.config_revision_of(bytes);
+        version.source = Some(path.to_path_buf());
     }
 
     /// Install the process fence before sharing state; the announcer must be fenced by it too.
@@ -280,8 +478,12 @@ impl AppState {
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
 
-        let playbooks = Playbooks::from_yaml(&required(playbooks_file)?)
-            .map_err(|e| invalid(playbooks_file, e))?;
+        let playbooks_content = required(playbooks_file)?;
+        let playbooks_revision = self
+            .config_revision_key
+            .revision(playbooks_content.as_bytes());
+        let playbooks =
+            Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
         let errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
         if !errors.is_empty() {
             return Err(invalid(playbooks_file, errors.join("; ")));
@@ -294,8 +496,9 @@ impl AppState {
         };
         let alerting_file = optional("alerting.yaml")?;
         let correlation_file = optional("correlation.yaml")?;
+        let main_content = required(main_file)?;
         let (settings, keys) =
-            Settings::from_yaml(&required(main_file)?).map_err(|e| invalid(main_file, e))?;
+            Settings::from_yaml(&main_content).map_err(|e| invalid(main_file, e))?;
         let errors =
             settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
         if !errors.is_empty() {
@@ -304,14 +507,16 @@ impl AppState {
         warn_unknown(main_file, keys);
         let correlation_file = correlation_file
             .map(|content| {
+                let revision = self.config_revision_key.revision(content.as_bytes());
                 let (correlation, keys) = CorrelationConfig::from_yaml(&content)
                     .map_err(|e| invalid("correlation.yaml", e))?;
                 warn_unknown("correlation.yaml", keys);
-                Ok::<_, ReloadError>(correlation)
+                Ok::<_, ReloadError>((correlation, revision, self.correlation_path()))
             })
             .transpose()?;
         let alerting = alerting_file
             .map(|content| {
+                let revision = self.config_revision_key.revision(content.as_bytes());
                 let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(&content)
                     .map_err(|e| invalid("alerting.yaml", e))?;
                 let errors = alerting.load_errors();
@@ -321,7 +526,7 @@ impl AppState {
                 warn_unknown("alerting.yaml", keys);
                 let errors = alerting.validate();
                 if errors.is_empty() {
-                    Ok(alerting)
+                    Ok((alerting, revision, self.alerting_path()))
                 } else {
                     Err(invalid("alerting.yaml", errors.join("; ")))
                 }
@@ -348,7 +553,10 @@ impl AppState {
         } else {
             main_file
         };
-        let candidate = correlation_file.as_ref().unwrap_or(&settings.correlation);
+        let candidate = correlation_file
+            .as_ref()
+            .map(|(correlation, _, _)| correlation)
+            .unwrap_or(&settings.correlation);
         let mut errors = candidate.validate(&self.settings.ingest_authorization());
         for error in candidate.ingest_errors(&settings.ingest_authorization()) {
             if !errors.contains(&error) {
@@ -361,7 +569,14 @@ impl AppState {
                 format!("invalid correlation config: {}", errors.join("; ")),
             ));
         }
-        let correlation = correlation_file.unwrap_or(settings.correlation);
+        let (correlation, correlation_revision, correlation_source) = match correlation_file {
+            Some((correlation, revision, source)) => (correlation, revision, source),
+            None => (
+                settings.correlation.clone(),
+                self.config_revision_key.revision(main_content.as_bytes()),
+                self.config_dir.join(main_file),
+            ),
+        };
 
         // Everything validated. Take the remaining guards, then publish with no
         // further await, so a canceled reload cannot publish only some sections.
@@ -374,17 +589,21 @@ impl AppState {
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
-        *playbooks_guard = playbooks;
+        *playbooks_guard =
+            ConfigVersion::new(playbooks, playbooks_revision, Some(self.playbooks_path()));
         *playbooks_loaded_at = now;
-        *correlation_guard = correlation;
+        *correlation_guard =
+            ConfigVersion::new(correlation, correlation_revision, Some(correlation_source));
         *correlation_loaded_at = now;
         let mut reloaded = vec![
             "inventory".to_string(),
             "playbooks".to_string(),
             "correlation".to_string(),
         ];
-        if let Some(alerting) = alerting {
-            *alerting_guard = alerting_guard.reconfigured(alerting);
+        if let Some((alerting, revision, source)) = alerting {
+            alerting_guard.value = alerting_guard.value.reconfigured(alerting);
+            alerting_guard.revision = revision;
+            alerting_guard.source = Some(source);
             *alerting_loaded_at = now;
             reloaded.push("alerting".to_string());
         }
@@ -570,6 +789,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_running_revision_is_refused_even_when_the_file_matches() {
+        let (_dir, state) = reload_state();
+        let path = state.alerting_path();
+        let mut guard = state.alerting.write().await;
+        let expected = guard.revision.clone();
+        assert_eq!(guard.source.as_deref(), Some(path.as_path()));
+        guard.revision = "stale-running-revision".into();
+        let result = state.check_config_revision(&expected, &guard, &path);
+        assert_eq!(result, Err(super::ConfigRevisionError::Conflict));
+    }
+
+    #[tokio::test]
     async fn alerting_put_keeps_alerting_order_map() {
         use crate::api::error::Json;
         use axum::extract::State;
@@ -587,10 +818,14 @@ mod tests {
             },
             Credential::Token,
         )));
-        let update = serde_json::from_value(json!({
-            "destinations": [{ "type": "pagerduty", "routing_key": "ordering-key" }]
-        }))
-        .unwrap();
+        let revision = state.alerting.read().await.revision.clone();
+        let update = crate::api::handlers::AlertingUpdate::Valid(
+            serde_json::from_value(json!({
+                "revision": revision,
+                "destinations": [{ "type": "pagerduty", "routing_key": "ordering-key" }]
+            }))
+            .unwrap(),
+        );
         let response = axum::response::IntoResponse::into_response(
             crate::api::handlers::update_alerting_config(
                 State(Arc::clone(&state)),

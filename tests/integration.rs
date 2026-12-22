@@ -3007,19 +3007,16 @@ async fn test_ip_history_rejects_invalid_ip() {
 async fn test_update_playbooks_validation_error_returns_400() {
     let app = setup_app().await;
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/playbooks")
-                .header("content-type", "application/json")
-                .body(Body::from(r#"{"playbooks":[]}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let (status, response) =
+        correlation_config_request(&app, "PUT", "/v1/config/playbooks", r#"{"playbooks":[]}"#)
+            .await;
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(validation_errors(&response).iter().any(|error| {
+        error
+            .as_str()
+            .is_some_and(|error| error.contains("at least one playbook"))
+    }));
 }
 
 #[tokio::test]
@@ -3128,6 +3125,11 @@ async fn covered_playbooks_are_refused_everywhere_and_matchers_round_trip() {
 
     let good = serde_json::json!({"playbooks": [narrow, wide]}).to_string();
     let (status, body) = correlation_config_request(&app, "PUT", path, &good).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "conflict_config_revision");
+    assert_eq!(std::fs::read(&file).unwrap(), bad.as_bytes());
+    std::fs::write(&file, &before).unwrap();
+    let (status, body) = correlation_config_request(&app, "PUT", path, &good).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, saved) = correlation_config_request(&app, "GET", path, "").await;
     for (field, value) in narrow["match"].as_object().unwrap() {
@@ -3192,6 +3194,9 @@ async fn test_update_playbooks_success_writes_file() {
             ]
         }]
     }"#;
+    let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["revision"] = config_revision(&app, "/v1/config/playbooks").await;
+    let body = body.to_string();
 
     // The update logs the warning startup and reload log for a second step.
     let logs = log_capture::CapturedLogs::default();
@@ -3237,14 +3242,16 @@ async fn test_update_playbooks_unknown_key_returns_400_and_keeps_file() {
         format!(r#"{{"playbooks":[{playbook}]{top}}}"#)
     };
     let put = |config_dir: std::path::PathBuf, body: String| async move {
-        let response = setup_app_with_config_dir(config_dir)
-            .await
+        let app = setup_app_with_config_dir(config_dir).await;
+        let mut value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        value["revision"] = config_revision(&app, "/v1/config/playbooks").await;
+        let response = app
             .oneshot(
                 Request::builder()
                     .method("PUT")
                     .uri("/v1/config/playbooks")
                     .header("content-type", "application/json")
-                    .body(Body::from(body))
+                    .body(Body::from(value.to_string()))
                     .unwrap(),
             )
             .await
@@ -3338,27 +3345,14 @@ async fn test_update_alerting_success() {
         "events": ["mitigation.created", "mitigation.withdrawn"]
     });
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/alerting")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let (status, json) =
+        correlation_config_request(&app, "PUT", "/v1/config/alerting", &body.to_string()).await;
 
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["destinations"][0]["type"], "slack");
     assert_eq!(json["destinations"][0]["webhook_url"], "***");
     assert_eq!(json["events"].as_array().unwrap().len(), 2);
+    assert!(json["revision"].is_string(), "{json}");
 
     // Verify file was written
     let alerting_path = dir.path().join("alerting.yaml");
@@ -3381,19 +3375,10 @@ async fn test_update_alerting_validation_error() {
         "events": []
     });
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/alerting")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (status, response) =
+        correlation_config_request(&app, "PUT", "/v1/config/alerting", &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(!validation_errors(&response).is_empty());
 }
 
 #[tokio::test]
@@ -3594,19 +3579,10 @@ async fn test_update_alerting_rejects_link_local_url() {
         "events": []
     });
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/alerting")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (status, response) =
+        correlation_config_request(&app, "PUT", "/v1/config/alerting", &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(!validation_errors(&response).is_empty());
 }
 
 #[tokio::test]
@@ -3658,7 +3634,9 @@ async fn alert_destination_url_rejections_preserve_running_and_saved_config() {
     };
 
     // Exercise the successful save path before checking rejection without mutation.
-    let response = app.clone().oneshot(request(&original)).await.unwrap();
+    let mut first = original.clone();
+    first["revision"] = config_revision(&app, "/v1/config/alerting").await;
+    let response = app.clone().oneshot(request(&first)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let current_service = state.alerting.read().await.clone();
     let current_config = serde_json::to_value(current_service.config()).unwrap();
@@ -3676,6 +3654,7 @@ async fn alert_destination_url_rejections_preserve_running_and_saved_config() {
         "positive save writes an audit row"
     );
 
+    let revision = config_revision(&app, "/v1/config/alerting").await;
     for (index, kind, field) in [
         (0, "slack", "webhook_url"),
         (1, "discord", "webhook_url"),
@@ -3690,6 +3669,7 @@ async fn alert_destination_url_rejections_preserve_running_and_saved_config() {
             "[::ffff:10.0.0.1]",
         ] {
             let mut incoming = original.clone();
+            incoming["revision"] = revision.clone();
             incoming["destinations"][index][field] =
                 format!("https://user:request-secret@{host}/hook?token=request-secret").into();
             let response = app.clone().oneshot(request(&incoming)).await.unwrap();
@@ -3781,6 +3761,8 @@ async fn alerting_editor_keeps_env_backed_secrets_out_of_saved_config() {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("routing_key_env: PATH"), "{saved}");
     assert!(!saved.contains(&path_value));
+    let (status, current) = send("GET", None).await;
+    assert_eq!(status, StatusCode::OK, "{current}");
 
     let refused = "destination[0] (pagerduty): set *_env keys in alerting.yaml on the controller \
                    host; the editor keeps one only for an unchanged destination";
@@ -3801,7 +3783,10 @@ async fn alerting_editor_keeps_env_backed_secrets_out_of_saved_config() {
     ] {
         let (status, body) = send(
             "PUT",
-            Some(serde_json::json!({ "destinations": [destination] })),
+            Some(serde_json::json!({
+                "destinations": [destination],
+                "revision": current["revision"],
+            })),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -9071,25 +9056,12 @@ async fn test_update_correlation_config_success() {
         }
     });
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/correlation")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let (status, json) =
+        correlation_config_request(&app, "PUT", "/v1/config/correlation", &body.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
 
     let config = &json["config"];
+    assert!(json["revision"].is_string(), "{json}");
     assert_eq!(config["enabled"], true);
     assert_eq!(config["window_seconds"], 600);
     assert_eq!(config["min_sources"], 3);
@@ -9151,23 +9123,9 @@ async fn test_update_correlation_config_validation_error() {
         "sources": {}
     });
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/correlation")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_string(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let (status, json) =
+        correlation_config_request(&app, "PUT", "/v1/config/correlation", &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     let errors = validation_errors(&json);
     assert!(errors.len() >= 3, "should have multiple validation errors");
 }
@@ -9179,12 +9137,55 @@ fn validation_errors(body: &serde_json::Value) -> &[serde_json::Value] {
     body["details"]["errors"].as_array().unwrap()
 }
 
+async fn config_revision(app: &axum::Router, path: &str) -> serde_json::Value {
+    let (status, body) = correlation_config_request(app, "GET", path, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["revision"].clone()
+}
+
 async fn correlation_config_request(
     app: &axum::Router,
     method: &str,
     path: &str,
     body: &str,
 ) -> (StatusCode, serde_json::Value) {
+    let mut body = body.to_owned();
+    if method == "PUT"
+        && path.starts_with("/v1/config/")
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+        && value.is_object()
+    {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if let Some(revision) = current["revision"].as_str() {
+            let wrapped = if path == "/v1/config/correlation" {
+                serde_json::json!({ "config": value, "revision": revision })
+            } else {
+                let mut value = value;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "revision".into(),
+                        serde_json::Value::String(revision.to_owned()),
+                    );
+                }
+                value
+            };
+            body = serde_json::to_string(&wrapped).unwrap();
+        }
+    }
     let response = app
         .clone()
         .oneshot(
@@ -9192,7 +9193,7 @@ async fn correlation_config_request(
                 .method(method)
                 .uri(path)
                 .header("content-type", "application/json")
-                .body(Body::from(body.to_owned()))
+                .body(Body::from(body))
                 .unwrap(),
         )
         .await

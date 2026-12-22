@@ -36,6 +36,34 @@ hook's time budget. A retried ban needs `duplicate_event` and the recorded
 outcome to confirm prior intent. If you parse retry or error logs, account for
 the new `code=` field.
 
+### Update configuration writers
+
+Configuration writes now require a revision. `GET /v1/config/playbooks`,
+`GET /v1/config/alerting` and `GET /v1/config/correlation` return a top-level
+opaque `revision`. Send it back in every `PUT`: as a top-level `revision`
+field for playbooks and alerting, and as the `"revision"` field beside
+`"config"` for correlation (`{"config": {...}, "revision": "..."}`). A missing
+or empty revision is `400 validation_failed` with
+`details.errors: ["revision is required"]`. A stale revision, a changed
+running configuration, or a hand-edited file not yet reloaded is `409
+conflict_config_revision`; nothing is written, published or audited, and the
+refusal never includes the current revision or a secret. Valid hand edits can
+be adopted with `POST /v1/config/reload`.
+
+Revisions are keyed HMAC-SHA256 values over the exact file bytes (for inline
+alerting, the `prefixd.yaml` bytes), using a random process-local key. They are
+not plain file hashes, and every revision changes on restart, so a client must
+GET again after a restart or a `409`. Alerting `***` sentinels are merged only
+after the revision check; the revision describes the stored bytes including
+inline secrets, never the redacted JSON response, and secrets are never logged
+or returned. A disk read failure during the check (missing, unreadable or
+larger than 4 MiB) is a `500` with a fixed message and writes nothing. API
+writes and reload are serialized, but an external editor can write between the
+check and the atomic rename and still be overwritten. Inventory remains
+read-only through the API; there is no `PUT /v1/config/inventory`. See
+[configuration revisions](../reference/api.md#configuration-revisions) and
+[editing through the API](../reference/configuration.md#editing-through-the-api).
+
 ### Update account reports
 
 If you parse `prefixdctl operators list`, allow for a final **Created by**

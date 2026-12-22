@@ -504,7 +504,7 @@ async fn a_mapped_detector_event_is_an_ipv4_victim_for_the_blackhole_allowlist()
         let mut playbooks = common::test_playbooks();
         playbooks.playbooks[0].steps[0].action = Some(prefixd::config::PlaybookAction::Blackhole);
         playbooks.playbooks[0].steps[0].rate_bps = None;
-        *fixture.state.playbooks.write().await = playbooks;
+        fixture.state.playbooks.write().await.value = playbooks;
         let (status, body) = send(
             &fixture.app,
             "POST",

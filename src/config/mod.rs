@@ -1,14 +1,20 @@
 mod inventory;
 mod playbooks;
+mod revision;
 mod settings;
 mod vpn_scope;
 
 pub use inventory::*;
 pub use playbooks::*;
+pub(crate) use revision::{
+    ConfigReadFailure, ConfigRevisionKey, read_config_bytes, read_optional_config_bytes,
+};
 pub use settings::*;
 pub use vpn_scope::*;
 
 use anyhow::Result;
+use std::fmt;
+use std::io::Write;
 use std::path::Path;
 
 /// Startup, check and reload all require these files. Only the two standalone
@@ -52,6 +58,37 @@ pub(crate) fn backup_config(path: &Path) -> Result<()> {
         let backup = path.with_extension("yaml.bak");
         present(&backup)?;
         std::fs::copy(path, &backup)?;
+    }
+    Ok(())
+}
+
+/// Write one config file with a backup and atomic replacement. Every config
+/// editor uses this helper so backups, symlink checks and durability stay one
+/// contract.
+pub(crate) fn write_config_file(path: &Path, yaml: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid configuration path"))?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.yaml"),
+        uuid::Uuid::new_v4()
+    ));
+    backup_config(path)?;
+    let mut tmp_file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    tmp_file.write_all(yaml.as_bytes())?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+    std::fs::rename(&tmp_path, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -431,6 +468,32 @@ impl ConfigCheck {
     }
 }
 
+/// Exact bytes read for one config section at startup, so revisions describe
+/// the running copy rather than a later reread.
+#[derive(Clone)]
+pub struct StartupConfigSource {
+    pub bytes: Vec<u8>,
+    pub file: &'static str,
+}
+
+impl fmt::Debug for StartupConfigSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StartupConfigSource")
+            .field("file", &self.file)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The three editable sections' startup source bytes and file names.
+#[derive(Debug, Clone)]
+pub struct StartupConfigSources {
+    pub playbooks: StartupConfigSource,
+    pub correlation: StartupConfigSource,
+    pub alerting: StartupConfigSource,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub settings: Settings,
@@ -440,6 +503,7 @@ pub struct AppConfig {
     pub alerting_source: &'static str,
     /// Keys the loader ignores and reports at startup.
     pub unknown_keys: Vec<UnknownKey>,
+    startup_sources: StartupConfigSources,
 }
 
 impl AppConfig {
@@ -453,15 +517,38 @@ impl AppConfig {
                 inventory: Some(inventory),
                 playbooks: Some(playbooks),
                 alerting_source,
+                playbooks_bytes,
+                correlation_source,
+                correlation_bytes,
+                alerting_bytes,
             } if check.is_ok() => Ok(Self {
                 settings,
                 inventory,
                 playbooks,
                 alerting_source,
                 unknown_keys: check.unknown_keys,
+                startup_sources: StartupConfigSources {
+                    playbooks: StartupConfigSource {
+                        bytes: playbooks_bytes.unwrap_or_default(),
+                        file: "playbooks.yaml",
+                    },
+                    correlation: StartupConfigSource {
+                        bytes: correlation_bytes.unwrap_or_default(),
+                        file: correlation_source,
+                    },
+                    alerting: StartupConfigSource {
+                        bytes: alerting_bytes.unwrap_or_default(),
+                        file: alerting_source,
+                    },
+                },
             }),
             _ => anyhow::bail!("{}", check.errors.join("\n")),
         }
+    }
+
+    /// Exact bytes and source file names read during startup load.
+    pub fn startup_sources(&self) -> StartupConfigSources {
+        self.startup_sources.clone()
     }
 
     /// Validate every file startup loads, then run [`AppConfig::preflight_errors`],
@@ -580,8 +667,10 @@ impl AppConfig {
         let alerting_file = read_optional(&path("alerting.yaml"));
         let correlation_file = read_optional(&path("correlation.yaml"));
         let mut settings = None;
+        let mut main_bytes = None;
         let [main_file, inventory_file, playbooks_file] = REQUIRED_FILES;
         if let Some(content) = read(&mut check, main_file) {
+            main_bytes = Some(content.as_bytes().to_vec());
             match Settings::from_yaml(&content) {
                 Ok((loaded, keys)) => {
                     check.validated.push("prefixd.yaml");
@@ -598,10 +687,14 @@ impl AppConfig {
             }
         }
 
+        let mut correlation_source = "prefixd.yaml";
+        let mut correlation_bytes = main_bytes.clone();
         match correlation_file {
             Err(error) => check.fail(&path("correlation.yaml"), error),
             Ok(None) => {}
             Ok(Some(content)) => {
+                correlation_source = "correlation.yaml";
+                correlation_bytes = Some(content.as_bytes().to_vec());
                 match crate::correlation::CorrelationConfig::from_yaml(&content) {
                     Ok((correlation, keys)) => {
                         check.validated.push("correlation.yaml");
@@ -632,6 +725,7 @@ impl AppConfig {
         // A present alerting.yaml replaces inline alerting. Either one gets the
         // destination checks reload and the alerting editor apply.
         let mut alerting_source = "prefixd.yaml";
+        let mut alerting_bytes = main_bytes.clone();
         match alerting_file {
             Err(error) => check.fail(&path("alerting.yaml"), error),
             Ok(None) => {
@@ -641,23 +735,26 @@ impl AppConfig {
                     }
                 }
             }
-            Ok(Some(content)) => match crate::alerting::AlertingConfig::from_yaml(&content) {
-                Ok((alerting, keys)) => {
-                    check.validated.push("alerting.yaml");
-                    alerting_source = "alerting.yaml";
-                    check.unknown(&path("alerting.yaml"), keys);
-                    for error in alerting.load_errors() {
-                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+            Ok(Some(content)) => {
+                alerting_source = "alerting.yaml";
+                alerting_bytes = Some(content.as_bytes().to_vec());
+                match crate::alerting::AlertingConfig::from_yaml(&content) {
+                    Ok((alerting, keys)) => {
+                        check.validated.push("alerting.yaml");
+                        check.unknown(&path("alerting.yaml"), keys);
+                        for error in alerting.load_errors() {
+                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                        }
+                        for error in alerting.validate() {
+                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                        }
+                        if let Some(settings) = settings.as_mut() {
+                            settings.alerting = alerting;
+                        }
                     }
-                    for error in alerting.validate() {
-                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
-                    }
-                    if let Some(settings) = settings.as_mut() {
-                        settings.alerting = alerting;
-                    }
+                    Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
                 }
-                Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
-            },
+            }
         }
 
         let inventory = read(&mut check, inventory_file).and_then(|content| {
@@ -672,7 +769,9 @@ impl AppConfig {
                 }
             }
         });
+        let mut playbooks_bytes = None;
         let playbooks = read(&mut check, playbooks_file).and_then(|content| {
+            playbooks_bytes = Some(content.as_bytes().to_vec());
             match Playbooks::from_yaml(&content) {
                 Ok(playbooks) => {
                     check.validated.push("playbooks.yaml");
@@ -690,6 +789,10 @@ impl AppConfig {
             inventory,
             playbooks,
             alerting_source,
+            playbooks_bytes,
+            correlation_source,
+            correlation_bytes,
+            alerting_bytes,
         };
         (loaded, check)
     }
@@ -701,6 +804,10 @@ struct Loaded {
     inventory: Option<Inventory>,
     playbooks: Option<Playbooks>,
     alerting_source: &'static str,
+    playbooks_bytes: Option<Vec<u8>>,
+    correlation_source: &'static str,
+    correlation_bytes: Option<Vec<u8>>,
+    alerting_bytes: Option<Vec<u8>>,
 }
 
 #[cfg(test)]

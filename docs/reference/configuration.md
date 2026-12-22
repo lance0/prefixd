@@ -2236,6 +2236,7 @@ and must not contain removed keys or events.
 
 Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`, just
 like startup. Only `alerting.yaml` and `correlation.yaml` may be absent.
+
 A missing directory, dangling symlink or unreadable file stops reload.
 The error names the file and every running section stays
 unchanged. When `correlation.yaml` replaces inline correlation, reload checks
@@ -2270,6 +2271,28 @@ prefixdctl reload
 # API
 curl -X POST http://localhost/v1/config/reload
 ```
+
+### Editing through the API
+
+Only `playbooks.yaml`, `alerting.yaml` and `correlation.yaml` have API `PUT`
+routes; inventory is read-only through the API and changes with reload or a
+restart. Each editable section's `GET` returns an opaque `revision`, and its
+`PUT` requires that value in the JSON body (for correlation, beside the
+`config` object). The revision is keyed HMAC-SHA256 of the exact source bytes
+that produced the running copy, including alerting's inline secrets, not a
+plain file hash. The process-local key is random at startup, so every revision
+changes on restart. A missing revision is refused with `400`; a mismatch with
+the running copy or with a hand-edited file that has not been reloaded is
+refused with `409 conflict_config_revision`, and nothing is written, published
+or audited. The refusal never returns the current revision or secrets. A disk
+read failure during the check (missing, unreadable or larger than 4 MiB) is a
+`500`, never "unchanged".
+
+Alerting `***` sentinels are merged only after the revision matches, so the new
+revision describes the merged file. API writes and reload are serialized, but
+an external editor can still write between the check and the atomic rename and
+be overwritten; use the API or a revision-aware editor when concurrent edits
+matter. See [configuration revisions](api.md#configuration-revisions).
 
 ---
 
