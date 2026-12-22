@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Upgrade the dashboard with the controller, then reload open tabs.** An
   older dashboard or tab cannot save, and a new dashboard turns Save off
   against an older controller. Neither writes anything.
-- **A malformed correlation `PUT` returns `validation_failed`.** The `400` had
-  no body. `details.errors` now names the field, never its value.
+- **A malformed correlation `PUT` names the field.** The `400` said only
+  `invalid request`; `details.errors` now names the field, never its value.
 - [Update account reports](docs/how-to/upgrading.md#update-account-reports)
   for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
