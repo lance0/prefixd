@@ -55,3 +55,12 @@ pub async fn init_postgres_pool(connection_string: &str) -> Result<PgPool> {
 
     Ok(pool)
 }
+
+/// Two connections for everything about observed rules (ADR 044), so that work
+/// never takes one from a real ban. Opened when first needed.
+pub fn observation_pool(connection_string: &str) -> Result<PgPool> {
+    Ok(PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_lazy_with(PgConnectOptions::from_str(connection_string)?))
+}

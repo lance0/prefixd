@@ -213,13 +213,15 @@ async fn a_switch_during_a_ban_applies_to_the_next_event() {
         let (first, ()) = tokio::join!(ban(&f, event("first", "udp_flood", None)), switch);
         let first = first.unwrap();
         assert_eq!(first.mitigation_ids.len(), usize::from(enforcing_first));
-        assert_eq!(first.observed.len(), usize::from(!enforcing_first));
+        // The snapshot that gives the enforced list also gives the observing one.
+        let recorded = record::seen(&f).await.len();
+        assert_eq!(recorded, usize::from(!enforcing_first));
 
         let mut next = event("next", "udp_flood", None);
         next.victim_ip = "203.0.113.11".into();
         let next = ban(&f, next).await.unwrap();
         assert_eq!(next.mitigation_ids.len(), usize::from(!enforcing_first));
-        assert_eq!(next.observed.len(), usize::from(enforcing_first));
+        assert_eq!(record::seen(&f).await.len(), 1);
         let stored = |id| f.repo.find_ban_event_by_external_id("amp-test", id);
         for (id, enforced) in [("first", enforcing_first), ("next", !enforcing_first)] {
             let expected = match enforced {

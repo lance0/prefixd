@@ -6,10 +6,14 @@ use crate::domain::AttackVector;
 use crate::observability::{ActorType, AuditEntry};
 use tokio::time::{Duration, Instant};
 
+mod judge;
 mod record;
 mod report;
-pub(crate) use record::ObserverGate;
-pub(super) use record::{Observing, mark_observed_unban, record_observations};
+pub(crate) use record::Observer;
+#[cfg(test)]
+pub(super) use record::drain;
+pub use record::run_observer;
+pub(super) use record::{Evidence, ObservedBan, Observing, OwnerTimes, without_payload};
 pub use report::{__path_list_observed_rules, list_observed_rules};
 
 const READ_LIMIT: Duration = Duration::from_secs(1);

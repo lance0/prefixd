@@ -1,13 +1,15 @@
 //! What an observing playbook would have done is recorded, and changes nothing.
-use super::super::waiting::{answer_of, post, refused, waiting};
+use super::super::waiting::{advance, alert, answer_of, post, refused, waiting};
 use super::*;
 use crate::clock::Clock as _;
-use crate::db::turn_tests::{lock_waiter, postgres};
-use crate::domain::{ObservedResult, ObservedRule};
-use crate::observability::metrics::OBSERVATION_FAILURES;
+use crate::domain::{ObservedEffect, ObservedResult, ObservedRule, RefusalScope};
+use crate::observability::metrics::{OBSERVATION_QUEUE, OBSERVATIONS_DROPPED};
 use chrono::Duration;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration as Wait;
+
+#[cfg(feature = "test-utils")]
+mod postgres;
 
 const LOOSE: &str = "
   - name: loose
@@ -36,11 +38,27 @@ fn recorded(f: &Fixture) -> Vec<ObservedRule> {
     f.repo.observed_rules.lock().unwrap().clone()
 }
 
+/// Everything recorded once the queue is empty.
+pub(super) async fn seen(f: &Fixture) -> Vec<ObservedRule> {
+    crate::api::handlers::observe::drain(&f.state).await;
+    recorded(f)
+}
+
+fn dropped(reason: &str) -> f64 {
+    OBSERVATIONS_DROPPED.with_label_values(&[reason]).get()
+}
+
+/// For a handshake that must come, also when a defect stops it.
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    let work = tokio::time::timeout(Wait::from_secs(30), work);
+    work.await.expect("the awaited step came")
+}
+
 /// Everything a rule and its answer say, without IDs and times.
 async fn real_result(f: &Fixture, answer: &EventResponse) -> Value {
     let mut answer = json!(answer);
     let answer = answer.as_object_mut().unwrap();
-    for field in ["event_id", "mitigation_id", "mitigation_ids", "observed"] {
+    for field in ["event_id", "mitigation_id", "mitigation_ids"] {
         answer.remove(field);
     }
     if let Some(rules) = answer.get_mut("rules").and_then(Value::as_array_mut) {
@@ -73,19 +91,22 @@ async fn real_rules_do_not_change_and_every_observer_is_recorded() {
         let answer = ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
         let real = real_result(&f, &answer).await;
         assert_eq!(real, *expected.get_or_insert(real.clone()));
-        let seen = recorded(&f);
-        assert_eq!(answer.observed, seen);
+        let seen = seen(&f).await;
         assert_eq!(seen.len(), observers.len());
         for row in &seen {
             assert_eq!(row.event_id, answer.event_id);
             assert_eq!(row.event_outcome, EventOutcome::Mitigated);
             assert_eq!(row.event_mitigation_ids, answer.mitigation_ids);
         }
+        // A stored event is answered before policy, so a resend decides nothing.
+        ban(&f, sized_event("e1", "a", Some(5))).await.unwrap_err();
+        assert_eq!(self::seen(&f).await, seen);
         if let [loose, copy] = &seen[..] {
             assert_eq!(loose.playbook, "loose");
             assert_eq!(loose.result, ObservedResult::WouldApply, "{loose:?}");
-            // The same match as the rule that was really created.
-            assert_eq!(loose.live_mitigation_id, answer.mitigation_id);
+            // The rule this ban really created would not exist.
+            assert_eq!(loose.effect, Some(ObservedEffect::Create));
+            assert_eq!(loose.live_mitigation_id, None);
             assert_eq!(
                 (loose.rate_bps, loose.ttl_seconds, loose.unban_hold_seconds),
                 (Some(3_000_000), 100, 30)
@@ -117,14 +138,11 @@ async fn an_observe_only_match_creates_no_rule_on_any_ingest_route() {
             json!({"action": "ban", "ip": VICTIM, "attack_details": {
                 "attack_uuid": "r3", "incoming_udp_pps": 100}}),
         ),
-        (
-            "/v1/signals/alertmanager",
-            super::super::waiting::alert("r4", "firing", 5),
-        ),
+        ("/v1/signals/alertmanager", alert("r4", "firing", 5)),
     ];
     for (i, (path, body)) in routes.into_iter().enumerate() {
         post(&f, path, body).await;
-        let seen = recorded(&f);
+        let seen = seen(&f).await;
         assert_eq!(seen.len(), i + 1, "{path}");
         let row = seen.last().unwrap();
         assert_eq!(row.result, ObservedResult::WouldApply, "{path}: {row:?}");
@@ -210,7 +228,8 @@ playbooks:
     let answer = ban(&f, tried).await;
     if mode == PlaybookMode::Observe {
         let text = |code| json!(code).as_str().map(str::to_owned);
-        return recorded(&f)
+        return seen(&f)
+            .await
             .into_iter()
             .map(|row| {
                 assert_eq!(row.result == ObservedResult::WouldApply, row.code.is_none());
@@ -350,19 +369,20 @@ async fn the_events_own_real_rule_takes_no_quota_from_an_observer() {
         .await
         .unwrap();
     assert_eq!(answer.mitigation_ids.len(), 1);
-    assert_eq!(answer.observed[0].result, ObservedResult::WouldApply);
-    assert_eq!(answer.observed[0].live_mitigation_id, None);
+    let own = seen(&f).await.pop().unwrap();
+    assert_eq!(own.result, ObservedResult::WouldApply, "{own:?}");
+    assert_eq!(own.effect, Some(ObservedEffect::Create));
     let mut other = event("e2", "udp_amplification", None);
     other.victim_ip = "203.0.113.11".into();
     assert!(ban(&f, other).await.is_err());
-    let refused = recorded(&f).pop().unwrap();
+    let refused = seen(&f).await.pop().unwrap();
     assert_eq!(refused.result, ObservedResult::Refused);
     assert_eq!(refused.event_outcome, EventOutcome::GuardrailRejected);
 }
 
 /// A larger playbook's rule is refused and the smaller one kept. The rows say
-/// so, next to what the observing playbook would have done, and a resend of the
-/// refused event adds nothing.
+/// so, next to what the observing playbook would have done. The refused event is
+/// not stored, so a resend is a new attempt with its own rows.
 #[tokio::test]
 async fn a_refused_ban_is_recorded_with_the_rule_it_kept() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
@@ -370,16 +390,17 @@ async fn a_refused_ban_is_recorded_with_the_rule_it_kept() {
     let text = text.replacen("playbooks:", &format!("playbooks:{LOOSE}"), 1);
     let (f, _clock) = waiting(&text, |_| {});
     let earned = ban(&f, sized_event("s1", "a", Some(5))).await.unwrap();
-    for _ in 0..2 {
+    for attempt in 1..3 {
         let error = ban(&f, sized_event("l1", "a", Some(5000)))
             .await
             .unwrap_err();
         assert!(refused::split(error).1.is_some());
-        let seen = recorded(&f);
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1].result, ObservedResult::WouldApply, "{:?}", seen[1]);
-        assert_eq!(seen[1].event_outcome, EventOutcome::GuardrailRejected);
-        assert_eq!(seen[1].event_mitigation_ids, earned.mitigation_ids);
+        let seen = seen(&f).await;
+        assert_eq!(seen.len(), 1 + attempt);
+        let row = &seen[attempt];
+        assert_eq!(row.result, ObservedResult::WouldApply, "{row:?}");
+        assert_eq!(row.event_outcome, EventOutcome::GuardrailRejected);
+        assert_eq!(row.event_mitigation_ids, earned.mitigation_ids);
     }
     // Without a stored event, only these rows and the audit log know this one.
     let stored = f.repo.find_ban_event_by_external_id("a", "l1").await;
@@ -398,9 +419,9 @@ async fn an_observed_gate_reads_the_groups_evidence() {
         ("e2", "b", ObservedResult::WouldApply),
     ];
     for (id, source, expected) in results {
-        let answer = ban(&f, sized_event(id, source, Some(5))).await.unwrap();
-        assert_eq!(answer.observed[0].result, expected, "{answer:?}");
-        assert_eq!(answer.observed[0].code, None);
+        ban(&f, sized_event(id, source, Some(5))).await.unwrap();
+        let row = seen(&f).await.pop().unwrap();
+        assert_eq!((row.result, row.code), (expected, None), "{row:?}");
     }
 }
 
@@ -417,7 +438,7 @@ async fn paused_and_unowned_events_are_not_recorded() {
     paused.await.unwrap();
     let answer = ban(&f, sized_event("p1", "a", Some(5))).await.unwrap();
     assert_eq!(answer.status, "paused");
-    assert!(recorded(&f).is_empty());
+    assert!(seen(&f).await.is_empty());
 }
 
 async fn unban(f: &Fixture, id: &str, change: impl FnOnce(&mut AttackEventInput)) -> EventResponse {
@@ -431,37 +452,319 @@ async fn unban(f: &Fixture, id: &str, change: impl FnOnce(&mut AttackEventInput)
     }
 }
 
-/// Failing writes change no answer, are counted, and are not tried again for
-/// ten seconds. Tokio's clock is stopped, so nothing here waits.
+/// A failed write is tried again with the same rows, at most three times, and
+/// then dropped and counted. Tokio's clock is stopped, so nothing here waits.
 #[tokio::test(start_paused = true)]
-async fn a_failed_record_changes_no_answer_and_pauses_recording() {
+async fn a_failed_write_is_retried_three_times_and_then_dropped() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let f = loaded(&books(&[LOOSE, REAL]));
-    let lost = OBSERVATION_FAILURES.get();
-    f.repo.fail_observed_writes.store(true, SeqCst);
-    let answer = ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
-    assert_eq!(answer.status, "accepted");
-    assert!(answer.observed.is_empty());
-    assert_eq!(OBSERVATION_FAILURES.get(), lost + 1.0);
-
-    // Healthy again, but the pause still holds, also for an unban's mark.
-    f.repo.fail_observed_writes.store(false, SeqCst);
-    tokio::time::advance(std::time::Duration::from_millis(9_900)).await;
-    let answer = ban(&f, sized_event("e2", "a", Some(5))).await.unwrap();
-    assert_eq!(answer.status, "extended");
-    assert!(answer.observed.is_empty());
+    let lost = dropped("failed");
+    for (id, failures, stored) in [("e1", 3, 1), ("e2", 4, 1), ("e3", 0, 2)] {
+        ban(&f, sized_event(id, "a", Some(5))).await.unwrap();
+        *f.repo.fail_observed_writes.lock().unwrap() = failures;
+        assert_eq!(seen(&f).await.len(), stored, "{id}");
+    }
+    assert_eq!(dropped("failed"), lost + 1.0);
+    *f.repo.fail_observed_writes.lock().unwrap() = 4;
     assert_eq!(unban(&f, "u1", |_| {}).await.status, "withdrawn");
-    assert_eq!(OBSERVATION_FAILURES.get(), lost + 3.0);
+    let rows = seen(&f).await;
+    assert_eq!(dropped("failed"), lost + 2.0);
+    assert!(rows.iter().all(|row| row.unbanned_at.is_none()));
+}
 
-    tokio::time::advance(std::time::Duration::from_millis(200)).await;
-    let answer = ban(&f, sized_event("e3", "a", Some(5))).await.unwrap();
-    assert_eq!(answer.observed.len(), 1);
-    assert_eq!(OBSERVATION_FAILURES.get(), lost + 3.0);
+/// Several bans in one request, for each route that takes them.
+fn many(route: &str, id: &str) -> Value {
+    let victims = ["203.0.113.11", "203.0.113.12", "203.0.113.13"];
+    let items = victims.iter().enumerate();
+    match route {
+        "/v1/events/batch" => json!({"events": items.map(|(i, ip)| {
+            json!({"event_id": format!("{id}{i}"), "timestamp": chrono::Utc::now(), "source": "a",
+                "victim_ip": ip, "vector": "udp_flood", "bps": 5, "confidence": 0.9})
+        }).collect::<Vec<_>>()}),
+        "/v1/signals/alertmanager" => {
+            let mut body = alert(id, "firing", 5);
+            let one = body["alerts"][0].clone();
+            body["alerts"] = items
+                .map(|(i, ip)| {
+                    let mut one = one.clone();
+                    one["fingerprint"] = json!(format!("{id}{i}"));
+                    one["labels"]["victim_ip"] = json!(ip);
+                    one
+                })
+                .collect();
+            body
+        }
+        _ => json!({"items": items.map(|(i, ip)| {
+            json!({"id": format!("{id}{i}"), "ip": ip, "kind": "udp_flood", "score": 0.9})
+        }).collect::<Vec<_>>()}),
+    }
+}
 
-    f.repo.fail_observed_writes.store(true, SeqCst);
-    assert_eq!(unban(&f, "u2", |_| {}).await.status, "withdrawn");
-    assert_eq!(OBSERVATION_FAILURES.get(), lost + 4.0);
-    assert_eq!(recorded(&f)[0].unbanned_at, None);
+/// The worker stands in its live read and the queue is full. Every item of
+/// every route still gets its real rule, and only its record is lost.
+#[tokio::test]
+async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let routes = [
+        "/v1/events/batch",
+        "/v1/signals/alertmanager",
+        "/v1/signals/webhook/many",
+    ];
+    for path in routes {
+        let f = loaded(&books(&[LOOSE, REAL]));
+        f.state.correlation_config.write().await.webhook_adapters = vec![
+            serde_json::from_value(json!({
+                "name": "many", "enabled": true, "auth": {"type": "none"}, "root_path": "$.items[*]",
+                "fields": {"victim_ip": "$.ip", "vector": "$.kind", "source_id": "$.id",
+                    "confidence": "$.score"}
+            }))
+            .unwrap(),
+        ];
+        let empty = OBSERVATION_QUEUE.get();
+        let pause = Arc::new(MockPause::default());
+        *f.repo.before_observation.lock().unwrap() = Some(pause.clone());
+        let worker = tokio::spawn(crate::api::handlers::run_observer(f.state.clone()));
+        ban(&f, sized_event("first", "a", Some(5))).await.unwrap();
+        soon(pause.entered.notified()).await;
+        let turn = f.state.fence.begin_turn().unwrap();
+        for _ in 0..256 {
+            let unban = crate::domain::ObservedUnban {
+                pop: "none".into(),
+                source: "a".into(),
+                victim_ip: VICTIM.into(),
+                vector: AttackVector::UdpFlood,
+                episode: None,
+                at: chrono::Utc::now(),
+            };
+            f.state.observer.queue_unban(unban, turn.clone());
+        }
+        assert_eq!(OBSERVATION_QUEUE.get(), empty + 256.0);
+        let lost = dropped("queue_full");
+        let answer = soon(post(&f, path, many(path, "m"))).await;
+        for item in answer["results"].as_array().unwrap() {
+            assert_eq!(item["status"], "accepted", "{path}: {answer}");
+        }
+        assert_eq!(rows(&f).await.len(), 4, "{path}");
+        assert_eq!(f.speaker.announced_count().await, 4, "{path}");
+        assert_eq!(dropped("queue_full"), lost + 3.0, "{path}");
+        assert!(recorded(&f).is_empty(), "the worker is still blocked");
+        pause.release.notify_one();
+        f.state.trigger_shutdown();
+        soon(worker).await.unwrap();
+        soon(seen(&f)).await;
+        assert_eq!(OBSERVATION_QUEUE.get(), empty);
+        assert_eq!(recorded(&f).len(), 1, "{path}");
+    }
+}
+
+/// The client leaves while the unban's commit still runs. Then the same unban
+/// is sent again: a replay, which marks nothing.
+#[tokio::test]
+async fn an_unban_whose_client_left_is_marked_and_a_replay_is_not() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE]));
+    ban(&f, sized_event("b1", "a", Some(5))).await.unwrap();
+    let pause = Arc::new(MockPause::default());
+    *f.repo.after_unban_commit.lock().unwrap() = Some(pause.clone());
+    let state = f.state.clone();
+    let request = tokio::spawn(async move {
+        let mut input = sized_event("u1", "a", None);
+        input.action = "unban".into();
+        let grant = crate::api::auth::SourceGrant::for_test("a");
+        handle_unban(state, &grant, input).await.is_ok()
+    });
+    soon(pause.entered.notified()).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    pause.release.notify_one();
+    // The detached commit holds the lock until it has queued the mark.
+    drop(soon(f.state.mitigation_lock.lock()).await);
+    let rows = seen(&f).await;
+    assert!(rows[0].unbanned_at.is_some(), "{rows:?}");
+
+    ban(&f, sized_event("b2", "a", Some(5))).await.unwrap();
+    unban(&f, "u1", |_| {}).await;
+    let rows = seen(&f).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].unbanned_at, None, "{:?}", rows[1]);
+}
+
+/// `trial` would discard, but the small rule is live with the same match. The
+/// row shows what enforce mode then stores: the rule stays police.
+#[tokio::test]
+async fn a_trial_discard_on_a_live_police_rule_shows_the_stored_rule() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let text = "
+playbooks:
+  - name: trial
+    mode: MODE
+    match: {vector: udp_flood, min_bps: 1000}
+    unban_hold_seconds: 45
+    steps: [{action: discard, ttl_seconds: 600}]
+  - name: real
+    match: {vector: udp_flood}
+    unban_hold_seconds: 10
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+";
+    let grown = |id: &str, bps| {
+        let mut input = sized_event(id, "a", Some(bps));
+        input.top_dst_ports = Some(vec![53]);
+        input
+    };
+    let off = |s: &mut Settings| s.correlation.enabled = false;
+    let (observing, clock) = waiting(&text.replace("MODE", "observe"), off);
+    let (enforcing, other) = waiting(&text.replace("MODE", "enforce"), off);
+    other.set(clock.now());
+    let mut live = Vec::new();
+    for (f, clock) in [(&observing, &clock), (&enforcing, &other)] {
+        live.push(ban(f, grown("e1", 5)).await.unwrap().mitigation_ids[0]);
+        advance(clock, 20);
+        assert_eq!(ban(f, grown("e2", 5000)).await.unwrap().status, "extended");
+    }
+    let row = seen(&observing).await.pop().unwrap();
+    assert_eq!(row.action_type, Some(ActionType::Discard));
+    assert_eq!(row.effect, Some(ObservedEffect::Extend), "{row:?}");
+    assert_eq!(row.live_mitigation_id, Some(live[0]));
+    let stored = get(&enforcing, live[1]).await;
+    assert_eq!(stored.action_type, ActionType::Police);
+    let effective = (
+        row.effective_action_type,
+        row.effective_rate_bps,
+        row.effective_expires_at,
+        row.effective_unban_hold_until,
+    );
+    let expected = (
+        Some(stored.action_type),
+        stored.action_params.rate_bps,
+        Some(stored.expires_at),
+        stored.unban_hold_until,
+    );
+    assert!(expected.1.is_some() && expected.3.is_some());
+    assert_eq!(effective, expected);
+    assert_ne!(stored.expires_at, get(&observing, live[0]).await.expires_at);
+}
+
+/// A job that waited too long is not compared with live state that moved on.
+#[tokio::test(start_paused = true)]
+async fn a_late_job_and_a_too_large_group_are_not_evaluated() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let waits = REAL.replace("min_sources: 1", "min_sources: 3");
+    let f = loaded(&books(&[LOOSE, &waits]));
+    ban(&f, sized_event("late", "a", Some(5))).await.unwrap();
+    tokio::time::advance(Wait::from_millis(10_001)).await;
+    let late = seen(&f).await.remove(0);
+    assert_eq!(late.result, ObservedResult::NotEvaluated);
+    assert_eq!(
+        (late.checked_at, late.code, late.effect),
+        (None, None, None)
+    );
+    assert!(late.reason.unwrap().contains("more than 10 seconds"));
+
+    for i in 0..1_000 {
+        let sent = ban(&f, sized_event(&format!("s{i}"), "a", Some(5))).await;
+        assert_eq!(sent.unwrap().status, "awaiting_corroboration");
+        if i % 200 == 199 {
+            seen(&f).await;
+        }
+    }
+    let rows = seen(&f).await;
+    let [.., within, over] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(within.result, ObservedResult::WouldApply, "{within:?}");
+    assert_eq!(over.result, ObservedResult::NotEvaluated, "{over:?}");
+    assert!(over.checked_at.is_some());
+    assert!(over.reason.as_ref().unwrap().contains("1000 signals"));
+}
+
+#[tokio::test]
+async fn a_refusal_says_whether_it_met_the_event_or_the_rule() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE, COPY]));
+    let host = format!("{VICTIM}/32");
+    let safe = f.repo.insert_safelist(&host, "test", None);
+    safe.await.unwrap();
+    ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    let rows = seen(&f).await;
+    let scopes: Vec<_> = rows.iter().map(|row| row.refusal_scope).collect();
+    // The safelist met the rule, the missing ports the whole event.
+    let expected = [RefusalScope::Rule, RefusalScope::Event].map(Some);
+    assert_eq!(scopes, expected);
+    for row in rows {
+        assert_eq!((row.effect, row.effective_expires_at), (None, None));
+    }
+}
+
+/// An unban or a ban queued in a turn that ended writes nothing, also when this
+/// controller has the fence again.
+#[tokio::test]
+async fn a_lost_and_regained_fence_writes_nothing_from_before() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE, REAL]));
+    ban(&f, sized_event("b1", "a", Some(5))).await.unwrap();
+    assert_eq!(seen(&f).await.len(), 1);
+    let stale = dropped("stale_turn");
+    ban(&f, sized_event("b2", "a", Some(5))).await.unwrap();
+    unban(&f, "u1", |_| {}).await;
+    f.state.fence.set(false);
+    f.state.fence.set(true);
+    let rows = seen(&f).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].unbanned_at, None);
+    assert_eq!(dropped("stale_turn"), stale + 2.0);
+
+    // Lost while the live state is read: after the check at the start.
+    ban(&f, sized_event("b3", "a", Some(5))).await.unwrap();
+    let pause = Arc::new(MockPause::default());
+    *f.repo.before_observation.lock().unwrap() = Some(pause.clone());
+    let lose = async {
+        soon(pause.entered.notified()).await;
+        f.state.fence.set(false);
+        f.state.fence.set(true);
+        pause.release.notify_one();
+    };
+    let (rows, ()) = tokio::join!(seen(&f), lose);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(dropped("stale_turn"), stale + 3.0);
+
+    ban(&f, sized_event("b4", "a", Some(5))).await.unwrap();
+    assert_eq!(seen(&f).await.len(), 2, "the new turn records");
+}
+
+/// A stored ban without an outcome or a rule is tried again by a resend. It
+/// keeps its event ID and is a new decision with its own rows.
+#[tokio::test]
+async fn a_retry_of_a_failed_event_gets_its_own_rows() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&books(&[LOOSE]));
+    for fails in [true, false] {
+        f.repo
+            .fail_event_outcomes
+            .store(fails, std::sync::atomic::Ordering::SeqCst);
+        ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    }
+    let rows = seen(&f).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event_id, rows[1].event_id);
+    assert_ne!(rows[0].observation_id, rows[1].observation_id);
+}
+
+/// Old rows go while no event arrives. Both clocks are set by hand.
+#[tokio::test(start_paused = true)]
+async fn old_rows_go_while_idle() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, clock) = waiting(&books(&[LOOSE]), |s| s.correlation.enabled = false);
+    ban(&f, sized_event("e1", "a", Some(5))).await.unwrap();
+    assert_eq!(seen(&f).await.len(), 1);
+    let worker = tokio::spawn(crate::api::handlers::run_observer(f.state.clone()));
+    let tick = Wait::from_secs(61);
+    tokio::time::sleep(tick).await;
+    assert_eq!(recorded(&f).len(), 1, "a young row stays");
+    clock.advance(Duration::days(30) + Duration::seconds(1));
+    tokio::time::sleep(tick).await;
+    assert!(recorded(&f).is_empty());
+    f.state.trigger_shutdown();
+    soon(worker).await.unwrap();
 }
 
 /// Seconds after the start: an unban marks the observed rules it would have
@@ -478,7 +781,7 @@ async fn an_unban_marks_exactly_the_rules_it_would_have_ended() {
         Change,
         &'static [Option<i64>],
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 10] = [
         ("after the hold", &[0], 40, |_| {}, &[Some(40)]),
         ("inside the hold", &[0], 10, |_| {}, &[Some(10)]),
         ("a repeat", &[0, 60], 90, |_| {}, &[Some(90), Some(90)]),
@@ -491,6 +794,13 @@ async fn an_unban_marks_exactly_the_rules_it_would_have_ended() {
         ),
         ("at expiry", &[0], 100, |_| {}, &[None]),
         ("the clock stepped back", &[0], -50, |_| {}, &[Some(-50)]),
+        (
+            "it stepped back twice",
+            &[0, -20],
+            -50,
+            |_| {},
+            &[Some(-50), Some(-50)],
+        ),
         (
             "another source",
             &[0],
@@ -519,26 +829,24 @@ async fn an_unban_marks_exactly_the_rules_it_would_have_ended() {
         for (i, at) in bans.iter().enumerate() {
             clock.set(start + Duration::seconds(*at));
             let answer = ban(&f, sized_event(&format!("b{i}"), "a", Some(5))).await;
-            assert_eq!(answer.unwrap().observed.len(), 1, "{name}");
+            assert_eq!(answer.unwrap().status, "accepted_no_playbook", "{name}");
         }
         clock.set(start + Duration::seconds(end));
         let answer = unban(&f, "u1", change).await;
         assert_eq!(answer.status, "no_active_mitigation", "{name}");
-        let marks: Vec<_> = recorded(&f)
+        // Queued before the unban is recorded, and with a clock behind it.
+        clock.set(start + Duration::seconds(end - 1));
+        ban(&f, sized_event("later", "a", Some(5))).await.unwrap();
+        let rows = seen(&f).await;
+        let marks: Vec<_> = rows
             .iter()
             .map(|row| row.unbanned_at.map(|at| (at - start).num_seconds()))
             .collect();
-        assert_eq!(marks, expected, "{name}");
-        for (row, at) in recorded(&f).iter().zip(bans) {
+        assert_eq!(marks.split_last(), Some((&None, expected)), "{name}");
+        for (row, at) in rows.iter().zip(bans) {
             assert_eq!((row.observed_at - start).num_seconds(), *at, "{name}");
             assert_eq!((row.ttl_seconds, row.unban_hold_seconds), (100, 30));
         }
-        // The same unban again never reaches a later ban.
-        clock.set(start + Duration::seconds(end + 1));
-        let later = ban(&f, sized_event("later", "a", Some(5))).await.unwrap();
-        assert_eq!(later.observed.len(), 1, "{name}");
-        unban(&f, "u1", change).await;
-        assert_eq!(recorded(&f).last().unwrap().unbanned_at, None, "{name}");
     }
 }
 
@@ -549,312 +857,10 @@ async fn a_resolved_alert_marks_only_its_own_firing() {
     let f = loaded(&books(&[LOOSE]));
     let path = "/v1/signals/alertmanager";
     for (id, status) in [("one", "firing"), ("two", "firing"), ("one", "resolved")] {
-        post(&f, path, super::super::waiting::alert(id, status, 5)).await;
+        post(&f, path, alert(id, status, 5)).await;
     }
-    let seen = recorded(&f);
+    let seen = seen(&f).await;
     assert_eq!(seen.len(), 2);
     assert!(seen[0].unbanned_at.is_some(), "{:?}", seen[0]);
     assert_eq!(seen[1].unbanned_at, None);
-}
-
-/// `limit` replaces the one second where a slow host must not matter.
-async fn on_postgres(
-    pool: &sqlx::PgPool,
-    text: &str,
-    limit: Option<u64>,
-) -> (Arc<AppState>, Arc<crate::db::Repository>) {
-    let shape = loaded(text);
-    let repo = Arc::new(crate::db::Repository::new(pool.clone()));
-    let state = AppState::new(
-        shape.state.settings.clone(),
-        shape.state.inventory.read().await.clone(),
-        shape.state.playbooks.read().await.value.clone(),
-        repo.clone(),
-        Arc::new(MockAnnouncer::new()),
-        ".".into(),
-    );
-    let mut state = state.unwrap();
-    if let Some(seconds) = limit {
-        let gate = &mut Arc::get_mut(&mut state).unwrap().observer;
-        gate.limit = std::time::Duration::from_secs(seconds);
-    }
-    (state, repo)
-}
-
-fn batch(ids: &[&str]) -> Value {
-    let events: Vec<_> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| {
-            json!({"event_id": id, "timestamp": chrono::Utc::now(), "source": "a", "bps": 5,
-                "victim_ip": format!("203.0.113.{}", 30 + i), "vector": "udp_flood",
-                "confidence": 0.9})
-        })
-        .collect();
-    json!({ "events": events })
-}
-
-/// A locked table: real rules and answers are as usual, the lifecycle lock is
-/// free while the record waits, and a whole batch waits once.
-#[tokio::test]
-async fn a_stuck_table_delays_a_batch_once_outside_the_lifecycle_lock() {
-    let _metrics = METRICS_TEST_LOCK.lock().await;
-    let (_container, pool) = postgres().await;
-    let (state, repo) = on_postgres(&pool, &books(&[LOOSE, REAL]), None).await;
-    let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE observed_rules IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    let lost = OBSERVATION_FAILURES.get();
-    let started = std::time::Instant::now();
-    let sent = {
-        let state = state.clone();
-        let body = batch(&["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"]);
-        tokio::spawn(async move { answer_of(&state, "/v1/events/batch", body).await })
-    };
-    lock_waiter(&pool, "%INTO observed_rules%").await;
-    assert!(state.mitigation_lock.try_lock().is_ok());
-    assert!(!sent.is_finished());
-    let pop = state.settings.pop.clone();
-    assert_eq!(repo.count_active_flowspec_by_pop(&pop).await.unwrap(), 1);
-    let (status, answer) = sent.await.unwrap();
-    // One wait of up to a second. Ten would take longer than this.
-    assert!(started.elapsed() < std::time::Duration::from_secs(4));
-    assert_eq!(status, 202, "{answer}");
-    assert_eq!(answer["accepted"], 10, "{answer}");
-    assert_eq!(repo.count_active_flowspec_by_pop(&pop).await.unwrap(), 10);
-    assert_eq!(OBSERVATION_FAILURES.get(), lost + 10.0);
-    lock.rollback().await.unwrap();
-    let count = "SELECT count(*) FROM observed_rules";
-    let stored: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
-    assert_eq!(stored, 0, "a record given up on does not arrive later");
-
-    // A slow record is kept, and the next one is skipped like after a failure.
-    let (state, _) = on_postgres(&pool, &books(&[LOOSE, REAL]), Some(30)).await;
-    let slow = async |id: &str| {
-        let single = batch(&[id])["events"][0].clone();
-        answer_of(&state, "/v1/events", single).await.1
-    };
-    let mut lock = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE observed_rules IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    let release = async {
-        lock_waiter(&pool, "%INTO observed_rules%").await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        lock.rollback().await.unwrap();
-    };
-    let (first, ()) = tokio::join!(slow("s1"), release);
-    assert_eq!(first["observed"].as_array().unwrap().len(), 1, "{first}");
-    assert!(slow("s2").await.get("observed").is_none());
-}
-
-/// PostgreSQL and the mock mark the same rows, for every difference that counts.
-#[tokio::test]
-async fn postgres_marks_the_rows_the_rule_selects() {
-    let (_container, pool) = postgres().await;
-    let repo = crate::db::Repository::new(pool.clone());
-    let f = loaded(&books(&[LOOSE]));
-    f.state.correlation_config.write().await.value.enabled = false;
-    ban(&f, sized_event("base", "a", Some(5))).await.unwrap();
-    let mut base = recorded(&f).remove(0);
-    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-    let at = move |seconds: i64| now + Duration::seconds(seconds);
-    base.observed_at = at(-50);
-    type Change = Box<dyn Fn(&mut ObservedRule)>;
-    let changes: Vec<Change> = vec![
-        Box::new(|_| {}),
-        Box::new(|r| r.pop = "elsewhere".into()),
-        Box::new(|r| r.source = "b".into()),
-        Box::new(|r| r.victim_ip = "203.0.113.11".into()),
-        Box::new(|r| r.vector = AttackVector::SynFlood),
-        Box::new(|r| r.vector = AttackVector::Unknown),
-        Box::new(|r| r.result = ObservedResult::Refused),
-        Box::new(|r| r.unbanned_at = Some(r.observed_at)),
-        Box::new(move |r| r.observed_at = at(-100)),
-        Box::new(move |r| r.observed_at = at(-99)),
-        Box::new(move |r| r.observed_at = at(500)),
-        Box::new(|r| r.external_event_id = None),
-    ];
-    let mut rows = Vec::new();
-    for (i, change) in changes.iter().enumerate() {
-        let mut row = base.clone();
-        row.observation_id = Uuid::new_v4();
-        row.external_event_id = Some(format!("e{i}"));
-        change(&mut row);
-        rows.push(row);
-    }
-    for (vector, episode, expected) in [
-        (AttackVector::UdpFlood, None, 4),
-        (AttackVector::Unknown, None, 6),
-        (AttackVector::UdpFlood, Some("e9"), 1),
-        (AttackVector::UdpFlood, Some("e2"), 0),
-    ] {
-        let unban = crate::domain::ObservedUnban {
-            pop: base.pop.clone(),
-            source: "a".into(),
-            victim_ip: base.victim_ip.clone(),
-            vector,
-            episode: episode.map(Into::into),
-            at: now,
-        };
-        sqlx::query("TRUNCATE observed_rules")
-            .execute(&pool)
-            .await
-            .unwrap();
-        repo.insert_observed_rules(&rows, None).await.unwrap();
-        *f.repo.observed_rules.lock().unwrap() = rows.clone();
-        repo.mark_observed_unban(&unban, None).await.unwrap();
-        f.repo.mark_observed_unban(&unban, None).await.unwrap();
-        for id in rows.iter().map(|row| row.observation_id) {
-            let stored: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-                "SELECT unbanned_at FROM observed_rules WHERE observation_id = $1",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            let mock = recorded(&f);
-            let mock = mock.iter().find(|row| row.observation_id == id).unwrap();
-            assert_eq!(stored, mock.unbanned_at, "{vector:?} {episode:?} {mock:?}");
-        }
-        let marked = recorded(&f);
-        let marked = marked.iter().filter(|row| row.unbanned_at == Some(now));
-        assert_eq!(marked.count(), expected, "{vector:?} {episode:?}");
-    }
-}
-
-async fn listed(state: &Arc<AppState>, query: &str) -> Value {
-    use tower::ServiceExt;
-    let path = format!("/v1/playbooks/observations/rules{query}");
-    let request = axum::http::Request::get(path)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = crate::api::create_test_router(state.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let mut body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    body["http"] = json!(status);
-    body
-}
-
-/// PostgreSQL keeps what the answer said, once per event ID, apart from every
-/// mitigation: no quota is used and an enforced restart starts.
-#[tokio::test]
-async fn postgres_keeps_records_apart_from_mitigations() {
-    let _metrics = METRICS_TEST_LOCK.lock().await;
-    let (_container, pool) = postgres().await;
-    let (state, repo) = on_postgres(&pool, &books(&[LOOSE, COPY]), Some(30)).await;
-    state.correlation_config.write().await.value.enabled = false;
-    let pause = || *state.observer.retry_at.lock().unwrap() = None;
-    let (_, answer) = answer_of(&state, "/v1/events", batch(&["e1"])["events"][0].clone()).await;
-    pause();
-    let said = answer["observed"].as_array().unwrap();
-    assert_eq!(said.len(), 2, "{answer}");
-    let page = listed(&state, "?limit=1").await;
-    assert_eq!(
-        (&page["count"], &page["has_more"]),
-        (&json!(1), &json!(true))
-    );
-    assert!(
-        page["not_checked"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("router"))
-    );
-    let cursor = page["next_cursor"].as_str().unwrap();
-    let next = listed(&state, &format!("?limit=1&cursor={cursor}")).await;
-    assert_eq!(next["has_more"], false);
-    for row in [&page["observations"][0], &next["observations"][0]] {
-        let sent = said
-            .iter()
-            .find(|r| r["observation_id"] == row["observation_id"]);
-        let mut sent = sent.unwrap().clone();
-        // PostgreSQL keeps microseconds.
-        sent["observed_at"] = row["observed_at"].clone();
-        assert_eq!(*row, sent);
-    }
-    let event = answer["event_id"].as_str().unwrap();
-    for (query, count) in [
-        (format!("?event_id={event}"), 2),
-        (format!("?event_id={}", Uuid::new_v4()), 0),
-        ("?playbook=copy".into(), 1),
-        ("?result=would_apply".into(), 1),
-        ("?end=2020-01-01T00:00:00Z".into(), 0),
-    ] {
-        let found = listed(&state, &query).await;
-        assert_eq!(found["count"], count, "{query}: {found}");
-    }
-    for query in [
-        "?cursor=e1.x",
-        "?result=maybe",
-        "?start=x",
-        "?playbook=a%00b",
-    ] {
-        assert_eq!(listed(&state, query).await["http"], 400, "{query}");
-    }
-
-    // The same event refused again by the detector ID, then the unban's mark.
-    let all = crate::db::ObservedListParams {
-        pop: state.settings.pop.clone(),
-        pagination: crate::db::ListParams {
-            limit: 10,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut again = repo.list_observed_rules(&all).await.unwrap();
-    for row in &mut again {
-        row.observation_id = Uuid::new_v4();
-        row.event_id = Uuid::new_v4();
-    }
-    assert!(
-        repo.insert_observed_rules(&again, None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let mut unban = batch(&["u1"])["events"][0].clone();
-    unban["action"] = json!("unban");
-    let (_, answer) = answer_of(&state, "/v1/events", unban).await;
-    assert_eq!(answer["status"], "no_active_mitigation");
-    let marked = listed(&state, "?result=would_apply").await;
-    assert!(
-        marked["observations"][0]["unbanned_at"].is_string(),
-        "{marked}"
-    );
-    let refused = listed(&state, "?result=refused").await;
-    assert_eq!(refused["observations"][0]["unbanned_at"], Value::Null);
-
-    let pop = state.settings.pop.clone();
-    assert_eq!(repo.count_active_flowspec_by_pop(&pop).await.unwrap(), 0);
-    assert!(
-        repo.active_mitigations_for_pop(&pop)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    crate::domain::check_enforced_startup(&*repo, &pop)
-        .await
-        .unwrap();
-
-    // Another POP on the same database sees none of it.
-    let mut settings = state.settings.clone();
-    settings.pop = "elsewhere".into();
-    let other = AppState::new(
-        settings,
-        state.inventory.read().await.clone(),
-        state.playbooks.read().await.value.clone(),
-        repo.clone(),
-        Arc::new(MockAnnouncer::new()),
-        ".".into(),
-    );
-    assert_eq!(listed(&other.unwrap(), "").await["count"], 0);
 }

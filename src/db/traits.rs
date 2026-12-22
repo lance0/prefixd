@@ -116,14 +116,25 @@ pub struct EventListParams {
     pub outcomes: Option<Vec<crate::domain::EventOutcome>>,
 }
 
-/// Observed-rule filters, applied before tuple pagination.
+/// Observed-rule filters. Pages follow the storage order, newest first.
 #[derive(Debug, Clone, Default)]
 pub struct ObservedListParams {
-    pub pagination: ListParams,
+    pub limit: u32,
+    /// Only rows with a smaller `sequence`.
+    pub before: Option<i64>,
+    pub start: Option<DateTime<Utc>>,
+    pub end: Option<DateTime<Utc>>,
     pub pop: String,
     pub playbook: Option<String>,
     pub event_id: Option<Uuid>,
     pub result: Option<crate::domain::ObservedResult>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ObservedPage {
+    pub rows: Vec<crate::domain::ObservedRule>,
+    /// `observed_at` of the oldest row of this POP, whatever the filters.
+    pub oldest_kept: Option<DateTime<Utc>>,
 }
 
 /// Audit-only filters, applied before tuple pagination.
@@ -475,14 +486,25 @@ pub trait RepositoryTrait: Send + Sync {
     // Audit Log
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()>;
 
-    /// Append what observing playbooks would have done for one event, all rows
-    /// or none, and return the IDs added. A resent event ID adds nothing. Never read by any quota,
-    /// ownership, expiry or reconciliation query (ADR 044).
+    /// The live state for [`crate::domain::ObservedRule`]s, from one snapshot.
+    async fn observation_snapshot(
+        &self,
+        scope: crate::domain::ObservationScope<'_>,
+    ) -> Result<crate::domain::ObservationSnapshot>;
+
+    /// Append one ban's observed rules, all or none, after removing the oldest
+    /// rows of the POP that would exceed the cap. Rows that are stored already
+    /// add nothing. `kept` is the POP's row count when the caller knows it from
+    /// its last write; `None` counts. Returns the new count. Every write of
+    /// observed rules waits for the POP's previous one, also one whose COMMIT
+    /// reply was lost. Never read by a quota, ownership, expiry, startup or
+    /// reconciliation query (ADR 044).
     async fn insert_observed_rules(
         &self,
         rows: &[crate::domain::ObservedRule],
+        kept: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Vec<Uuid>>;
+    ) -> Result<i64>;
 
     /// Record a detector unban on the unexpired observed rules it would have ended.
     async fn mark_observed_unban(
@@ -491,11 +513,16 @@ pub trait RepositoryTrait: Send + Sync {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
-    /// Observed rules, newest first.
-    async fn list_observed_rules(
+    /// Remove observed rules from before `cutoff` among the oldest
+    /// [`crate::domain::OBSERVED_BATCH`], and return how many went.
+    async fn prune_observed_rules(
         &self,
-        params: &ObservedListParams,
-    ) -> Result<Vec<crate::domain::ObservedRule>>;
+        pop: &str,
+        cutoff: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<u64>;
+
+    async fn list_observed_rules(&self, params: &ObservedListParams) -> Result<ObservedPage>;
     /// Record an accepted speaker mutation using the turn's completion allowance.
     /// With a lifecycle budget, `fence` is checked before COMMIT; without one,
     /// the write follows `insert_audit` and checks no fence, as before budgets.

@@ -77,9 +77,9 @@ mod doctor;
 pub(crate) mod event_preview;
 mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
-pub(crate) use observe::ObserverGate;
-pub use observe::{__path_list_observed_rules, list_observed_rules};
-use observe::{Observing, mark_observed_unban, record_observations};
+pub(crate) use observe::Observer;
+pub use observe::{__path_list_observed_rules, list_observed_rules, run_observer};
+use observe::{Evidence, ObservedBan, Observing, OwnerTimes};
 
 mod health;
 pub use health::{
@@ -232,10 +232,6 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
-    /// What observing playbooks would have done with a ban (ADR 044). None of
-    /// these rules exists. Omitted when none matched or nothing was recorded.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub observed: Vec<crate::domain::ObservedRule>,
     /// Partial destination coverage, ports omitted by policy, an unconfirmed
     /// admission, or rules a pause that began during the event refused. Resend
     /// advice applies only to unconfirmed rules.
@@ -259,7 +255,6 @@ impl EventResponse {
             mitigation_id,
             mitigation_ids: mitigation_id.into_iter().collect(),
             rules: Vec::new(),
-            observed: Vec::new(),
             warning: None,
         }
     }
@@ -1440,34 +1435,9 @@ pub(crate) enum UnbanSelection {
 pub(crate) async fn handle_unban_with_selection(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
-    input: AttackEventInput,
-    selection: UnbanSelection,
-    turn: Turn,
-) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    let mut committed = None;
-    let answer = unban(
-        state.clone(),
-        grant,
-        input,
-        selection,
-        turn.clone(),
-        &mut committed,
-    )
-    .await;
-    // The lifecycle lock is free again, and the answer is already decided.
-    if let Some(unban) = committed {
-        mark_observed_unban(&state, &unban, &turn).await;
-    }
-    answer
-}
-
-async fn unban(
-    state: Arc<AppState>,
-    grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     selection: UnbanSelection,
     turn: Turn,
-    committed: &mut Option<crate::domain::ObservedUnban>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
@@ -1480,6 +1450,7 @@ async fn unban(
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
+
     let mut observed = crate::domain::ObservedUnban {
         pop: state.settings.pop.clone(),
         source: input.source.clone(),
@@ -1545,6 +1516,12 @@ async fn unban(
                 &state, &event, &prepared, &deferrals, &targets, owners, now, &turn,
             )
             .await?;
+            // Here, so a client that disconnects cannot lose the mark. A replay
+            // is not `Committed`, and an unknown COMMIT returned above.
+            if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
+                observed.at = now;
+                state.observer.queue_unban(observed, turn);
+            }
             Ok((outcome, mitigation_guard))
         }
     };
@@ -1568,8 +1545,6 @@ async fn unban(
             return answer_unban_replay(&state, replay, &turn).await;
         }
     };
-    observed.at = now;
-    *committed = Some(observed);
     let any_deferred = !commit.deferred_ids.is_empty();
     let (ids, failure) = complete_unban_targets(
         &state,
@@ -2109,42 +2084,12 @@ pub(crate) async fn handle_ban(
 async fn handle_ban_with_adapter(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
-    input: AttackEventInput,
-    adapter: Option<&crate::correlation::CompiledAdapter>,
-) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    // One turn for every rule of this event, begun before its first read.
-    let turn = state.fence.begin_turn().map_err(AppError)?;
-    let mut observing = None;
-    let mut answer = ban(state.clone(), grant, input, adapter, &turn, &mut observing).await;
-    // The lifecycle lock is free again, and only `observed` can still change.
-    if let Some(observing) = observing {
-        let rules = answer
-            .as_ref()
-            .map_or(&[][..], |(_, Json(response))| &response.rules);
-        let created: Vec<Uuid> = rules
-            .iter()
-            .filter(|rule| rule.outcome == RuleOutcome::Created)
-            .filter_map(|rule| rule.mitigation_id)
-            .collect();
-        let rows = record_observations(&state, &observing, &created, &turn).await;
-        if let Ok((_, Json(response))) = &mut answer {
-            response.observed = rows;
-        }
-    }
-    answer
-}
-
-/// `observing` is set only with a final answer: not for a paused ban, nor for
-/// an error after which the detector sends the event again.
-async fn ban(
-    state: Arc<AppState>,
-    grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     adapter: Option<&crate::correlation::CompiledAdapter>,
-    turn: &Turn,
-    observing: &mut Option<Observing>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
+    // One turn for every rule of this event, begun before its first read.
+    let turn = state.fence.begin_turn().map_err(AppError)?;
     // Keep dedup, admission and the final outcome under one lifecycle lock.
     let mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(AppError)?;
@@ -2167,7 +2112,7 @@ async fn ban(
         input,
         adapter,
         &mut trace,
-        turn,
+        &turn,
     )
     .await
     .map_err(|AppError(error)| AppError(ban_storage_error(error)));
@@ -2184,8 +2129,14 @@ async fn ban(
         && !trace.renewal_denied
     {
         let actor = grant.creation_actor(trace.automation_revision);
-        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, turn).await {
-            Ok(rule) => renewed = rule,
+        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
+            Ok(Some((rule, before))) => {
+                renewed = Some(rule);
+                if let Some(observing) = &mut trace.observing {
+                    observing.before.push(before);
+                }
+            }
+            Ok(None) => {}
             Err(PrefixdError::ExtensionCommitUnknown(id)) => {
                 tracing::warn!(event_id = %event.event_id, mitigation_id = %id,
                     "the renewal of a rule after a refused ban is unconfirmed");
@@ -2203,6 +2154,33 @@ async fn ban(
         (None, Some(error)) => Some(EventOutcomeRecord::from_error(error, Vec::new())),
         (None, None) => None,
     };
+    // Queued under the lifecycle lock, so queue order is decision order. A
+    // paused ban, and a server error the detector sends again, decided nothing.
+    if let (Some(observing), Some(record)) = (trace.observing.take(), &record)
+        && !trace.paused
+        && error.is_none_or(|error| !error.status_code().is_server_error())
+    {
+        state.observer.queue_ban(turn.clone(), || ObservedBan {
+            policy: policy.clone(),
+            event: observe::without_payload(event),
+            decided_at: state.clock.now(),
+            // A prefix refusal keeps its own label, whatever its error.
+            outcome: if trace.refusal.is_some() && record.outcome == EventOutcome::Failed {
+                EventOutcome::GuardrailRejected
+            } else {
+                record.outcome
+            },
+            // With the rule kept after the refusal of a larger playbook's.
+            mitigation_ids: (record.outcome_mitigation_ids.iter().copied())
+                .chain(
+                    renewed
+                        .as_ref()
+                        .and_then(|rule| rule["mitigation_id"].as_str()?.parse::<Uuid>().ok()),
+                )
+                .collect(),
+            observing,
+        });
+    }
     if trace.stored {
         if let Some(record) = &mut record {
             if let Some(reason) = &mut record.outcome_reason {
@@ -2213,7 +2191,7 @@ async fn ban(
                     reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
                 }
             }
-            record_event_outcome(repo.as_ref(), event.event_id, record, turn).await;
+            record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
         }
     }
     drop(mitigation_guard);
@@ -2230,7 +2208,7 @@ async fn ban(
         }
         trace.refusal_audits.push(entry);
     }
-    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, turn).await;
+    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
     // A committed mitigation, also one already retired, and a committed paused
     // event keep their answer whatever happens to the fence. A refusal, or a
     // decision to do nothing, read in a turn that ended is not this controller's
@@ -2244,29 +2222,6 @@ async fn ban(
     };
     if undecided {
         turn.ensure().map_err(AppError)?;
-    }
-    let answered = match &result {
-        Ok(_) => !trace.paused,
-        Err(AppError(error)) => !error.status_code().is_server_error(),
-    };
-    if answered
-        && let Some(mut seen) = trace.observing.take()
-        && let Some(record) = record
-    {
-        // A prefix refusal keeps its own label, whatever its error.
-        seen.outcome = if trace.refusal.is_some() && record.outcome == EventOutcome::Failed {
-            EventOutcome::GuardrailRejected
-        } else {
-            record.outcome
-        };
-        seen.mitigation_ids = record.outcome_mitigation_ids;
-        // Kept after the refusal of a larger playbook's rule.
-        seen.mitigation_ids.extend(
-            renewed
-                .as_ref()
-                .and_then(|rule| rule["mitigation_id"].as_str()?.parse::<Uuid>().ok()),
-        );
-        *observing = Some(seen);
     }
     result.map_err(|AppError(error)| {
         AppError(match renewed {
@@ -2553,13 +2508,12 @@ async fn admit_ban(
     let (snapshot, observers) = {
         let playbooks = state.playbooks.read().await;
         let correlation = state.correlation_config.read().await;
-        let observes = playbooks.observing().next().is_some();
         // Observing playbooks do not exist for a ban: they never select, renew a
         // rule, also after a refusal, name a signal group or pass one (ADR 044).
         // The full list is kept only to record what they would have done.
         (
             Arc::new((playbooks.value.clone().enforced(), correlation.clone())),
-            observes.then(|| playbooks.value.clone()),
+            state.observer.playbooks(&playbooks),
         )
     };
     trace.policy = Some(snapshot.clone());
@@ -2656,12 +2610,9 @@ async fn admit_ban(
     drop(inventory);
     trace.observing = observers.filter(|_| is_owned).map(|playbooks| Observing {
         playbooks,
-        policy: snapshot.clone(),
-        event: event.clone(),
         context: context.clone(),
         evidence: None,
-        outcome: EventOutcome::NotRecorded,
-        mitigation_ids: Vec::new(),
+        before: Vec::new(),
     });
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
@@ -2739,6 +2690,12 @@ async fn admit_ban(
         for selected in &decision.intents {
             let owner = rule_owner(&state, repo, &selected.intent).await;
             owners.push(owner.map_err(ban_storage_error));
+        }
+        if let Some(observing) = &mut trace.observing {
+            let owners = owners
+                .iter()
+                .filter_map(|owner| owner.as_ref().ok()?.as_ref());
+            observing.before.extend(owners.map(OwnerTimes::of));
         }
         if owners.iter().all(Result::is_err) {
             // Every refusal has to qualify, not only the one that is answered.
@@ -2993,14 +2950,17 @@ async fn admit_ban(
             .await
             .map_err(AppError)?;
 
-        let confidence_triples: Vec<crate::correlation::ConfidenceTriple> = group_events
-            .iter()
-            .map(|ge| (ge.confidence, ge.source_weight, ge.ingested_at))
-            .collect();
+        let confidence_triples: Arc<Vec<crate::correlation::ConfidenceTriple>> = Arc::new(
+            group_events
+                .iter()
+                .map(|ge| (ge.confidence, ge.source_weight, ge.ingested_at))
+                .collect(),
+        );
         let half_life = correlation_config.effective_decay_half_life(playbook_override);
+        let gate_at = chrono::Utc::now();
         let derived_confidence = CorrelationEngine::compute_derived_confidence_decayed(
             &confidence_triples,
-            chrono::Utc::now(),
+            gate_at,
             half_life,
         );
 
@@ -3010,7 +2970,11 @@ async fn admit_ban(
             .collect();
         let source_count = CorrelationEngine::count_distinct_sources(&source_names);
         if let Some(observing) = &mut trace.observing {
-            observing.evidence = Some((confidence_triples.clone(), source_count));
+            observing.evidence = Some(Evidence {
+                scores: confidence_triples.clone(),
+                sources: source_count,
+                at: gate_at,
+            });
         }
 
         // ADR 022: once corroboration is met, it stays met for the group and
@@ -3120,7 +3084,10 @@ async fn admit_ban(
                 )
                 .await
                 {
-                    Ok(Some((rule, earned, omitted))) => {
+                    Ok(Some((rule, before, earned, omitted))) => {
+                        if let Some(observing) = &mut trace.observing {
+                            observing.before.push(before);
+                        }
                         let unmet = reason.trim_start_matches("No mitigation: ");
                         let reason = format!(
                             "playbook {} is waiting for corroboration: {unmet} Renewed {} under playbook {}.",
@@ -3708,7 +3675,6 @@ async fn admit_ban(
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
             rules,
-            observed: Vec::new(),
             warning,
         }),
     ))
@@ -3807,7 +3773,7 @@ async fn renew_after_refusal(
     (playbooks, correlation): &BanPolicy,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
-) -> crate::error::Result<Option<serde_json::Value>> {
+) -> crate::error::Result<Option<(serde_json::Value, OwnerTimes)>> {
     let destination = validate_event_destination(&event.victim_ip)?;
     if state.is_shutting_down() || EventScope::for_destination(&destination) == EventScope::Prefix {
         return Ok(None);
@@ -3891,14 +3857,15 @@ async fn renew_after_refusal(
         turn,
     )
     .await?;
-    Ok(renewed.map(|(rule, playbook, _)| {
-        serde_json::json!({
+    Ok(renewed.map(|(rule, before, playbook, _)| {
+        let answer = serde_json::json!({
             "mitigation_id": rule.mitigation_id,
             "action_type": rule.action_type,
             "rate_bps": rule.action_params.rate_bps,
             "expires_at": rule.expires_at.to_rfc3339(),
             "playbook": playbook,
-        })
+        });
+        (answer, before)
     }))
 }
 
@@ -3921,8 +3888,8 @@ async fn live_rules(
 /// a smaller size. Never creates a rule. `passes` is the earning playbook's own
 /// gate, `None` with correlation off: then no gate had to be passed either.
 /// `waiting` is the stored event to link to the rule. `None` wrote nothing; the
-/// name is the playbook that earned the rule, and the ports are the ones it
-/// omitted.
+/// times are the rule's before the renewal, the name is the playbook that earned
+/// the rule, and the ports are the ones it omitted.
 #[allow(
     clippy::too_many_arguments,
     reason = "private helper sharing admit_ban's resolved inputs"
@@ -3939,7 +3906,7 @@ async fn renew_earned_rule(
     guardrails: &Guardrails,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
-) -> crate::error::Result<Option<(Mitigation, String, Vec<u16>)>> {
+) -> crate::error::Result<Option<(Mitigation, OwnerTimes, String, Vec<u16>)>> {
     let now = state.clock.now();
     let renewable = |rule: &Mitigation| {
         let record = rule.policy_record()?;
@@ -4032,7 +3999,7 @@ async fn renew_earned_rule(
         refused = waiting.is_none(),
         "renewed an earned rule while the selected playbook waits or was refused"
     );
-    Ok(Some((renewed, earned, omitted)))
+    Ok(Some((renewed, OwnerTimes::of(&rule), earned, omitted)))
 }
 
 /// Answer and record a ban that only renewed an earned rule.

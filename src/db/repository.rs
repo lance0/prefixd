@@ -876,6 +876,31 @@ impl Repository {
         Ok(())
     }
 
+    /// Prepare a write of observed rules. One POP's writes follow each other
+    /// through COMMIT, so a later one never overtakes one whose reply was lost.
+    /// It takes no lock that real work waits for.
+    async fn observed_write<T>(
+        &self,
+        pop: &str,
+        write: impl AsyncFnOnce(&mut PgConnection) -> Result<T>,
+    ) -> Result<(sqlx::Transaction<'static, sqlx::Postgres>, T)> {
+        self.prepare_write(
+            "observed_rules",
+            false,
+            "observed rule write timed out",
+            async |db| {
+                let mut tx = db.write_transaction(2000, 3000).await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(format!("prefixd:observed:{pop}"))
+                    .execute(&mut *tx)
+                    .await?;
+                let value = write(&mut tx).await?;
+                Ok((tx, value))
+            },
+        )
+        .await
+    }
+
     async fn lock_unban_replay(
         connection: &mut PgConnection,
         pop: &str,
@@ -1705,6 +1730,10 @@ impl Repository {
 /// rows reference their persisted event; manual CIDRs do not. `NULLIF` keeps
 /// the cast safe whatever order the planner evaluates the predicates in.
 const ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER: &str = "SELECT COUNT(*) FROM mitigations m WHERE m.action_type != 'blackhole' AND m.customer_id = $1 AND m.status IN ('active', 'escalated') AND masklen(NULLIF(m.match_json::jsonb->>'dst_prefix', '')::inet) < CASE WHEN family(NULLIF(m.match_json::jsonb->>'dst_prefix', '')::inet) = 6 THEN 128 ELSE 32 END AND EXISTS (SELECT 1 FROM events e WHERE e.event_id = m.triggering_event_id)";
+
+const ACTIVE_MITIGATIONS: &str = "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')";
+const PENDING_WITHDRAWALS: &str = "SELECT * FROM withdrawal_requests WHERE completed_at IS NULL AND ($1::text IS NULL OR pop = $1) ORDER BY requested_at, operation_id";
+const SAFELIST_OVERLAPS: &str = "SELECT COUNT(*) FROM safelist WHERE $1::inet && prefix::inet";
 
 #[async_trait]
 impl RepositoryTrait for Repository {
@@ -2690,32 +2719,138 @@ impl RepositoryTrait for Repository {
         Self::commit_held(tx, None).await
     }
 
+    async fn observation_snapshot(
+        &self,
+        scope: crate::domain::ObservationScope<'_>,
+    ) -> Result<crate::domain::ObservationSnapshot> {
+        let count = |rows: i64| u32::try_from(rows).unwrap_or(u32::MAX);
+        let read = async {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .await?;
+            self.limit_transaction(&mut tx, 1000, 3000).await?;
+            let pop = scope.pop;
+            let pending = sqlx::query_as::<_, WithdrawalRequest>(PENDING_WITHDRAWALS)
+                .bind(pop)
+                .fetch_all(&mut *tx)
+                .await?;
+            let active = sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+                .bind(pop)
+                .fetch_all(&mut *tx)
+                .await?;
+            let safelisted: i64 = sqlx::query_scalar(SAFELIST_OVERLAPS)
+                .bind(scope.victim_ip)
+                .fetch_one(&mut *tx)
+                .await?;
+            let in_pop: i64 = sqlx::query_scalar(active_flowspec_pop_count_sql!())
+                .bind(pop)
+                .fetch_one(&mut *tx)
+                .await?;
+            let global: i64 = sqlx::query_scalar(active_flowspec_global_count_sql!())
+                .fetch_one(&mut *tx)
+                .await?;
+            let (mut customer, mut prefix) = (None, None);
+            if let Some(id) = scope.customer_id {
+                let rules: i64 = sqlx::query_scalar(active_flowspec_customer_count_sql!())
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                customer = Some(count(rules));
+                let rules: i64 = sqlx::query_scalar(ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER)
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                prefix = Some(count(rules));
+            }
+            let recent: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM mitigations
+                         WHERE pop = $1 AND created_at > $2 AND triggering_event_id <> $3)
+                      + (SELECT COUNT(*) FROM scrubber_diversions WHERE pop = $1 AND created_at > $2)",
+            )
+            .bind(pop)
+            .bind(Utc::now() - NEW_MITIGATION_WINDOW)
+            .bind(scope.event_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            Ok(crate::domain::ObservationSnapshot {
+                pending,
+                active: active
+                    .into_iter()
+                    .map(Mitigation::from_row)
+                    .collect::<Result<_>>()?,
+                safelisted: safelisted > 0,
+                customer,
+                pop: count(in_pop),
+                global: count(global),
+                prefix,
+                recent: count(recent),
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+    }
+
     async fn insert_observed_rules(
         &self,
         rows: &[crate::domain::ObservedRule],
+        kept: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Vec<Uuid>> {
-        let (tx, added) = self
-            .prepare_write(
-                "insert_observed_rules",
-                false,
-                "observed rule insert timed out",
-                async |db| {
-                    let mut tx = db.write_transaction(5000, 5000).await?;
-                    let added = sqlx::query_scalar(
-                        "INSERT INTO observed_rules
-                         SELECT * FROM jsonb_populate_recordset(NULL::observed_rules, $1)
-                         ON CONFLICT DO NOTHING RETURNING observation_id",
+    ) -> Result<i64> {
+        let Some(first) = rows.first() else {
+            return Err(PrefixdError::Internal("no observed rules to store".into()));
+        };
+        let pop = first.pop.as_str();
+        let (tx, kept) = self
+            .observed_write(pop, async |tx| {
+                let (mut kept, stored) = match kept {
+                    Some(kept) => (kept, false),
+                    // After a lost COMMIT reply the rows can be there already.
+                    None => {
+                        sqlx::query_as(
+                            "SELECT (SELECT count(*) FROM observed_rules WHERE pop = $1),
+                                EXISTS (SELECT 1 FROM observed_rules WHERE observation_id = $2)",
+                        )
+                        .bind(pop)
+                        .bind(first.observation_id)
+                        .fetch_one(&mut *tx)
+                        .await?
+                    }
+                };
+                if stored {
+                    return Ok(kept);
+                }
+                let room = crate::domain::MAX_OBSERVED_RULES - rows.len() as i64;
+                while kept > room {
+                    let removed = sqlx::query(
+                        "DELETE FROM observed_rules WHERE pop = $1 AND sequence IN (
+                             SELECT sequence FROM observed_rules WHERE pop = $1
+                             ORDER BY sequence LIMIT $2)",
                     )
-                    .bind(sqlx::types::Json(rows))
-                    .fetch_all(&mut *tx)
-                    .await?;
-                    Ok((tx, added))
-                },
-            )
+                    .bind(pop)
+                    .bind((kept - room).min(crate::domain::OBSERVED_BATCH))
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if removed == 0 {
+                        // Somebody else removed rows: fewer are kept than known.
+                        break;
+                    }
+                    kept -= removed as i64;
+                }
+                sqlx::query(
+                    "INSERT INTO observed_rules OVERRIDING USER VALUE
+                     SELECT * FROM jsonb_populate_recordset(NULL::observed_rules, $1)",
+                )
+                .bind(sqlx::types::Json(rows))
+                .execute(&mut *tx)
+                .await?;
+                Ok(kept + rows.len() as i64)
+            })
             .await?;
         Self::commit_held(tx, fence).await?;
-        Ok(added)
+        Ok(kept)
     }
 
     async fn mark_observed_unban(
@@ -2723,68 +2858,95 @@ impl RepositoryTrait for Repository {
         unban: &crate::domain::ObservedUnban,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        let tx = self
-            .prepare_write(
-                "mark_observed_unban",
-                false,
-                "observed unban timed out",
-                async |db| {
-                    let mut tx = db.write_transaction(5000, 5000).await?;
-                    sqlx::query(
-                        "UPDATE observed_rules SET unbanned_at = $4
-                         WHERE pop = $1 AND source = $2 AND victim_ip = $3
-                           AND result = 'would_apply' AND unbanned_at IS NULL
-                           AND vector = ANY($5)
-                           AND ($6::text IS NULL OR external_event_id = $6)
-                           -- A later observed_at means the clock stepped back. No TTL is longer, so the index bounds the scan.
-                           AND observed_at > $4 - interval '86400 seconds'
-                           AND observed_at + ttl_seconds * interval '1 second' > $4",
-                    )
-                    .bind(&unban.pop)
-                    .bind(&unban.source)
-                    .bind(&unban.victim_ip)
-                    .bind(unban.at)
-                    .bind(unban.vectors())
-                    .bind(&unban.episode)
-                    .execute(&mut *tx)
-                    .await?;
-                    Ok(tx)
-                },
-            )
+        let (tx, ()) = self
+            .observed_write(&unban.pop, async |tx| {
+                sqlx::query(
+                    "UPDATE observed_rules SET unbanned_at = $4
+                     WHERE pop = $1 AND source = $2 AND victim_ip = $3
+                       AND result = 'would_apply' AND unbanned_at IS NULL
+                       AND effective_expires_at > $4
+                       AND vector = ANY($5)
+                       AND ($6::text IS NULL OR external_event_id = $6)",
+                )
+                .bind(&unban.pop)
+                .bind(&unban.source)
+                .bind(&unban.victim_ip)
+                .bind(unban.at)
+                .bind(unban.vectors())
+                .bind(&unban.episode)
+                .execute(&mut *tx)
+                .await?;
+                Ok(())
+            })
             .await?;
         Self::commit_held(tx, fence).await
+    }
+
+    async fn prune_observed_rules(
+        &self,
+        pop: &str,
+        cutoff: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<u64> {
+        let (tx, removed) = self
+            .observed_write(pop, async |tx| {
+                Ok(sqlx::query(
+                    "DELETE FROM observed_rules WHERE pop = $1 AND sequence IN (
+                         SELECT sequence FROM (
+                             SELECT sequence, observed_at FROM observed_rules
+                             WHERE pop = $1 ORDER BY sequence LIMIT $2) AS oldest
+                         WHERE observed_at < $3)",
+                )
+                .bind(pop)
+                .bind(crate::domain::OBSERVED_BATCH)
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected())
+            })
+            .await?;
+        Self::commit_held(tx, fence).await?;
+        Ok(removed)
     }
 
     async fn list_observed_rules(
         &self,
         filters: &super::ObservedListParams,
-    ) -> Result<Vec<crate::domain::ObservedRule>> {
-        let params = &filters.pagination;
+    ) -> Result<super::ObservedPage> {
+        let mut connection = self.bounded_read_connection().await?;
+        let oldest_kept = sqlx::query_scalar(
+            "SELECT observed_at FROM observed_rules WHERE pop = $1 ORDER BY sequence LIMIT 1",
+        )
+        .bind(&filters.pop)
+        .fetch_optional(&mut *connection)
+        .await?;
         let rows: Vec<sqlx::types::Json<crate::domain::ObservedRule>> = sqlx::query_scalar(
             r#"
             SELECT to_jsonb(o) FROM observed_rules o
             WHERE pop = $1
-              AND ($3::timestamptz IS NULL OR (observed_at, observation_id) < ($3, $4))
-              AND ($5::timestamptz IS NULL OR observed_at >= $5)
-              AND ($6::timestamptz IS NULL OR observed_at < $6)
-              AND ($7::text IS NULL OR playbook = $7)
-              AND ($8::uuid IS NULL OR event_id = $8)
-              AND ($9::text IS NULL OR result = $9)
-            ORDER BY observed_at DESC, observation_id DESC LIMIT $2
+              AND ($3::bigint IS NULL OR sequence < $3)
+              AND ($4::timestamptz IS NULL OR observed_at >= $4)
+              AND ($5::timestamptz IS NULL OR observed_at < $5)
+              AND ($6::text IS NULL OR playbook = $6)
+              AND ($7::uuid IS NULL OR event_id = $7)
+              AND ($8::text IS NULL OR result = $8)
+            ORDER BY sequence DESC LIMIT $2
             "#,
         )
         .bind(&filters.pop)
-        .bind(params.limit as i64)
-        .bind(params.cursor.map(|c| c.timestamp))
-        .bind(params.cursor.map(|c| c.id))
-        .bind(params.start)
-        .bind(params.end)
+        .bind(filters.limit as i64)
+        .bind(filters.before)
+        .bind(filters.start)
+        .bind(filters.end)
         .bind(&filters.playbook)
         .bind(filters.event_id)
         .bind(filters.result.map(crate::domain::ObservedResult::as_str))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?;
-        Ok(rows.into_iter().map(|row| row.0).collect())
+        Ok(super::ObservedPage {
+            rows: rows.into_iter().map(|row| row.0).collect(),
+            oldest_kept,
+        })
     }
 
     async fn list_audit_filtered(
@@ -2823,16 +2985,18 @@ impl RepositoryTrait for Repository {
 
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
         self.read_phase("active_mitigation_inventory", async |db| {
-        let mut connection = db.bounded_read_connection().await?;
-        let cutoff = connection.client_limit().map(|limit| Instant::now() + limit);
-        let rows = sqlx::query_as::<_, MitigationRow>(
-            "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')",
-        )
-        .bind(pop)
-        .fetch_all(&mut *connection)
-        .await.map_err(|error| ReadConnection::statement_error(cutoff, error))?;
-        rows.into_iter().map(Mitigation::from_row).collect()
-        }).await
+            let mut connection = db.bounded_read_connection().await?;
+            let cutoff = connection
+                .client_limit()
+                .map(|limit| Instant::now() + limit);
+            let rows = sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+                .bind(pop)
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(|error| ReadConnection::statement_error(cutoff, error))?;
+            rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
     }
 
     async fn begin_withdrawal(
@@ -2983,13 +3147,12 @@ impl RepositoryTrait for Repository {
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
         self.read_phase("pending_withdrawals", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            Ok(sqlx::query_as::<_, WithdrawalRequest>(
-                "SELECT * FROM withdrawal_requests WHERE completed_at IS NULL AND ($1::text IS NULL OR pop = $1) ORDER BY requested_at, operation_id",
-            )
-            .bind(pop)
-            .fetch_all(&mut *connection)
-            .await?)
-        }).await
+            Ok(sqlx::query_as::<_, WithdrawalRequest>(PENDING_WITHDRAWALS)
+                .bind(pop)
+                .fetch_all(&mut *connection)
+                .await?)
+        })
+        .await
     }
 
     async fn pending_withdrawal(
@@ -4177,15 +4340,10 @@ impl RepositoryTrait for Repository {
             let mut connection = db.bounded_read_connection().await?;
             // Overlap is symmetric: a broad candidate must not cover a protected
             // host or subnet. Bare addresses retain their /32 or /128 semantics.
-            let row: (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*) FROM safelist
-                WHERE $1::inet && prefix::inet
-                "#,
-            )
-            .bind(target)
-            .fetch_one(&mut *connection)
-            .await?;
+            let row: (i64,) = sqlx::query_as(SAFELIST_OVERLAPS)
+                .bind(target)
+                .fetch_one(&mut *connection)
+                .await?;
 
             Ok(row.0 > 0)
         })

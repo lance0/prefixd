@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -42,8 +42,11 @@ pub struct MockRepository {
     /// Every unban replay write fails, as an unavailable database does.
     pub fail_unban_records: std::sync::atomic::AtomicBool,
     pub observed_rules: Mutex<Vec<crate::domain::ObservedRule>>,
-    /// Every write of an observed rule or its unban fails.
-    pub fail_observed_writes: std::sync::atomic::AtomicBool,
+    /// The next writes of observed rules fail, this many of them.
+    pub fail_observed_writes: Mutex<usize>,
+    /// Runs before the next live read for an observation.
+    #[cfg(test)]
+    pub before_observation: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Every event outcome write fails.
     pub fail_event_outcomes: std::sync::atomic::AtomicBool,
     /// Runs after an unban plan committed and before its acknowledgement.
@@ -331,10 +334,9 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 
 impl MockRepository {
     fn observed_write(&self, fence: Option<crate::fence::HeldEpoch<'_>>) -> Result<()> {
-        if self
-            .fail_observed_writes
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        let mut fail = self.fail_observed_writes.lock().unwrap();
+        if *fail > 0 {
+            *fail -= 1;
             return Err(PrefixdError::StorageUnavailable);
         }
         fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
@@ -522,6 +524,8 @@ impl MockRepository {
             fail_event_outcomes: Default::default(),
             observed_rules: Default::default(),
             fail_observed_writes: Default::default(),
+            #[cfg(test)]
+            before_observation: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
             #[cfg(test)]
@@ -1814,30 +1818,62 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    async fn observation_snapshot(
+        &self,
+        scope: crate::domain::ObservationScope<'_>,
+    ) -> Result<crate::domain::ObservationSnapshot> {
+        #[cfg(test)]
+        pause_once(&self.before_observation).await;
+        let since = Utc::now() - super::repository::NEW_MITIGATION_WINDOW;
+        let (mut customer, mut prefix) = (None, None);
+        if let Some(id) = scope.customer_id {
+            customer = Some(self.count_active_flowspec_by_customer(id).await?);
+            prefix = Some(self.count_active_detector_prefix_by_customer(id).await?);
+        }
+        let recent = self
+            .mitigations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|rule| {
+                rule.pop == scope.pop
+                    && rule.created_at > since
+                    && rule.triggering_event_id != scope.event_id
+            })
+            .count() as u32;
+        Ok(crate::domain::ObservationSnapshot {
+            pending: self.pending_withdrawals(Some(scope.pop)).await?,
+            active: self.active_mitigations_for_pop(scope.pop).await?,
+            safelisted: self.is_safelisted(scope.victim_ip).await?,
+            customer,
+            pop: self.count_active_flowspec_by_pop(scope.pop).await?,
+            global: self.count_active_flowspec_global().await?,
+            prefix,
+            recent,
+        })
+    }
+
     async fn insert_observed_rules(
         &self,
         rows: &[crate::domain::ObservedRule],
+        _: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Vec<Uuid>> {
+    ) -> Result<i64> {
         self.observed_write(fence)?;
-        let mut added = Vec::new();
         let mut stored = self.observed_rules.lock().unwrap();
         for row in rows {
-            let resent = stored.iter().any(|old| {
-                row.external_event_id.is_some()
-                    && old.external_event_id == row.external_event_id
-                    && old.pop == row.pop
-                    && old.source == row.source
-                    && old.playbook == row.playbook
-                    && old.playbook_hash == row.playbook_hash
-                    && old.scope_hash == row.scope_hash
-            });
-            if !resent {
-                added.push(row.observation_id);
-                stored.push(row.clone());
+            if stored
+                .iter()
+                .all(|old| old.observation_id != row.observation_id)
+            {
+                let sequence = stored.last().map_or(1, |last| last.sequence + 1);
+                stored.push(crate::domain::ObservedRule {
+                    sequence,
+                    ..row.clone()
+                });
             }
         }
-        Ok(added)
+        Ok(stored.len() as i64)
     }
 
     async fn mark_observed_unban(
@@ -1853,27 +1889,37 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    async fn prune_observed_rules(
+        &self,
+        pop: &str,
+        cutoff: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<u64> {
+        self.observed_write(fence)?;
+        let mut stored = self.observed_rules.lock().unwrap();
+        let before = stored.len();
+        stored.retain(|row| row.pop != pop || row.observed_at >= cutoff);
+        Ok((before - stored.len()) as u64)
+    }
+
     async fn list_observed_rules(
         &self,
         filters: &super::ObservedListParams,
-    ) -> Result<Vec<crate::domain::ObservedRule>> {
-        let params = &filters.pagination;
-        let position = |row: &crate::domain::ObservedRule| (row.observed_at, row.observation_id);
+    ) -> Result<super::ObservedPage> {
         let mut rows = self.observed_rules.lock().unwrap().clone();
+        rows.retain(|row| row.pop == filters.pop);
+        let oldest_kept = rows.first().map(|row| row.observed_at);
         rows.retain(|row| {
-            row.pop == filters.pop
-                && params
-                    .cursor
-                    .is_none_or(|c| position(row) < (c.timestamp, c.id))
-                && params.start.is_none_or(|start| row.observed_at >= start)
-                && params.end.is_none_or(|end| row.observed_at < end)
+            filters.before.is_none_or(|before| row.sequence < before)
+                && filters.start.is_none_or(|start| row.observed_at >= start)
+                && filters.end.is_none_or(|end| row.observed_at < end)
                 && filters.playbook.as_ref().is_none_or(|p| row.playbook == *p)
                 && filters.event_id.is_none_or(|id| row.event_id == id)
                 && filters.result.is_none_or(|result| row.result == result)
         });
-        rows.sort_by_key(|row| std::cmp::Reverse(position(row)));
-        rows.truncate(params.limit as usize);
-        Ok(rows)
+        rows.reverse();
+        rows.truncate(filters.limit as usize);
+        Ok(super::ObservedPage { rows, oldest_kept })
     }
 
     async fn list_audit_filtered(

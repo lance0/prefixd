@@ -102,7 +102,8 @@ pub struct AppState {
     pub announcer: Arc<dyn FlowSpecAnnouncer>,
     pub shutdown_tx: broadcast::Sender<()>,
     pub(crate) event_preview_slots: tokio::sync::Semaphore,
-    pub(crate) observer: crate::api::handlers::ObserverGate,
+    /// Records what observing playbooks would have done (ADR 044).
+    pub(crate) observer: crate::api::handlers::Observer,
     /// WebSocket broadcast channel for real-time updates
     pub ws_broadcast: broadcast::Sender<WsMessage>,
     /// Server start time for uptime calculation
@@ -359,6 +360,7 @@ impl AppState {
             .map(|_| crate::auth::oidc::IssuerAccess::new());
 
         Ok(Arc::new(Self {
+            observer: crate::api::handlers::Observer::new(repo.clone()),
             settings,
             inventory: RwLock::new(inventory),
             playbooks: RwLock::new(playbooks),
@@ -366,7 +368,6 @@ impl AppState {
             announcer,
             shutdown_tx,
             event_preview_slots: tokio::sync::Semaphore::new(2),
-            observer: Default::default(),
             ws_broadcast,
             alerting: Arc::new(RwLock::new(alerting)),
             alerting_loaded_at: RwLock::new(Utc::now()),
@@ -528,6 +529,21 @@ impl AppState {
             )
         })?;
         state.lease = Some(lease);
+        Ok(self)
+    }
+
+    /// Give observation work its own connections before sharing state. Without
+    /// this it uses `repo`.
+    pub fn with_observation_repo(
+        mut self: Arc<Self>,
+        repo: Arc<dyn RepositoryTrait>,
+    ) -> Result<Arc<Self>> {
+        let state = Arc::get_mut(&mut self).ok_or_else(|| {
+            PrefixdError::Internal(
+                "observation storage must be installed before sharing application state".into(),
+            )
+        })?;
+        state.observer = crate::api::handlers::Observer::new(repo);
         Ok(self)
     }
 

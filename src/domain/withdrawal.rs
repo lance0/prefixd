@@ -689,15 +689,15 @@ pub async fn find_mitigation_owner(
 }
 
 /// The decision of [`find_mitigation_owner`], on rows read once for many rules.
-pub(crate) fn select_mitigation_owner<'a>(
-    pending: &[WithdrawalRequest],
-    active: &'a [Mitigation],
+pub(crate) fn select_mitigation_owner<'a, 'p>(
+    pending: impl IntoIterator<Item = &'p WithdrawalRequest>,
+    active: impl IntoIterator<Item = &'a Mitigation>,
     route: &MitigationRoute,
     scope_hash: &str,
 ) -> Result<Option<&'a Mitigation>> {
     let key = route.ownership_key();
     let owners: Vec<_> = active
-        .iter()
+        .into_iter()
         .filter(|owner| {
             owner.scope_hash == scope_hash
                 || owner.match_criteria.scope_hash_for(owner.action_type) == scope_hash
