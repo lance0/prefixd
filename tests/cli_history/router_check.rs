@@ -145,6 +145,25 @@ async fn reader_keeps_ids_without_widening_unsupported_intents() {
         assert_eq!((code, out.as_str()), (Some(3), ""));
     }
     list["rules"][0]["expires_at"] = json!("2000-01-01T00:00:00Z");
+    let (code, out, _) = reader(&list.to_string()).await;
+    assert_eq!(code, Some(2));
+    let results: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(results[0]["reason"], "expired");
+    assert_eq!(results[1]["state"], "unsupported");
+    for rule in list["rules"].as_array_mut().unwrap() {
+        rule["expires_at"] = json!("2000-01-01T00:00:00Z");
+        rule["expected"] = json!({"udp_discard":{"host":"203.0.113.31","port":9001}});
+    }
+    let (code, out, _) = reader(&list.to_string()).await;
+    assert_eq!(code, Some(2));
+    let expired: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(expired.len(), rows.len());
+    assert!(
+        expired
+            .iter()
+            .all(|r| r["state"] == "unknown" && r["reason"] == "expired")
+    );
+    list["rules"][0]["mitigation_id"] = json!("bad");
     for bad in [list.to_string(), String::new(), "[]".into()] {
         let (code, out, _) = reader(&bad).await;
         assert_eq!((code, out.as_str()), (Some(3), ""));

@@ -8,7 +8,7 @@ mod tests;
 
 use std::{io::Read, net::IpAddr, path::PathBuf, process::ExitCode, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use ipnet::IpNet;
 use router_rules::{Expected, LiveRules};
@@ -124,15 +124,51 @@ fn decode<T: serde::de::DeserializeOwned>(reader: impl Read) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn verdicts(
+    requests: &[Option<observation::Selector>],
+    live: Option<&LiveRules>,
+    result: &Check<observation::Snapshot>,
+    checked_at: DateTime<Utc>,
+) -> (Vec<Row>, ExitCode) {
+    let mut code = 0;
+    let mut rows = Vec::with_capacity(requests.len());
+    for (i, &request) in requests.iter().enumerate() {
+        let rule = live.map(|list| &list.rules[i]);
+        let (state, reason) = match (request, result) {
+            _ if rule.is_some_and(|r| r.expires_at <= checked_at) => (State::Unknown, "expired"),
+            (None, _) => (State::Unsupported, "outside_profile"),
+            (_, Err(reason)) => (State::Unknown, *reason),
+            (Some(key), Ok(snapshot)) => snapshot.lookup(key),
+        };
+        code = code.max(match state {
+            State::Installed => 0,
+            State::Refused | State::Missing => 1,
+            _ => 2,
+        });
+        rows.push(Row {
+            rule: i + 1,
+            mitigation_id: rule.map(|r| r.mitigation_id),
+            state,
+            reason,
+        });
+    }
+    (rows, ExitCode::from(code))
+}
+
 fn report(
     requests: &[Option<observation::Selector>],
     live: Option<&LiveRules>,
-    result: Check<observation::Snapshot>,
-    json: bool,
-) -> ExitCode {
-    let mut code = 0;
-    let mut rows = Vec::with_capacity(requests.len());
-    if let Ok(snapshot) = &result {
+    result: &Check<observation::Snapshot>,
+    [started, finished]: [DateTime<Utc>; 2],
+    emit: impl FnOnce(Vec<Row>),
+) -> Check<ExitCode> {
+    if let Some(list) = live {
+        list.check_time(finished)?;
+    }
+    // A clock adjustment must not revive a row already expired at read start.
+    let (rows, code) = verdicts(requests, live, result, started.max(finished));
+    // Keep every selector in the comparison: Junos may still hold an expired rule.
+    if let Ok(snapshot) = result {
         for family in 0..2 {
             if requests.iter().flatten().any(|key| key.family() == family) {
                 let version = if family == 0 { 4 } else { 6 };
@@ -145,28 +181,15 @@ fn report(
             }
         }
     }
-    for (i, &request) in requests.iter().enumerate() {
-        let (state, reason) = match (request, &result) {
-            (None, _) => (State::Unsupported, "outside_profile"),
-            (_, Err(reason)) => (State::Unknown, *reason),
-            (Some(key), Ok(snapshot)) => snapshot.lookup(key),
-        };
-        code = code.max(match state {
-            State::Installed => 0,
-            State::Refused | State::Missing => 1,
-            _ => 2,
-        });
-        rows.push(Row {
-            rule: i + 1,
-            mitigation_id: live.map(|list| list.rules[i].mitigation_id),
-            state,
-            reason,
-        });
-    }
+    emit(rows);
+    Ok(code)
+}
+
+fn print_rows(rows: Vec<Row>, json: bool) {
     if json {
         println!("{}", serde_json::to_string(&rows).unwrap());
     } else {
-        if live.is_some() {
+        if rows.first().is_some_and(|r| r.mitigation_id.is_some()) {
             print!("{:<38}", "MITIGATION ID");
         }
         println!("RULE  STATE         REASON");
@@ -182,7 +205,6 @@ fn report(
             );
         }
     }
-    ExitCode::from(code)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -195,7 +217,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
-    match check(args).await {
+    exit_code(check(args).await)
+}
+
+fn exit_code(result: Check<ExitCode>) -> ExitCode {
+    match result {
         Ok(code) => code,
         Err(reason) => {
             eprintln!("{reason}");
@@ -208,19 +234,22 @@ async fn check(args: Args) -> Check<ExitCode> {
     let cfg = input::<Config>(args.config)
         .filter(Config::valid)
         .ok_or("Invalid configuration")?;
-    let live = if args.rules.as_os_str() == "-" {
-        let list: LiveRules = decode(std::io::stdin().lock())
-            .ok_or("Expected a live rule list from prefixdctl mitigations list --router-check")?;
-        list.validate(Utc::now())?;
+    let live: Option<LiveRules> =
+        if args.rules.as_os_str() == "-" {
+            Some(decode(std::io::stdin().lock()).ok_or(
+                "Expected a live rule list from prefixdctl mitigations list --router-check",
+            )?)
+        } else {
+            None
+        };
+    let emit = |rows| print_rows(rows, args.json);
+    let received = Utc::now();
+    let requests: Vec<_> = if let Some(list) = &live {
+        list.validate(received)?;
         eprintln!("POP {} listed at {}", list.pop, list.listed_at.to_rfc3339());
         if list.rules.is_empty() {
             return Err("no live rules to check");
         }
-        Some(list)
-    } else {
-        None
-    };
-    let requests: Vec<_> = if let Some(list) = &live {
         list.rules
             .iter()
             .map(|r| match r.expected {
@@ -240,21 +269,29 @@ async fn check(args: Args) -> Check<ExitCode> {
             .map(Rule::selector)
             .collect()
     };
-    if live.is_some() && requests.iter().all(Option::is_none) {
-        return Ok(report(
+    if let Some(list) = &live
+        && list
+            .rules
+            .iter()
+            .zip(&requests)
+            .all(|(r, key)| key.is_none() || r.expires_at <= received)
+    {
+        return report(
             &requests,
-            live.as_ref(),
-            Err("outside_profile"),
-            args.json,
-        ));
+            Some(list),
+            &Err("outside_profile"),
+            [received, Utc::now()],
+            emit,
+        );
     }
     let mut connection = timeout(Duration::from_secs(10), netconf::Session::connect(&cfg))
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or("NETCONF connection failed")?;
+    let started = Utc::now();
     if let Some(list) = &live {
-        list.check_time(Utc::now())?;
+        list.check_time(started)?;
     }
     let result = timeout(
         Duration::from_secs(20),
@@ -262,8 +299,11 @@ async fn check(args: Args) -> Check<ExitCode> {
     )
     .await
     .unwrap_or(Err("timeout"));
-    if let Some(list) = &live {
-        list.check_time(Utc::now())?;
-    }
-    Ok(report(&requests, live.as_ref(), result, args.json))
+    report(
+        &requests,
+        live.as_ref(),
+        &result,
+        [started.max(received), Utc::now()],
+        emit,
+    )
 }

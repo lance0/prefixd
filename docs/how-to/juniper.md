@@ -339,8 +339,9 @@ target/debug/prefixdctl --token-file "$HOME/.prefixd-ops-cli.token" mitigations 
 Check the POP and list time on stderr. Each result includes a mitigation
 ID. These are [live intents](../reference/cli.md#prefixd-router-check),
 not confirmed exports. A withdrawal or replacement can race the read.
-List again before acting. An empty list says nothing about router health
-or withdrawal success.
+List again before acting. A rule that expires during the check gets
+`unknown` with reason `expired` without discarding the other results.
+An empty list says nothing about router health or withdrawal success.
 
 For a manual check instead, save `rules.json` with 1 to 512 rules.
 Each input must fit in 1 MiB.

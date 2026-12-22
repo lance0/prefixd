@@ -51,9 +51,11 @@ accepts only this format. It prints the POP and list request start (UTC) on
 stderr and adds `mitigation_id` to each result. File input keeps its old output.
 
 Use synchronized clocks. The reader refuses empty input, an unrecognized
-object, a future timestamp, a list aged 30 seconds or more, or any expired
-row. It checks time again before and after the router read. A valid empty
+object, a future timestamp or a list aged 30 seconds or more. A valid empty
 list reports `no live rules to check`. These refusals exit 3 with no results.
+The reader checks time before and after the router read. A rule expired at
+either check gets `unknown` with reason `expired` (exit 2). Other rules keep
+their verdicts. An expired rule can still overlap another rule on the router.
 The list is not a lock or proof of export. Intent can change during the read,
 and a same-key replacement can match an older installation. Recheck the ID
 before acting.

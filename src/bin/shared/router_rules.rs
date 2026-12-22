@@ -57,9 +57,6 @@ impl LiveRules {
         if !(TimeDelta::zero()..TimeDelta::seconds(30)).contains(&(now - self.listed_at)) {
             return Err("live rule list is stale or from the future; list again");
         }
-        if self.rules.iter().any(|r| r.expires_at <= now) {
-            return Err("a listed rule expired; list again");
-        }
         Ok(())
     }
 }
