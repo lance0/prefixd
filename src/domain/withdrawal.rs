@@ -684,11 +684,20 @@ pub async fn find_mitigation_owner(
     scope_hash: &str,
 ) -> Result<Option<Mitigation>> {
     let pending = repo.pending_withdrawals(Some(pop)).await?;
+    let active = repo.active_mitigations_for_pop(pop).await?;
+    select_mitigation_owner(&pending, &active, route, scope_hash).map(|owner| owner.cloned())
+}
+
+/// The decision of [`find_mitigation_owner`], on rows read once for many rules.
+pub(crate) fn select_mitigation_owner<'a>(
+    pending: &[WithdrawalRequest],
+    active: &'a [Mitigation],
+    route: &MitigationRoute,
+    scope_hash: &str,
+) -> Result<Option<&'a Mitigation>> {
     let key = route.ownership_key();
-    let owners: Vec<_> = repo
-        .active_mitigations_for_pop(pop)
-        .await?
-        .into_iter()
+    let owners: Vec<_> = active
+        .iter()
         .filter(|owner| {
             owner.scope_hash == scope_hash
                 || owner.match_criteria.scope_hash_for(owner.action_type) == scope_hash

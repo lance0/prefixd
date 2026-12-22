@@ -116,6 +116,16 @@ pub struct EventListParams {
     pub outcomes: Option<Vec<crate::domain::EventOutcome>>,
 }
 
+/// Observed-rule filters, applied before tuple pagination.
+#[derive(Debug, Clone, Default)]
+pub struct ObservedListParams {
+    pub pagination: ListParams,
+    pub pop: String,
+    pub playbook: Option<String>,
+    pub event_id: Option<Uuid>,
+    pub result: Option<crate::domain::ObservedResult>,
+}
+
 /// Audit-only filters, applied before tuple pagination.
 #[derive(Debug, Clone, Default)]
 pub struct AuditListParams {
@@ -464,6 +474,28 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Audit Log
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()>;
+
+    /// Append what observing playbooks would have done for one event, all rows
+    /// or none, and return the IDs added. A resent event ID adds nothing. Never read by any quota,
+    /// ownership, expiry or reconciliation query (ADR 044).
+    async fn insert_observed_rules(
+        &self,
+        rows: &[crate::domain::ObservedRule],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Vec<Uuid>>;
+
+    /// Record a detector unban on the unexpired observed rules it would have ended.
+    async fn mark_observed_unban(
+        &self,
+        unban: &crate::domain::ObservedUnban,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
+
+    /// Observed rules, newest first.
+    async fn list_observed_rules(
+        &self,
+        params: &ObservedListParams,
+    ) -> Result<Vec<crate::domain::ObservedRule>>;
     /// Record an accepted speaker mutation using the turn's completion allowance.
     /// With a lifecycle budget, `fence` is checked before COMMIT; without one,
     /// the write follows `insert_audit` and checks no fence, as before budgets.

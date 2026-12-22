@@ -77,6 +77,9 @@ mod doctor;
 pub(crate) mod event_preview;
 mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
+pub(crate) use observe::ObserverGate;
+pub use observe::{__path_list_observed_rules, list_observed_rules};
+use observe::{Observing, mark_observed_unban, record_observations};
 
 mod health;
 pub use health::{
@@ -229,6 +232,10 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
+    /// What observing playbooks would have done with a ban (ADR 044). None of
+    /// these rules exists. Omitted when none matched or nothing was recorded.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<crate::domain::ObservedRule>,
     /// Partial destination coverage, ports omitted by policy, an unconfirmed
     /// admission, or rules a pause that began during the event refused. Resend
     /// advice applies only to unconfirmed rules.
@@ -252,6 +259,7 @@ impl EventResponse {
             mitigation_id,
             mitigation_ids: mitigation_id.into_iter().collect(),
             rules: Vec::new(),
+            observed: Vec::new(),
             warning: None,
         }
     }
@@ -1432,9 +1440,34 @@ pub(crate) enum UnbanSelection {
 pub(crate) async fn handle_unban_with_selection(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
+    input: AttackEventInput,
+    selection: UnbanSelection,
+    turn: Turn,
+) -> Result<(StatusCode, Json<EventResponse>), AppError> {
+    let mut committed = None;
+    let answer = unban(
+        state.clone(),
+        grant,
+        input,
+        selection,
+        turn.clone(),
+        &mut committed,
+    )
+    .await;
+    // The lifecycle lock is free again, and the answer is already decided.
+    if let Some(unban) = committed {
+        mark_observed_unban(&state, &unban, &turn).await;
+    }
+    answer
+}
+
+async fn unban(
+    state: Arc<AppState>,
+    grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     selection: UnbanSelection,
     turn: Turn,
+    committed: &mut Option<crate::domain::ObservedUnban>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
@@ -1447,6 +1480,17 @@ pub(crate) async fn handle_unban_with_selection(
     validate_event_destination(&input.victim_ip).map_err(AppError)?;
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
+    let mut observed = crate::domain::ObservedUnban {
+        pop: state.settings.pop.clone(),
+        source: input.source.clone(),
+        victim_ip: victim.clone(),
+        vector: input.vector,
+        episode: match selection {
+            UnbanSelection::Victim => None,
+            UnbanSelection::Episode => input.event_id.clone(),
+        },
+        at: Utc::now(),
+    };
 
     let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
     let binding = state.verified_speaker_binding().map_err(AppError)?;
@@ -1524,6 +1568,8 @@ pub(crate) async fn handle_unban_with_selection(
             return answer_unban_replay(&state, replay, &turn).await;
         }
     };
+    observed.at = now;
+    *committed = Some(observed);
     let any_deferred = !commit.deferred_ids.is_empty();
     let (ids, failure) = complete_unban_targets(
         &state,
@@ -2043,6 +2089,8 @@ struct BanTrace {
     /// The event was committed as `paused`; its answer stands like a committed
     /// mitigation's, and nothing writes another outcome.
     paused: bool,
+    /// Set when a playbook observes and policy applies to the event.
+    observing: Option<Observing>,
     outcome: Option<EventOutcomeRecord>,
     /// Written together after the lifecycle mutex is released.
     refusal_audits: Vec<crate::observability::AuditEntry>,
@@ -2061,12 +2109,42 @@ pub(crate) async fn handle_ban(
 async fn handle_ban_with_adapter(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
-    mut input: AttackEventInput,
+    input: AttackEventInput,
     adapter: Option<&crate::correlation::CompiledAdapter>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
     let turn = state.fence.begin_turn().map_err(AppError)?;
+    let mut observing = None;
+    let mut answer = ban(state.clone(), grant, input, adapter, &turn, &mut observing).await;
+    // The lifecycle lock is free again, and only `observed` can still change.
+    if let Some(observing) = observing {
+        let rules = answer
+            .as_ref()
+            .map_or(&[][..], |(_, Json(response))| &response.rules);
+        let created: Vec<Uuid> = rules
+            .iter()
+            .filter(|rule| rule.outcome == RuleOutcome::Created)
+            .filter_map(|rule| rule.mitigation_id)
+            .collect();
+        let rows = record_observations(&state, &observing, &created, &turn).await;
+        if let Ok((_, Json(response))) = &mut answer {
+            response.observed = rows;
+        }
+    }
+    answer
+}
+
+/// `observing` is set only with a final answer: not for a paused ban, nor for
+/// an error after which the detector sends the event again.
+async fn ban(
+    state: Arc<AppState>,
+    grant: &crate::api::auth::SourceGrant,
+    mut input: AttackEventInput,
+    adapter: Option<&crate::correlation::CompiledAdapter>,
+    turn: &Turn,
+    observing: &mut Option<Observing>,
+) -> Result<(StatusCode, Json<EventResponse>), AppError> {
+    input.source = grant.source().to_string();
     // Keep dedup, admission and the final outcome under one lifecycle lock.
     let mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(AppError)?;
@@ -2089,7 +2167,7 @@ async fn handle_ban_with_adapter(
         input,
         adapter,
         &mut trace,
-        &turn,
+        turn,
     )
     .await
     .map_err(|AppError(error)| AppError(ban_storage_error(error)));
@@ -2106,7 +2184,7 @@ async fn handle_ban_with_adapter(
         && !trace.renewal_denied
     {
         let actor = grant.creation_actor(trace.automation_revision);
-        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
+        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, turn).await {
             Ok(rule) => renewed = rule,
             Err(PrefixdError::ExtensionCommitUnknown(id)) => {
                 tracing::warn!(event_id = %event.event_id, mitigation_id = %id,
@@ -2120,12 +2198,12 @@ async fn handle_ban_with_adapter(
             }
         }
     }
+    let mut record = match (trace.outcome.take(), error) {
+        (Some(record), _) => Some(record),
+        (None, Some(error)) => Some(EventOutcomeRecord::from_error(error, Vec::new())),
+        (None, None) => None,
+    };
     if trace.stored {
-        let mut record = match (trace.outcome.take(), error) {
-            (Some(record), _) => Some(record),
-            (None, Some(error)) => Some(EventOutcomeRecord::from_error(error, Vec::new())),
-            (None, None) => None,
-        };
         if let Some(record) = &mut record {
             if let Some(reason) = &mut record.outcome_reason {
                 if let Some(rule) = &renewed {
@@ -2135,7 +2213,7 @@ async fn handle_ban_with_adapter(
                     reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
                 }
             }
-            record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
+            record_event_outcome(repo.as_ref(), event.event_id, record, turn).await;
         }
     }
     drop(mitigation_guard);
@@ -2152,7 +2230,7 @@ async fn handle_ban_with_adapter(
         }
         trace.refusal_audits.push(entry);
     }
-    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
+    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, turn).await;
     // A committed mitigation, also one already retired, and a committed paused
     // event keep their answer whatever happens to the fence. A refusal, or a
     // decision to do nothing, read in a turn that ended is not this controller's
@@ -2166,6 +2244,29 @@ async fn handle_ban_with_adapter(
     };
     if undecided {
         turn.ensure().map_err(AppError)?;
+    }
+    let answered = match &result {
+        Ok(_) => !trace.paused,
+        Err(AppError(error)) => !error.status_code().is_server_error(),
+    };
+    if answered
+        && let Some(mut seen) = trace.observing.take()
+        && let Some(record) = record
+    {
+        // A prefix refusal keeps its own label, whatever its error.
+        seen.outcome = if trace.refusal.is_some() && record.outcome == EventOutcome::Failed {
+            EventOutcome::GuardrailRejected
+        } else {
+            record.outcome
+        };
+        seen.mitigation_ids = record.outcome_mitigation_ids;
+        // Kept after the refusal of a larger playbook's rule.
+        seen.mitigation_ids.extend(
+            renewed
+                .as_ref()
+                .and_then(|rule| rule["mitigation_id"].as_str()?.parse::<Uuid>().ok()),
+        );
+        *observing = Some(seen);
     }
     result.map_err(|AppError(error)| {
         AppError(match renewed {
@@ -2449,12 +2550,17 @@ async fn admit_ban(
     let input = input.validated().map_err(AppError)?;
     // Read once, so a save that lands during the ban applies to the next event.
     // Both guards at once, in the order reload takes them.
-    let snapshot = {
+    let (snapshot, observers) = {
         let playbooks = state.playbooks.read().await;
         let correlation = state.correlation_config.read().await;
+        let observes = playbooks.observing().next().is_some();
         // Observing playbooks do not exist for a ban: they never select, renew a
         // rule, also after a refusal, name a signal group or pass one (ADR 044).
-        Arc::new((playbooks.value.clone().enforced(), correlation.clone()))
+        // The full list is kept only to record what they would have done.
+        (
+            Arc::new((playbooks.value.clone().enforced(), correlation.clone())),
+            observes.then(|| playbooks.value.clone()),
+        )
     };
     trace.policy = Some(snapshot.clone());
     let (playbooks, correlation_config) = &*snapshot;
@@ -2548,6 +2654,15 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
+    trace.observing = observers.filter(|_| is_owned).map(|playbooks| Observing {
+        playbooks,
+        policy: snapshot.clone(),
+        event: event.clone(),
+        context: context.clone(),
+        evidence: None,
+        outcome: EventOutcome::NotRecorded,
+        mitigation_ids: Vec::new(),
+    });
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
     turn.ensure().map_err(AppError)?;
@@ -2894,6 +3009,9 @@ async fn admit_ban(
             .filter_map(|ge| ge.source.clone())
             .collect();
         let source_count = CorrelationEngine::count_distinct_sources(&source_names);
+        if let Some(observing) = &mut trace.observing {
+            observing.evidence = Some((confidence_triples.clone(), source_count));
+        }
 
         // ADR 022: once corroboration is met, it stays met for the group and
         // its playbook; decay can lower derived_confidence below the threshold
@@ -3590,6 +3708,7 @@ async fn admit_ban(
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
             rules,
+            observed: Vec::new(),
             warning,
         }),
     ))
@@ -4072,36 +4191,40 @@ async fn rule_owner(
     .await
     .map_err(detector_admission_error)?;
     if let Some(owner) = &owner {
-        crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
-        // Extending a simulation in enforced mode would leave the attack unmitigated.
-        if owner.is_dry_run_origin() && !state.is_dry_run() {
-            return Err(PrefixdError::conflict(
-                ConflictCause::DryRunOwner,
-                format!(
-                    "FlowSpec rule is owned by a dry-run simulation; retire it with {}",
-                    crate::domain::RETIRE_DRY_RUN_FLAG
-                ),
-            ));
-        }
-        if owner.action_type == ActionType::Mark {
-            return Err(PrefixdError::conflict(
-                ConflictCause::ManualMarking,
-                "manual marking intent cannot be extended by a detector",
-            ));
-        }
-        if owner.action_type != ActionType::Blackhole {
-            (FlowSpecAction {
-                dscp: owner.action_params.dscp,
-                action_type: owner.action_type,
-                rate_bps: owner.action_params.rate_bps,
-            })
-            .validate()
-            .map_err(|error| {
-                PrefixdError::GuardrailViolation(GuardrailError::InvalidAction(error))
-            })?;
-        }
+        check_rule_owner(state, owner)?;
     }
     Ok(owner)
+}
+
+/// Whether a detector may extend this live rule.
+fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Result<()> {
+    crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
+    // Extending a simulation in enforced mode would leave the attack unmitigated.
+    if owner.is_dry_run_origin() && !state.is_dry_run() {
+        return Err(PrefixdError::conflict(
+            ConflictCause::DryRunOwner,
+            format!(
+                "FlowSpec rule is owned by a dry-run simulation; retire it with {}",
+                crate::domain::RETIRE_DRY_RUN_FLAG
+            ),
+        ));
+    }
+    if owner.action_type == ActionType::Mark {
+        return Err(PrefixdError::conflict(
+            ConflictCause::ManualMarking,
+            "manual marking intent cannot be extended by a detector",
+        ));
+    }
+    if owner.action_type != ActionType::Blackhole {
+        (FlowSpecAction {
+            dscp: owner.action_params.dscp,
+            action_type: owner.action_type,
+            rate_bps: owner.action_params.rate_bps,
+        })
+        .validate()
+        .map_err(|error| PrefixdError::GuardrailViolation(GuardrailError::InvalidAction(error)))?;
+    }
+    Ok(())
 }
 
 /// List events

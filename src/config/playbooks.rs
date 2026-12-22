@@ -26,8 +26,8 @@ pub struct Playbooks {
 #[serde(deny_unknown_fields)]
 pub struct Playbook {
     pub name: String,
-    /// An `observe` playbook never acts on a report, and nothing records what
-    /// it would have done. Absent means `enforce`; answers always name it.
+    /// An `observe` playbook never acts on a report. prefixd records what it
+    /// would have done. Absent means `enforce`; answers always name it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

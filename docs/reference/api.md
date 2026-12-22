@@ -444,6 +444,17 @@ unconfirmed`, and `outcome_mitigation_ids` stays empty. If
 the refusal came before storage, the same event ID can be sent again and can
 renew the rule again.
 
+### Observed rules in a ban's answer
+
+When a playbook [observes](configuration.md#observe-a-playbook-before-enforcing-it),
+the answer to a ban can contain `observed`: what each matching one would have
+done, in the format of [observed rules](#list-observed-rules). None of these rules
+exists. `status`, `mitigation_ids` and `rules` still describe only what prefixd
+really did. The field is absent when no observing playbook matched or nothing was
+recorded. `POST /v1/events`, the FastNetMon adapter and generic webhooks return
+it. Refusals, batch items and Alertmanager results do not; list their observed
+rules instead.
+
 ### Interrupted ban retries
 
 Ban deduplication is per source and external `event_id`. A final outcome or
@@ -1277,6 +1288,90 @@ simulation, leave no event row, so the detector can retry the same event ID.
 They appear only in the audit log; see [event refusal audit](#event-refusal-audit).
 
 ---
+
+### List Observed Rules
+
+```http
+GET /v1/playbooks/observations/rules
+Authorization: Bearer <token>
+```
+
+What [observing playbooks](configuration.md#observe-a-playbook-before-enforcing-it)
+would have done with the bans at this controller's POP, newest first. **None of
+these rules exists.** Access is the same as for [events](#list-events). For one
+event, pass its `event_id`.
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `event_id` | UUID | Exact event |
+| `playbook` | string | Exact name when it was observed, at most 128 bytes without NUL |
+| `result` | string | `would_apply`, `refused`, `awaiting_corroboration` or `not_evaluated` |
+| `limit` | integer | Max results (default 100, max 1000) |
+| `cursor` | string | Opaque `o1` continuation from the previous `next_cursor` |
+| `start` | string | RFC3339 start (inclusive) |
+| `end` | string | RFC3339 end (exclusive) |
+
+```json
+{
+  "observations": [
+    {
+      "observation_id": "7d5c0a0e-61d8-4b8e-9a53-0f6f0c1f7a11",
+      "pop": "iad1",
+      "event_id": "550e8400-e29b-41d4-a716-446655440000",
+      "external_event_id": "fnm-1234",
+      "source": "fastnetmon",
+      "victim_ip": "203.0.113.10",
+      "vector": "udp_flood",
+      "observed_at": "2026-12-22T14:05:00.123456Z",
+      "playbook": "udp_flood_tuned",
+      "playbook_hash": "b1cbcb0e65698fc263766c2692792f42c2b58bd26d029e9ef62db9e7e723e81c",
+      "selection": {
+        "playbook": "udp_flood_tuned",
+        "step_index": 0,
+        "rule_index": null,
+        "chunk_index": 0,
+        "original_vector": "udp_flood",
+        "effective_vector": "udp_flood",
+        "fallback_reason": null
+      },
+      "scope_hash": "5794a93022069fb6af42740510f6532d",
+      "match_criteria": { "dst_prefix": "203.0.113.10/32", "protocol": 17, "dst_ports": [53] },
+      "action_type": "police",
+      "rate_bps": 2000000,
+      "ttl_seconds": 120,
+      "unban_hold_seconds": 0,
+      "result": "would_apply",
+      "code": null,
+      "reason": null,
+      "live_mitigation_id": null,
+      "event_outcome": "mitigated",
+      "event_mitigation_ids": ["3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"],
+      "unbanned_at": null
+    }
+  ],
+  "count": 1,
+  "has_more": false,
+  "not_checked": ["blackhole_quotas", "quotas_across_observed_events", "scrubber_diversions",
+    "group_corroboration_already_met", "group_evidence_of_refused_events",
+    "unbans_across_sources", "speaker", "router"]
+}
+```
+
+- `result` is the observing playbook's. `refused` and `not_evaluated` carry the
+  `code` and `reason` that enforce mode would give for this event. A prefix event
+  is refused as a whole.
+- `event_outcome` and `event_mitigation_ids` say what really happened:
+  the event's [outcome](#event-outcomes) and the real rules it created, extended
+  or [kept after a refusal](#rule-renewed-after-a-refusal). An event refused
+  before storage is listed too, but `GET /v1/events` does not have it.
+- `live_mitigation_id` is a real rule that already had the same match, or that
+  this event created with it.
+- `selection`, `match_criteria` and `action_type` are null, and `scope_hash` is
+  empty, when policy refused before it made a rule.
+- `playbook_hash` changes when the playbook is edited, not when it is renamed or
+  switched.
+- `unbanned_at` is when the detector's unban would have reached the rule. With
+  a hold, the rule would have stayed until the hold ended.
 
 ## Mitigations
 
@@ -5849,6 +5944,9 @@ peers are not displayed from historical samples.
 `prefixd_playbooks_observing` counts the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it). Playbook
 names are in the health detail, not in labels.
+`prefixd_observed_rules_total{result}` counts the rules recorded for them; none
+was installed. `prefixd_observation_failures_total` counts the bans and unbans
+that were not recorded. Real rules are unaffected.
 
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's
 fence and `0` in standby. Alert when no controller for a fence domain reports

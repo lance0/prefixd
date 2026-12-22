@@ -41,6 +41,9 @@ pub struct MockRepository {
     unban_replays: Mutex<HashMap<Uuid, StoredUnban>>,
     /// Every unban replay write fails, as an unavailable database does.
     pub fail_unban_records: std::sync::atomic::AtomicBool,
+    pub observed_rules: Mutex<Vec<crate::domain::ObservedRule>>,
+    /// Every write of an observed rule or its unban fails.
+    pub fail_observed_writes: std::sync::atomic::AtomicBool,
     /// Every event outcome write fails.
     pub fail_event_outcomes: std::sync::atomic::AtomicBool,
     /// Runs after an unban plan committed and before its acknowledgement.
@@ -327,6 +330,16 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 }
 
 impl MockRepository {
+    fn observed_write(&self, fence: Option<crate::fence::HeldEpoch<'_>>) -> Result<()> {
+        if self
+            .fail_observed_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::StorageUnavailable);
+        }
+        fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
+    }
+
     #[cfg(test)]
     pub fn write_attempts(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
@@ -507,6 +520,8 @@ impl MockRepository {
             unban_replays: Mutex::new(HashMap::new()),
             fail_unban_records: Default::default(),
             fail_event_outcomes: Default::default(),
+            observed_rules: Default::default(),
+            fail_observed_writes: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
             #[cfg(test)]
@@ -1797,6 +1812,68 @@ impl RepositoryTrait for MockRepository {
         run_once(&self.on_audit);
         self.audit.lock().unwrap().push(entry.clone());
         Ok(())
+    }
+
+    async fn insert_observed_rules(
+        &self,
+        rows: &[crate::domain::ObservedRule],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Vec<Uuid>> {
+        self.observed_write(fence)?;
+        let mut added = Vec::new();
+        let mut stored = self.observed_rules.lock().unwrap();
+        for row in rows {
+            let resent = stored.iter().any(|old| {
+                row.external_event_id.is_some()
+                    && old.external_event_id == row.external_event_id
+                    && old.pop == row.pop
+                    && old.source == row.source
+                    && old.playbook == row.playbook
+                    && old.playbook_hash == row.playbook_hash
+                    && old.scope_hash == row.scope_hash
+            });
+            if !resent {
+                added.push(row.observation_id);
+                stored.push(row.clone());
+            }
+        }
+        Ok(added)
+    }
+
+    async fn mark_observed_unban(
+        &self,
+        unban: &crate::domain::ObservedUnban,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        self.observed_write(fence)?;
+        let mut stored = self.observed_rules.lock().unwrap();
+        for row in stored.iter_mut().filter(|row| unban.selects(row)) {
+            row.unbanned_at = Some(unban.at);
+        }
+        Ok(())
+    }
+
+    async fn list_observed_rules(
+        &self,
+        filters: &super::ObservedListParams,
+    ) -> Result<Vec<crate::domain::ObservedRule>> {
+        let params = &filters.pagination;
+        let position = |row: &crate::domain::ObservedRule| (row.observed_at, row.observation_id);
+        let mut rows = self.observed_rules.lock().unwrap().clone();
+        rows.retain(|row| {
+            row.pop == filters.pop
+                && params
+                    .cursor
+                    .is_none_or(|c| position(row) < (c.timestamp, c.id))
+                && params.start.is_none_or(|start| row.observed_at >= start)
+                && params.end.is_none_or(|end| row.observed_at < end)
+                && filters.playbook.as_ref().is_none_or(|p| row.playbook == *p)
+                && filters.event_id.is_none_or(|id| row.event_id == id)
+                && filters.result.is_none_or(|result| row.result == result)
+        });
+        rows.sort_by_key(|row| std::cmp::Reverse(position(row)));
+        rows.truncate(params.limit as usize);
+        Ok(rows)
     }
 
     async fn list_audit_filtered(

@@ -102,6 +102,7 @@ pub struct AppState {
     pub announcer: Arc<dyn FlowSpecAnnouncer>,
     pub shutdown_tx: broadcast::Sender<()>,
     pub(crate) event_preview_slots: tokio::sync::Semaphore,
+    pub(crate) observer: crate::api::handlers::ObserverGate,
     /// WebSocket broadcast channel for real-time updates
     pub ws_broadcast: broadcast::Sender<WsMessage>,
     /// Server start time for uptime calculation
@@ -365,6 +366,7 @@ impl AppState {
             announcer,
             shutdown_tx,
             event_preview_slots: tokio::sync::Semaphore::new(2),
+            observer: Default::default(),
             ws_broadcast,
             alerting: Arc::new(RwLock::new(alerting)),
             alerting_loaded_at: RwLock::new(Utc::now()),

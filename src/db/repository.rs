@@ -2690,6 +2690,103 @@ impl RepositoryTrait for Repository {
         Self::commit_held(tx, None).await
     }
 
+    async fn insert_observed_rules(
+        &self,
+        rows: &[crate::domain::ObservedRule],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Vec<Uuid>> {
+        let (tx, added) = self
+            .prepare_write(
+                "insert_observed_rules",
+                false,
+                "observed rule insert timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let added = sqlx::query_scalar(
+                        "INSERT INTO observed_rules
+                         SELECT * FROM jsonb_populate_recordset(NULL::observed_rules, $1)
+                         ON CONFLICT DO NOTHING RETURNING observation_id",
+                    )
+                    .bind(sqlx::types::Json(rows))
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    Ok((tx, added))
+                },
+            )
+            .await?;
+        Self::commit_held(tx, fence).await?;
+        Ok(added)
+    }
+
+    async fn mark_observed_unban(
+        &self,
+        unban: &crate::domain::ObservedUnban,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let tx = self
+            .prepare_write(
+                "mark_observed_unban",
+                false,
+                "observed unban timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    sqlx::query(
+                        "UPDATE observed_rules SET unbanned_at = $4
+                         WHERE pop = $1 AND source = $2 AND victim_ip = $3
+                           AND result = 'would_apply' AND unbanned_at IS NULL
+                           AND vector = ANY($5)
+                           AND ($6::text IS NULL OR external_event_id = $6)
+                           -- A later observed_at means the clock stepped back. No TTL is longer, so the index bounds the scan.
+                           AND observed_at > $4 - interval '86400 seconds'
+                           AND observed_at + ttl_seconds * interval '1 second' > $4",
+                    )
+                    .bind(&unban.pop)
+                    .bind(&unban.source)
+                    .bind(&unban.victim_ip)
+                    .bind(unban.at)
+                    .bind(unban.vectors())
+                    .bind(&unban.episode)
+                    .execute(&mut *tx)
+                    .await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        Self::commit_held(tx, fence).await
+    }
+
+    async fn list_observed_rules(
+        &self,
+        filters: &super::ObservedListParams,
+    ) -> Result<Vec<crate::domain::ObservedRule>> {
+        let params = &filters.pagination;
+        let rows: Vec<sqlx::types::Json<crate::domain::ObservedRule>> = sqlx::query_scalar(
+            r#"
+            SELECT to_jsonb(o) FROM observed_rules o
+            WHERE pop = $1
+              AND ($3::timestamptz IS NULL OR (observed_at, observation_id) < ($3, $4))
+              AND ($5::timestamptz IS NULL OR observed_at >= $5)
+              AND ($6::timestamptz IS NULL OR observed_at < $6)
+              AND ($7::text IS NULL OR playbook = $7)
+              AND ($8::uuid IS NULL OR event_id = $8)
+              AND ($9::text IS NULL OR result = $9)
+            ORDER BY observed_at DESC, observation_id DESC LIMIT $2
+            "#,
+        )
+        .bind(&filters.pop)
+        .bind(params.limit as i64)
+        .bind(params.cursor.map(|c| c.timestamp))
+        .bind(params.cursor.map(|c| c.id))
+        .bind(params.start)
+        .bind(params.end)
+        .bind(&filters.playbook)
+        .bind(filters.event_id)
+        .bind(filters.result.map(crate::domain::ObservedResult::as_str))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
     async fn list_audit_filtered(
         &self,
         filters: &super::AuditListParams,

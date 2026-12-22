@@ -193,7 +193,16 @@ async fn an_observing_playbook_changes_nothing_real_on_any_ingest_route() {
             assert!(text.contains(part), "{route}: no {part} in {text}");
         }
         assert_eq!(without.as_array().unwrap().last().unwrap()[0], 1, "{route}");
-        let with = run(route, payload, &format!("{OBSERVING}{ENFORCED}")).await;
+        let mut with = run(route, payload, &format!("{OBSERVING}{ENFORCED}")).await;
+        // `observed` on the two accepted bans is the only difference allowed.
+        let mut observed = 0;
+        for answer in with.as_array_mut().unwrap() {
+            if let Some(body) = answer.get_mut("body").and_then(Value::as_object_mut) {
+                observed += usize::from(body.remove("observed").is_some());
+            }
+        }
+        let itemized = ["/v1/events/batch", "/v1/signals/alertmanager"].contains(&route);
+        assert_eq!(observed, if itemized { 0 } else { 2 }, "{route}");
         if with != without {
             changed.push(format!("{route}\nwith: {with}\nwithout: {without}"));
         }

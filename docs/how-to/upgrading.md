@@ -149,7 +149,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–032 once, schema **32/32**, healthy status, no pending
+Expect migrations 029–033 once, schema **33/33**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -160,7 +160,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 32. A restore can
+to a fresh database.** The old binary refuses schema 33. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
@@ -466,7 +466,7 @@ server error during admission.
 Back up PostgreSQL and stop all controllers sharing the database. Upgrade
 them together. Migration 032 adds a nullable `policy_decision` column to
 `mitigations`. It takes a brief exclusive table lock without rewriting
-existing rows. Older binaries refuse schema 32. To downgrade, restore the
+existing rows. Older binaries refuse the newer schema. To downgrade, restore the
 backup using the [database downgrade procedure](#database-schema-version-and-downgrade).
 
 [Mitigation detail](../reference/api.md#get-mitigation) now reports the
@@ -608,6 +608,18 @@ or omit the field to inherit the global value. Startup, reload and
 `PUT /v1/config/playbooks` reject invalid overrides and name the playbook.
 A failed reload or update keeps the running configuration. The PUT returns
 `400` and leaves the file unchanged.
+
+### Observed rules and migration 033
+
+Back up PostgreSQL and stop all controllers sharing the database. Upgrade
+them together. Migration 033 creates the empty `observed_rules` table and its
+indexes. It changes and locks no existing table. The migration is one-way:
+older binaries refuse schema 33. To downgrade, restore the backup using the
+[database downgrade procedure](#database-schema-version-and-downgrade).
+
+The table stays empty until a playbook observes. Then it
+[grows with every ban](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
+that such a playbook matches, and prefixd deletes nothing from it.
 
 ### Playbooks that only observe
 

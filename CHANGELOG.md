@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the receiver, then switch clients and reload dashboard tabs. The new
   `prefixdctl speaker list-routes` needs `read_at` from the new controller.
   An older dashboard cannot save configuration.
-- **Migrations 029–032 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–033 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -287,8 +287,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or that nothing may match, and lists the live rules that stay. A save needs a
   confirmation when a discard or blackhole playbook may take over, and moves
   one playbook at a time without other changes to enforced ones. The event
-  preview shows what an observing playbook would send. This version does not
-  record what it would have done with real events.
+  preview shows what an observing playbook would send.
+- **See what an observing playbook would have done with real attacks.**
+  [`GET /v1/playbooks/observations/rules`](docs/reference/api.md#list-observed-rules)
+  lists each rule it would have sent or why it would have been refused, next to
+  what prefixd really did. The answer to a ban has the same list in `observed`.
+  Recording cannot delay or refuse a real rule. The records are kept until you
+  delete them: plan for up to 190 MB per day for each ban per second and
+  observing playbook. New metrics: `prefixd_observed_rules_total` and
+  `prefixd_observation_failures_total`.
 - **Test playbooks before you save them.** In **Configuration → Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning

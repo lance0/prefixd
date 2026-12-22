@@ -1,9 +1,16 @@
-//! What the operator hears when a playbook stops enforcing (ADR 044).
+//! What the operator hears when a playbook stops enforcing (ADR 044), and what
+//! one that observes would have done.
 use super::*;
 use crate::config::{ConfirmedTakeover, ObserveSwitch, PlaybookMode};
 use crate::domain::AttackVector;
 use crate::observability::{ActorType, AuditEntry};
 use tokio::time::{Duration, Instant};
+
+mod record;
+mod report;
+pub(crate) use record::ObserverGate;
+pub(super) use record::{Observing, mark_observed_unban, record_observations};
+pub use report::{__path_list_observed_rules, list_observed_rules};
 
 const READ_LIMIT: Duration = Duration::from_secs(1);
 const MAX_LIVE_RULES: usize = 100;
