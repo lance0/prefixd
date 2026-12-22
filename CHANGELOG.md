@@ -292,7 +292,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [`GET /v1/playbooks/observations/rules`](docs/reference/api.md#list-observed-rules)
   lists each rule it would have sent or why it would have been refused, next to
   what prefixd really did. The answer to a ban has the same list in `observed`.
-  Recording cannot delay or refuse a real rule. The records are kept until you
+  Recording cannot change or refuse a real rule. It can delay the answer, and
+  the later events of a batch, by up to a second. The records are kept until you
   delete them: plan for up to 190 MB per day for each ban per second and
   observing playbook. New metrics: `prefixd_observed_rules_total` and
   `prefixd_observation_failures_total`.

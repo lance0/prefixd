@@ -1835,10 +1835,11 @@ checked:
   group. The event is judged alone;
 - an unban by one source of a rule that another source extended.
 
-Recording never holds back or changes a real rule or the status the detector
-gets. It starts after the ban is decided and takes one second at most. After a
-failure, or a record that took longer than 250 ms, prefixd skips observations
-for 10 seconds, so a slow table delays a batch of events once. Each skipped or
+Recording never changes a real rule or the status the detector gets. It starts
+after the ban is decided and its rules are sent, and takes one second at most.
+The answer waits for it, and so do the later events of a batch. After a failure,
+or a record that took longer than 250 ms, prefixd skips observations for
+10 seconds, so a slow table delays a batch once and not once per event. Each skipped or
 failed one adds to `prefixd_observation_failures_total`. Then the record has a
 gap, and a skipped unban leaves a rule looking longer than it would have been.
 
