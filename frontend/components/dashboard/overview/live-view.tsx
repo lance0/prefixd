@@ -222,7 +222,7 @@ function Timeline({ data: { rules, ended, endedIs, rates: { span: [, end] }, sta
   )
 }
 
-/** For a screen on a wall: the traffic from edge to edge, the attacks as cards, the rules on a time line. */
+/** For a screen on a wall: the traffic across the page, the attacks as cards, the rules on a time line. */
 export const LiveView = memo(function LiveView({ data, selection }: { data: OverviewData; selection: Selection }) {
   const isQuiet = data.status === "current" && data.rules.length === 0 && data.attacks.every((attack) => !attack.open)
 

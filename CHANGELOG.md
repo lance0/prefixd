@@ -610,7 +610,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     automation was paused. If that could not be read, the page says so.
   - **Overview** has the reported traffic, the attacks, the active rules and
     the connected routers as numbers, a chart by attack, and a table of rules.
-    **Live** is for a screen on a wall: the traffic from edge to edge with a
+    **Live** is for a screen on a wall: the traffic across the whole page with a
     marker for each added rule, a card for each attack, and the rules on a time
     line.
   - A click, or `J` and `K`, opens the details of a rule beside the list with

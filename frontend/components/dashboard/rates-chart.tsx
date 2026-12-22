@@ -133,10 +133,13 @@ interface PlotProps {
   isWall?: boolean
   words: (index: number) => string
   tip: (index: number) => ReactNode
-  /** Drawn over the areas. */
+  /** Drawn over the areas of the wall chart. */
   children?: ReactNode
   className?: string
 }
+
+/** Room for the scale of the wall chart, so that no word lies on a line. */
+const WALL_RIGHT = "right-18"
 
 /** Areas over time with their scales. */
 function Plot({ times, layers, gaps, every, isWall = false, words, tip, children, className }: PlotProps) {
@@ -159,7 +162,7 @@ function Plot({ times, layers, gaps, every, isWall = false, words, tip, children
 
   return (
     <div data-slot="chart" className={cn("relative isolate w-full min-w-0 text-xs text-muted-foreground tabular-nums contain-[layout]", className)}>
-      <div className={cn("absolute right-0 bottom-7", isWall ? "top-8 left-0" : "top-2 left-16")}>
+      <div className={cn("absolute bottom-7", isWall ? `top-8 left-0 ${WALL_RIGHT}` : "top-2 right-0 left-16")}>
         {scale.map((value) => <span key={value} aria-hidden="true" className="absolute inset-x-0 border-t" style={{ bottom: percent(value / top) }} />)}
         <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true" className="absolute inset-0 size-full">
           <defs>
@@ -178,12 +181,12 @@ function Plot({ times, layers, gaps, every, isWall = false, words, tip, children
           ))}
         </svg>
         {scale.map((value) => (isWall
-          ? value > 0 ? <span key={value} aria-hidden="true" className="absolute right-4 mt-1 text-foreground/80 [text-shadow:0_0_3px_var(--background),0_0_3px_var(--background)]" style={{ top: percent(1 - value / top) }}>{formatBps(value)}</span> : null
+          ? value > 0 ? <span key={value} aria-hidden="true" className="absolute left-full ml-2 translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{formatBps(value)}</span> : null
           : <span key={value} aria-hidden="true" className="absolute right-full mr-2 translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{value === 0 ? "0" : formatBps(value)}</span>))}
         {clockTicks([start, start + whole], every).map((t) => <span key={t} aria-hidden="true" className="absolute top-full mt-2 -translate-x-1/2" style={{ left: percent((t - start) / whole) }}>{formatTick(t)}</span>)}
         <Reader times={times} words={words}>{tip}</Reader>
       </div>
-      {children}
+      {children ? <div className={cn("pointer-events-none absolute inset-y-0 left-0", WALL_RIGHT)}>{children}</div> : null}
     </div>
   )
 }
@@ -191,7 +194,7 @@ function Plot({ times, layers, gaps, every, isWall = false, words, tip, children
 interface RatesChartProps {
   rates: AttackRates
   slotOf: SlotOf
-  /** `wall` reaches from edge to edge, with its scale inside and a marker for each added rule. */
+  /** `wall` begins at the edge of the page, with its scale at the right and a marker for each added rule. */
   kind?: "card" | "wall"
   rules?: RuleRow[]
   onSelect?: (id: string) => void
