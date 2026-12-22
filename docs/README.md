@@ -74,6 +74,7 @@ Follow a procedure for a specific task.
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
+| Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the detector notify script. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
@@ -112,6 +113,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [Speaker profile qualification](reference/qualification/speaker-profiles-2026-10-18.md) | Dated shared-image rustbgpd/GoBGP runtime, security, persistence and local-rule evidence. |
 | [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
+| [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | FRR selected the discard path but both streams reached the receiver. |
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
 | [Junos import recipe](reference/qualification/junos-import-recipe-2026-12-20.md) | Dated router-side test of the guarded Junos configuration, with rustbgpd driven directly. |

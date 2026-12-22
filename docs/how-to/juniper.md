@@ -11,6 +11,10 @@ attack report ──> prefixd ──> rustbgpd ── BGP ──> your router dr
 
 The rule travels over BGP as **FlowSpec**: a small firewall filter sent as a route.
 
+Already have a dedicated test peer? Use the [Junos test sheet](router-test-junos.md)
+to check UDP discard and refusal at a separate receiver. The [IOS XR](router-test-ios-xr.md)
+and [FRR](router-test-frr.md) sheets use the same [blank result form](router-test.md#blank-result-form).
+
 ## What is proven, and what is not
 
 | Tested | Not tested |
