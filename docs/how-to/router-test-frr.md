@@ -13,8 +13,13 @@ shared router: the dedicated empty speaker, one writer, single-rule quota
 and one isolated transit path are the boundary. Do not rely on a unicast
 prefix limit to constrain FlowSpec.
 
-1. **Before.** Record the platform and kernel (`uname -r` on Linux). In
-   `vtysh`, run the block below before and after each change. On Linux also
+1. **Before.** Record the platform and kernel (`uname -r` on Linux). Run
+   `pgrep -x pbrd` in the router's process namespace. A PID means the daemon
+   is running, not that a filter is installed. Exit 1 means no match: expect
+   receipt and withdrawal only, with both streams passing. If the check
+   fails for another reason, record the daemon state as unknown.
+
+   In `vtysh`, run the block below before and after each change. On Linux also
    run `ip rule` and `ip route`. Record existing entries and free filter space
    if the platform exposes it. For software-only forwarding without a hardware
    table record N/A, not infinite space. Check the route to the receiver and

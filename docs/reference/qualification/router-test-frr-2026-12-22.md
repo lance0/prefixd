@@ -1,9 +1,11 @@
 # FRR router test sheet, 2026-12-22 UTC
 
-**Receipt and withdrawal passed. Discard did not.** I ran the
-[FRR sheet](../../how-to/router-test-frr.md) and [shared commands](../../how-to/router-test.md)
-from 03:13 to 03:15 UTC. The receiver got every selected packet even while
-FRR showed the correct rule. This result applies to this setup only.
+**FRR received and withdrew the rule with `pbrd` off.** The image had no
+`ipset` or `iptables` executable. Selecting the route alone did not drop
+packets. This run says nothing about enforcement with `pbrd` enabled.
+
+I ran the [FRR sheet](../../how-to/router-test-frr.md) and
+[shared commands](../../how-to/router-test.md) from 03:13 to 03:15 UTC.
 
 ## Setup
 
@@ -22,10 +24,10 @@ entered it from FlowSpec. I removed it before testing. I configured FRR live
 through `vtysh`. It warned about missing startup configuration files. I checked
 the running configuration and session before sending anything.
 
-The router had no hardware filter pool. I used the interop daemon settings
-with `pbrd` off. The image had no `ipset`, `iptables` or `nft` executable.
-This was a receive-path test with an independent forwarding check, not an
-attempt to qualify a Linux filtering backend.
+The router had no hardware filter pool. I used the interop daemon settings.
+The image also lacked `nft`. I checked the sheet's `pgrep -x pbrd` command
+separately on the same image on December 22: it returned 1 with the daemon
+absent, while `pgrep -x sh` found the running shell.
 
 ## Results
 
