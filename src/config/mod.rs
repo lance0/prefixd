@@ -241,11 +241,12 @@ pub(crate) fn parse_yaml<'de, T: serde::Deserialize<'de>>(
     serde_saphyr::from_str_with_options(content, yaml_options())
 }
 
-/// [`parse_yaml`] for files that hold secrets: `prefixd.yaml`,
-/// `correlation.yaml` and `alerting.yaml`. Serde errors can quote the
-/// offending value, so the error keeps only the key path, line, column and
-/// what was expected. Keys the type does not know are returned instead of
-/// being dropped silently; only their paths are read, never their values.
+/// [`parse_yaml`] for files that hold operator data or secrets: `prefixd.yaml`,
+/// `correlation.yaml`, `alerting.yaml` and `inventory.yaml`. Serde errors can
+/// quote the offending value, so the error keeps only the key path, line,
+/// column and what was expected. Keys the type does not know are returned
+/// instead of being dropped silently; only their paths are read, never their
+/// values.
 pub(crate) fn parse_secret_yaml<T: serde::de::DeserializeOwned>(
     content: &str,
 ) -> Result<(T, Vec<String>)> {
@@ -904,8 +905,9 @@ impl AppConfig {
 
         let inventory = read(&mut check, inventory_file).and_then(|content| {
             match Inventory::from_yaml(&content) {
-                Ok(inventory) => {
+                Ok((inventory, keys)) => {
                     check.validated.push("inventory.yaml");
+                    check.unknown(&path("inventory.yaml"), keys);
                     Some(inventory)
                 }
                 Err(error) => {
@@ -1220,6 +1222,12 @@ mod tests {
         )]));
         assert_eq!(keys, vec!["guardrails.max_port"]);
         assert!(!keys.join(" ").contains(CANARY));
+        let inventory = format!(
+            "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+        );
+        let (_, keys) = Inventory::from_yaml(&inventory).unwrap();
+        assert_eq!(keys, vec!["customers[0].services[0].allowed_port"]);
+        assert!(!keys.join(" ").contains(CANARY));
     }
 
     /// The configuration the repository ships has no key this release would
@@ -1245,6 +1253,19 @@ mod tests {
         ))
         .unwrap();
         assert!(keys.is_empty(), "correlation.yaml: {keys:?}");
+        for (name, document) in [
+            (
+                "configs/inventory.yaml",
+                include_str!("../../configs/inventory.yaml"),
+            ),
+            (
+                "lab/interop/configs/inventory.yaml",
+                include_str!("../../lab/interop/configs/inventory.yaml"),
+            ),
+        ] {
+            let (_, keys) = Inventory::from_yaml(document).expect(name);
+            assert!(keys.is_empty(), "{name}: {keys:?}");
+        }
     }
 
     /// The check accepts a valid directory and names what it validated.
@@ -1280,6 +1301,11 @@ mod tests {
             "close_after: 5\n",
         )
         .unwrap();
+        std::fs::write(
+            directory.path().join("inventory.yaml"),
+            "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    allowed_port: 53\n",
+        )
+        .unwrap();
 
         let check = AppConfig::check(directory.path());
         assert!(!check.is_ok());
@@ -1298,6 +1324,10 @@ mod tests {
                 format!(
                     "{}: unknown key `close_after`; ignored",
                     directory.path().join("correlation.yaml").display()
+                ),
+                format!(
+                    "{}: unknown key `customers[0].allowed_port`; ignored",
+                    directory.path().join("inventory.yaml").display()
                 ),
             ]
         );

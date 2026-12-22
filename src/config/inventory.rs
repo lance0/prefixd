@@ -88,16 +88,23 @@ impl Inventory {
     }
 
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Ok(Self::load_with_unknown_keys(path)?.0)
+    }
+
+    /// [`Inventory::load`], also returning the keys the document contains but
+    /// this release ignores. Startup warns about each of them.
+    pub fn load_with_unknown_keys<P: AsRef<Path>>(path: P) -> Result<(Self, Vec<String>)> {
         Self::from_yaml(&std::fs::read_to_string(path)?)
     }
 
-    /// [`Inventory::load`] for an already-read document, so validation can run
-    /// without a file, as `--check` does.
-    pub fn from_yaml(content: &str) -> Result<Self> {
-        let mut inventory: Inventory = crate::config::parse_yaml(content)?;
+    /// Parse an `inventory.yaml` document and collect its unknown keys.
+    /// Validation stays inside this entry point so startup, reload and
+    /// `--check` all reject the same documents.
+    pub fn from_yaml(content: &str) -> Result<(Self, Vec<String>)> {
+        let (mut inventory, unknown_keys) = crate::config::parse_secret_yaml::<Inventory>(content)?;
         inventory.validate()?;
         inventory.build_index();
-        Ok(inventory)
+        Ok((inventory, unknown_keys))
     }
 
     /// Reject prefixes and asset addresses that lookups would otherwise skip.
@@ -328,6 +335,89 @@ fn refuse_mapped(customer_id: &str, network: &IpNet) -> crate::error::Result<()>
     crate::domain::refuse_ipv4_mapped(network).map_err(|message| {
         crate::error::PrefixdError::Config(format!("inventory customer {customer_id}: {message}"))
     })
+}
+
+#[cfg(test)]
+mod unknown_key_tests {
+    use super::*;
+
+    fn keys(document: &str) -> Vec<String> {
+        Inventory::from_yaml(document)
+            .expect("inventory must load")
+            .1
+    }
+
+    const CUSTOMER: &str = "\
+customers:
+  - customer_id: acme
+    name: ACME
+    prefixes: [203.0.113.0/24]
+    services:
+      - service_id: dns
+        name: DNS
+        assets:
+          - ip: 203.0.113.10
+        allowed_ports:
+          udp: [53]
+          tcp: [53]
+";
+
+    #[test]
+    fn reports_unknown_top_level_key() {
+        assert_eq!(
+            keys("customers: []\ncustomerz: typo\n"),
+            vec!["customerz".to_string()]
+        );
+    }
+
+    #[test]
+    fn reports_unknown_customer_key_by_position() {
+        let document = CUSTOMER.replacen(
+            "    prefixes: [203.0.113.0/24]\n",
+            "    prefixes: [203.0.113.0/24]\n    prefixez: typo\n",
+            1,
+        );
+        assert_eq!(keys(&document), vec!["customers[0].prefixez".to_string()]);
+    }
+
+    #[test]
+    fn reports_unknown_service_key_by_position() {
+        let document = CUSTOMER.replacen(
+            "        name: DNS\n",
+            "        name: DNS\n        service_nam: typo\n",
+            1,
+        );
+        assert_eq!(
+            keys(&document),
+            vec!["customers[0].services[0].service_nam".to_string()]
+        );
+    }
+
+    #[test]
+    fn reports_unknown_asset_key_by_position() {
+        let document = CUSTOMER.replacen(
+            "          - ip: 203.0.113.10\n",
+            "          - ip: 203.0.113.10\n            range_end: 203.0.113.110\n",
+            1,
+        );
+        assert_eq!(
+            keys(&document),
+            vec!["customers[0].services[0].assets[0].range_end".to_string()]
+        );
+    }
+
+    #[test]
+    fn reports_unknown_allowed_ports_key_by_position() {
+        let document = CUSTOMER.replacen(
+            "          tcp: [53]\n",
+            "          tcp: [53]\n          tpc: [53]\n",
+            1,
+        );
+        assert_eq!(
+            keys(&document),
+            vec!["customers[0].services[0].allowed_ports.tpc".to_string()]
+        );
+    }
 }
 
 #[cfg(test)]

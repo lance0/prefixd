@@ -162,6 +162,26 @@ cannot store NUL in text or JSONB; earlier releases accepted some of these
 values and failed on a later attack, mitigation, diversion or sign-in. See
 [configuration validation](../reference/configuration.md#validation).
 
+### Check inventory keys
+
+`inventory.yaml` now reports unrecognized keys at startup and reload and from
+`prefixd --check`, using the same warnings as the other configuration files.
+The path names customers, services and assets by position, for example
+`customers[0].services[0].allowed_port`, and never includes the value. The old
+documented, unimplemented `range_end` asset field is reported as an unknown
+key; `policy_profile` remains accepted even though it has no runtime effect.
+Run the check with the new binary before upgrading and correct or remove each
+reported key:
+
+```bash
+prefixd --check --config /etc/prefixd
+```
+
+An unknown key is ignored and the file still loads. A file that does not parse
+or validate fails startup, `--check` and reload; a failed reload keeps the
+previous inventory running until the file is fixed. See
+[unknown keys](../reference/configuration.md#unknown-keys).
+
 ### Password login is refused in mTLS mode
 
 `POST /v1/auth/login` now returns `403 login_disabled_mtls` in
