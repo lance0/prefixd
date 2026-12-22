@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo, useState, useId } from "react"
+import { useCallback, useLayoutEffect, useMemo, useState, useId } from "react"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -11,13 +11,16 @@ import { StatusPill } from "@/components/dashboard/status-pill"
 import { EmptyState } from "@/components/dashboard/states"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
-import { serverErrors, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
+import { ArrowUp, ArrowDown, Pencil, Trash2, Plus, GripVertical, Save, Undo2, AlertCircle } from "lucide-react"
+import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type PlaybookRule, type PlaybookStep } from "@/lib/api"
+import { MatchFields, MatchSummary, inventoryMismatch, validFloor, type FloorText } from "./playbook-match"
 
 const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
 const ACTIONS = ["police", "discard", "blackhole"] as const
 
-interface PlaybookEditorProps {
+export interface EditorProps {
+  seed?: ConfigPlaybook[]
+  onDraft?: (current: ConfigPlaybook[] | null) => void
   playbooks: ConfigPlaybook[]
   onSave: (playbooks: ConfigPlaybook[]) => Promise<void>
   saving: boolean
@@ -25,7 +28,7 @@ interface PlaybookEditorProps {
 
 type DraftStep = PlaybookStep & { _id: string }
 
-type DraftPlaybook = Omit<ConfigPlaybook, "steps"> & { _id: string; steps: DraftStep[] }
+type DraftPlaybook = Omit<ConfigPlaybook, "steps"> & { _id: string; _floors: FloorText; steps: DraftStep[] }
 
 function createId(): string {
   // randomUUID is exposed only in secure contexts; plain-HTTP dashboards fall back.
@@ -43,6 +46,7 @@ function emptyStep(): DraftStep {
 function emptyPlaybook(): DraftPlaybook {
   return {
     _id: createId(),
+    _floors: {},
     name: "",
     match: { vector: "udp_flood" },
     steps: [emptyStep()],
@@ -55,6 +59,7 @@ function toDraft(playbooks: ConfigPlaybook[]): DraftPlaybook[] {
   return playbooks.map((playbook) => ({
     ...playbook,
     _id: createId(),
+    _floors: {},
     steps: playbook.steps.map((step) => ({ ...step, _id: createId() })),
   }))
 }
@@ -65,7 +70,7 @@ function samePlaybooks(a: ConfigPlaybook[], b: ConfigPlaybook[]): boolean {
 }
 
 function toApiPlaybooks(playbooks: DraftPlaybook[]): ConfigPlaybook[] {
-  return playbooks.map(({ _id: _playbookId, steps, ...rest }) => ({
+  return playbooks.map(({ _id: _playbookId, _floors, steps, ...rest }) => ({
     ...rest,
     steps: steps.map(({ _id: _stepId, ...step }) => step),
   }))
@@ -242,9 +247,11 @@ function StepEditor({
   step,
   index,
   isFirst,
+  saving,
   onChange,
   onRemove,
 }: {
+  saving: boolean
   step: DraftStep
   index: number
   isFirst: boolean
@@ -270,6 +277,7 @@ function StepEditor({
         <div className="space-y-1">
           <Label htmlFor={`${id}-action`} className="text-muted-foreground">Action</Label>
           <Select
+            disabled={saving}
             value={step.action ?? undefined}
             onValueChange={(v) => {
               if (v === "police") onChange({ ...step, action: v, rate_bps: step.rate_bps ?? 5_000_000 })
@@ -293,6 +301,7 @@ function StepEditor({
         <div className="space-y-1">
           <Label htmlFor={`${id}-rate`} className="text-muted-foreground">Rate (bps)</Label>
           <Input
+            readOnly={saving}
             id={`${id}-rate`}
             type="number"
             min={1}
@@ -306,6 +315,7 @@ function StepEditor({
       <div className="space-y-1">
         <Label htmlFor={`${id}-ttl`} className="text-muted-foreground">TTL (seconds)</Label>
         <Input
+          readOnly={saving}
           id={`${id}-ttl`}
           type="number"
           min={1}
@@ -322,6 +332,7 @@ function StepEditor({
           <div className="space-y-1">
             <Label htmlFor={`${id}-confidence`} className="text-muted-foreground">Min confidence</Label>
             <Input
+              readOnly={saving}
               id={`${id}-confidence`}
               type="number"
               min={0}
@@ -338,6 +349,7 @@ function StepEditor({
           <div className="space-y-1">
             <Label htmlFor={`${id}-persistence`} className="text-muted-foreground">Min persist (s)</Label>
             <Input
+              readOnly={saving}
               id={`${id}-persistence`}
               type="number"
               min={0}
@@ -352,7 +364,7 @@ function StepEditor({
       )}
 
       <div className="pt-5">
-        <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={onRemove} aria-label={`Remove step ${index + 1}`}>
+        <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" disabled={saving} onClick={onRemove} aria-label={`Remove step ${index + 1}`}>
           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
         </Button>
       </div>
@@ -367,18 +379,29 @@ function StepEditor({
   )
 }
 
-function ReadOnlyPlaybookCard({ playbook }: { playbook: ConfigPlaybook }) {
+function ReadOnlyPlaybookCard({ playbook, actions, errors = [], customers }: {
+  playbook: ConfigPlaybook
+  actions?: React.ReactNode
+  errors?: string[]
+  customers?: ConfigCustomer[]
+}) {
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center gap-2">
-          <CardTitle>{playbook.name}</CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle className="min-w-0 [overflow-wrap:anywhere]">{playbook.name || "unnamed"}</CardTitle>
           <Badge variant="outline">{playbook.match.vector}</Badge>
           {playbook.match.scope === "prefix" && <Badge variant="secondary">prefix</Badge>}
           {playbook.match.require_top_ports && (
             <Badge variant="secondary">top ports required</Badge>
           )}
+          {actions}
         </div>
+        <MatchSummary match={playbook.match} />
+        {customers && inventoryMismatch(playbook.match, customers) && (
+          <p className="text-xs text-warning">No inventory match. This playbook matches nothing until inventory changes.</p>
+        )}
+        <SaveErrors errors={errors} />
       </CardHeader>
       <CardContent>
         <div className="space-y-1.5">
@@ -391,19 +414,29 @@ function ReadOnlyPlaybookCard({ playbook }: { playbook: ConfigPlaybook }) {
   )
 }
 
-export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: PlaybookEditorProps) {
+export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onSave, saving, customers, inventoryLoading, sources = [] }: EditorProps & {
+  customers?: ConfigCustomer[]
+  inventoryLoading?: boolean
+  sources?: string[]
+}) {
   const id = useId()
-  const [draft, setDraft] = useState<DraftPlaybook[]>(() => toDraft(initialPlaybooks))
+  const [draft, setDraft] = useState<DraftPlaybook[]>(() => toDraft(seed ?? initialPlaybooks))
   const [editingIndex, setEditingIndex] = useState<number | null>(null)
+  const [refusal, setRefusal] = useState<{ draft: DraftPlaybook[]; errors: string[] }>()
+  // Only indexed coverage errors become misleading after the draft changes.
+  const saveErrors = refusal?.errors.filter((error) => refusal.draft === draft || coverageIndex(error) === Infinity) ?? []
+  const invalidFloor = draft.some((item) => Object.values(item._floors).some((raw) => !validFloor(raw)))
 
   const apiDraft = useMemo(() => toApiPlaybooks(draft), [draft])
-  const hasChanges = useMemo(() => !samePlaybooks(apiDraft, initialPlaybooks), [apiDraft, initialPlaybooks])
+  const hasChanges = invalidFloor || !samePlaybooks(apiDraft, initialPlaybooks)
 
   const errors = useMemo(() => validatePlaybooks(apiDraft), [apiDraft])
 
+  useLayoutEffect(() => onDraft?.(invalidFloor ? null : apiDraft), [apiDraft, invalidFloor, onDraft])
+
   const updatePlaybook = useCallback((index: number, updated: DraftPlaybook) => {
-    setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
-  }, [])
+    if (!saving) setDraft((prev) => prev.map((p, i) => (i === index ? updated : p)))
+  }, [saving])
 
   const removePlaybook = useCallback((index: number) => {
     setDraft((prev) => prev.filter((_, i) => i !== index))
@@ -417,46 +450,51 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
 
   const handleDiscard = useCallback(() => {
     setDraft(toDraft(initialPlaybooks))
+    setRefusal(undefined)
     setEditingIndex(null)
   }, [initialPlaybooks])
 
-  const [saveErrors, setSaveErrors] = useState<string[]>([])
+  function move(index: number, target: number) {
+    if (saving || target < 0 || target >= draft.length) return
+    const next = draft.slice()
+    next[index] = draft[target]
+    next[target] = draft[index]
+    setDraft(next)
+
+    if (editingIndex === target) setEditingIndex(index)
+  }
 
   const handleSave = useCallback(async () => {
-    setSaveErrors([])
+    setRefusal(undefined)
 
     try {
       await onSave(apiDraft)
       setEditingIndex(null)
     } catch (e) {
-      setSaveErrors(e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"])
+      setRefusal({ draft, errors: e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"] })
     }
-  }, [apiDraft, onSave])
+  }, [apiDraft, draft, onSave])
 
   return (
     <div className="space-y-3">
-      {/* Action bar */}
-      <div className="flex items-center justify-between">
-        <Button variant="outline" size="sm" onClick={addPlaybook}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button variant="outline" size="sm" onClick={addPlaybook} disabled={invalidFloor || saving}>
           <Plus className="h-3.5 w-3.5 mr-1.5" />
           Add playbook
         </Button>
-        <div className="flex items-center gap-2">
-          {hasChanges && (
-            <StatusPill tone="warning">Unsaved changes</StatusPill>
-          )}
+        <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+          <span className={`min-w-32 ${hasChanges ? "" : "invisible"}`} aria-live="polite">
+            <StatusPill tone="warning">{hasChanges ? "Unsaved changes" : "No changes"}</StatusPill>
+          </span>
           <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving}>
             <Undo2 className="h-3.5 w-3.5 mr-1.5" />
             Discard
           </Button>
-          <Button size="sm" onClick={handleSave} disabled={!hasChanges || errors.length > 0 || saving} className="text-xs">
-            <Save className="h-3.5 w-3.5 mr-1.5" />
-            {saving ? "Saving…" : "Save all"}
-          </Button>
+          <PlaybookSaveButton saving={saving} disabled={!hasChanges || invalidFloor || errors.length > 0} onSave={handleSave} />
         </div>
       </div>
 
-      <SaveErrors errors={saveErrors} />
+      <SaveErrors errors={saveErrors.filter((error) => coverageIndex(error) >= draft.length)} />
 
       {/* Validation errors */}
       {errors.length > 0 && hasChanges && (
@@ -485,38 +523,27 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
       ) : (
         draft.map((playbook, index) => {
           const isEditing = editingIndex === index
+          const errorsHere = saveErrors.filter((error) => coverageIndex(error) === index)
+          const label = playbook.name || index + 1
 
           if (!isEditing) {
             return (
-              <Card key={playbook._id}>
-                <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <CardTitle>{playbook.name || <span className="italic text-muted-foreground">unnamed</span>}</CardTitle>
-                      <Badge variant="outline">{playbook.match.vector}</Badge>
-                      {playbook.match.scope === "prefix" && <Badge variant="secondary">prefix</Badge>}
-                      {playbook.match.require_top_ports && (
-                        <Badge variant="secondary">top ports required</Badge>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditingIndex(index)} aria-label={`Edit playbook ${playbook.name || index + 1}`}>
-                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={() => removePlaybook(index)} aria-label={`Remove playbook ${playbook.name || index + 1}`}>
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </Button>
-                    </div>
-                  </div>
-                </CardHeader>
-                <CardContent>
-                  <div className="space-y-1.5">
-                    {playbook.steps.map((step, i) => (
-                      <StepSummary key={step._id} step={step} index={i} />
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
+              <ReadOnlyPlaybookCard key={playbook._id} playbook={playbook} customers={customers} errors={errorsHere} actions={
+                <div className="ml-auto flex items-center gap-1 [&_[aria-disabled=true]]:opacity-40">
+                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={saving || index === 0} onClick={() => move(index, index - 1)} aria-label={`Move ${label} up`}>
+                    <ArrowUp aria-hidden="true" />
+                  </Button>
+                  <Button variant="ghost" size="icon" className="size-8" aria-disabled={saving || index === draft.length - 1} onClick={() => move(index, index + 1)} aria-label={`Move ${label} down`}>
+                    <ArrowDown aria-hidden="true" />
+                  </Button>
+                  <Button variant="ghost" size="icon" className="size-8" disabled={invalidFloor || saving} onClick={() => setEditingIndex(index)} aria-label={`Edit playbook ${label}`}>
+                    <Pencil aria-hidden="true" />
+                  </Button>
+                  <Button variant="ghost" size="icon" className="size-8 text-destructive hover:text-destructive" disabled={invalidFloor || saving} onClick={() => removePlaybook(index)} aria-label={`Remove playbook ${label}`}>
+                    <Trash2 aria-hidden="true" />
+                  </Button>
+                </div>
+              } />
             )
           }
 
@@ -525,8 +552,8 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
             <Card key={playbook._id} className="border-primary/30 ring-1 ring-primary/10">
               <CardHeader>
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-medium text-muted-foreground">Editing</span>
-                  <Button variant="ghost" size="sm" onClick={() => setEditingIndex(null)}>
+                  <span className="text-xs font-medium text-muted-foreground">Editing {playbook.match.scope === "prefix" ? "prefix" : "host"} playbook</span>
+                  <Button variant="ghost" size="sm" disabled={invalidFloor || saving} onClick={() => setEditingIndex(null)}>
                     Done
                   </Button>
                 </div>
@@ -534,6 +561,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-name`} className="text-muted-foreground">Name</Label>
                     <Input
+                      readOnly={saving}
                       id={`${id}-${playbook._id}-name`}
                       value={playbook.name}
                       onChange={(e) => updatePlaybook(index, { ...playbook, name: e.target.value })}
@@ -543,7 +571,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor={`${id}-${playbook._id}-vector`} className="text-muted-foreground">Vector</Label>
-                    <Select value={playbook.match.vector} onValueChange={(v) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: v } })}>
+                    <Select disabled={saving} value={playbook.match.vector} onValueChange={(v) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, vector: v } })}>
                       <SelectTrigger id={`${id}-${playbook._id}-vector`} className="h-8">
                         <SelectValue />
                       </SelectTrigger>
@@ -556,6 +584,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                   </div>
                   <div className="flex items-end gap-2 pb-0.5">
                     <Checkbox
+                      disabled={saving}
                       checked={playbook.match.require_top_ports ?? false}
                       onCheckedChange={(checked) => updatePlaybook(index, { ...playbook, match: { ...playbook.match, require_top_ports: checked === true } })}
                       id={`ports-${playbook._id}`}
@@ -563,6 +592,9 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                     <Label htmlFor={`ports-${playbook._id}`} className="text-muted-foreground cursor-pointer">Require top ports</Label>
                   </div>
                 </div>
+                <MatchFields saving={saving} match={playbook.match} text={playbook._floors} customers={customers} loading={inventoryLoading} sources={sources}
+                  onChange={(match, _floors) => updatePlaybook(index, { ...playbook, match, _floors })} />
+                <SaveErrors errors={errorsHere} />
               </CardHeader>
               <CardContent role="group" aria-labelledby={`steps-${playbook._id}`} className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -571,6 +603,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                     variant="ghost"
                     size="sm"
                     className="h-7"
+                    disabled={saving}
                     onClick={() => updatePlaybook(index, { ...playbook, steps: [...playbook.steps, emptyStep()] })}
                   >
                     <Plus className="h-3 w-3 mr-1" /> Add step
@@ -582,6 +615,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
                     step={step}
                     index={stepIdx}
                     isFirst={stepIdx === 0}
+                    saving={saving}
                     onChange={(updated) => {
                       const newSteps = playbook.steps.map((s, si) => (si === stepIdx ? updated : s))
                       updatePlaybook(index, { ...playbook, steps: newSteps })
@@ -600,6 +634,32 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, onSave, saving }: 
       )}
     </div>
   )
+}
+
+// Keep the focused button mounted and reserve space for both labels.
+export function PlaybookSaveButton({ saving, disabled, onSave, yaml = false }: {
+  saving: boolean
+  disabled: boolean
+  onSave: () => void
+  yaml?: boolean
+}) {
+  return (
+    <Button size="sm" onClick={saving ? undefined : onSave} disabled={disabled}
+      aria-disabled={saving || undefined} className="text-xs aria-disabled:opacity-50">
+      <Save className="h-3.5 w-3.5 mr-1.5" />
+      <span className="grid" aria-live="polite">
+        <span aria-hidden={saving} className={`col-start-1 row-start-1 ${saving ? "invisible" : ""}`}>{yaml ? "Apply" : "Save all"}</span>
+        <span aria-hidden={!saving} className={`col-start-1 row-start-1 ${saving ? "" : "invisible"}`}>{yaml ? "Applying…" : "Saving…"}</span>
+      </span>
+    </Button>
+  )
+}
+
+// The controller reports zero-based file positions. Never infer coverage from the draft.
+function coverageIndex(error: string) {
+  const index = /^playbook\[(\d+)\] .* can never be selected:/.exec(error)
+
+  return index ? Number(index[1]) : Infinity
 }
 
 /** The controller's refusal of the last save, shown as sent. */

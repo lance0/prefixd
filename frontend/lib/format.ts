@@ -12,11 +12,15 @@ function isReported(value: number | null | undefined): value is number {
 
 // Units ascend; use the first whose rounded value stays below 1000, so
 // 999.94 Mbps stays "999.9 Mbps" while 999.95 Mbps becomes "1 Gbps".
-function scaled(value: number, units: readonly (readonly [number, string])[]): string {
+function scaled(value: number, units: readonly (readonly [number, string])[], markRounding = false): string {
   for (const [index, [divisor, unit]] of units.entries()) {
     const rounded = Math.round((value / divisor) * 10) / 10
 
-    if (rounded < 1000 || index === units.length - 1) return `${oneDecimal.format(rounded)}${unit}`
+    if (rounded < 1000 || index === units.length - 1) {
+      const approximate = markRounding && divisor > 1 && value % (divisor / 10) !== 0
+
+      return `${approximate ? "≈ " : ""}${oneDecimal.format(rounded)}${unit}`
+    }
   }
 
   return MISSING
@@ -31,6 +35,11 @@ export function formatBps(bps: number | null | undefined): string {
 
 export function formatPps(pps: number | null | undefined): string {
   return isReported(pps) ? scaled(pps, PPS_UNITS) : MISSING
+}
+
+/** Matcher inputs contain exact nonnegative integers. Mark any loss in the scaled echo. */
+export function formatFloor(value: number, packets: boolean) {
+  return scaled(value, packets ? PPS_UNITS : BPS_UNITS, true)
 }
 
 export function formatControllerUptime(seconds: number): string {

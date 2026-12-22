@@ -70,8 +70,7 @@ describe("playbook YAML editor", () => {
   })
 })
 
-// Neither editor shows these fields as inputs yet; dropping one would widen the playbook.
-describe("match fields the form does not edit", () => {
+describe("match fields", () => {
   const match = {
     vector: "udp_flood", require_top_ports: false, scope: "host",
     source: "fastnetmon", customer_id: "cust_example", service_id: "svc_dns", min_pps: 500000, min_bps: Number.MAX_SAFE_INTEGER,
@@ -88,6 +87,92 @@ describe("match fields the form does not edit", () => {
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     expect(onSave.mock.calls[0][0][0].match).toEqual({ ...match, require_top_ports: true })
     expect(JSON.stringify(onSave.mock.calls[0][0])).toContain('"min_bps":9007199254740991')
+  })
+
+  it("omits cleared keys and keeps zero as a real floor", async () => {
+    const onSave = vi.fn()
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "" } })
+    fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
+    const bits = screen.getByLabelText(/Minimum bits/)
+    fireEvent.change(bits, { target: { value: "5000000000" } })
+    expect(bits).toHaveAccessibleDescription(/^5\sGbps$/)
+    expect(screen.getByLabelText(/Minimum packets/)).toHaveAccessibleDescription(/Requires a reported value/)
+    fireEvent.change(bits, { target: { value: "5000000001" } })
+    expect(bits).toHaveAccessibleDescription(/^≈ 5\sGbps$/)
+    fireEvent.change(bits, { target: { value: "" } })
+    expect(bits).toHaveAccessibleDescription("No minimum")
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    const saved = onSave.mock.calls[0][0][0].match
+    expect(saved).not.toHaveProperty("source")
+    expect(saved).not.toHaveProperty("min_bps")
+    expect(saved.min_pps).toBe(0)
+  })
+
+  it("keeps an unknown customer and service through a source edit", async () => {
+    const onSave = vi.fn()
+    render(<PlaybookEditor playbooks={matched} customers={[]} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    expect(screen.getByLabelText("Customer")).toHaveTextContent("cust_example")
+    expect(screen.getByLabelText("Service")).toHaveTextContent("svc_dns")
+    expect(screen.getByLabelText("Customer")).toHaveAccessibleDescription(/matches nothing/)
+    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "CaseSensitive" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+    expect(screen.getByText(/matches nothing/)).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    expect(onSave.mock.calls[0][0][0].match).toEqual({ ...match, source: "CaseSensitive" })
+  })
+
+  it("blocks invalid floor text instead of widening the playbook", () => {
+    const onSave = vi.fn()
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    fireEvent.click(screen.getByRole("checkbox"))
+
+    for (const field of screen.getAllByLabelText(/^Minimum/)) {
+      for (const value of ["-1", "1.0", "1e3", "9007199254740992", "9007199254740991.1", "  "]) {
+        fireEvent.change(field, { target: { value } })
+        expect(field).toHaveAttribute("aria-invalid", "true")
+        expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+        expect(screen.getByRole("button", { name: "Done" })).toBeDisabled()
+      }
+
+      fireEvent.change(field, { target: { value: "9007199254740991" } })
+      expect(screen.getByRole("button", { name: /Save all/ })).toBeEnabled()
+    }
+
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it("places the controller refusal on the reordered playbook and clears it on correction", async () => {
+    const message = 'playbook[1] ("udp_flood_police_first") can never be selected: playbook[0] comes first'
+    const onSave = vi.fn().mockRejectedValue(new Error(message))
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Move udp_flood_police_first down" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    expect(onSave.mock.calls[0][0]).toEqual([matched[1], matched[0]])
+    const error = await screen.findByText(message)
+    expect(screen.getByText("udp_flood_police_first").closest('[data-slot="card"]')).toContainElement(error)
+    fireEvent.click(screen.getByRole("button", { name: "Move udp_flood_police_first up" }))
+    expect(screen.queryByText(message)).toBeNull()
+    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+  })
+
+  it("retains a noncoverage refusal on edit until discard", async () => {
+    const onSave = vi.fn().mockRejectedValue(new Error("Playbook storage unavailable"))
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    const source = screen.getByLabelText("Source")
+    fireEvent.change(source, { target: { value: "first" } })
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    expect(await screen.findByText("Playbook storage unavailable")).toBeVisible()
+    fireEvent.change(source, { target: { value: "third" } })
+    expect(screen.getByText("Playbook storage unavailable")).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }))
+    expect(screen.queryByText("Playbook storage unavailable")).toBeNull()
   })
 
   it("survive a YAML edit", async () => {
@@ -179,6 +264,8 @@ describe("prefix playbooks", () => {
     const onSave = vi.fn().mockResolvedValue(undefined)
     render(<PlaybookEditor playbooks={[...fromApi, ...prefix]} onSave={onSave} saving={false} />)
     expect(screen.getAllByText("prefix").length).toBeGreaterThan(0)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook carpet_udp" }))
+    expect(screen.getByLabelText("Service")).toBeDisabled()
     fireEvent.click(screen.getByRole("button", { name: "Remove playbook udp_flood_police_first" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
