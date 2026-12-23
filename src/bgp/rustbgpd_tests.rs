@@ -1594,7 +1594,8 @@ async fn tls_client_negotiates_p384_with_a_classical_speaker() {
         .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
         .await
         .unwrap();
-    // The first key share is X25519MLKEM768, so the server asks for P-384.
+    // The client sends key shares for X25519MLKEM768 and for P-384, its first
+    // classical group, so the server needs no HelloRetryRequest.
     assert_eq!(
         server
             .handshakes
@@ -1606,7 +1607,7 @@ async fn tls_client_negotiates_p384_with_a_classical_speaker() {
         (
             rustls::ProtocolVersion::TLSv1_3,
             rustls::NamedGroup::secp384r1,
-            rustls::HandshakeKind::FullWithHelloRetryRequest,
+            rustls::HandshakeKind::Full,
         )
     );
 }
