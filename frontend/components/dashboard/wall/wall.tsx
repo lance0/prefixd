@@ -153,7 +153,7 @@ export default function Wall() {
       <Button
         variant="outline"
         onClick={leave}
-        className={cn("absolute right-6 bottom-6 z-20 h-12 gap-2.5 bg-background px-5 text-base transition-opacity focus-visible:pointer-events-auto focus-visible:opacity-100", !isMoving && "pointer-events-none opacity-0")}
+        className={cn("absolute right-6 bottom-6 z-20 h-12 min-h-[44px] gap-2.5 bg-background px-5 text-base transition-opacity focus-visible:pointer-events-auto focus-visible:opacity-100", !isMoving && "pointer-events-none opacity-0")}
       >
         <Minimize2 className="size-5" />Leave wall mode
       </Button>
