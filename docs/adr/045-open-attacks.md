@@ -64,7 +64,8 @@ with a new ID is a new attack and extends the rule as it does today.
 | Below its corroboration threshold | Nothing | Stays open without a rule. A later report that passes acts as today |
 | Safelisted address | Nothing | Ended |
 | Recorded during a pause, or outgoing only | Nothing | Never opened |
-| Answer missing or `failed` | As today | Never opened; shown as `unknown` |
+| Answer missing or `failed` | A retry can still recover the ban, as today | Not open; shown as `unknown`. A recovered ban opens with its first receipt time |
+| Report without an ID | Every delivery is new, as today | Never opened, or a replay could renew without limit |
 
 ### 2. State
 
@@ -262,7 +263,8 @@ and `rule_kept`. An attack whose rule ran out is alerted. Bars:
 - Rules, deadlines, answers and speaker calls equal those of the previous release
   for the same input, with the setting on and off. This includes an end before its
   ban and a hostgroup end without one.
-- Each ingest route opens an attack once. A repeat, retry or replay writes nothing.
+- Each ingest route opens an attack once. A repeat, retry or replay of an answered
+  report writes nothing. A report without an ID opens none, on every route.
 - Each end in section 3 survives its own undo before the next pass.
 - A failed or lost answer, partial links and a lost commit reply never count as
   open. A mixed batch gives each event its own state.
