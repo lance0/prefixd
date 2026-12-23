@@ -799,8 +799,10 @@ pub enum PrefixdError {
     #[error("database work timed out before commit")]
     DatabaseBudgetExceeded,
 
+    /// Not a `source`: an error chain, as `main` prints it, would show the
+    /// driver text that [`database_error_text`] leaves out.
     #[error("database error: {}", database_error_text(.0))]
-    Database(#[from] sqlx::Error),
+    Database(sqlx::Error),
 
     /// PostgreSQL canceled a read at the statement limit this client imposed.
     /// The driver text stays out of the message; it remains the error source.
@@ -1133,6 +1135,12 @@ pub fn database_error_text(error: &sqlx::Error) -> String {
         }
     }
     text
+}
+
+impl From<sqlx::Error> for PrefixdError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
 }
 
 fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
@@ -1806,6 +1814,9 @@ mod tests {
                 assert!(text.contains(VALUE), "{code:?}: {text}");
             } else {
                 assert!(!text.contains(VALUE), "{code:?}: {text}");
+                // `main` prints the whole chain of a startup error.
+                let chain = format!("{:?}", anyhow::Error::from(error));
+                assert!(!chain.contains(VALUE), "{code:?}: {chain}");
                 assert!(text.contains("SQLSTATE"), "{code:?}: {text}");
                 if let Some(code) = code {
                     assert!(text.contains(code), "{code:?}: {text}");
