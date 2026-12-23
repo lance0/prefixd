@@ -7,14 +7,18 @@ attacks without a rule and alert on them. **This version only shows and alerts.
 It keeps no rule alive past its TTL.** Rules, deadlines and answers do not
 change, with the feature on or off.
 
-**Migration.** Migration 035 adds four nullable columns and one partial index to
-`events`. It rewrites no rows, but it reads the table once to build the index
+**Migration.** Migration 035 adds two nullable columns and one partial index to
+`events`, and the table `attack_ends`. It rewrites no rows, but it reads the table once to build the index
 and blocks all other reads and writes of `events` meanwhile. With one million
 events (558 MB) in memory on PostgreSQL 16 that took 0.2 seconds; from a slow
 disk, allow for reading the whole table. It is one-way: older binaries refuse
 schema 35. Back up first, and upgrade all controllers that share the
 database together. To go back, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
+
+**Cleanup.** If a job runs the
+[retention SQL](troubleshooting.md#database-growth), add its new last
+statement, which removes the ends of deleted events.
 
 **Turn it on.** An upgrade leaves it off. `prefixd --check` prints one
 `open attacks:` line per source and names `fastnetmon` and `alertmanager` when

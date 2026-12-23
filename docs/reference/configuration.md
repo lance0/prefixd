@@ -1063,14 +1063,17 @@ sources:
   other operation mode. An ended attack never opens again.
 - An end covers every stored ban it applies to, also one whose answer is still
   missing. An end with the same event ID as a ban that arrives later closes that
-  attack from the start. A ban that meets such an end while it is being stored
-  waits up to five seconds, then answers `503` with nothing stored.
+  attack from the start.
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at
   the same moment.
-- Turning the setting on or off stores these ends first. If they cannot be
-  stored, the save or reload is refused and nothing changes.
+- Turning the setting on first ends the attacks that are still open from the last
+  time it was on. If those ends cannot be stored, the save or reload is refused
+  and nothing changes. Turning it off needs no such step.
+- An attack can reappear if the controller changed its operation mode or setting
+  or lowered the maximum age, stored no end in that run, and was restarted with
+  the old value.
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
   `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
   and for a webhook adapter without `fields.source_id` and `fields.action`.

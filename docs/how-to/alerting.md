@@ -454,7 +454,8 @@ attacks: address, vector, source, time of the first report and the reason. The
 first message is sent within about five seconds. More attacks of the same
 customer within five minutes wait for one summary. The same attack is not
 repeated, except once more when it loses its last live rule. The metric
-`prefixd_open_attacks` is the reminder.
+`prefixd_open_attacks` is the reminder. Delivery is at most once: a message that
+no destination could queue is tried again, but a failed send is not.
 
 prefixd creates no rule for these attacks and extends none. Open **Reports**
 in the dashboard, filter on open attacks without a rule, and create a manual

@@ -5790,9 +5790,9 @@ Validation rules (rejected with 400 on failure):
 - Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
 
-A changed `reports_end` first ends the [open attacks](#open-attacks) of that
-source. If that cannot be stored, the request fails and nothing is saved. Only
-such a save waits for running bans and withdrawals to finish.
+Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
+that are still open from the last time it was on. If that cannot be stored, the
+request answers `503` and nothing is saved.
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 

@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
-  It adds nullable columns and an index to `events` and blocks that table while
-  the index is built. Upgrade all controllers that share the
-  database together. Add `attack.unprotected` to explicit alert filters, and
+  It adds nullable columns and an index to `events` and the table `attack_ends`,
+  and blocks `events` while the index is built. Upgrade all controllers that
+  share the database together. A job with the
+  [retention SQL](docs/how-to/troubleshooting.md#database-growth)
+  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
   remove it from filters and mutes before downgrading.
 - **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
   Upgrade the dashboard with the controller and update inventory and IP history
