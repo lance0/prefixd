@@ -1794,6 +1794,8 @@ on_both!(
     an_unban_never_keeps_a_rule_for_its_own_ban,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
     every_route_names_the_kept_rules,
+    a_waiting_retry_skips_an_earned_rule_that_no_longer_fits,
+    an_unowned_retry_has_no_deadline_to_check,
     a_new_tracked_report_caps_its_deadline_at_the_action_age,
     a_recoverable_retry_is_accepted_at_the_limit_and_refused_one_microsecond_after,
     every_ingest_route_refuses_an_aged_recoverable_ban,

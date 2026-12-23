@@ -2920,7 +2920,8 @@ async fn admit_ban(
     }
     // Reject a late retry before storing signals or touching any sibling.
     // Repeat at each write with the clock used for the actual deadline.
-    if let AdmissionAge::Retry(_) = trace.age
+    if is_owned
+        && let AdmissionAge::Retry(_) = trace.age
         && let Ok(decision) = &decision
     {
         let now = state.clock.now();
@@ -4278,13 +4279,20 @@ async fn renew_earned_rule(
         now,
         intent.unban_hold_seconds,
     );
-    age.apply(
+    // This TTL belongs to a different playbook. Skipping its optional
+    // renewal must not replace the selected playbook's answer.
+    match age.apply(
         state,
         &mut renewed,
         intent.ttl_seconds,
         now,
         Some(rule.expires_at),
-    )?;
+    ) {
+        Err(PrefixdError::GuardrailViolation(GuardrailError::AttackAgeExceeded { .. })) => {
+            return Ok(None);
+        }
+        result => result?,
+    }
     if renewed.expires_at > rule.expires_at
         && crate::guardrails::validate_total_lifetime(
             renewed.expires_at - renewed.created_at,
