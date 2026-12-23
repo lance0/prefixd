@@ -1068,7 +1068,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
   that outgoing unbans preserve incoming bans. A new ban waits for an
-  earlier unban of the same address, even across directions. Native host
+  earlier unban of the same address, even across directions. If the script
+  cannot establish order before the first attempt, it warns and sends a ban
+  once but refuses an unban. Native host
   webhook senders must [check before retrying an unban](docs/reference/api.md#retrying-after-a-connection-error)
   if a later ban may have arrived and no stored unban ID is known.
   Large packet dumps no longer exceed the command-line limit. Source

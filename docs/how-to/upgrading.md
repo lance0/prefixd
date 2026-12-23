@@ -80,9 +80,11 @@ initial delay. Rate-limit responses wait at least one second even with
 for the service account before relying on
 [long retries](detectors/fastnetmon.md#delivery-during-a-restart).
 The script now waits for earlier unbans at the same address, even across
-directions. Monitor `short delivery`, `cannot reserve delivery order` and
-budget errors. A call can run out of time in line without sending. Compare
-the detector's ban list with active rules after a delivery failure.
+directions. Overflow limits HTTP attempts, not the wait for earlier reports.
+If ordering is unavailable or the budget expires before the first attempt,
+the script warns and tries a ban once, but refuses an unban. Monitor
+`short delivery`, `sending one unordered ban` and delivery errors. Compare
+the detector's ban list with active rules after any unordered or failed delivery.
 `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 

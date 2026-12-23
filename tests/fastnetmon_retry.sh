@@ -61,9 +61,18 @@ exec /bin/date "$@"
 EOF
 cat >bin/flock <<'EOF'
 #!/bin/bash
+if [[ $TAG == stalled && ${!#} == 9 ]]; then
+    /usr/bin/flock "$@" || exit 1
+    echo registering >&3
+    read -rt 8 _ <&4
+    exit $?
+fi
 if [[ $1 == -s && ${!#} == 6 && ! -e queued-$TAG ]]; then
     touch "queued-$TAG"
     echo queued >&3
+elif [[ $TAG == delayed && ${!#} == 6 && $1 == -s && ! -e still-waiting ]]; then
+    touch still-waiting
+    echo still-waiting >&3
 fi
 if [[ ${!#} == 8 && $1 != -u ]]; then
     if [[ $TAG == behind ]]; then
@@ -83,6 +92,27 @@ call() { TAG=$1 bash "$script" "${3:-203.0.113.10}" incoming 100 "$2" </dev/null
 root=$PWD/prefixd-fastnetmon
 scope=$(printf '%s' "$PREFIXD_API" | sha256sum)
 state="$root/${scope%% *}"
+if [[ ${3:-} == burst ]]; then
+    # Stop one registration inside its critical section. No other address
+    # in this burst needs that lock, even if the first process stalls.
+    call stalled ban 192.0.2.1 &
+    first=$!
+    ready registering
+    pids=()
+    for host in {2..33}; do
+        call "$host" ban "192.0.2.$host" &
+        pids+=("$!")
+    done
+    failed=0
+    for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+    echo release >&4
+    wait "$first"
+    echo "burst: $(wc -l <calls) of 33 delivered"
+    (( failed == 0 ))
+    diff <(printf '%s\n' stalled {2..33} | sort) <(sort calls)
+    if grep -Eq 'WARNING|ERROR' log; then exit 1; fi
+    exit 0
+fi
 # Release the old retry when the newer report queues or reaches curl.
 order() {
     local direction=$1 pps=$2 expected=$3 first second boundary
@@ -212,36 +242,52 @@ export EVENT_MAX_BANS=1
 TAG=waiting-kill bash "$script" 203.0.113.11 incoming 100 ban </dev/null &
 first=$!
 ready waiting
-[[ $(stat -c %a "$state") == 700 && $(stat -c %a "$state"/ticket.*) == 600 ]]
+[[ $(stat -c %a "$state") == 700 && $(stat -c %a "$state"/ticket.*.ban.*) == 600 ]]
 call overflow ban
 [[ $(tail -1 calls) == overflow && ! -s errors ]]
 grep -q 'long retry pool full' log
 call reserved unban
-# An overflow call for the same address spends its budget without passing.
-if EVENT_RETRY_SECONDS=1 call limited ban 203.0.113.11; then exit 1; fi
+# Overflow waits longer than a single request timeout. Releasing the
+# earlier ticket after the first timed lock wait must not lose the ban.
+EVENT_MAX_TIME_SECONDS=1 call delayed ban 203.0.113.11 &
+second=$!
 ready queued
+ready still-waiting
 [[ $(tail -1 calls) == reserved ]]
-grep -q 'user.err.*retry budget exhausted waiting for earlier report' errors
 kill -KILL "$first"
 wait "$first" 2>/dev/null || true
 echo release >&4
 ready released
+wait "$second"
+[[ $(tail -1 calls) == delayed ]]
+if grep -q 'unordered ban' log; then exit 1; fi
+# Pressure from a dead ban on a different stripe must not cost a slot.
+before=$(grep -c 'long retry pool full' log)
 call reclaimed ban
+[[ $(grep -c 'long retry pool full' log) == "$before" ]]
 [[ $(tail -1 calls) == reclaimed ]]
 ! compgen -G "$state/ticket.*" || exit 1
 # Broken bookkeeping must not silence detection or follow a symlink.
 mv "$state" private
 ln -s private "$state"
 call symlink ban
-grep -q 'retry state or lock unavailable' log
+if call unsafe unban; then exit 1; fi
+[[ $(tail -1 calls) == symlink ]]
+grep -q 'retry state or lock unavailable; sending one unordered ban' log
+grep -q 'user.err.*retry state or lock unavailable action=unban' errors
 rm "$state"
 mv private "$state"
-exec 6>>"$state/registry"
+# Hold the registry past the retry budget. Only a ban gets a last attempt.
+exec 6>>"$state/registry.0a"
 flock 6
-if call locked ban; then exit 1; fi
+EVENT_RETRY_SECONDS=2 call locked ban &
+first=$!
+if EVENT_RETRY_SECONDS=2 call locked-unban unban; then exit 1; fi
+wait "$first"
 flock -u 6
-[[ $(tail -1 calls) == symlink ]]
-grep -q 'user.err.*cannot reserve delivery order' errors
+[[ $(tail -1 calls) == locked && $(grep -cx locked calls) == 1 ]]
+[[ $(grep -c 'sending one unordered ban' log) == 2 ]]
+[[ $(grep -c 'user.err.*retry state or lock unavailable action=unban' errors) == 2 ]]
 if EVENT_RETRY_SECONDS=3 EVENT_POST_DELAY_SECONDS=10 call expire ban; then exit 1; fi
 [[ $(grep -c 'user.err.*retry budget exhausted action=' errors) == 1 ]]
 [[ $(grep -c '^expire$' calls) == 1 ]]

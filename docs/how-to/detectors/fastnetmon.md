@@ -398,10 +398,10 @@ dumps. This keeps the request below the controller and nginx limits of
 
 ### Delivery during a restart
 
-Community starts a separate thread for each notification. The script keeps
-trying for `EVENT_RETRY_SECONDS` (600 seconds by default) from the first
-send attempt, after reading the attack dump,
-including time spent on requests. An unban gets the same window because a
+Community starts a separate thread for each notification. The script allows
+`EVENT_RETRY_SECONDS` (600 seconds by default) for registration, queueing
+and HTTP attempts. Reading and preparing the attack dump does not count
+against that budget. An unban gets the same window because a
 lost unban can drop clean traffic until the rule expires. Allow time for the
 last wait and request: with the defaults, budget **nine minutes** for the
 outage, not the full ten. There is no replay after the deadline. Monitor
@@ -419,18 +419,23 @@ Use a single service user and consistent `PREFIXD_API` spelling per target.
 The script separates controllers by a hash of the URL. It stores transient
 tickets and locks, not credentials or request bodies, in the [private runtime
 directory](#installation). An exported `XDG_RUNTIME_DIR` overrides `/run`;
-it must belong to the service user and have mode 0700. Dead tickets are
-reclaimed on the next call, not replayed. Missing `flock` or `sha256sum` or
-unsafe storage triggers `short delivery`: at most three attempts without
-ordering guarantees. A busy registry instead stops the call after three
-seconds with `cannot reserve delivery order` rather than bypass the queue.
-Missing `logger` affects only syslog reporting, not delivery.
+it must belong to the service user and have mode 0700. The script reclaims
+dead tickets for the address during registration and scans other addresses
+when the retry pool fills. It never replays a dead sender's report.
 
-Each endpoint allows long waits for `EVENT_MAX_BANS` bans (64 by default)
-and 16 unbans. Additional calls log `long retry pool full`, wait at most
-one request timeout for earlier reports and get at most three attempts.
-If the wait expires, the script reports a delivery error without sending.
-Check `user.err` and compare the ban list with active rules.
+If the script cannot establish order before the first send, it logs
+`sending one unordered ban` and tries a ban once, but refuses an unban.
+This includes missing `flock` or `sha256sum`, unsafe storage and a wait that
+uses up the retry budget. The last attempt can take up to one request timeout
+beyond the budget. An unordered unban could withdraw a newer rule. Check the
+log and `user.err` and compare the ban list with active rules. Missing
+`logger` affects only syslog reporting.
+
+Each endpoint has a long retry pool for `EVENT_MAX_BANS` bans (64 by default)
+and 16 unbans. Calls estimate pool use from the current tickets. Overflow
+calls log `long retry pool full` and get at most three HTTP attempts. They
+still wait in order for the full remaining budget: a request timeout limits
+one HTTP attempt, not the wait for an earlier report.
 Raising the limit costs processes and detector threads. The shipped nginx
 does not rate-limit `/v1/events`; the shipped controller allows a burst of
 500 events, but rule quotas still apply and `422` is final.
