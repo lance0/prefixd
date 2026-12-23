@@ -289,6 +289,9 @@ function Report({ report }: { report: EventPreview }) {
       {policy.disallowed_dst_ports.length > 0 && (
         <p className="text-warning [overflow-wrap:anywhere]">Destination ports not allowed for {policy.disallowed_protocol?.toUpperCase()} by this service&apos;s inventory: {policy.disallowed_dst_ports.join(", ")}</p>
       )}
+      {policy.port_zero_reported && (
+        <p className="text-warning [overflow-wrap:anywhere]">Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments.</p>
+      )}
       <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
         <p className="text-foreground">{report.notice}</p>
         {policy.correlation_enabled && policy.thresholds && (
@@ -346,6 +349,9 @@ function ObservedSection({ observed }: { observed: NonNullable<EventPreview["pol
             <p className="text-xs text-warning [overflow-wrap:anywhere]">
               Destination ports left out, over the limit: {entry.omitted_dst_ports.join(", ")}
             </p>
+          ) : null}
+          {entry.port_zero_reported ? (
+            <p className="text-xs text-warning [overflow-wrap:anywhere]">Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments.</p>
           ) : null}
         </div>
       ))}

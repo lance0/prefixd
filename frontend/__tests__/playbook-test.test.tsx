@@ -165,6 +165,29 @@ describe("testing a sample attack", () => {
     expect(screen.getByText("Destination ports left out, over the limit: 9")).toBeVisible()
   })
 
+  it("shows reported port zero for the selected and observing playbooks", async () => {
+    controller.route("POST", PREVIEW, () => {
+      const answer = report("draft")
+
+      return json({ ...answer, policy: {
+        ...answer.policy,
+        port_zero_reported: true,
+        observed: [{
+          playbook: "edge", status: "selected", code: null,
+          thresholds: { min_sources: 1, confidence_threshold: 0.5, confidence_decay_half_life_seconds: null },
+          rules: [], omitted_dst_ports: [], port_zero_reported: true,
+        }],
+      } })
+    })
+    await open()
+    press()
+    const warning = "Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments."
+    await screen.findByRole("heading", { name: "Would have answered if enforced" })
+    expect(screen.getAllByText(warning)).toHaveLength(2)
+    const observed = screen.getByRole("heading", { name: "Would have answered if enforced" }).closest("section")
+    expect(within(observed!).getByText(warning)).toBeVisible()
+  })
+
   it.each([
     ["no_allowed_ports", "edge wins, but this service's inventory allows none of the sample's destination ports for TCP. prefixd refuses such a ban. It never makes a rule for all ports instead."],
     ["too_many_ports", "edge wins, but its rules are refused: too many ports."],

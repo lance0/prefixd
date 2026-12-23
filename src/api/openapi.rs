@@ -728,6 +728,10 @@ mod tests {
                 "array"
             );
         }
+        assert_eq!(
+            schemas["PortCoverage"]["properties"]["port_zero_reported"]["type"],
+            "boolean"
+        );
     }
 
     #[test]

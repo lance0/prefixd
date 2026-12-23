@@ -223,7 +223,7 @@ describe("One address", () => {
     try {
       open()
       await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(screen.getByText("No service lists this address. It can still be in the network of a customer.")).toBeInTheDocument()
+      expect(screen.getByText("No customer prefix or service asset lists this address.")).toBeInTheDocument()
       fireEvent.click(screen.getByRole("button", { name: "Load more" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
       await act(() => vi.advanceTimersByTimeAsync(0))

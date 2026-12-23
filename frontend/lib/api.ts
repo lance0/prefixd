@@ -2945,6 +2945,7 @@ export interface ObservedPreview {
   }
   rules: PreviewRule[]
   omitted_dst_ports: number[]
+  port_zero_reported?: boolean
 }
 
 export interface EventPreview {
@@ -2970,6 +2971,8 @@ export interface EventPreview {
     disallowed_dst_ports: number[]
     /** The allowed ports list that removed them. */
     disallowed_protocol: "udp" | "tcp" | null
+    /** Port 0 was reported (fragments or unknown ports) and destination-port rules miss non-first fragments. */
+    port_zero_reported?: boolean
     correlation_enabled: boolean
     corroborating_only: boolean
     thresholds: { min_sources: number; confidence_threshold: number } | null
