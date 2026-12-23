@@ -469,6 +469,10 @@ triggering report decides instead. A renewal while a ban waits keeps the
 previous `last_event_id`. A skipped or paused report changes neither ID.
 Rules that stay active still expire at their TTL.
 
+With [`reports_end`](configuration.md#open-attacks) on for the source, an unban
+with the `event_id` of an incoming ban ends that attack whatever its own
+direction is, and also decides on the rules that ban created or extended.
+
 Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
 An extension between selection and commit invalidates the plan. An exact
 episode resolution uses the episode ID instead of direction. An incoming
@@ -1081,7 +1085,7 @@ keeps no state.
 
   For this, an unban also decides on the live rules of its own source that the
   attacks it ends created or extended, even if a later report changed them. The ban
-  with the same `event_id` is one of these attacks, whatever its vector was. Such a
+  with the same `event_id` is one of these attacks, whatever its vector or direction was. Such a
   rule is withdrawn only if the report that changed it last has a stored end.
   Otherwise it is kept until its TTL, also when no other attack is open: a report
   without an `event_id`, or with an empty one, never gets such an end.

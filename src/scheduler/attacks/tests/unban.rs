@@ -724,6 +724,22 @@ pub(super) async fn an_unban_decides_on_the_rule_of_its_own_id(db: Db) {
             assert_eq!(by.is_some(), id == "own", "{name}");
         }
     }
+    // Nor does the direction of either matter: the ID names the attack.
+    for (on, expected) in [(true, "withdrawn [0]"), (false, "no_active_mitigation []")] {
+        let w = World::new(&db.fresh().await, |settings| {
+            roomy(settings);
+            if !on {
+                settings.correlation = correlation(&[]);
+            }
+        });
+        let mut incoming = ban("own");
+        incoming["direction"] = json!("incoming");
+        w.send(incoming).await;
+        let mut end = report("own", "unban");
+        end["direction"] = json!("outgoing");
+        let answer = w.send(end).await;
+        assert_eq!(w.said(&answer).await, expected);
+    }
 }
 
 /// A person's withdrawal whose delete failed is retried by the end of any attack that

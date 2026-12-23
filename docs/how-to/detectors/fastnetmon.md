@@ -784,7 +784,8 @@ can receive the script's events is upgraded.
    explicitly `incoming`; if another source extended the rule, the triggering
    event decides. Rows from before the upgrade or without a direction
    withdraw as usual, and an unban that selects an exact episode by event UUID
-   bypasses this check. See
+   bypasses this check. So does an unban with the ban's own `event_id` while
+   `reports_end` is on for the source; the bundled script never reuses an ID. See
    [outgoing reports](../../reference/api.md#outgoing-reports). An incoming
    or absent unban direction withdraws as before.
 

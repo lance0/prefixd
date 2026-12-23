@@ -339,7 +339,7 @@ IDs. All attempts share the time limit of today. If it runs out before the COMMI
 sent, nothing is stored. The answer is then a retryable `503`.
 
 The unban then ends its attacks. The ban with its own ID is one of them, whatever the
-vector of either is. In the same transaction it decides on each rule it
+vector or direction of either is. In the same transaction it decides on each rule it
 selects today, and on each other rule those attacks hold that the same source created:
 
 - **Kept**, with its deadline, if another open or `unknown` attack lists it. A rule
