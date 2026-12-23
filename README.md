@@ -11,6 +11,15 @@
 
 **Turn DDoS detector signals into guarded BGP FlowSpec mitigations.**
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/dashboard-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dashboard-still.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp">
+  <img src="docs/images/dashboard.webp" width="100%" alt="The prefixd dashboard during a simulated attack. Reported traffic rises on the Live page, prefixd adds a rule that limits it, the rule's details open, and the Overview lists the attack with the time the rule has left.">
+</picture>
+
+<p align="center"><em>A simulated attack in a lab, shown faster than it ran. <a href="docs/images/dashboard.mp4">Watch the video</a>.</em></p>
+
 Detectors post attack events over HTTP. prefixd maps the target to your
 inventory, picks a playbook, checks guardrails, and asks a separate BGP speaker
 to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
@@ -121,14 +130,6 @@ intervals and ingress requirements. Event history uses 20-row server pages,
 IP/UUID search and exact source/vector filters. CSV export walks all matching
 pages; see [event listing](docs/reference/api.md#list-events) for live-export
 and browser-memory limits.
-
-<img src="docs/images/dashboard-overview.png#gh-light-mode-only" alt="Dashboard overview">
-<img src="docs/images/dashboard-overview-dark.png#gh-dark-mode-only" alt="Dashboard overview">
-
-<img src="docs/images/dashboard-mitigations.png#gh-light-mode-only" alt="Mitigations list">
-<img src="docs/images/dashboard-mitigations-dark.png#gh-dark-mode-only" alt="Mitigations list">
-
-*Synthetic data; router installation is unobserved.*
 
 For GoBGP, start a fresh deployment with
 `scripts/compose-bootstrap.sh env gobgp` and
@@ -260,3 +261,5 @@ Start with the [documentation index](docs/README.md), or go to your task:
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The bat in the logo is Echo, because bats find things by listening for echoes.
