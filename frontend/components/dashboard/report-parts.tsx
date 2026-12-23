@@ -28,8 +28,8 @@ export function ReportRate({ event }: { event: ReportFacts }) {
   if (bps === null && pps === null) return <span className="text-muted-foreground">No rate</span>
 
   return (
-    <span className="inline-flex items-center gap-1 whitespace-nowrap tabular-nums">
-      {isOutgoing ? <><ArrowUpRight aria-hidden="true" className="size-3.5 text-muted-foreground" /><span className="sr-only">Sends </span></> : null}
+    <span className="inline-flex items-baseline gap-1 whitespace-nowrap tabular-nums">
+      {isOutgoing ? <><ArrowUpRight aria-hidden="true" className="size-3.5 self-center text-muted-foreground" /><span className="sr-only">Sends </span></> : null}
       {bps === null ? formatPps(pps) : formatBps(bps)}
     </span>
   )
