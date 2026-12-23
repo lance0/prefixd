@@ -2714,10 +2714,10 @@ impl RepositoryTrait for Repository {
         .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await?;
-        // A controller that lost the fence since the caller's turn began must not
-        // persist intent, an audit entry or a replay record.
+        // A controller that lost the fence since the caller's turn began, or one
+        // that is late, must not persist intent, an audit entry or a replay record.
         if let Some(guard) = guard {
-            guard.enter_commit(active)?;
+            guard.enter_commit(active, terms.deadline)?;
         }
         tx.commit().await?;
         Ok(crate::domain::UnbanPlanOutcome::Committed(
@@ -7701,6 +7701,49 @@ mod unban_plan_under_lock {
                 .unwrap()
                 .unwrap();
             assert_eq!(replay.target_ids, commit.targets, "{change}");
+        }
+    }
+
+    /// The caller's timeout polls the plan first, so an answer that is ready when
+    /// the time is over could still send COMMIT.
+    #[tokio::test]
+    async fn no_commit_starts_after_the_deadline() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        let clock = crate::clock::ManualClock::new(now);
+        for late in [false, true] {
+            let victim = if late { "203.0.113.11" } else { "203.0.113.10" };
+            let rule = banned(&repo, now, victim, "detector").await;
+            let event = unban("detector", victim);
+            let fence = ControllerFence::new(true);
+            let guard = UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+            let writer = hold_rule(&pool, rule.mitigation_id).await;
+            let result = crate::db::postgres_server::with_frozen_client(async {
+                let terms = UnbanTerms::fixture(&event, POP, &clock);
+                let plan = repo.begin_unban_plan(&event, &terms, Some(&guard));
+                while_waiting(&pool, RULE_LOCK, plan, async {
+                    let left = terms.deadline - tokio::time::Instant::now();
+                    let short = std::time::Duration::from_millis(u64::from(!late));
+                    tokio::time::advance(left - short).await;
+                    writer.commit().await.unwrap();
+                })
+                .await
+            })
+            .await;
+            assert_eq!(guard.sent().is_none(), late, "{result:?}");
+            let external_id = event.external_event_id.as_deref().unwrap();
+            let stored = repo.find_unban_replay(POP, "detector", external_id).await;
+            assert_eq!(stored.unwrap().is_none(), late);
+            let current = repo.get_mitigation(rule.mitigation_id).await;
+            if late {
+                let error = result.unwrap_err();
+                assert!(matches!(error, PrefixdError::DatabaseBudgetExceeded));
+                assert_eq!(current.unwrap().unwrap(), rule);
+            } else {
+                let commit = result.unwrap().committed();
+                assert_eq!(commit.deferred_ids, [rule.mitigation_id]);
+            }
         }
     }
 

@@ -1824,12 +1824,12 @@ impl RepositoryTrait for MockRepository {
             }
             #[cfg(test)]
             run_once(&self.before_unban_commit);
-            // A controller that lost the fence since preparation must not
+            // A controller that lost the fence since preparation, or is late, must not
             // persist intent, an audit entry or a replay record.
             if let Some(guard) = guard {
                 let active = next_mitigations.iter();
                 let active = active.filter(|rule| rule.pop == pop && rule.is_active());
-                guard.enter_commit(active.cloned().collect())?;
+                guard.enter_commit(active.cloned().collect(), terms.deadline)?;
             }
             #[cfg(test)]
             if self
@@ -5343,6 +5343,42 @@ mod unban_plan_tests {
                 outcome.unwrap().committed();
             }
         }
+    }
+
+    /// As the PostgreSQL transaction does: when the time is over nothing is stored.
+    #[tokio::test(start_paused = true)]
+    async fn no_commit_starts_after_the_deadline() {
+        let repo = MockRepository::new();
+        let now = jiff::Timestamp::now();
+        let clock = crate::clock::ManualClock::new(now);
+        let rule = banned(&repo, now).await;
+        let event = unban();
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
+        let fence = crate::fence::ControllerFence::new(true);
+        let left = terms.deadline - tokio::time::Instant::now();
+        let last = std::time::Duration::from_millis(1);
+        tokio::time::advance(left).await;
+        let guard = crate::domain::UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+        let late = repo.begin_unban_plan(&event, &terms, Some(&guard)).await;
+        assert!(matches!(late, Err(PrefixdError::DatabaseBudgetExceeded)));
+        assert!(guard.sent().is_none());
+        assert!(
+            repo.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| e.event_id != event.event_id)
+        );
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id).await.unwrap(),
+            Some(rule)
+        );
+
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
+        tokio::time::advance(left - last).await;
+        let timely = repo.begin_unban_plan(&event, &terms, Some(&guard)).await;
+        timely.unwrap().committed();
+        assert!(guard.sent().is_some());
     }
 
     /// As the PostgreSQL transaction does: pending intent of another speaker
