@@ -206,6 +206,15 @@ describe("what it shows", () => {
     expect(within(rules).getAllByRole("listitem")[0]).toHaveTextContent(/min/)
   })
 
+  it("goes on with an incoming attack when the detector ends an outgoing one", async () => {
+    live = [rule("203.0.113.1")]
+    const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })
+    events = [{ ...report("203.0.113.1", "no_active_mitigation"), event_id: "end", action: "unban", ...said("outgoing") }, { ...report("203.0.113.1"), ingested_at: at(-30), ...said("incoming") }]
+    open(WALL.href)
+    await settled()
+    expect(title()).toHaveTextContent("An attack is reported on 1 address.")
+  })
+
   it("says that all is quiet, and that this is current", async () => {
     live = []
     events = []
