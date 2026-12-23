@@ -65,7 +65,6 @@ that the lease reason is added after a renewal fails.
 
 The run covers controller and speaker state, one FRR peer's BGP receipt,
 withdrawal completion and recovery after a speaker restart. It does not cover
-router dataplane enforcement, GoBGP, scale, browser rendering, a speaker outage
-longer than the rule TTL, or an actual expiry that completes a pending
-withdrawal as `expired`. The dashboard page names were taken from the running
+router dataplane enforcement, GoBGP, scale, browser rendering or a speaker outage
+longer than the rule TTL. The dashboard page names were taken from the running
 navigation source; the pages were not exercised in a browser.

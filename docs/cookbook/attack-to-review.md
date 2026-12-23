@@ -24,6 +24,12 @@ with the [FRR lab overlay](../how-to/frr-lab.md) so the shipped documentation
 peer is Established. With a router of your own, use that peer instead of the
 overlay and skip the FRR commands.
 
+The page needs a release newer than v0.30.0, whose `prefixdctl` has no
+`events list` or `audit list`. Before that release,
+[build both images from the checkout](../tutorials/quickstart.md#build-from-source):
+keep the two exported image names and use `--pull missing` in the `up` command
+below.
+
 ```bash
 scripts/compose-bootstrap.sh env rustbgpd
 echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.lab.yml' >> .env
@@ -60,9 +66,11 @@ MITIGATION_ID=$(jq -r .mitigation_id event.json)
 
 A `202` response with `"status": "accepted"` and a `mitigation_id` means policy
 and guardrails admitted a rule. `confidence: 0.9` meets the shipped single-source
-threshold. `awaiting_corroboration`, `accepted_no_mitigation` or
-`accepted_no_playbook` means no rule was created; the response's `reason` says
-why. See [ingest attack event](../reference/api.md#ingest-attack-event).
+threshold. If `event.json` also has `"announcement_outcome": "unconfirmed"`, the
+rule is saved but the speaker did not confirm it; prefixd retries.
+`awaiting_corroboration`, `accepted_no_mitigation` or `accepted_no_playbook`
+means no rule was created. The first comes with a `reason`; for the others, read
+the stored event's `outcome_reason` in step 2. See [ingest attack event](../reference/api.md#ingest-attack-event).
 
 ## 2. See the event, the rule and its lifetime
 
@@ -90,8 +98,9 @@ The Mitigation detail shows the exact match (`udp dst 53`), action (`police` at
 `5000000` bits per second), customer, reason, correlation group and expiry. The
 shipped `udp_flood_police_first` playbook keeps it for 120 seconds and does not
 require reported ports; here the report's port and the service's allowed ports
-narrow the match. `Status: active` is saved intent that the speaker accepted;
-it is not proof that a router enforces the rule.
+narrow the match. `Status: active` is prefixd's saved intent. It shows neither
+that the speaker holds the rule, which step 3 checks, nor that a router enforces
+it.
 
 In the dashboard, **Reports** lists the event under **History**, **Live** shows
 the active rule during the attack, and **Rules** shows the same match, action
@@ -277,10 +286,10 @@ It does not record a `withdraw` audit entry until deletion completes.
 
 Do not create a second rule, delete the rule on the speaker by hand, edit the
 database or withdraw again to force completion. Repeating the withdrawal while
-it is pending returns `202` with the same operation metadata. Start the speaker
-within the rule's 120-second TTL so that the original withdrawal completes as
-`withdrawn`. A rule that expires first while the operation is pending can
-complete as `expired` instead; both outcomes confirm that the rule is gone.
+it is pending returns `202` with the same operation metadata. The operation
+completes as `withdrawn` even if the rule's TTL passes meanwhile. The other rule
+has no such operation: start the speaker within its 120-second TTL, or it
+expires and is not announced again.
 
 ### A speaker that is down
 
