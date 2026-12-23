@@ -19270,6 +19270,11 @@ mod query_router_validator_boundaries {
         let mut settings = test_settings();
         settings.timers.min_ttl_seconds = min_ttl;
         settings.timers.max_ttl_seconds = max_ttl;
+        std::fs::write(
+            directory.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
         let state = AppState::new(
             settings,
             test_inventory(),

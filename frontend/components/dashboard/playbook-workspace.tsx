@@ -161,11 +161,20 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
       const save = async (draft: ConfigPlaybook[], confirmations: ConfirmedTakeover[]) => {
         try {
-          const saved = await doc.save((revision) => updatePlaybooks(draft, revision, confirmations.length > 0 ? { confirmTakeover: confirmations } : undefined))
+          let warnings: string[] = []
+          const saved = await doc.save(async (revision) => {
+            const response = await updatePlaybooks(draft, revision, confirmations.length > 0 ? { confirmTakeover: confirmations } : undefined)
+            warnings = response.warnings ?? []
+            return response
+          })
 
           if (!saved) return { saved: false }
           setRound((previous) => previous + 1)
-          toast.success("Playbooks saved and reloaded")
+          if (warnings.length > 0) {
+            toast.warning("Playbooks saved with warnings", { description: warnings.join("; ") })
+          } else {
+            toast.success("Playbooks saved and reloaded")
+          }
 
           return { saved: true }
         } catch (error) {

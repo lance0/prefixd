@@ -3299,6 +3299,8 @@ struct ReloadResponse {
     observe_switches: Vec<serde_json::Value>,
     #[serde(default)]
     observe_switches_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     timestamp: String,
 }
 
@@ -3642,6 +3644,9 @@ async fn cmd_reload(
             }
             if !resp.restart_required.is_empty() {
                 println!("Restart required: {}", resp.restart_required.join(", "));
+            }
+            for warning in &resp.warnings {
+                println!("Warning: {}", human_text(warning));
             }
             for line in resp.observe_switches.iter().filter_map(observe_switch_line) {
                 println!("{line}");

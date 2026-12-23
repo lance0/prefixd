@@ -232,6 +232,25 @@ describe("switching to observe", () => {
     expect(screen.getByLabelText("Name")).toHaveValue("renamed")
   })
 
+  it("shows a save warning from the controller", async () => {
+    const loaded = file([playbook("edge")])
+    const warning = "prefixd.yaml could not be read or parsed; playbook limits after the next restart were not checked"
+    setupConfig(loaded)
+    controller.route("PUT", PLAYBOOKS, (request) => {
+      const body = parsePut(request.body)
+      const saved = { ...loaded, playbooks: body.playbooks, revision: "rev-2", warnings: [warning] }
+      controller.route("GET", PLAYBOOKS, () => json(saved))
+      return json(saved)
+    })
+    await openConfig()
+    editPlaybook("edge")
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "renamed" } })
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
+    expect((await screen.findAllByText("Playbooks saved with warnings")).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(warning)).length).toBeGreaterThan(0)
+  })
+
   it("saves a new observing playbook without a takeover confirmation", async () => {
     const loaded = file([playbook("edge")])
     setupConfig(loaded)

@@ -298,8 +298,8 @@ For an [outgoing-only ban](#outgoing-reports), `policy.status` is
 
 A draft goes through the same content checks as that `PUT`, including the
 guardrail settings and what the speaker supports. A draft the `PUT` would refuse
-gets `400` with the same `details.errors`. It needs no `revision`, and it is not
-saved, audited or kept. A draft with missing, null or empty `playbooks` is an
+gets `400` with the same `details.errors`; it returns no `warnings`. It needs no
+`revision`, and it is not saved, audited or kept. A draft with missing, null or empty `playbooks` is an
 error: the preview never falls back to the loaded playbooks. Only an Admin can
 save, but an Operator can test a draft.
 
@@ -5581,11 +5581,21 @@ adds `observe_switches`, one entry per playbook:
   writes nothing. To save, send every such takeover in `confirm_takeover`,
   exactly as reported:
   `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
-- A FlowSpec TTL outside the running limits in the first step of an enforced
-  playbook returns `400 validation_failed`, including on a draft preview.
-  Reload checks both running and on-disk limits and returns `422` on conflict.
-  Neither failure replaces the running playbooks. Observing playbooks only
-  warn.
+- Playbook saves, checks and reload check both the running limits and the
+  limits in `prefixd.yaml` for the next start, using the configured backend's
+  capabilities for the next start and the running speaker's when those are
+  stricter for the same backend. A refusal names which set failed (`running
+  limit` or `after the next restart (prefixd.yaml)`). An issue the running
+  limits already report is not repeated for the next start. A next-start
+  refusal is a warning instead when the running playbooks already have the
+  same issue under those limits, so a repair one playbook at a time or an
+  unrelated edit is not blocked while the file has lower limits; a save that
+  adds a new issue is refused. A FlowSpec TTL conflict is refused against the
+  running limits; the next-start check warns about it, as startup does. Saves
+  and checks return `warnings` for limit issues that only warn under the
+  running or next-start limits, and when `prefixd.yaml` cannot be read or
+  parsed for that check, without quoting the file; the save still succeeds.
+  A draft preview refuses the same errors but returns no warnings.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
   and `loaded_at` are then the running ones. It needs the same Admin role as a save.
@@ -6007,6 +6017,14 @@ alerting keeps the running copy and reports the `alerting` keys in
 `restart_required`; alerting `PUT`s then return `409 conflict_config_revision`
 with `details.reason: "restart_required"`. Add `alerting.yaml` and reload, or
 restart the controller, to recover.
+
+`warnings` lists limit issues for the running limits and issues the next start
+would only warn about, such as a FlowSpec playbook TTL outside the running or
+`prefixd.yaml` limits; a next-start issue whose text the running limits already
+report is not repeated, and a next-start refusal that the running playbooks
+already have under those limits is reported as a warning. It is omitted when
+empty. A playbook that the next start would refuse fails the reload with `422`
+unless that refusal is such an existing issue.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A

@@ -619,12 +619,15 @@ impl AppState {
         matches!(self.settings.mode, crate::config::OperationMode::DryRun)
     }
 
-    /// TTL conflicts with the running limits. The message says so because
-    /// `prefixd.yaml` on disk may already hold other ones.
-    pub(crate) fn running_ttl_errors(&self, books: &Playbooks) -> impl Iterator<Item = String> {
-        books.ttl_errors(&self.settings).map(|error| {
-            format!("{error} (running limit; a change in prefixd.yaml needs a restart)")
-        })
+    /// The limits the next start will use, read from `prefixd.yaml`. A read or
+    /// parse failure is a warning, never a refusal, and never quotes the file,
+    /// which holds secrets.
+    pub(crate) fn next_start_limits(&self) -> std::result::Result<Settings, String> {
+        const WARNING: &str = "prefixd.yaml could not be read or parsed; playbook limits after the next restart were not checked";
+        let content = crate::config::read_required(&self.config_dir.join("prefixd.yaml"))
+            .map_err(|_| WARNING.to_string())?;
+        let (settings, _) = Settings::from_yaml(&content).map_err(|_| WARNING.to_string())?;
+        Ok(settings)
     }
 
     pub fn playbooks_path(&self) -> PathBuf {
@@ -717,11 +720,6 @@ impl AppState {
         );
         let playbooks =
             Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
-        let mut errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
-        errors.extend(self.running_ttl_errors(&playbooks));
-        if !errors.is_empty() {
-            return Err(invalid(playbooks_file, errors.join("; ")));
-        }
         // Match the startup warning for each ignored key.
         let warn_unknown = |name: &str, keys: Vec<String>| {
             for key in keys {
@@ -738,17 +736,19 @@ impl AppState {
         if !errors.is_empty() {
             return Err(invalid(main_file, errors.join("; ")));
         }
-        // Timer and guardrail edits take effect only on restart. The candidate
-        // must also fit the file that will be used then.
-        let errors: Vec<_> = playbooks.ttl_errors(&settings).collect();
-        if !errors.is_empty() {
-            return Err(invalid(
-                playbooks_file,
-                format!(
-                    "with limits from {main_file} on disk: {}",
-                    errors.join("; ")
-                ),
-            ));
+        // Timer, guardrail and blackhole edits take effect only on restart.
+        // The candidate must also fit what the next start refuses, while a
+        // FlowSpec TTL conflict only warns there, as it does at startup. An
+        // issue the running limits already report is not repeated.
+        let checks = playbooks.check_limits_for(
+            &playbooks_guard,
+            &self.settings,
+            Some(&settings),
+            self.announcer.capabilities(),
+        );
+        let next_warnings = checks.next_start_warnings;
+        if !checks.errors.is_empty() {
+            return Err(invalid(playbooks_file, checks.errors.join("; ")));
         }
         warn_unknown(main_file, keys);
         let correlation_file = correlation_content
@@ -908,6 +908,9 @@ impl AppState {
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
+        for warning in &next_warnings {
+            tracing::warn!(%warning, "playbook limit warning after the next restart");
+        }
         let mode_changes = playbooks_guard.mode_changes(&playbooks);
         let observe_switches = playbooks_guard.observe_switches(&playbooks, &mode_changes);
         let observe_switches_incomplete = playbooks_guard.mixes_a_switch(&playbooks);
@@ -963,6 +966,7 @@ impl AppState {
             mode_changes,
             observe_switches,
             observe_switches_incomplete,
+            warnings: checks.warnings,
         }))
     }
 
@@ -1024,6 +1028,9 @@ pub struct ReloadReport {
     pub observe_switches: Vec<crate::config::ObserveSwitch>,
     /// A `PUT` would refuse the same edit, so the list may lack something.
     pub observe_switches_incomplete: bool,
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once.
+    pub warnings: Vec<String>,
 }
 
 /// Why a reload failed. Nothing was published either way.

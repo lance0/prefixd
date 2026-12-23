@@ -1104,6 +1104,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Playbook saves, checks and reloads now check the limits the next start
+  will use.** A playbook that fits the running timers and blackhole limits but
+  not `prefixd.yaml` on disk is refused before it can prevent a restart, with
+  the message naming `after the next restart (prefixd.yaml)`. The next-start
+  check uses the configured backend's capabilities, keeping the running
+  speaker's where they are stricter for the same backend. A next-start refusal
+  becomes a warning when the running playbooks already have the same issue
+  under those limits, so playbooks can be repaired one at a time. FlowSpec TTL
+  conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
+  parsed (including a FIFO or device), a save still succeeds and returns a
+  warning without the file's contents.
 - A late ban no longer creates or extends a rule after its matching unban
   arrived first, including when the ban was waiting for a withdrawal.
 - Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
