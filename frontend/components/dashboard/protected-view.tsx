@@ -17,7 +17,7 @@ import { Card } from "@/components/ui/card"
 import { useSafelist } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { addSafelist, apiErrorMessage, getSafelist, removeSafelist, requestOutcomeUnknown, type Mitigation, type SafelistEntry } from "@/lib/api"
+import { addSafelist, apiErrorMessage, getSafelistFresh, removeSafelist, requestOutcomeUnknown, type Mitigation, type SafelistEntry } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { parseNetwork, widthOf, withoutMapping, type Network } from "@/lib/destination"
 import { effectsOf, protectionOf } from "@/lib/safelist"
@@ -269,7 +269,7 @@ export function ProtectedView() {
     setSaved(null)
     setRemoval(null)
     setUnknown({ prefix, action, check: { kind: "loading" } })
-    void getSafelist().then(
+    void getSafelistFresh().then(
       (entries) => {
         void mutate(entries, { revalidate: false })
         const found = entries.find((entry) => sameNetwork(entry.prefix, prefix))
