@@ -1484,7 +1484,7 @@ running. Viewers can read it; a detector token gets `403`.
 ```json
 {
   "pop": "iad1",
-  "generated_at": "2026-01-18T10:29:30.250Z",
+  "generated_at": "2026-01-18T10:29:30.25Z",
   "start": "2026-01-18T09:30:00Z",
   "end": "2026-01-18T10:30:00Z",
   "window_seconds": 3600,
@@ -1628,7 +1628,7 @@ event, pass its `event_id`.
       "direction": "incoming",
       "vector": "udp_flood",
       "observed_at": "2026-12-22T14:05:00.123456Z",
-      "checked_at": "2026-12-22T14:05:00.131870Z",
+      "checked_at": "2026-12-22T14:05:00.13187Z",
       "playbook": "udp_flood_tuned",
       "playbook_hash": "b1cbcb0e65698fc263766c2692792f42c2b58bd26d029e9ef62db9e7e723e81c",
       "selection": {
@@ -4421,7 +4421,7 @@ start while the announcement is still in flight.
 ```json
 {
   "backend": "rustbgpd",
-  "read_at": "2026-12-21T09:15:00.500Z",
+  "read_at": "2026-12-21T09:15:00.5Z",
   "observation_scope": "retained_local_flow_spec_intent",
   "routes": [
     {

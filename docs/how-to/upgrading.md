@@ -1,5 +1,52 @@
 # Upgrade Guide
 
+## Time text and input
+
+prefixd now uses the jiff library for times. The upgrade needs no migration or
+configuration change, and stored times stay the same.
+
+**Time text.** Parse times instead of comparing their text. These fields now
+leave out trailing zeros of a fraction, so a time can have any number of
+fraction digits up to nine:
+
+| Where | Before | Now |
+| --- | --- | --- |
+| Times that end in `Z` in API responses, WebSocket messages, the generic webhook, audit details and the JSON output of `prefixdctl` | `2026-12-22T10:00:00.120Z` | `2026-12-22T10:00:00.12Z` |
+| Times that end in `+00:00`: mitigations, pending withdrawals, operator accounts, configuration `loaded_at`, and Slack, Teams, Discord, PagerDuty and Opsgenie alerts | `2026-12-22T10:00:00.120+00:00` | Unchanged |
+| Log fields `added_at` and `expires_at` | `2026-12-22 10:00:00.120 UTC` | `2026-12-22T10:00:00.12Z` |
+
+A receiver that checks the generic webhook's signature over the raw body needs
+no change. Page cursors, saved diversions and rollback receipts keep their text
+and work across the upgrade and back. Diversions keep their digits in the API too.
+
+**Event reports.** RFC 3339 times up to 9999-12-30 22:00:00.999999999 UTC are
+still accepted, as are surrounding spaces, one space between date and time, a
+space before the offset, ` UTC` and more than nine fraction digits. An event,
+batch entry, Alertmanager alert or webhook with one of these times is now
+refused:
+
+- a later time, such as `9999-12-31T23:59:59Z`
+- any other text outside RFC 3339 that the old parser happened to read:
+  one-digit parts (`2026-1-2T3:04:05Z`), a sign before a four-digit year
+  (`+2026-…`, `-0001-…`), extra spaces between or inside the date, time and
+  offset (`2026-12-22 10 : 00 : 00Z`, `+02 00`), or a Unicode minus sign (U+2212)
+
+No supported detector is known to write these, but check your own scripts.
+If a detector sends one of these, change its format before the upgrade: a
+refused ban creates no rule. An unban through a generic webhook, and a FastNetMon
+report, are still accepted, with the time of receipt. Stored events with a later
+time stay readable and show `9999-12-30T22:00:00.999999Z`.
+
+A leap second (`23:59:60`) now counts as `23:59:59`; before, PostgreSQL stored
+the next second. An Alertmanager alert whose `startsAt` has one gets a different
+event ID after the upgrade, so its resolve does not find the earlier alert.
+Alertmanager itself never writes one; check your own scripts.
+
+**Queries and other input.** `start` and `end` filters, `expires_at` and
+`expires_at_cap` must be RFC 3339. They no longer accept surrounding spaces, a
+space before the offset, ` UTC` or more than nine fraction digits. An API token
+expiry after 9999-12-30 22:00 UTC now returns `422` instead of `400`.
+
 ## Late detector reports
 
 Give each attack a new ID and keep it for retries and the end. If an end was

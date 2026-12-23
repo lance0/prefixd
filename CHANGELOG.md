@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
+  Some JSON fields now leave out trailing zeros of a fraction, for example
+  `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
+  and a few rare spellings of a report's time are refused.
 - **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
   Accept `attack_already_ended` as a successful response and event outcome.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
@@ -701,6 +705,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **prefixd uses jiff instead of the unmaintained chrono for times.** The stored
+  instants, expiry and leases do not change, and there is no migration. See the
+  [upgrade guide](docs/how-to/upgrading.md#time-text-and-input) for the time text
+  and input that do. chrono stays in the build only for `openidconnect` and
+  `oauth2`, so the RUSTSEC-2026-0543 exception stays too.
 - **A controller restart on Compose refuses reports for about 5 seconds, not 30.**
   prefixd answers new reports with `503` while it drains, so that a load
   balancer can move traffic away. The shipped `configs/prefixd.yaml` and
