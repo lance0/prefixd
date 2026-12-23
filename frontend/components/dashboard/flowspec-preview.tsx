@@ -52,20 +52,8 @@ export interface FlowSpecFields {
   redirect_target?: string
 }
 
-const visiblePorts = 3
-
-export function compactDestinationPorts(ports: number[]): string {
-  return ports.length > visiblePorts
-    ? `${ports.slice(0, visiblePorts).join(", ")} +${ports.length - visiblePorts}`
-    : ports.join(", ")
-}
-
-export function destinationPortTitle(ports: number[]): string | undefined {
-  return ports.length > visiblePorts ? `Destination ports: ${ports.join(", ")}` : undefined
-}
-
 /** Readable match for operators, for example "UDP src 123, 389" or "UDP non-first fragments". */
-export function describeMatch(fields: Omit<FlowSpecFields, "dst_prefix" | "rate_bps">, mode: "full" | "compact" = "full"): string {
+export function describeMatch(fields: Omit<FlowSpecFields, "dst_prefix" | "rate_bps">): string {
   if (fields.action_type === "blackhole") return "all traffic"
   const proto = protocolName(fields.protocol).toUpperCase().replace("ICMPV6", "ICMPv6")
   const parts: string[] = []
@@ -74,7 +62,7 @@ export function describeMatch(fields: Omit<FlowSpecFields, "dst_prefix" | "rate_
 
   if (fields.src_ports?.length) parts.push(`src ${fields.src_ports.join(", ")}`)
 
-  if (fields.dst_ports.length > 0) parts.push(`dst ${mode === "compact" ? compactDestinationPorts(fields.dst_ports) : fields.dst_ports.join(", ")}`)
+  if (fields.dst_ports.length > 0) parts.push(`dst ${fields.dst_ports.join(", ")}`)
 
   if (fields.tcp_flags) parts.push(`flags ${tcpFlagsLabel(fields.tcp_flags)}`)
 

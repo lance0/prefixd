@@ -110,7 +110,7 @@ function sameFields<T extends object>(a: T, b: T): boolean {
 }
 
 /** The same list as last time while its items say the same. The clock asks every second, and most seconds change nothing. */
-function useSteady<T extends object>(list: T[]): T[] {
+export function useSteady<T extends object>(list: T[]): T[] {
   const [held, setHeld] = useState(list)
 
   if (held === list || (held.length === list.length && list.every((item, index) => sameFields(item, held[index])))) return held

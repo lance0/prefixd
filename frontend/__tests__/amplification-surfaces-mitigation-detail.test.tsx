@@ -6,9 +6,10 @@ import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { FlowSpecRuleDialog, toRequest, validateRule, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE } from "@/lib/api"
 import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import { addByHand, itemButton, itemIds } from "./support/list-page"
 import {
   createdAt, fragmentRule, installAmplificationEnvironment, lengthRule, rule, sourcePortRule, validForm,
 } from "./support/amplification-surfaces"
@@ -269,11 +270,9 @@ describe("manual rule dialog", () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
+      router = renderApp(<><RulesView /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Add a custom rule" })
-    act(() => trigger.focus())
-    fireEvent.click(trigger)
+    await addByHand(/^Custom rule/)
     const dialog = await screen.findByRole("dialog", { name: "Add a custom rule" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Destination IP or CIDR/)).toHaveFocus())
@@ -338,8 +337,12 @@ describe("manual rule dialog", () => {
     const subnetRule = rule("cidr-rule", { victim_ip: "203.0.112.0/22", dst_prefix: "203.0.112.0/22", dst_ports: [443] })
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [subnetRule], count: 1, has_more: false, next_cursor: null }))
     signIn(controller, "credentials", operatorResponse("operator"))
-    const list = renderApp(<MitigationsContentLive />, { url: "/mitigations" })
-    expect(await screen.findByRole("link", { name: "203.0.112.0/22" })).toHaveAttribute("href", "/mitigations/cidr-rule")
+    const list = renderApp(<RulesView />, { url: "/mitigations" })
+    await waitFor(() => expect(itemIds()).toEqual(["cidr-rule"]))
+    fireEvent.click(itemButton("cidr-rule"))
+    // No address of its own, so no history: the link goes to the rule.
+    expect(await screen.findByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/mitigations/cidr-rule")
+    expect(document.querySelector('a[href*="ip-history?ip=203.0"]')).toBeNull()
     list.unmount()
     controller.route("GET", "/v1/mitigations/cidr-rule", () => json(subnetRule))
     controller.route("GET", "/v1/reports/incident", () => new Response("# Exact CIDR incident", { headers: { "Content-Type": "text/markdown" } }))

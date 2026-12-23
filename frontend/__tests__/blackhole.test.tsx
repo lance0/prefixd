@@ -5,8 +5,9 @@ import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
+import { addByHand } from "./support/list-page"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -98,16 +99,20 @@ describe("blackhole creation", () => {
   ] as const)("shows the blackhole control to %s only: %s", async (role, visible) => {
     signIn(controller, "credentials", operatorResponse(role))
     await act(async () => {
-      renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+      renderApp(<RulesView />, { url: "/mitigations" })
     })
     await settle()
     await screen.findByText("203.0.113.10")
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
     await settle()
-    expect(screen.queryByRole("button", { name: "Blackhole an address" }) !== null).toBe(visible)
+    const menu = screen.queryByRole("button", { name: "Add by hand" })
+    expect(menu !== null).toBe(role !== "viewer")
 
+    if (!menu) return
+    fireEvent.click(menu)
     // An operator can add a FlowSpec rule, with no blackhole option.
-    if (role === "operator") expect(screen.getByRole("button", { name: "Add a custom rule" })).toBeInTheDocument()
+    expect(await screen.findByRole("menuitem", { name: /^Custom rule/ })).toBeInTheDocument()
+    expect(screen.queryByRole("menuitem", { name: /^Blackhole an address/ }) !== null).toBe(visible)
   })
 
   function fill(label: RegExp, value: string) {
@@ -140,11 +145,9 @@ describe("blackhole creation", () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
+      router = renderApp(<><RulesView /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Blackhole an address" })
-    act(() => trigger.focus())
-    fireEvent.click(trigger)
+    await addByHand(/^Blackhole an address/)
     const dialog = await screen.findByRole("dialog", { name: "Blackhole an address" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Victim IP/)).toHaveFocus())

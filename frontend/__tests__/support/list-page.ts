@@ -22,6 +22,15 @@ export function itemButton(id: string): HTMLElement {
 /** The items of the list, in order. */
 export const itemIds = () => [...document.querySelectorAll<HTMLElement>("[data-item]")].map(({ dataset }) => dataset.item)
 
+/** Chooses a form in the "Add by hand" menu of the Rules page, and answers with the menu's button. */
+export async function addByHand(name: RegExp): Promise<HTMLElement> {
+  const menu = await screen.findByRole("button", { name: "Add by hand" })
+  fireEvent.click(menu)
+  fireEvent.click(await screen.findByRole("menuitem", { name }))
+
+  return menu
+}
+
 /** Types into a search or a filter, and does not wait for the pause. */
 export function typeAndEnter(name: string, value: string) {
   const input = screen.getByRole("searchbox", { name })
