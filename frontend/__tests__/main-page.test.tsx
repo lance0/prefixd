@@ -259,7 +259,8 @@ describe.each(views)("the %s", (view) => {
   })
 
   it("says when a part of the rates is missing", async () => {
-    events = [report("203.0.113.1", { bps: null }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
+    // The chart ends at the last full 10 seconds, so a report must be older than that to be on it.
+    events = [report("203.0.113.1", { bps: null, ingested_at: at(-20) }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
     await open(view)
     expect(await screen.findByText(/1 attack was reported without a rate for a time, so the chart is too low there\./)).toBeInTheDocument()
   })
