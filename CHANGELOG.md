@@ -1640,6 +1640,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+- **FRR does not act on redirect rules.** The
+  [vendor matrix](docs/reference/vendors.md#support-matrix) now says so, from a
+  dated [lab run](docs/reference/qualification/redirect-frr-2026-12-23.md) with
+  FRR 10.7.1.
 
 ## [0.30.0] - 2026-12-20
 
