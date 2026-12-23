@@ -1,4 +1,5 @@
 import type { AuditEntry } from "./api"
+import { actionWords } from "./rule-row"
 
 // The entries of the audit log in the words of the list and the details.
 
@@ -24,6 +25,30 @@ export function actionName(action: string): string {
   const words = action.replaceAll(/[_.]/g, " ")
 
   return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+function ruleAction(value: string): string {
+  return value === "police" || value === "discard" || value === "mark" || value === "blackhole"
+    ? actionWords({ action_type: value, rate_bps: null })
+    : value
+}
+
+function isCleanup({ action, details }: AuditEntry): boolean {
+  return action === "withdraw" && details.operation_id === null &&
+    typeof details.prefix === "string" && typeof details.next_hop === "string" && typeof details.owner === "string"
+}
+
+export function changeName(entry: AuditEntry): string {
+  if (isCleanup(entry)) return "Leftover route removed"
+  const { from_action: from, to_action: to } = entry.details
+
+  return entry.action === "escalate" && typeof from === "string" && typeof to === "string"
+    ? `Escalated from ${ruleAction(from).toLowerCase()} to ${ruleAction(to).toLowerCase()}`
+    : actionName(entry.action)
+}
+
+export function cleanupNote(entry: AuditEntry): string | null {
+  return isCleanup(entry) ? `prefixd removed its own route for ${entry.details.prefix} via ${entry.details.next_hop}. No one requested a withdrawal.` : null
 }
 
 const REFUSALS = new Set(["reject", "reject_rule"])

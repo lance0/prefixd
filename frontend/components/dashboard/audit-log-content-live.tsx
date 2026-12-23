@@ -13,11 +13,11 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { useAuditActions, useAuditLog } from "@/hooks/use-api"
-import { useList, type ListSource } from "@/hooks/use-list"
+import { useList, type ListPage, type ListSource } from "@/hooks/use-list"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { apiErrorMessage, getAllAuditEntries, getAuditLog, type AuditEntry, type AuditQuery } from "@/lib/api"
-import { actionName, CHANGE_CSV, changeCsvRow, isRefusal, reasonOf, subjectOf } from "@/lib/change"
+import { actionName, CHANGE_CSV, changeCsvRow, changeName, cleanupNote, isRefusal, reasonOf, subjectOf } from "@/lib/change"
 import { cn } from "@/lib/utils"
 
 /** The ones that only a link or the details set. */
@@ -39,15 +39,18 @@ function queryOf({ since, ...values }: Values): AuditQuery {
   return { ...Object.fromEntries(Object.entries(values).filter(([, value]) => value !== "")), start: sinceTime(since) }
 }
 
+async function readPage(query: AuditQuery): Promise<ListPage<AuditEntry>> {
+  const { entries, has_more, next_cursor } = await getAuditLog(query)
+
+  return { rows: entries, has_more, next: next_cursor ? () => readPage({ ...query, cursor: next_cursor }) : null }
+}
+
 const sourceOf = (values: Values): ListSource<AuditEntry> => ({
   name: "audit", idOf,
   // A search reads a large part of the log, and few of them can run at the same time.
   interval: 15_000,
-  read: async (limit) => {
-    const { entries, has_more } = await getAuditLog({ ...queryOf(values), limit })
-
-    return { rows: entries, has_more }
-  },
+  // Resolve relative times once for the entire cursor chain.
+  read: (limit) => readPage({ ...queryOf(values), limit }),
 })
 
 const actorOf = (entry: AuditEntry) => entry.actor_id ?? "prefixd"
@@ -63,7 +66,7 @@ function Subject({ entry }: { entry: AuditEntry }) {
 const COLUMNS: Column<AuditEntry>[] = [
   {
     label: "Change", isMain: true, className: "@2xl:w-56",
-    cell: (entry) => <span className={cn("font-medium", isRefusal(entry) && "text-warning")}>{actionName(entry.action)}</span>,
+    cell: (entry) => <span className={cn("font-medium", isRefusal(entry) && "text-warning")}>{changeName(entry)}</span>,
     says: (entry) => `${subjectOf(entry)?.text ?? "everything"}, by ${actorOf(entry)}`,
     after: (entry) => <span className="min-w-0 truncate text-muted-foreground @2xl:hidden"><Subject entry={entry} /></span>,
     below: (entry) => <span className="truncate">{actorOf(entry)}</span>,
@@ -78,13 +81,13 @@ function ChangePanel({ entry, Title, onClose }: PanelProps & { entry: AuditEntry
   const { formatTime } = useTimeFormat()
   const { details, target_id: target, target_type: type, actor_id: actor } = entry
   const subject = subjectOf(entry)
-  const reason = reasonOf(entry)
+  const reason = cleanupNote(entry) ?? reasonOf(entry)
   const next = details.expires_at ?? details.ended_at
   const time = (value: string) => <time dateTime={value} className="block tabular-nums">{formatTime(value)}</time>
   const json = JSON.stringify(details, null, 2)
 
   return (
-    <PanelFrame Title={Title} onClose={onClose} title={actionName(entry.action)} isAddress={false} note={subject?.text ?? "Everything"}>
+    <PanelFrame Title={Title} onClose={onClose} title={changeName(entry)} isAddress={false} note={subject?.text ?? "Everything"}>
       <Statement icon={isRefusal(entry) ? <StatusIcon tone="warn" className="mt-0.5" /> : <ScrollText aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />} lead={reason ?? "No reason was recorded."} rest={null} />
       <dl>
         <Fact icon={UserRound} label="By">
@@ -153,7 +156,10 @@ export function AuditLogContentLive() {
       <PageHeader
         title="Changes"
         note={note}
-        actions={<ExportButton name="audit-log" headers={CHANGE_CSV} read={async () => (await getAllAuditEntries(queryOf(values))).map(changeCsvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} />}
+        actions={<>
+          {list.showLatest ? <Button variant="outline" size="sm" onClick={list.showLatest}>Show latest changes</Button> : null}
+          <ExportButton name="audit-log" headers={CHANGE_CSV} read={async () => (await getAllAuditEntries(queryOf(values))).map(changeCsvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} />
+        </>}
       />
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} label="Search changes" placeholder="Address, name or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
@@ -169,7 +175,6 @@ export function AuditLogContentLive() {
         name="changes" list={list} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         empty={{ title: "No changes are recorded", detail: "Rules that are added or withdrawn, protected addresses and changed settings appear here." }}
         failure={(error) => apiErrorMessage(error, "No recorded change is lost.")}
-        elsewhere="A filter can find them, and the export has them all."
       />
     </WithDetails>
   )

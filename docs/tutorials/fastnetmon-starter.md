@@ -74,12 +74,22 @@ in the dashboard, then run the demo again if you like.
 The demo exits nonzero and names the step if anything didn't happen. It refuses
 to run against a controller that is not in dry-run.
 
+New installations set `reports_end: true` for `fastnetmon` in the sample
+`correlation.yaml`, so prefixd shows the attack as open until FastNetMon's unban.
+prefixd keeps no rule alive: the rule expires at its playbook TTL if the unban
+does not arrive. If FastNetMon stops or loses its ban list without an unban, the
+attack closes at the longer of the two `timers.open_attack_max_age_seconds`
+values: six hours from receipt by default for both police and discard.
+
 ## Send it your own traffic
 
 The kit accepts NetFlow on UDP 2055 and sFlow on UDP 6343. Prefixes and
 thresholds are yours to set:
 
-1. Copy the FastNetMon files, and edit the copies:
+1. The kit's sample `correlation.yaml` keeps `reports_end: true` for
+   `fastnetmon`; if you start from an existing file, add the source and key from
+   the [FastNetMon guide](../how-to/detectors/fastnetmon.md#long-attacks).
+2. Copy the FastNetMon files, and edit the copies:
 
    ```bash
    cp lab/interop/configs/fastnetmon.conf lab/interop/configs/fastnetmon-networks .prefixd/
@@ -92,10 +102,10 @@ thresholds are yours to set:
      threshold and 20-second `ban_time` suit only the demo.
      The 120-second UDP rule covers that demo window. Before increasing
      `ban_time`, [size rule TTLs and quotas](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
-2. Describe the same prefixes in `configs/inventory.yaml`. prefixd creates no
+3. Describe the same prefixes in `configs/inventory.yaml`. prefixd creates no
    rule for an address that no customer there owns. See the
    [inventory reference](../reference/configuration.md#inventoryyaml).
-3. In `.env`, change the `COMPOSE_FILE` line and add the others. Put the
+4. In `.env`, change the `COMPOSE_FILE` line and add the others. Put the
    address of this machine that your routers can reach in place of
    `192.0.2.50`:
 
@@ -106,7 +116,7 @@ thresholds are yours to set:
    FASTNETMON_LISTEN=192.0.2.50
    ```
 
-4. Apply the changes, then point your router's flow export at that address:
+5. Apply the changes, then point your router's flow export at that address:
 
    ```bash
    docker compose up -d --wait --no-build --force-recreate prefixd-rustbgpd fastnetmon
