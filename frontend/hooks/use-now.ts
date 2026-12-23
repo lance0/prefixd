@@ -28,6 +28,8 @@ export interface LiveRules {
   askedAt: number
   /** Monotonic browser clock. */
   receivedAt: number
+  /** Monotonic browser clock when the read that produced this answer started. */
+  requestedAt: number
 }
 
 /**
@@ -62,7 +64,7 @@ async function fetchLiveRules(): Promise<LiveRules> {
   const receivedAt = performance.now()
 
   // Worked out afterwards, because the first answer sets the clock.
-  return { mitigations: Array.from(next.values(), (row) => row.mitigation), askedAt: controllerNow() - (receivedAt - startedAt), receivedAt }
+  return { mitigations: Array.from(next.values(), (row) => row.mitigation), askedAt: controllerNow() - (receivedAt - startedAt), receivedAt, requestedAt: startedAt }
 }
 
 const lastStates = new WeakMap<Mitigation, RuleState>()
