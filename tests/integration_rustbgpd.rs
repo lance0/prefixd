@@ -290,16 +290,17 @@ mod keepalive {
             .await
             .unwrap();
         let leases = speaker.injection_leases().unwrap();
-        let period = Duration::from_secs(5) / 3;
+        // The lease was renewed at most one period ago, so two are left.
+        let left = Duration::from_secs(5) * 2 / 3;
         proxy.freeze.send(false).unwrap();
         proxy.frozen.await.unwrap();
-        timeout(period, async {
+        timeout(left, async {
             // No RPC drives detection. The first renewal must redial.
             proxy.closed.await.unwrap();
             assert!(leases.renew_lease(owner, generation, 5).await.unwrap());
         })
         .await
-        .expect("idle connection survived a renewal period or renewal was late");
+        .expect("the idle connection survived or the renewal was too late for the lease");
         let current = leases.observe_lease(owner).await.unwrap().unwrap();
         assert_eq!(current.generation, generation);
         assert!(current.remaining_ms > 0);

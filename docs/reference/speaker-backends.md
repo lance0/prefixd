@@ -317,14 +317,17 @@ persistent target ownership; socket recreation and credential rotation do not.
 On HTTPS, prefixd sends HTTP/2 keepalive pings even when idle. Without leases
 the interval is 10 seconds and the reply timeout is 5 seconds. With leased
 FlowSpec or blackholes, the interval is one tenth of `blackhole.lease_seconds`
-(up to 10 seconds) and the timeout is half the interval. Some gRPC proxies
-close connections that ping too often (`too_many_pings`). Check the proxy's
-minimum interval and whether it allows idle pings.
+(up to 10 seconds) and the timeout is half the interval, at least 500 ms.
+Some gRPC proxies close connections that ping too often (`too_many_pings`),
+which interrupts calls again and again. A proxy built on grpc-go allows one
+ping in five minutes by default and none while idle: lower its minimum
+(`MinTime`) below the interval and set `PermitWithoutStream`.
 
 At the shortest lease (5 seconds), a silent drop takes up to 500 ms until
-the next ping plus 250 ms for its timeout, apart from scheduling delays.
-The next call opens a new connection. That leaves about 917 ms of one
-renewal period for a retry, TLS handshake and reply. A call already in flight
+the next ping plus 500 ms for its timeout, apart from scheduling delays.
+The next call opens a new connection. That leaves about 650 ms of one
+renewal period for a retry, TLS handshake and reply. A peer that regularly
+takes longer than 500 ms to answer needs a longer lease. A call already in flight
 can fail. A slow reconnect or a continuing outage can still let a lease
 expire. The controller logs loss on redial and recovery after the TLS handshake.
 

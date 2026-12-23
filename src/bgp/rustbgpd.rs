@@ -187,13 +187,14 @@ impl RustBgpdAnnouncer {
             Transport::Tls(endpoint, tls) => {
                 let target = host_port(&tls.uri);
                 // tonic applies HTTP/2 settings above the custom connector, with
-                // its own Tokio timer. Leave more than half a renewal period for
-                // redial and the RPC even at the minimum five-second lease.
+                // its own Tokio timer. The reply timeout covers a distant peer or a
+                // short stall and still leaves a third of a renewal period for
+                // redial and the RPC at the minimum five-second lease.
                 let interval =
                     Duration::from_millis(u64::from(lease_seconds.unwrap_or(100).min(100)) * 100);
                 let endpoint = endpoint
                     .http2_keep_alive_interval(interval)
-                    .keep_alive_timeout(interval / 2)
+                    .keep_alive_timeout((interval / 2).max(Duration::from_millis(500)))
                     .keep_alive_while_idle(true);
                 // tonic redials on demand. A new dial after a successful one is
                 // the first signal it exposes that the previous connection died.
