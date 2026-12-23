@@ -33,6 +33,46 @@ impl TokenExpiryCounts {
     pub(crate) const WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(14);
 }
 
+/// A paired end identifies the unban event. An attack_ends row stores only
+/// the ban UUID and cause, including when the unban had no external ID.
+#[derive(Clone, Copy)]
+pub enum DetectorEnd {
+    Paired(Uuid),
+    Recorded,
+}
+
+pub struct BanAdmission {
+    pub control: AutomationControl,
+    pub previous: Option<AttackEvent>,
+    pub end: Option<DetectorEnd>,
+    pub outgoing: Option<String>,
+}
+
+impl BanAdmission {
+    /// Only a new or recoverable ban needs an end lookup. Use the original
+    /// receipt and destination, never replacement values on a retry.
+    pub(crate) fn candidate<'a>(&'a self, input: &'a AttackEvent) -> Option<&'a AttackEvent> {
+        if self.control.paused || self.outgoing.is_some() {
+            return None;
+        }
+        let event = match &self.previous {
+            Some(row)
+                if row.recoverable()
+                    && row.ban_admission_pop.as_ref() == Some(&self.control.pop) =>
+            {
+                row
+            }
+            Some(_) => return None,
+            None => input,
+        };
+        event
+            .external_event_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|_| event)
+    }
+}
+
 /// Which source-owned rules to consider for a detector operation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LiveRules {
@@ -403,12 +443,16 @@ pub trait RepositoryTrait: Send + Sync {
     /// external ID, the latest ban event of that ID, in one budget phase. The
     /// event row is locked first, so a COMMIT still in flight for it is settled
     /// before the pause state is read. Nothing stays locked afterwards.
-    async fn begin_ban_admission(
+    async fn begin_ban_admission(&self, pop: &str, input: &AttackEvent) -> Result<BanAdmission>;
+    /// Commit the late answer and audit together under the same lifecycle
+    /// lock as the admission read.
+    async fn store_ended_ban(
         &self,
-        pop: &str,
-        source: &str,
-        external_id: Option<&str>,
-    ) -> Result<(AutomationControl, Option<AttackEvent>)>;
+        event: &AttackEvent,
+        stored: bool,
+        audit: &AuditEntry,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
     /// Store a ban as `paused`, or finish its `stored` row that way, in one
     /// fenced transaction that holds the pause to COMMIT (ADR 039 section 2).
     /// `AutomationChanged` when the POP is no longer paused; `BanAdmissionChanged`
@@ -545,13 +589,12 @@ pub trait RepositoryTrait: Send + Sync {
         now: DateTime<Utc>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
-    /// Rules that open attacks of `pop` and `mode` received after `opened_after`
-    /// lost since `since`: how many, and the `limit` that ended last.
+    /// Rules that attacks of `pop`, open under `policy`, lost since `since`: how
+    /// many, and the `limit` that ended last.
     async fn lost_rules(
         &self,
         pop: &str,
-        mode: crate::config::OperationMode,
-        opened_after: DateTime<Utc>,
+        policy: &crate::domain::AttackPolicy,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
         limit: u32,

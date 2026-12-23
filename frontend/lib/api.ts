@@ -902,7 +902,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "unban_deferred", "paused", "not_recorded",
+  "no_active_mitigation", "attack_already_ended", "unban_deferred", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
+  Accept `attack_already_ended` as a successful response and event outcome.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that
@@ -816,6 +818,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checks and its confirmation are the same as before.
   - The rules that the speaker holds moved from the inventory page to
     **System**, below the running settings.
+- **Access and System have the new look.**
+  - **Access** is one page for people, directory accounts and API tokens. It
+    names the tokens that are about to expire or that expired in use, and
+    **Show** lists who can change rules or what has no use recorded for 30
+    days. The search also finds what somebody created.
+  - The details of a person say what the role may do, how to take the access
+    away, and which tokens that person made; those keep working after the
+    account is deleted. Rotating and revoking a token moved to its details.
+    Every confirmation, role check and one-time secret is the same.
+  - A lost answer to adding or deleting an account, to a new password or to
+    creating a token is called unknown, not failed. For a token, the dialog
+    names the one to look for and revoke, because its secret is lost.
+  - **System** answers whether the controller works, what it may do (mode,
+    automation, location), and which speaker and routers it has. Routers are one
+    list with the problems first and how long each session is up. Whatever could
+    not be read says **Not known** or that the read failed.
+  - The last reports of a detector and the search say what came of each report,
+    also for an outgoing attack and an address that no customer owns.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.
@@ -1061,6 +1081,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
   parsed (including a FIFO or device), a save still succeeds and returns a
   warning without the file's contents.
+- A late ban no longer creates or extends a rule after its matching unban
+  arrived first, including when the ban was waiting for a withdrawal.
+- Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
+- Detector unbans release the rule lock between saved withdrawals and before
+  refusal audits. Each withdrawal limits database reads and write preparation
+  to five seconds total. The [13-second unban deadline](docs/reference/api.md)
+  covers all targets together. Unconfirmed withdrawals return
+  `503 withdrawal_incomplete` and reconciliation retries pending operations.
+  A completion COMMIT in progress can still hold the lock past the response.
+- **Standby takeover warns about lost customer protection.** After importing
+  the configured safelist, prefixd checks for customers whose addresses are
+  fully exempt in either address family. An unavailable check only logs a warning.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard

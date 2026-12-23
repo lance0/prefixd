@@ -192,7 +192,9 @@ prefixdctl operators list
 Usernames match `^[A-Za-z0-9_-]{1,64}$`.
 
 An Admin signed in to the dashboard can also create and delete accounts and set
-passwords under **Settings → Access**. In `none` mode that tab is read-only.
+passwords under **Settings → Access**. The details of a person say what the role
+may do and which tokens made with the account still work; those keep working when
+the account is deleted. In `none` mode that page is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
 
@@ -214,27 +216,30 @@ See [API tokens](../reference/cli.md#api-tokens) for listing, revocation and
 rotation.
 
 An Admin signed in to the dashboard can manage tokens under
-**Settings → Access → API tokens**: the table shows each token's scope, bound
-source, POP, creator, creation, last use, expiry and revocation, and can be
-filtered by creator. Times use the display timezone. A state label marks each
-token:
+**Settings → Access → API tokens**. The list shows what each token may do, its
+bound source and POP, its creator, its last use and its state. The details add
+the exact times, in the display timezone, and the buttons to rotate and to
+revoke it. The search finds a token by its name, source, POP or creator.
+**Show** lists only who can change rules, or what has no use
+recorded for 30 days. That does not prove that a token is unused. Each state has
+its words:
 
 | State | Meaning |
 |-------|---------|
-| **Active** | No expiry, or more than 14 days left |
-| **Expires within 14 days** | Replace it before the expiry shown |
-| **Expired · recently used** | Expired, with a use recorded in the last 14 days |
-| **Expired** | Expired, with no use recorded in the last 14 days |
-| **Revoked** | Revoked, whatever its expiry |
+| **Active** | No expiry |
+| **Expires in …** | Amber with at most 14 days left: replace it before then |
+| **Expired … ago**, red | An ingest token with a use recorded in the last 14 days |
+| **Expired … ago** | Amber for 14 days after the expiry, then gray |
+| **Revoked by …** | Revoked, whatever its expiry; folded away below the others |
 
 Expired ingest tokens that were recently used come first, then tokens that
 expire soon, earliest first. An expired ingest token that was recently used is a
 possible detector outage, not proof of lost events: check that the detector can
 still deliver. A missing last use does not mean a token is unused.
 
-A notice above the table counts tokens that expire within 14 days or expired at
-most 14 days ago; a recent use alone does not count. The count ignores the
-creator filter and offers to clear it when it hides a warning. The table refreshes every minute
+A notice at the top of the page names the tokens that expire within 14 days or
+expired at most 14 days ago; a recent use alone does not count. It ignores the
+filters and says when they hide such a token. The list refreshes every minute
 and when the window regains focus. If a refresh fails, the last list stays and
 is marked stale; do not read it as all clear. These labels use the browser's
 clock; the controller's clock decides when a token stops working.
@@ -254,7 +259,7 @@ the page origin: set it to an address that reaches the controller API, such as
 the nginx ingress or the controller on port 8080, when the dashboard is served
 without nginx. The dashboard keeps the secret only while that dialog is
 open and asks before closing it uncopied. Revoking asks for confirmation naming
-the token, its source and its last use. The tab needs a signed-in Admin
+the token, its source and its last use. The list needs a signed-in Admin
 session; it is not shown to other roles, mTLS clients or `none` mode, and the
 controller refuses them.
 
@@ -269,7 +274,11 @@ client and confirm delivery. Then **Revoke** the original separately. Until
 then, its original expiry still applies. Last use cannot prove that every
 client switched.
 
-If the outcome is unknown, check the proposed name, creator and
+If the answer to **Create token** is lost, the token may exist and work, but
+nobody has its secret. The dialog names it: look for it in the list, revoke it if
+it is there and yours, and create the new one under another name.
+
+If the outcome of a rotation is unknown, check the proposed name, creator and
 `api_token.create` audit entry (`rotated_from`). A missing row might still
 be in flight. **Retry same request** resends the same name and deadline.
 A definite refusal — controller standby, lost fence, shutting down, rate

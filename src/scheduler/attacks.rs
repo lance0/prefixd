@@ -138,11 +138,13 @@ pub(crate) fn sources_turned_on(
 /// they were on. The caller refuses the change on an error, or it would revive
 /// these attacks. The sources are off, so the ends are right even if the change
 /// does not follow. Call it without the lifecycle lock and the configuration: bans
-/// need both.
+/// need both. `off_at` is a time at which the caller held the configuration and saw
+/// them off: another change can turn them on meanwhile, and later attacks are new.
 pub(crate) async fn end_attacks_of_sources(
     state: &AppState,
     turn: &Turn,
     sources: &HashSet<String>,
+    off_at: DateTime<Utc>,
 ) -> Result<()> {
     let sources: Vec<_> = sources.iter().cloned().collect();
     let scope = AttackScope::OpenOf(opened_after(state), &sources);
@@ -150,6 +152,7 @@ pub(crate) async fn end_attacks_of_sources(
     let now = state.clock.now();
     let ends: Vec<_> = rows
         .into_iter()
+        .filter(|row| row.ingested_at <= off_at)
         .map(|row| (row.event_id, AttackEnd::Setting, now))
         .collect();
     // An unknown COMMIT refuses the change too: the next try finds the ends.
@@ -215,6 +218,7 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
             &state.settings.pop,
             state.is_dry_run(),
             customers,
+            !unanswered_left_out,
             state.clock.now(),
         );
     }
@@ -223,18 +227,13 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
 
 /// Every read applies these ends already, so a failed or unknown write loses
 /// nothing: the next one repeats it.
-async fn store_ends(state: &AppState, turn: &Turn, ends: Vec<AttackEnding>) {
-    let stored = async {
-        state.repo.end_attacks(&ends, Some(turn.held())).await?;
-        let max_age = AttackPolicy::max_age(&state.settings);
-        let now = state.clock.now();
-        (state.repo)
-            .end_aged_attacks(&state.settings.pop, max_age, now, Some(turn.held()))
-            .await
-    };
-    if let Err(error) = stored.await {
-        tracing::warn!(%error, "ends of open attacks were not stored; a later pass repeats it");
-    }
+async fn store_ends(state: &AppState, turn: &Turn, ends: Vec<AttackEnding>) -> Result<()> {
+    state.repo.end_attacks(&ends, Some(turn.held())).await?;
+    let max_age = AttackPolicy::max_age(&state.settings);
+    let now = state.clock.now();
+    (state.repo)
+        .end_aged_attacks(&state.settings.pop, max_age, now, Some(turn.held()))
+        .await
 }
 
 /// Runs only while this controller holds the fence. The alert state lives for
@@ -270,7 +269,9 @@ pub async fn run_open_attacks(state: Arc<AppState>) {
                     if storing.as_ref().is_none_or(|write| write.is_finished()) {
                         let (state, turn) = (state.clone(), turn.clone());
                         storing = Some(tokio::spawn(async move {
-                            store_ends(&state, &turn, ends).await;
+                            if let Err(error) = store_ends(&state, &turn, ends).await {
+                                tracing::warn!(%error, "ends of open attacks were not stored; a later pass repeats it");
+                            }
                         }));
                     }
                 } => {}
@@ -279,5 +280,5 @@ pub async fn run_open_attacks(state: Arc<AppState>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 mod tests;

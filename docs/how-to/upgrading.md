@@ -1,11 +1,21 @@
 # Upgrade Guide
 
+## Late detector reports
+
+Give each attack a new ID and keep it for retries and the end. If an end was
+stored without its ban, reusing its ID for the same source, POP and destination
+within 24 hours now suppresses the new ban. Accept `attack_already_ended` as
+a successful [event response](../reference/api.md#ingest-attack-event) and
+stored outcome, including in exports. Do not retry it. This applies regardless
+of `reports_end` and does not change rules already installed.
+
 ## Open attacks and migration 035
 
 prefixd can now keep an attack open until its detector ends it, show the open
 attacks without a rule and alert on them. **This version only shows and alerts.
-It keeps no rule alive past its TTL.** Rules, deadlines and answers do not
-change, with the feature on or off.
+It keeps no rule alive past its TTL.** An unban that closes a stored attack
+also stops an unfinished ban from creating a rule on retry, even if the
+detector sent a different ID for the unban or none.
 
 **Migration.** Migration 035 adds two nullable columns and one partial index to
 `events`, and the table `attack_ends`. It rewrites no rows, but it reads the table once to build the index
@@ -84,6 +94,10 @@ upgrading. Manual rules on port 0 remain allowed.
 Upgrade the controller before relying on confirmation in the dashboard or
 `prefixdctl`. Run `prefixd --check --config <dir>` and inspect stored safelist
 entries too. Startup warns but still loads a valid empty inventory.
+A standby imports its `prefixd.yaml` safelist only when it takes over. Check
+each standby's file before deployment: an extra prefix can exempt a whole
+customer then. After import, prefixd checks coverage again before becoming
+active. A warning or an unavailable check does not block takeover.
 
 Alert on exit 12 from `prefixdctl reload` or `prefixdctl safelist add`, or
 HTTP `409 protection_loss_unconfirmed`. Both commands require an Admin token
@@ -5539,7 +5553,8 @@ present only with leased FlowSpec or leased blackholes, as in the shipped
 rustbgpd configuration; GoBGP and unleased deployments have none. When it is
 present and `has_leased_intent` is true, its `state` must be `live` and
 `renewal_overdue` false. **Settings → System** in the dashboard shows
-the status, version and POP, but not the mode, backend or lease.
+the status, version, POP, mode, backend and lease in words; the exact fields are
+only in health detail.
 
 `no_established_peer` means the speaker holds the rule, but no router peer
 session is Established, so no router receives it. That is expected where no
@@ -6303,7 +6318,7 @@ rollback cannot tell the two releases' changes apart. Then:
 
    From the controller host, or through an SSH tunnel to that address, sign in
    at `http://localhost`, adding `:$ingress_port` if you changed it, as a
-   local Admin. In **Administration → Users**, delete each account listed as
+   local Admin. In **Settings → Access**, delete each account listed as
    `delete account`, and set a new password for each one listed as
    `reset password` and give it to the account's owner.
    Both end the account's restored sessions. Accounts created after the backup
@@ -6735,7 +6750,7 @@ detailed health during a database outage means the credential store is
 unavailable, even with a session cookie. Public liveness cannot establish
 database or routing health.
 
-In `credentials` mode, sign in to the dashboard, inspect **Administration → API
+In `credentials` mode, sign in to the dashboard, inspect **Settings → Access → API
 tokens**, and confirm **Mitigate now** opens the manual rule form with the
 operator as actor. Exercise a controlled detector ban and unban for each
 integration; in `credentials` mode, also confirm its scoped token cannot read

@@ -1066,11 +1066,12 @@ pub async fn update_correlation_config(
         if ended == Some(loaded_at) || turned_on.is_empty() {
             break guard;
         }
+        let off_at = chrono::Utc::now();
         // Not under the guard: every ban reads this configuration. The checks
         // above then run again.
         drop(guard);
         if let Err(error) =
-            crate::scheduler::end_attacks_of_sources(&state, &turn, &turned_on).await
+            crate::scheduler::end_attacks_of_sources(&state, &turn, &turned_on, off_at).await
         {
             tracing::warn!(target: "prefixd::api::handlers", %error, "the earlier attacks of a source to be turned on were not ended");
             return Ok(AppError(error).into_response());

@@ -238,7 +238,10 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         "message": if matches!(alert.event_type, AlertEventType::OutgoingOnly | AlertEventType::NotOwned) {
             format!("{}: {}", alert.title, alert.victim_ip.as_deref().unwrap_or_default())
         } else if alert.event_type == AlertEventType::AttackUnprotected {
-            format!("{}: {}", alert.title, alert.customer_id.as_deref().unwrap_or("outside inventory"))
+            // The inventory does not limit the length of an ID.
+            let mut message = format!("{}: {}", alert.title, alert.customer_id.as_deref().unwrap_or("outside inventory"));
+            message.truncate(message.floor_char_boundary(130));
+            message
         } else {
             format!("{}: {}", alert.title, alert.message)
         },

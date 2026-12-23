@@ -429,7 +429,7 @@ async fn late_add_rechecks_ownership_after_the_speaker_read() {
         let mut owner = row(&binding, ip);
         let mut first = Box::pin(pass());
         assert!(futures_util::poll!(&mut first).is_pending());
-        tokio::time::timeout(Duration::from_secs(5), speaker.observed.notified())
+        tokio::time::timeout(EVENT_WAIT, speaker.observed.notified())
             .await
             .unwrap();
         match case {

@@ -1,6 +1,7 @@
 "use client"
 
 import { useRef, useState, type ReactElement, type ReactNode } from "react"
+import { detailsOrTitle } from "@/components/dashboard/details"
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -39,7 +40,7 @@ export function ConfirmRemoval({ trigger, title, children, action, onConfirm }: 
   return (
     <AlertDialog open={open} onOpenChange={(next, details) => busy ? details.cancel() : setOpen(next)}>
       <AlertDialogTrigger ref={opener} render={trigger} />
-      <AlertDialogContent finalFocus={() => opener.current ?? document.querySelector("h1")}>
+      <AlertDialogContent finalFocus={() => opener.current ?? detailsOrTitle()}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription className="text-pretty">{children}</AlertDialogDescription>

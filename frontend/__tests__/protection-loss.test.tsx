@@ -364,7 +364,7 @@ describe("reload protection loss confirmation", () => {
       })
     })
     renderApp(<AdminPage />, { url: "/admin" })
-    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }))
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
     expect(within(dialog).getByText("inventory reload would remove most protection")).toBeVisible()
@@ -444,7 +444,7 @@ describe("reload protection loss confirmation", () => {
   it("shows stale state and the current reason from the first refusal", async () => {
     controller.route("POST", "/v1/config/reload", () => refusal("stale-reload", impact(), "empty_inventory", true))
     renderApp(<AdminPage />, { url: "/admin" })
-    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }))
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
     expect(within(dialog).getByRole("status")).toHaveTextContent("The proposal or baseline changed since the last review. The reason and counts below are current.")
@@ -476,7 +476,7 @@ describe("reload protection loss confirmation", () => {
       })
     })
     renderApp(<AdminPage />, { url: "/admin" })
-    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Reload" }))
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
     expect(within(dialog).getByRole("status")).toHaveTextContent("proposal or baseline changed since the last review")

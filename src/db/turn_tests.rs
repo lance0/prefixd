@@ -1,6 +1,6 @@
 //! A write belongs to the turn its inputs were read in. These run it against
 //! PostgreSQL, where it can wait for a lock, for a connection or in COMMIT.
-use super::postgres_server::SharedDatabase;
+use super::postgres_server::{EVENT_WAIT, SharedDatabase};
 use super::*;
 use crate::bgp::GuardedRule;
 use crate::config::{BlackholeConfig, OperationMode, QuotasConfig};
@@ -84,7 +84,7 @@ pub(crate) async fn configure_synchronous_standby(
 
     let probe_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
+        .acquire_timeout(EVENT_WAIT)
         .connect_with(
             pool.connect_options()
                 .as_ref()
@@ -106,7 +106,7 @@ pub(crate) async fn configure_synchronous_standby(
     let mut probe = send_probe();
 
     if expected.is_empty() {
-        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut probe).await;
+        let outcome = tokio::time::timeout(EVENT_WAIT, &mut probe).await;
         match outcome {
             Ok(Ok(result)) => {
                 probe_pool.close().await;
@@ -120,9 +120,7 @@ pub(crate) async fn configure_synchronous_standby(
                 probe.abort();
                 let _ = probe.await;
                 probe_pool.close().await;
-                panic!(
-                    "probe commit did not return within 5 s after resetting synchronous_standby_names"
-                );
+                panic!("probe commit did not return after resetting synchronous_standby_names");
             }
         }
         return;
@@ -154,13 +152,13 @@ pub(crate) async fn configure_synchronous_standby(
             tokio::task::yield_now().await;
         }
     };
-    let pid = match tokio::time::timeout(Duration::from_secs(5), waiting).await {
+    let pid = match tokio::time::timeout(EVENT_WAIT, waiting).await {
         Ok(pid) => pid,
         Err(_) => {
             probe.abort();
             let _ = probe.await;
             probe_pool.close().await;
-            panic!("probe commit did not wait for SyncRep within 5 s for {expected:?}");
+            panic!("probe commit did not wait for SyncRep for {expected:?}");
         }
     };
     let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
@@ -170,7 +168,7 @@ pub(crate) async fn configure_synchronous_standby(
         .unwrap();
     assert!(terminated, "probe backend terminated");
     wait_backend_gone(pool, pid).await;
-    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut probe)
+    let outcome = tokio::time::timeout(EVENT_WAIT, &mut probe)
         .await
         .expect("terminated probe task returns")
         .expect("probe task did not panic");
@@ -199,7 +197,7 @@ pub(crate) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), gone)
+    tokio::time::timeout(EVENT_WAIT, gone)
         .await
         .expect("terminated backend exits");
 }
@@ -225,7 +223,7 @@ pub(crate) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .expect("COMMIT waits for the synchronous standby")
 }
@@ -237,7 +235,7 @@ pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
     let waiting = async {
         loop {
             assert!(
-                started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < EVENT_WAIT,
                 "the writer waits for the lock"
             );
             let waiter: Option<i32> = sqlx::query_scalar(
@@ -253,14 +251,16 @@ pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(3), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
-        .unwrap_or_else(|_| panic!("no statement like {query:?} waited for a lock within 3s"))
+        .unwrap_or_else(|_| {
+            panic!("no statement like {query:?} waited for a lock within {EVENT_WAIT:?}")
+        })
 }
 
 /// Runs `meanwhile` once a statement like `query` waits for a lock, then
-/// returns the writer's result. The wait is shorter than the writer's
-/// five-second lock timeout; a writer that never waits fails at once.
+/// returns the writer's result. A writer that finishes first fails the test
+/// immediately, including when its own lock timeout fires.
 pub(crate) async fn while_waiting<T: std::fmt::Debug>(
     pool: &PgPool,
     query: &str,
@@ -273,7 +273,7 @@ pub(crate) async fn while_waiting<T: std::fmt::Debug>(
         _ = lock_waiter(pool, query) => {}
     }
     meanwhile.await;
-    tokio::time::timeout(Duration::from_secs(10), writer)
+    tokio::time::timeout(EVENT_WAIT, writer)
         .await
         .expect("the writer finishes")
 }
@@ -714,7 +714,7 @@ async fn no_wait_before_commit_outlives_its_limit() {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(3), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .expect("the server ends its wait too");
     barrier.rollback().await.unwrap();

@@ -437,7 +437,6 @@ pub async fn review_automation(
 ) -> Result<Response, StatusCode> {
     require_role(&principal, OperatorRole::Viewer)?;
     let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    let max_age = AttackPolicy::max_age(&state.settings);
     let reads = async {
         let repo = state.repo.clone().for_bounded_reads(deadline)?;
         let pop = &state.settings.pop;
@@ -450,16 +449,10 @@ pub async fn review_automation(
         };
         let lost = match control.paused_at.filter(|_| control.paused) {
             Some(paused_at) => {
-                let now = state.clock.now();
-                repo.lost_rules(
-                    pop,
-                    state.settings.mode,
-                    now - max_age,
-                    paused_at,
-                    now,
-                    REVIEW_EVENTS,
-                )
-                .await?
+                let policy =
+                    AttackPolicy::new(&state.settings, &*state.correlation_config.read().await);
+                repo.lost_rules(pop, &policy, paused_at, state.clock.now(), REVIEW_EVENTS)
+                    .await?
             }
             None => Default::default(),
         };
