@@ -187,12 +187,12 @@ as standby. The controller reports `prefixd_operational_monitoring_enabled`
 `0` from the shutdown signal because it stops publishing operational samples
 during the drain, so controller-derived operational alerts stay quiet for the
 planned stop. `PrefixdDrainStalled` warns when an up target has reported
-draining for 2 minutes, naming the instance that has not exited. The shipped
-`shutdown.drain_timeout_seconds` is 30 seconds, followed by up to 30 seconds
-for open connections to close, which fits inside that window; raise the
-rule's `for` or otherwise tune it if you configure a longer drain. A process
-killed during the drain reports `up=0` and is covered by `PrefixdDown` after
-2 minutes instead.
+draining for 2 minutes, naming the instance that has not exited. The default
+`shutdown.drain_timeout_seconds` is 30 seconds (the shipped Compose configs
+use 5), followed by up to 30 seconds for open connections to close, which fits
+inside that window; raise the rule's `for` or otherwise tune it if you
+configure a longer drain. A process killed during the drain reports `up=0`
+and is covered by `PrefixdDown` after 2 minutes instead.
 
 The leased alert retains `job`, `instance` and `pop`: another healthy controller
 does not hide the affected instance. It stays target-level and independent of

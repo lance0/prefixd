@@ -130,7 +130,7 @@ To rehearse against a stack that already enforces, follow
 Set `mode: dry-run` on line 2 of `configs/prefixd.yaml`, then recreate the
 controller so it reads the edited file, wait up to two minutes for it to answer
 `/v1/health`, and confirm the mode before sending anything. The recreate
-command pauses for about 30 seconds while the controller runs its configured
+command pauses for about 5 seconds while the controller runs its configured
 shutdown drain; the wait starts after it returns.
 
 ```bash
