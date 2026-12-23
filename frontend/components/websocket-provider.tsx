@@ -186,7 +186,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const reconnectAttemptsRef = useRef(0)
   /** Set by an explicit disconnect or unmount; only `connect` clears it. */
   const stoppedRef = useRef(false)
-  /** The feed failed or was closed since it is last open, so frames may have been missed. */
+  /** The feed failed or was closed since it was last open, so frames may have been missed. */
   const gapRef = useRef(false)
   /** This provider has opened the feed at least once; failures before that are not a lost connection. */
   const everOpenedRef = useRef(false)
