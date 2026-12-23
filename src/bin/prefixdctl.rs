@@ -610,6 +610,8 @@ struct HealthResponse {
     /// Playbooks that only observe; empty from controllers without observe mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     observing_playbooks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    playbook_ttl_warnings: Vec<String>,
     /// Controller (prefixd) version, shown as sent; an unreadable one reads as absent.
     #[serde(
         default,
@@ -2130,6 +2132,9 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "Mode: {}",
                 human_text(health.mode.as_deref().unwrap_or("unavailable"))
             );
+            for warning in &health.playbook_ttl_warnings {
+                println!("Playbook TTL warning: {}", human_text(warning));
+            }
             if !health.observing_playbooks.is_empty() {
                 let names: Vec<_> = health
                     .observing_playbooks

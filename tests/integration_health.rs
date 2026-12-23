@@ -132,3 +132,83 @@ async fn health_detail_503_credential_outage_is_typed_and_secret_free() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
     assert_eq!(body["code"], "authentication_required", "{text}");
 }
+
+/// The real binary: only `main` runs the startup gate.
+#[tokio::test]
+async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
+    let ctx = common::TestContext::new().await;
+    // The probe socket closes at the end of the statement.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut settings = ctx.state.settings.clone();
+    settings.http.listen = format!("127.0.0.1:{port}");
+    settings.http.auth.mode = AuthMode::None;
+    let mut books = common::test_playbooks();
+    books.playbooks[0].steps[0].ttl_seconds = 1900;
+    let directory = tempfile::tempdir().unwrap();
+    for (name, yaml) in [
+        ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
+        (
+            "inventory.yaml",
+            serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+        ),
+        ("playbooks.yaml", serde_saphyr::to_string(&books).unwrap()),
+    ] {
+        common::write_yaml(directory.path(), name, &yaml);
+    }
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+        .arg("--config")
+        .arg(directory.path())
+        .env("DATABASE_URL", &settings.storage.connection_string)
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let ready = async {
+        while !reqwest::get(format!("{base}/v1/ready"))
+            .await
+            .is_ok_and(|answer| answer.status().is_success())
+        {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("startup refused the configuration: {status}");
+            }
+            // Another process: nothing here can signal that it is ready.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), ready)
+        .await
+        .expect("the controller became ready");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args(["--api", &base, "status"])
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{text}");
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("Playbook TTL warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    for part in [
+        books.playbooks[0].name.as_str(),
+        "ttl_seconds 1900",
+        "guardrails.max_ttl_seconds 1800",
+    ] {
+        assert!(warnings[0].contains(part), "{text}");
+    }
+    child.kill().await.unwrap();
+}
