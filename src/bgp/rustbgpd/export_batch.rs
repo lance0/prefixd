@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use prost::Message;
 use tonic::Code;
 
-use super::{RustBgpdAnnouncer, decode_export, encode_components, failed, invalid};
+use super::{RustBgpdAnnouncer, decode_export, encode_components, invalid};
 use crate::bgp::{
     EXPORT_PAGE_ROWS, ExportRead, FlowSpecWriter, MAX_EXPORT_KEYS, PeerExport, rustbgpd_pb as pb,
 };
@@ -145,17 +145,17 @@ async fn batch<
     let unique = std::sync::Arc::new(unique);
     let mut walk = Walk::default();
     let mut token = String::new();
-    let mut restarted = false;
+    let mut aborts = super::ReadAborts::new(operation);
     while !unique.is_empty() {
         let (entries, next) = match page(unique.clone(), token).await {
             Ok(response) => response,
-            Err(status) if status.code() == Code::Aborted && !restarted => {
-                restarted = true;
+            Err(status) if status.code() == Code::Aborted && aborts.count == 0 => {
+                aborts.count += 1;
                 walk = Walk::default();
                 token = String::new();
                 continue;
             }
-            Err(status) => return Err(failed(operation, &status)),
+            Err(status) => return Err(aborts.rpc_error(&status)),
         };
         walk.append(&unique, entries)?;
         if next.is_empty() {
@@ -167,6 +167,7 @@ async fn batch<
         token = next;
     }
     let mut outcomes = walk.finish(unique.len())?;
+    aborts.recovered = true;
     let mut results = Vec::with_capacity(positions.len());
     // In reverse order, the first occurrence can move its result; only
     // subsequent uses of the same key need a copy.
