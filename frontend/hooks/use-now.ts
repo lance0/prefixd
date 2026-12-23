@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo } from "react"
-import useSWR from "swr"
+import useSWR, { useSWRConfig } from "swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
@@ -27,14 +27,14 @@ interface LiveRules {
 }
 
 /**
- * When the rules were last read, on the monotonic clock of the browser, also after
- * the reading stopped. It asks for nothing by itself. Still it needs the fetcher:
- * SWR leaves a retry to the first hook of a key, and without one nothing is read.
+ * When the rules were last read, on the monotonic clock of the browser, also after the
+ * reading stopped. Only a look into the cache: a second `useSWR` with this key would
+ * keep SWR from reading the rules again after a failure.
  */
 export function useRulesReadAt(): number | null {
-  const { data } = useSWR("live-rules", fetchLiveRules, { revalidateOnMount: false, revalidateOnFocus: false, revalidateOnReconnect: false })
+  const rules: LiveRules | undefined = useSWRConfig().cache.get("live-rules")?.data
 
-  return data?.receivedAt ?? null
+  return rules?.receivedAt ?? null
 }
 
 const fetchRefusals = async () => ({ ...await getEvents({ outcome: REFUSED_OR_OVER, limit: 1000 }), receivedAt: performance.now() })
