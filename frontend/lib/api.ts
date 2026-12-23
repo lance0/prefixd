@@ -858,7 +858,7 @@ export interface Event {
   outcome_reason?: string | null
   outcome_mitigation_ids?: string[]
   /** Destination admission gaps. Null or absent means not recorded. */
-  port_coverage?: { omitted: number[]; refused: number[]; unknown: number[] } | null
+  port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
   raw_details?: JsonValue
 }
@@ -1503,7 +1503,7 @@ export async function getAllMitigations(params: Omit<NonNullable<Parameters<type
 }
 
 export async function getMitigation(id: string, cache?: RequestCache): Promise<Mitigation> {
-  return fetchApi<Mitigation>(`/v1/mitigations/${id}`, { cache })
+  return fetchApi<Mitigation>(`/v1/mitigations/${encodeURIComponent(id)}`, { cache })
 }
 
 type RawWithdrawalResponse =

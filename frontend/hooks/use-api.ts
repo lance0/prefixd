@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react"
 import { useSWRConfig, type ScopedMutator } from "swr"
 import { useSWR } from "@/hooks/use-swr"
+import { refreshInterval } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { recordControllerTime } from "@/lib/controller-clock"
 
@@ -214,7 +215,7 @@ export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
   const fetcher = () => api.getEvents(params ?? undefined)
 
   return useSWR(key, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
+    refreshInterval: refreshInterval(params?.limit ?? 0),
     revalidateOnFocus: true,
   })
 }
@@ -344,9 +345,9 @@ export function useDiversions() {
 }
 
 /** `limit` is for the reports and for the rules, each. */
-export function useIpHistory(ip: string | null, limit?: number) {
+export function useIpHistory(ip: string | null, limit: number) {
   return useSWR(ip ? ["ip-history", ip, limit] : null, ip ? () => api.getIpHistory(ip, limit) : null, {
-    refreshInterval: REFRESH_INTERVAL,
+    refreshInterval: refreshInterval(limit),
     revalidateOnFocus: true,
   })
 }

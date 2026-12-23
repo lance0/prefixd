@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { GroupsTab } from "@/components/dashboard/correlation/groups-tab"
-import { failure, json, renderApp, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, renderApp, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds } from "./support/list-page"
 import { correlationTools, sampleGroups, setupCorrelation } from "./support/correlation"
 
@@ -83,7 +83,7 @@ describe("GroupsTab", () => {
     expect(screen.getByText("Load more")).toBeInTheDocument()
   })
 
-  it.each([1000, 100])("reads every loaded attack again, since an older one can have ended, %i in one answer", async (most) => {
+  it("reads every loaded attack again, since an older one can have ended", async () => {
     let ended = false
 
     const groups = () => Array.from({ length: 150 }, (_, index) => ({
@@ -92,7 +92,7 @@ describe("GroupsTab", () => {
 
     controller.route("GET", "/v1/signal-groups", ({ query }) => {
       const at = Number(query.get("cursor") ?? 0)
-      const page = groups().slice(at, at + Math.min(most, Number(query.get("limit") ?? 100)))
+      const page = groups().slice(at, at + Number(query.get("limit") ?? 100))
       const hasMore = at + page.length < 150
 
       return json({ groups: page, count: page.length, has_more: hasMore, next_cursor: hasMore ? String(at + page.length) : null })
@@ -106,7 +106,7 @@ describe("GroupsTab", () => {
       await act(() => vi.advanceTimersByTimeAsync(0))
       expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Corroborated")
       ended = true
-      await act(() => vi.advanceTimersByTimeAsync(5000))
+      await act(() => vi.advanceTimersByTimeAsync(15_000))
       expect(itemIds()).toHaveLength(150)
       expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Resolved")
     } finally {
@@ -144,28 +144,42 @@ describe("GroupsTab", () => {
     expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.has("vector"))).toBe(false)
   })
 
-  it("keeps Load more usable while a background poll revalidates loaded pages", async () => {
-    controller.route("GET", "/v1/signal-groups", ({ query }) => {
-      const group = sampleGroups[query.get("cursor") ? 1 : 0]
-
-      return json({ groups: [group], count: 1, next_cursor: group.group_id, has_more: true })
-    })
+  it("loads more while the same list is being read again, and the older answer changes nothing", async () => {
+    const all = Array.from({ length: 250 }, (_, index) => ({ ...sampleGroups[0], group_id: `grp-${index}`, created_at: new Date(Date.UTC(2026, 9, 22) - index * 60_000).toISOString() }))
+    const slow = deferred<Response>()
+    const answer = (limit: number) => json({ groups: all.slice(0, limit), count: limit, next_cursor: "older", has_more: true })
+    let isSlow = false
+    controller.route("GET", "/v1/signal-groups", ({ query }) => (isSlow && query.get("limit") === "100" ? slow.promise : answer(Number(query.get("limit")))))
     vi.useFakeTimers()
 
     try {
       renderApp(<GroupsTab />, { url: "/correlation/groups" })
       await act(() => vi.advanceTimersByTimeAsync(0))
+      isSlow = true
+      const reads = () => controller.calls("GET", "/v1/signal-groups").filter(({ query }) => query.get("limit") === "100").length
+      const before = reads()
+      await act(() => vi.advanceTimersByTimeAsync(5000))
+      expect(reads()).toBe(before + 1)
       fireEvent.click(screen.getByRole("button", { name: "Load more" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(screen.getByText("198.51.100.25")).toBeInTheDocument()
-      const loaded = controller.calls("GET", "/v1/signal-groups").length
-      serveGroups("pending")
-      await act(() => vi.advanceTimersByTimeAsync(5000))
-      expect(controller.calls("GET", "/v1/signal-groups").length).toBeGreaterThan(loaded)
-      expect(screen.getByRole("button", { name: "Load more" })).toBeEnabled()
+      expect(itemIds()).toHaveLength(200)
+      slow.resolve(answer(100))
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      expect(itemIds()).toHaveLength(200)
     } finally {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it("does not say how many are open when that could not be read", async () => {
+    let isBroken = false
+    controller.route("GET", "/v1/signal-groups", ({ query }) => (isBroken && query.get("limit") === "1000" ? failure(500) : json({ groups: sampleGroups, count: 2, next_cursor: null, has_more: false })))
+    const { mutate } = renderApp(<GroupsTab />, { url: "/correlation/groups" })
+    expect(await screen.findByText(/2 are open now\./)).toBeInTheDocument()
+    isBroken = true
+    await act(async () => { await mutate()(() => true).catch(() => {}) })
+    expect(await screen.findByText(/How many are open now is not known\./)).toBeInTheDocument()
+    expect(screen.queryByText(/2 are open now/)).not.toBeInTheDocument()
   })
 })

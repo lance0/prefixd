@@ -5,11 +5,12 @@ import Link from "next/link"
 import { ActorBadge } from "@/components/dashboard/actor-badge"
 import { CopyButton, Fact, Id, MoreLink, PanelFrame, Statement, UnloadedPanel, WithDetails, type PanelProps } from "@/components/dashboard/details"
 import { AddressLinks } from "@/components/dashboard/event-detail-panel"
-import { ExportButton, FilterChip, Filters, List, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
+import { ExportButton, FilterChip, Filters, List, Name, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Address, StatusIcon } from "@/components/dashboard/rule-parts"
 import { EmptyState } from "@/components/dashboard/states"
 import { useTimeFormat } from "@/components/time-zone-provider"
+import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { useAuditActions, useAuditLog } from "@/hooks/use-api"
 import { useList, type ListSource } from "@/hooks/use-list"
@@ -38,14 +39,13 @@ function queryOf({ since, ...values }: Values): AuditQuery {
 }
 
 const sourceOf = (values: Values): ListSource<AuditEntry> => ({
-  name: "audit", idOf, timeOf,
+  name: "audit", idOf,
   // A search reads a large part of the log, and few of them can run at the same time.
   interval: 15_000,
-  read: async (page) => {
-    const query = queryOf(values)
-    const { entries, next_cursor, has_more } = await getAuditLog({ ...query, ...page })
+  read: async (limit) => {
+    const { entries, has_more } = await getAuditLog({ ...queryOf(values), limit })
 
-    return { rows: entries, next_cursor, has_more, start: query.start }
+    return { rows: entries, has_more }
   },
 })
 
@@ -56,19 +56,20 @@ function Subject({ entry }: { entry: AuditEntry }) {
 
   if (!subject) return <span className="text-muted-foreground">Everything</span>
 
-  return subject.isAddress ? <Address className="block truncate font-normal">{subject.text}</Address> : <span className="block truncate" title={subject.text}>{subject.text}</span>
+  return subject.isAddress ? <Address className="block truncate font-normal">{subject.text}</Address> : <Name>{subject.text}</Name>
 }
 
 const COLUMNS: Column<AuditEntry>[] = [
   {
     label: "Change", isMain: true, className: "@2xl:w-56",
     cell: (entry) => <span className={cn("font-medium", isRefusal(entry) && "text-warning")}>{actionName(entry.action)}</span>,
+    says: (entry) => `${subjectOf(entry)?.text ?? "everything"}, by ${actorOf(entry)}`,
     after: (entry) => <span className="min-w-0 truncate text-muted-foreground @2xl:hidden"><Subject entry={entry} /></span>,
     below: (entry) => <span className="truncate">{actorOf(entry)}</span>,
   },
   { label: "About", className: "w-48 max-w-48", cell: (entry) => <Subject entry={entry} /> },
-  { label: "By", className: "w-52 max-w-52 @max-3xl:hidden", cell: (entry) => <span className="block truncate" title={actorOf(entry)}>{actorOf(entry)}</span> },
-  { label: "Reason", className: "max-w-0 @max-4xl:hidden", cell: (entry) => <span className="block truncate text-muted-foreground" title={reasonOf(entry) ?? undefined}>{reasonOf(entry)}</span> },
+  { label: "By", className: "w-52 max-w-52 @max-3xl:hidden", cell: (entry) => <Name>{actorOf(entry)}</Name> },
+  { label: "Reason", className: "max-w-0 @max-4xl:hidden", cell: (entry) => <Name className="text-muted-foreground">{reasonOf(entry) ?? ""}</Name> },
 ]
 
 /** One change, with everything that was recorded about it. */
@@ -129,7 +130,7 @@ function ChangePanelById({ id, ...props }: PanelProps & { id: string }) {
 export function AuditLogContentLive() {
   const { isOperator } = usePermissions()
   const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
-  const { data: actions } = useAuditActions(isOperator)
+  const { data: actions, error: actionsError, mutate: readActions } = useAuditActions(isOperator)
   const list = useList(sourceOf(values), isOperator ? values : null)
   const shown = list.rows?.find((entry) => entry.audit_id === selected)
   const note = "What people, detectors and prefixd itself changed, and why."
@@ -155,15 +156,19 @@ export function AuditLogContentLive() {
       />
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} label="Search changes" placeholder="Address, name or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
-        <SelectFilter label="Change" value={values.action} options={options} onChange={(action) => change({ action })} />
+        <SelectFilter label="Change" value={values.action} options={options} rest={actions ? undefined : actionsError ? "The others could not be read" : "Loading the others…"} onChange={(action) => change({ action })} />
         <SelectFilter label="By" value={values.actor_type} options={ACTOR_OPTIONS} onChange={(actor_type) => change({ actor_type })} />
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />
+        {actionsError && !actions ? (
+          <p role="status" className="col-span-2 flex flex-wrap items-center gap-x-3 text-muted-foreground">The kinds of change could not be read, so the filter has only those in the list.<Button variant="outline" size="sm" onClick={() => { void readActions() }}>Retry</Button></p>
+        ) : null}
         {LINKED.map(([name, label]) => (values[name] ? <FilterChip key={name} label={label} value={values[name]} onRemove={() => change({ [name]: "" })} /> : null))}
       </Filters>
       <List
         name="changes" list={list} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
-        empty={{ title: "No changes yet", detail: "Rules that are added or withdrawn, protected addresses and changed settings appear here." }}
+        empty={{ title: "No changes are recorded", detail: "Rules that are added or withdrawn, protected addresses and changed settings appear here." }}
         failure={(error) => apiErrorMessage(error, "No recorded change is lost.")}
+        elsewhere="A filter can find them, and the export has them all."
       />
     </WithDetails>
   )

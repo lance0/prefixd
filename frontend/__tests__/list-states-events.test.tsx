@@ -34,8 +34,8 @@ interface View {
 const paged = { count: 0, next_cursor: null, has_more: false }
 
 const views: [string, View][] = [
-  ["Reports", { page: () => <EventsContentLive />, path: "/v1/events", url: "/events", filtered: "/events?vector=syn_flood", body: (rows) => ({ events: rows ? paginationEvents.slice(0, 2) : [], ...paged }), name: "reports", empty: "No reports yet", noMatch: "No reports match these filters" }],
-  ["Changes", { page: () => <AuditLogContentLive />, path: "/v1/audit", url: "/audit-log", filtered: "/audit-log?action=withdraw", body: (rows) => ({ entries: rows ? [change] : [], ...paged }), name: "changes", empty: "No changes yet", noMatch: "No changes match these filters" }],
+  ["Reports", { page: () => <EventsContentLive />, path: "/v1/events", url: "/events", filtered: "/events?vector=syn_flood", body: (rows) => ({ events: rows ? paginationEvents.slice(0, 2) : [], ...paged }), name: "reports", empty: "No reports are stored", noMatch: "No reports match these filters" }],
+  ["Changes", { page: () => <AuditLogContentLive />, path: "/v1/audit", url: "/audit-log", filtered: "/audit-log?action=withdraw", body: (rows) => ({ entries: rows ? [change] : [], ...paged }), name: "changes", empty: "No changes are recorded", noMatch: "No changes match these filters" }],
   ["Attacks", { page: () => <GroupsTab />, path: "/v1/signal-groups", url: "/correlation/groups", filtered: "/correlation/groups?status=all", body: (rows) => ({ groups: rows ? sampleGroups : [], ...paged }), name: "attacks", empty: "No attack is open now", noMatch: "No attacks match these filters" }],
   ["One address", { page: () => <IpHistoryPage />, path: "/v1/ip/203.0.113.10/history", url: "/ip-history?ip=203.0.113.10", filtered: "/ip-history?ip=203.0.113.10&show=rules", body: (rows) => ({ ip: "203.0.113.10", customer: null, service: null, mitigations: [], events: rows ? paginationEvents.slice(0, 2) : [] }), name: "entries", empty: "Nothing is recorded for this address", noMatch: "No entries match these filters" }],
 ]

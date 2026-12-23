@@ -1,7 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import EventsPage from "@/app/(dashboard)/events/page"
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { joinRows } from "@/hooks/use-list"
 import { getAllEvents, getEvents, type Event } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, typeAndEnter, windowWidth } from "./support/list-page"
@@ -17,20 +16,23 @@ const rows: Event[] = Array.from({ length: 225 }, (_, index) => ({
 }))
 
 let served = rows
-let failedCursor: string | null = null
+/** An answer of this many rows fails. */
+let failedLimit: string | null = null
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("operator"))
   served = rows
-  failedCursor = null
+  failedLimit = null
   windowWidth(1440)
   controller.route("GET", "/v1/events", ({ query }) => {
-    if (failedCursor !== null && query.get("cursor") === failedCursor) return failure(502)
+    if (failedLimit !== null && query.get("limit") === failedLimit) return failure(502)
     const q = query.get("q")?.toLowerCase() ?? ""
 
     const matching = served.filter((row) =>
       (!query.has("source") || row.source === query.get("source")) &&
       (!query.has("vector") || row.vector === query.get("vector")) &&
+      (!query.has("outcome") || query.get("outcome")!.split(",").includes(row.outcome ?? "not_recorded")) &&
+      (!query.has("start") || Date.parse(row.ingested_at) >= Date.parse(query.get("start")!)) &&
       [row.victim_ip, row.event_id].some((value) => value.toLowerCase().includes(q)))
 
     const offset = Number(query.get("cursor") ?? 0)
@@ -52,6 +54,13 @@ const details = () => screen.findByRole("complementary", { name: "Details" })
 const loadMore = () => fireEvent.click(screen.getByRole("button", { name: "Load more" }))
 const hasRows = (count: number) => waitFor(() => expect(itemIds()).toHaveLength(count))
 
+/** jsdom draws no frame any more, for the tests after this one, when the timer of its next frame never ends. */
+async function endFakeTimers() {
+  await act(() => vi.advanceTimersByTimeAsync(20))
+  vi.clearAllTimers()
+  vi.useRealTimers()
+}
+
 describe("complete event history", () => {
   it("loads 100 tied rows at a time to the last one, and says when there are more", async () => {
     renderEvents()
@@ -67,7 +76,9 @@ describe("complete event history", () => {
     // The button is gone, so the keyboard goes on with the first new row.
     await waitFor(() => expect(itemButton(rows[200].event_id)).toHaveFocus())
     expect(screen.getByRole("columnheader", { name: /^Time/ })).toHaveAttribute("aria-sort", "descending")
-    expect(calls().every((call) => call.query.get("limit") === "100")).toBe(true)
+    // Each time all rows in one answer, so that none of them can be out of date.
+    expect([...new Set(calls().map((call) => call.query.get("limit")))]).toEqual(["100", "200", "300"])
+    expect(calls().every((call) => !call.query.has("cursor"))).toBe(true)
   })
 
   it("asks the server with the filters of the address, for a link and for Back", async () => {
@@ -106,46 +117,180 @@ describe("complete event history", () => {
       expect(window.location.search).toBe("?q=db8%3A%3A225")
       expect(itemIds()).toEqual([rows[224].event_id])
     } finally {
-      vi.clearAllTimers()
-      vi.useRealTimers()
+      await endFakeTimers()
     }
   })
 
   it("keeps the rows when older ones fail, and loads them on the next try", async () => {
-    failedCursor = "100"
+    failedLimit = "200"
     renderEvents()
     await hasRows(100)
     loadMore()
     expect(await screen.findByRole("alert")).toHaveTextContent("The older reports could not be loaded.")
     expect(itemIds()).toHaveLength(100)
-    failedCursor = null
+    failedLimit = null
     loadMore()
     await hasRows(200)
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 
-  it("keeps older rows while the newest are read again, and puts new ones first", async () => {
+  const readAgain = (view: ReturnType<typeof renderEvents>) => act(async () => { await view.mutate()((key) => Array.isArray(key) && key[1] === "list") })
+
+  it("shows a changed result and a late report behind the first 100, with one request", async () => {
     const view = renderEvents()
     await hasRows(100)
     loadMore()
     await hasRows(200)
-    const late = { ...rows[0], event_id: "ffffffff-0000-0000-0000-000000000000", ingested_at: "2026-10-27T10:00:01Z" }
-    served = [late, ...rows]
-    await act(async () => { await view.mutate()((key) => Array.isArray(key) && key[1] === "list") })
-    expect(itemIds()).toHaveLength(201)
-    expect(itemIds().slice(0, 2)).toEqual([late.event_id, rows[0].event_id])
-    expect(calls().at(-1)!.query.has("cursor")).toBe(false)
+    const before = calls().length
+    const late = { ...rows[0], event_id: "late" }
+    served = rows.map((row, index) => (index === 150 ? { ...row, outcome: "mitigated" as const } : row)).toSpliced(170, 0, late)
+    await readAgain(view)
+    expect(calls().slice(before).map(({ query }) => Object.fromEntries(query))).toEqual([{ limit: "200" }])
+    expect(itemIds()).toEqual(served.slice(0, 200).map(({ event_id }) => event_id))
+    expect(itemButton(rows[150].event_id).closest("tr")).toHaveTextContent("Rule added")
+    expect(screen.getByText(/The newest 200 reports. There are older ones./)).toHaveRole("status")
   })
 
-  it("begins again when more came in than one page has, and leaves no gap", async () => {
+  it("shows a report whose result came late and belongs behind the first 100 of a filter", async () => {
+    served = rows.map((row, index) => (index === 180 ? row : { ...row, outcome: "failed" as const }))
+    const view = renderEvents("?outcome=failed")
+    await hasRows(100)
+    loadMore()
+    await hasRows(200)
+    expect(itemIds()).not.toContain(rows[180].event_id)
+    served = rows.map((row) => ({ ...row, outcome: "failed" as const }))
+    await readAgain(view)
+    expect(itemIds()[180]).toBe(rows[180].event_id)
+    expect(itemIds()).toHaveLength(200)
+  })
+
+  it("lets new reports push old ones out, and has no gap however many came", async () => {
     const view = renderEvents()
     await hasRows(100)
     loadMore()
     await hasRows(200)
-    served = [...Array.from({ length: 150 }, (_, index) => ({ ...rows[0], event_id: `f${index}`, ingested_at: "2026-10-27T11:00:00Z" })), ...rows]
-    await act(async () => { await view.mutate()((key) => Array.isArray(key) && key[1] === "list") })
-    expect(itemIds()).toEqual(served.slice(0, 100).map(({ event_id }) => event_id))
+    served = [...Array.from({ length: 250 }, (_, index) => ({ ...rows[0], event_id: `f${index}`, ingested_at: "2026-10-27T11:00:00Z" })), ...rows]
+    await readAgain(view)
+    expect(itemIds()).toEqual(served.slice(0, 200).map(({ event_id }) => event_id))
     expect(screen.getByText(/There are older ones./)).toHaveRole("status")
+  })
+
+  it("ends at 1,000 rows, and says where the others are", async () => {
+    served = Array.from({ length: 1001 }, (_, index) => ({ ...rows[0], event_id: `r${index}` }))
+    const view = renderEvents()
+
+    for (let count = 100; count <= 1000; count += 100) {
+      await hasRows(count)
+
+      if (count < 1000) loadMore()
+    }
+
+    expect(screen.getByText(/The newest 1,000 reports. There are older ones, which this list cannot show. A filter can find them, and the export has them all./)).toHaveRole("status")
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    served = served.slice(0, 1000)
+    await readAgain(view)
+    expect(screen.getByText(/All 1,000 reports./)).toHaveRole("status")
+  }, 30_000)
+
+  it("asks every 5 seconds for 100 rows, and every 15 for more", async () => {
+    vi.useFakeTimers()
+
+    try {
+      renderEvents()
+      await act(() => vi.advanceTimersByTimeAsync(0))
+
+      const requests = async (ms: number) => {
+        const before = calls().length
+        await act(() => vi.advanceTimersByTimeAsync(ms))
+
+        return calls().length - before
+      }
+
+      expect(await requests(15_000)).toBe(3)
+      loadMore()
+      // The wait that was already under way is a short one.
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      expect(itemIds()).toHaveLength(200)
+      expect(await requests(30_000)).toBe(2)
+      expect(asked("limit")).toBe("200")
+    } finally {
+      await endFakeTimers()
+    }
+  })
+
+  it("has no empty message and no buttons of the filter before, while the next one is on its way", async () => {
+    const answers = new Map([["none", deferred<Response>()], ["some", deferred<Response>()]])
+    const list = (events: Event[]) => json({ events, count: events.length, has_more: false, next_cursor: null })
+    controller.route("GET", "/v1/events", ({ query }) => answers.get(query.get("q") ?? "")?.promise ?? list(rows.slice(0, 2)))
+    renderEvents()
+    await hasRows(2)
+    typeAndEnter("Search reports", "none")
+    await waitFor(() => expect(asked("q")).toBe("none"))
+    const table = screen.getByRole("table", { hidden: true })
+    expect(table).toHaveAttribute("inert")
+    expect(screen.getByText("Loading what matches the filters now…")).toHaveRole("status")
+    // J goes to the next row, and none of these can be used.
+    fireEvent.keyDown(document.body, { key: "j" })
+    expect(window.location.search).toBe("?q=none")
+    answers.get("none")!.resolve(list([]))
+    await screen.findByText("No reports match these filters")
+    typeAndEnter("Search reports", "some")
+    await waitFor(() => expect(asked("q")).toBe("some"))
+    expect(screen.queryByText("No reports match these filters")).not.toBeInTheDocument()
+    expect(screen.getByRole("status", { name: "Loading reports" })).toBeInTheDocument()
+    answers.get("some")!.resolve(list(rows.slice(0, 1)))
+    await hasRows(1)
+    expect(screen.getByRole("table")).not.toHaveAttribute("inert")
+  })
+
+  it("says that there were none when an empty list cannot be read again", async () => {
+    served = []
+    const view = renderEvents()
+    await screen.findByText("No reports are stored")
+    controller.route("GET", "/v1/events", () => failure(502))
+    await act(async () => { await view.mutate()((key) => Array.isArray(key) && key[1] === "list").catch(() => {}) })
+    expect(await screen.findByText("No reports when they were last read")).toBeInTheDocument()
+    expect(screen.queryByText("No reports are stored")).not.toBeInTheDocument()
+    expect(screen.getByText("The reports could not be read again.")).toBeInTheDocument()
+  })
+
+  it.each(["first", "last"])("loads more of one filter while another still loads, whose answer comes %s", async (order) => {
+    const slow = deferred<Response>()
+    const other = deferred<Response>()
+    const all = rows.map((row, index) => ({ ...row, source: index % 2 === 0 ? "even" : "odd" }))
+    const list = (events: Event[], limit: number) => json({ events: events.slice(0, limit), count: limit, has_more: events.length > limit, next_cursor: null })
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const limit = Number(query.get("limit"))
+
+      return limit > 100 ? (query.has("source") ? other : slow).promise : list(query.has("source") ? all.filter(({ source }) => source === "even") : all, limit)
+    })
+    renderEvents()
+    await hasRows(100)
+    loadMore()
+    await waitFor(() => expect(asked("limit")).toBe("200"))
+    fireEvent.change(screen.getByRole("combobox", { name: "Detector" }), { target: { value: "even" } })
+    await waitFor(() => expect(itemIds()[1]).toBe(all[2].event_id))
+    const button = screen.getByRole("button", { name: "Load more" })
+    expect(button).not.toHaveAttribute("aria-disabled")
+    button.focus()
+    fireEvent.click(button)
+    await waitFor(() => expect(controller.calls("GET", "/v1/events").filter(({ query }) => query.get("limit") === "200" && query.get("source") === "even")).toHaveLength(1))
+    const answers = [() => slow.resolve(list(all, 200)), () => other.resolve(list(all.filter(({ source }) => source === "even"), 200))]
+
+    if (order === "last") answers.reverse()
+    answers[0]()
+    await settle()
+
+    // The first list has nothing to say here: not that this one is done, and not where the focus goes.
+    if (order === "first") {
+      await act(() => new Promise((done) => { requestAnimationFrame(done) }))
+      expect(button).toHaveAttribute("aria-disabled", "true")
+      expect(button).toHaveFocus()
+    }
+
+    answers[1]()
+    await hasRows(113)
+    await waitFor(() => expect(itemButton(all[200].event_id)).toHaveFocus())
   })
 
   it.each([(id: string) => id, (id: string) => id.toUpperCase()])("opens a UUID deep link that is in no loaded page: %#", async (spell) => {
@@ -181,7 +326,7 @@ describe("complete event history", () => {
     await hasRows(100)
     typeAndEnter("Search reports", "missing")
     const message = (await screen.findByText("No reports match these filters")).parentElement!
-    expect(screen.queryByText("No reports yet")).not.toBeInTheDocument()
+    expect(screen.queryByText("No reports are stored")).not.toBeInTheDocument()
     fireEvent.click(within(message).getByRole("button", { name: "Clear filters" }))
     await hasRows(100)
   })
@@ -222,22 +367,37 @@ describe("complete event history", () => {
     expect(calls().some((call) => call.query.has("q"))).toBe(false)
   })
 
-  it("takes away loaded rows that fall out of the time filter", () => {
-    const at = (minute: number) => ({ id: String(minute), at: new Date(Date.UTC(2026, 9, 27, 10, minute)).toISOString() })
-    const of = { idOf: (row: { id: string }) => row.id, timeOf: (row: { at: string }) => row.at }
-    const known = { rows: [at(9), at(8), at(3), at(2)], next_cursor: "older", has_more: true }
-    const page = { rows: [at(10), at(9), at(8)], next_cursor: "after-8", has_more: true }
-    expect(joinRows({ ...page, start: at(1).at }, known, of)).toMatchObject({ rows: [at(10), at(9), at(8), at(3), at(2)], next_cursor: "older", has_more: true })
-    expect(joinRows({ ...page, start: at(3).at }, known, of)).toMatchObject({ rows: [at(10), at(9), at(8), at(3)], next_cursor: null, has_more: false })
+  it("asks for the time from now on each read, so a report that is too old by now goes", async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 9, 28, 12) })
+
+    try {
+      served = [{ ...rows[0], ingested_at: "2026-10-28T11:59:00Z" }, { ...rows[1], ingested_at: "2026-10-27T12:00:02Z" }]
+      renderEvents("?since=24h")
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      expect(itemIds()).toEqual([rows[0].event_id, rows[1].event_id])
+      expect(screen.getByRole("combobox", { name: "Time" })).toHaveDisplayValue("Last 24 hours")
+      const first = Date.parse(asked("start")!)
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      expect(Date.parse(asked("start")!) - first).toBe(5_000)
+      expect(itemIds()).toEqual([rows[0].event_id])
+    } finally {
+      await endFakeTimers()
+    }
   })
 
-  it("asks for the time from now on each read", async () => {
-    renderEvents("?since=24h")
-    await screen.findByRole("combobox", { name: "Time" })
-    await waitFor(() => expect(calls().some((call) => call.query.has("start"))).toBe(true))
-    const start = Date.parse(calls().find((call) => call.query.has("start"))!.query.get("start")!)
-    expect(Math.abs(Date.now() - start - 86_400_000)).toBeLessThan(60_000)
-    expect(screen.getByRole("combobox", { name: "Time" })).toHaveDisplayValue("Last 24 hours")
+  it("keeps a long name of a detector on one line, and tells the rows apart for a screen reader", async () => {
+    const source = `net\u202eflow-${"x".repeat(240)}`
+    served = [{ ...rows[0], source }, { ...rows[1], victim_ip: rows[0].victim_ip, ingested_at: "2026-10-27T09:00:00Z" }]
+    renderEvents()
+    await hasRows(2)
+    const name = screen.getAllByText(source).find((element) => element.tagName === "BDI")!
+    expect(name).toHaveClass("truncate")
+    expect(name).toHaveAttribute("title", source)
+    const names = itemIds().map((id) => itemButton(id ?? "").textContent)
+    expect(names[1]).toMatch(/^2001:db8::1, UDP flood, all, .*09:00:00/)
+    expect(new Set(names).size).toBe(2)
+    fireEvent.click(itemButton(rows[0].event_id))
+    expect(within(await details()).getAllByText(source).every((element) => element.tagName === "BDI")).toBe(true)
   })
 })
 
@@ -248,7 +408,7 @@ describe("complete event CSV", () => {
     const calls = controller.calls("GET", "/v1/events")
     expect(calls).toHaveLength(2)
     expect(calls[1].query.get("cursor")).toBe("1000")
-    expect(calls.every((call) => call.query.get("source") === "all" && call.query.get("q") === "DB8")).toBe(true)
+    expect(calls.every((call) => call.query.get("source") === "all" && call.query.get("q") === "DB8" && call.query.get("vector") === "udp_flood")).toBe(true)
   })
 
   it("keeps timestamp microseconds when validating descending rows", async () => {

@@ -227,7 +227,7 @@ describe("SignalGroupDetailPage", () => {
     expectUnknownRequirement()
 
     // No mitigation - open status explanation
-    expect(fact("Rule")).toHaveTextContent("No ruleOne is added when enough detectors report the attack.")
+    expect(fact("Rule")).toHaveTextContent("No linked ruleLimits and the rules that are there decide too, also when enough detectors agree.")
   })
 
   it("renders expired group with appropriate explanation", async () => {
@@ -242,7 +242,7 @@ describe("SignalGroupDetailPage", () => {
     expectUnknownRequirement()
 
     // No mitigation - expired explanation
-    expect(fact("Rule")).toHaveTextContent("No ruleThe time for more reports ended before enough detectors agreed.")
+    expect(fact("Rule")).toHaveTextContent("No linked ruleThe time for more reports ended before enough detectors agreed.")
   })
 
   it("does not say that detectors disagreed when an expired group was corroborated", async () => {

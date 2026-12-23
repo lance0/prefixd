@@ -59,18 +59,17 @@ function Rates({ event }: { event: Event }) {
   )
 }
 
-/** The destination ports that got no rule. */
+/** The destination ports that this report got no rule for, and those where nobody knows. */
 function PortGaps({ event }: { event: Event }) {
   const { omitted, refused, unknown } = event.port_coverage ?? { omitted: [], refused: [], unknown: [] }
-
-  const gaps = [["Left out by the playbook", omitted], ["Refused", refused], ["Unknown, after a server error", unknown]] as const
-
-  if (gaps.every(([, ports]) => ports.length === 0)) return null
+  const line = (label: string, ports: number[]) => (ports.length > 0 ? <span className="block font-medium text-warning tabular-nums">{label}: {ports.join(", ")}</span> : null)
 
   return (
-    <Fact icon={ListTree} label="Without a rule">
-      {gaps.map(([label, ports]) => (ports.length > 0 ? <span key={label} className="block font-medium text-warning tabular-nums">{label}: {ports.join(", ")}</span> : null))}
-    </Fact>
+    <>
+      {omitted.length + refused.length > 0 ? <Fact icon={ListTree} label="Without a rule">{line("Left out by the playbook", omitted)}{line("Refused", refused)}</Fact> : null}
+      {unknown.length > 0 ? <Fact icon={ListTree} label="Rule not known">{line("After a server error", unknown)}<span className="block text-muted-foreground">These ports can have a rule.</span></Fact> : null}
+      {event.port_coverage?.port_zero_reported ? <Fact icon={ListTree} label="Port 0">Port 0 was reported (fragments or unknown ports).<span className="block text-muted-foreground">Rules with destination ports don&apos;t cover later fragments.</span></Fact> : null}
+    </>
   )
 }
 
@@ -98,7 +97,8 @@ function Observed({ id }: { id: string }) {
 
   return (
     <section aria-label="Observed only">
-      <Heading>Observed only, nothing was done</Heading>
+      <Heading>What observing playbooks would have done</Heading>
+      <p className="mb-3 text-muted-foreground">These playbooks only observe, so they did nothing. Another one can still have acted.</p>
       <ul className="space-y-3">
         {data.map((rule) => (
           <li key={`${rule.observation_id} ${rule.sequence}`} className="flex gap-2">
@@ -140,7 +140,7 @@ export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event
   const rules = event.outcome_mitigation_ids ?? []
 
   return (
-    <PanelFrame Title={Title} onClose={onClose} title={event.victim_ip} note={`${event.action === "unban" ? "End of" : "Report of"} ${/^[A-Z]{2}/.test(vectorName(event.vector)) ? vectorName(event.vector) : vectorName(event.vector).toLowerCase()} by ${event.source}`}>
+    <PanelFrame Title={Title} onClose={onClose} title={event.victim_ip} note={<>{event.action === "unban" ? "End of" : "Report of"} {/^[A-Z]{2}/.test(vectorName(event.vector)) ? vectorName(event.vector) : vectorName(event.vector).toLowerCase()} by <bdi>{event.source}</bdi></>}>
       <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={sentence} rest={event.outcome_reason} />
       <dl>
         {rules.length > 0 ? (
@@ -150,7 +150,7 @@ export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event
         ) : null}
         <PortGaps event={event} />
         <Fact icon={Crosshair} label="Attack">{vectorName(event.vector)}</Fact>
-        <Fact icon={Radar} label="Detector">{event.source}</Fact>
+        <Fact icon={Radar} label="Detector"><bdi>{event.source}</bdi></Fact>
         <Fact icon={Network} label="Protocol">{event.protocol === null ? <span className="text-muted-foreground">Not reported</span> : protocolName(event.protocol)}</Fact>
         <Fact icon={ListTree} label="To ports">{ports.length > 0 ? <span className="tabular-nums">{ports.join(", ")}</span> : <span className="text-muted-foreground">Not reported</span>}</Fact>
         {sourcePorts === null ? null : (
@@ -177,16 +177,40 @@ export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event
   )
 }
 
+/** An address as a rule or a report has it, which can be a network with one address. */
+export const isSameAddress = (victim: string, address: string) => victim === address || victim === `${address}/${address.includes(":") ? 128 : 32}`
+
+/** For a link on the page of one address to something about another one. */
+export function OtherAddressPanel({ id, name, address, ...props }: PanelProps & { id: string; name: "rule" | "report"; address: string }) {
+  const history = address === "any" ? null : addressHref(address)
+  const href = history ? `${history}&id=${encodeURIComponent(id)}` : name === "rule" ? `/mitigations/${encodeURIComponent(id)}` : `/events?id=${encodeURIComponent(id)}`
+
+  return (
+    <PanelFrame {...props} title="Another address" isAddress={false} note={<span className="font-mono text-xs">{id}</span>}>
+      <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`This link is to a ${name} that is not about this address.`} rest={address === "any" ? "The rule is for any address." : <>The {name} is about <span className="font-mono text-[13px] wrap-anywhere">{address}</span>.</>} />
+      <MoreLink icon={name === "rule" ? Zap : Radar} href={href}>Open the {name}{history ? " there" : ""}</MoreLink>
+    </PanelFrame>
+  )
+}
+
+interface EventPanelByIdProps extends PanelProps {
+  id: string
+  /** The address of the page, if it is about one. */
+  address?: string
+}
+
 /** A report that is in no loaded list, such as from a link. */
-export function EventPanelById({ id, Title, onClose }: PanelProps & { id: string }) {
+export function EventPanelById({ id, address, Title, onClose }: EventPanelByIdProps) {
   const { data, error, mutate } = useEvents({ q: id, limit: 1 })
   const event = data?.events.find(({ event_id }) => event_id === id.toLowerCase())
+
+  if (event && address !== undefined && !isSameAddress(event.victim_ip, address)) return <OtherAddressPanel id={id} name="report" address={event.victim_ip} Title={Title} onClose={onClose} />
 
   if (event) return <EventDetailPanel event={event} Title={Title} onClose={onClose} />
 
   return (
     <UnloadedPanel
-      Title={Title} onClose={onClose} name="report" id={id} error={error} onRetry={() => { void mutate() }}
+      Title={Title} onClose={onClose} name={address === undefined ? "report" : "entry"} id={id} error={error} onRetry={() => { void mutate() }}
       isMissing={data !== undefined} missing="It may be older than what is kept, or was refused before it was stored."
     />
   )

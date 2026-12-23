@@ -4,7 +4,7 @@ import { useMemo } from "react"
 import Link from "next/link"
 import { WithDetails } from "@/components/dashboard/details"
 import { EventDetailPanel, EventPanelById } from "@/components/dashboard/event-detail-panel"
-import { ExportButton, Filters, List, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
+import { ExportButton, Filters, List, Name, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
 import { Address } from "@/components/dashboard/rule-parts"
@@ -30,12 +30,11 @@ const timeOf = (event: Event) => event.ingested_at
 
 function sourceOf({ since, ...query }: Record<(typeof FILTERS)[number], string>): ListSource<Event> {
   return {
-    name: "events", idOf, timeOf,
-    read: async (page) => {
-      const start = sinceTime(since)
-      const { events, next_cursor, has_more } = await getEvents({ ...queryOf(query), start, ...page })
+    name: "events", idOf,
+    read: async (limit) => {
+      const { events, has_more } = await getEvents({ ...queryOf(query), start: sinceTime(since), limit })
 
-      return { rows: events, next_cursor, has_more, start }
+      return { rows: events, has_more }
     },
   }
 }
@@ -47,12 +46,12 @@ const queryOf = (query: Pick<EventQuery, "q" | "outcome" | "vector" | "source">)
 const columnsOf = (names: Names): Column<Event>[] => [
   { label: "Result", className: "w-60", cell: (event) => <ReportResult event={event} /> },
   {
-    label: "Address", isMain: true, cell: (event) => <Address>{event.victim_ip}</Address>,
+    label: "Address", isMain: true, cell: (event) => <Address>{event.victim_ip}</Address>, says: (event) => `${vectorName(event.vector)}, ${event.source}`,
     after: (event) => <span className="truncate text-muted-foreground @max-2xl:hidden">{names.byAddress.get(event.victim_ip)?.service}</span>,
     below: (event) => <><ReportResult event={event} /><span className="shrink-0"><ReportRate event={event} /></span></>,
   },
-  { label: "Attack", className: "w-40 whitespace-nowrap @max-3xl:hidden", cell: (event) => vectorName(event.vector) },
-  { label: "Detector", className: "w-36 whitespace-nowrap @max-4xl:hidden", cell: (event) => event.source },
+  { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: (event) => <Name>{vectorName(event.vector)}</Name> },
+  { label: "Detector", className: "w-36 max-w-36 @max-4xl:hidden", cell: (event) => <Name>{event.source}</Name> },
   { label: "Confidence", className: "w-28 text-right tabular-nums @max-5xl:hidden", cell: (event) => <Confidence value={event.confidence} /> },
   { label: "Reported rate", className: "w-36 text-right", cell: (event) => <ReportRate event={event} /> },
 ]
@@ -85,8 +84,9 @@ export function EventsContentLive() {
       </Filters>
       <List
         name="reports" list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
-        empty={{ title: "No reports yet", detail: "They appear here as soon as a detector sends one." }}
+        empty={{ title: "No reports are stored", detail: "They appear here as soon as a detector sends one." }}
         failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
+        elsewhere="A filter can find them, and the export has them all."
         note={<>Reports that were refused before they were stored are only in {isOperator ? <Link href="/audit-log?action=reject" className="text-foreground underline underline-offset-4">Changes</Link> : "Changes, which needs the operator role"}.</>}
       />
     </WithDetails>

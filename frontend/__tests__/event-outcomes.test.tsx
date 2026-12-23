@@ -51,10 +51,11 @@ async function openReport(id: string) {
 
 describe("event outcomes", () => {
   it.each([
-    ["mitigated", { omitted: [9], refused: [1, 3, 5], unknown: [80] }, ["Left out by the playbook: 9", "Refused: 1, 3, 5", "Unknown, after a server error: 80"], "Rule added, not for all ports"],
+    ["mitigated", { omitted: [9], refused: [1, 3, 5], unknown: [80] }, ["Left out by the playbook: 9", "Refused: 1, 3, 5", "After a server error: 80"], "Rule added, not for all ports"],
     ["extended", { omitted: [], refused: [123], unknown: [] }, ["Refused: 123"], "Rule extended, not for all ports"],
     ["dry_run", { omitted: [80, 90], refused: [], unknown: [] }, ["Left out by the playbook: 80, 90"], "Dry run, not for all ports"],
-    ["failed", { omitted: [], refused: [], unknown: [443] }, ["Unknown, after a server error: 443"], "Failed, ports unknown"],
+    ["failed", { omitted: [], refused: [], unknown: [443] }, ["After a server error: 443"], "Failed, ports unknown"],
+    ["mitigated", { omitted: [], refused: [], unknown: [443] }, ["After a server error: 443"], "Rule added, ports unknown"],
   ] as const)("shows recorded port gaps for %s without interpreting outcome text", async (outcome, coverage, labels, marker) => {
     const events = [
       { ...rows[0], outcome, port_coverage: coverage, outcome_reason: "Controller explanation" },
@@ -70,7 +71,25 @@ describe("event outcomes", () => {
 
     for (const id of [rows[1].event_id, rows[2].event_id, "covered"]) expect(rowOf(id)).not.toHaveTextContent(/not for all ports|ports unknown/)
     expect(panel.getByText("Controller explanation")).toBeVisible()
-    expect(panel.getAllByText(/^(Left out by the playbook|Refused|Unknown, after a server error):/).map(el => el.textContent)).toEqual(labels)
+    expect(panel.getAllByText(/^(Left out by the playbook|Refused|After a server error):/).map(el => el.textContent)).toEqual(labels)
+    // Nobody knows that a port has no rule when the answer about it was lost.
+    expect(panel.queryAllByText("Without a rule")).toHaveLength(coverage.omitted.length + coverage.refused.length > 0 ? 1 : 0)
+
+    if (coverage.unknown.length > 0) expect(panel.getByText("Rule not known").closest("div")).toHaveTextContent("These ports can have a rule.")
+  })
+
+  it.each([
+    ["mitigated", "Rule added, not for port 0"], ["extended", "Rule extended, not for port 0"], ["dry_run", "Dry run, not for port 0"],
+    ["guardrail_rejected", "Refused by a limit"], ["failed", "Failed"],
+  ] as const)("says that port 0 was reported, which no rule covers: %s", async (outcome, label) => {
+    const events = [{ ...rows[0], outcome, port_coverage: { omitted: [], refused: [], unknown: [], port_zero_reported: true } }]
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport(rows[0].event_id)
+    // Without a rule there is nothing that covers only a part.
+    expect(within(rowOf(rows[0].event_id)).getAllByText(label)[0]).toBeVisible()
+    expect(panel.getByText("Port 0 was reported (fragments or unknown ports).")).toBeInTheDocument()
+    expect(panel.getByText("Rules with destination ports don't cover later fragments.")).toBeInTheDocument()
   })
 
   it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
@@ -164,7 +183,9 @@ describe("event outcomes", () => {
     controller.route("GET", "/v1/playbooks/observations/rules", ({ query }) => query.get("event_id") === rows[0].event_id ? json({ observations: [observed] }) : json({ error: "no" }, 500))
     renderEvents()
     const panel = await openReport(rows[0].event_id)
-    expect(await panel.findByText("Observed only, nothing was done")).toBeInTheDocument()
+    // A later playbook that is enforced can have added a rule for the same report.
+    expect(await panel.findByText("What observing playbooks would have done")).toBeInTheDocument()
+    expect(panel.getByText("These playbooks only observe, so they did nothing. Another one can still have acted.")).toBeInTheDocument()
     expect(panel.getByText(/Would have limited it to 5.Mbps/)).toHaveTextContent("syn_flood_trial")
     await openReport(rows[1].event_id)
     expect(await panel.findByText("Whether a playbook observed this report could not be read.")).toBeInTheDocument()

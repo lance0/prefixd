@@ -78,7 +78,7 @@ function noRule({ status, corroboration_met: isMet }: SignalGroup): string {
   // Reports can also extend a rule that was there before, which the attack does not link to.
   if (isMet || status === "resolved") return "None is linked to this attack. The address can have one from before."
 
-  return status === "expired" ? "The time for more reports ended before enough detectors agreed." : "One is added when enough detectors report the attack."
+  return status === "expired" ? "The time for more reports ended before enough detectors agreed." : "Limits and the rules that are there decide too, also when enough detectors agree."
 }
 
 function GroupFacts({ group, requirement, config }: { group: SignalGroupDetailResponse; requirement: CorroborationRequirement; config: CorrelationConfig | undefined }) {
@@ -91,7 +91,7 @@ function GroupFacts({ group, requirement, config }: { group: SignalGroupDetailRe
       <Fact icon={Zap} label="Rule">
         {group.mitigation_id
           ? <><Link href={`/mitigations/${group.mitigation_id}`} className="rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{group.mitigation_id}</Link><span className="block text-muted-foreground">Open it for its state now.</span></>
-          : <>No rule<span className="block text-muted-foreground">{noRule(group)}</span></>}
+          : <>No linked rule<span className="block text-muted-foreground">{noRule(group)}</span></>}
       </Fact>
       <Fact icon={Crosshair} label="Attack">{vectorName(group.vector)}</Fact>
       <Fact icon={Radar} label="Detectors">{group.source_count}<span className="block text-muted-foreground">Needed: {needed(requirement.kind === "known" ? String(requirement.minSources) : "")}</span></Fact>
@@ -137,7 +137,7 @@ function GroupReports({ group, level }: { group: SignalGroupDetailResponse; leve
               {events.map((event) => (
                 <tr key={event.event_id} className="border-t align-top">
                   <td className="py-2 pr-2">
-                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="rounded-sm font-medium wrap-anywhere hover:underline">{event.source}</Link>
+                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="rounded-sm font-medium wrap-anywhere hover:underline"><bdi>{event.source}</bdi></Link>
                     <span className="block text-xs text-muted-foreground tabular-nums">{event.ingested_at ? <time dateTime={event.ingested_at}>{formatTime(event.ingested_at)}</time> : "Time not known"}</span>
                     {event.is_corroborating ? <span className="block text-xs text-muted-foreground">Only confirms; it adds no rule alone.</span> : null}
                     <span className="block text-xs text-muted-foreground tabular-nums @sm:hidden">{formatConfidence(event.confidence)} × weight {event.source_weight.toFixed(1)}</span>

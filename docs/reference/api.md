@@ -1208,8 +1208,10 @@ cause `500`, including the lookahead row used for
 Search and exact filters combine before pagination; `%`, `_` and `\` in `q`
 are ordinary characters, not wildcard syntax. Invalid filters return `400`.
 
-The dashboard shows these events under **History → Reports**, newest first and
-100 at a time, and says when there are older ones. The search and the filters
+The dashboard shows these events under **History → Reports**, newest first. It
+begins with 100, adds 100 with each **Load more** up to 1,000, and says when
+there are older ones. A refresh reads all shown events again in one request,
+every 5 seconds for 100 and every 15 seconds for more. The search and the filters
 for result, attack, detector and time are sent to this endpoint and stay in the
 address of the page. The result shows the `outcome`, and the details show its
 reason. The filter offers each outcome plus "Any refusal or failure"

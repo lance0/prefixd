@@ -5,9 +5,9 @@ import { useRouter } from "next/navigation"
 import { FileText, Radar, Search, Zap } from "lucide-react"
 import { elementOf, mainContent, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
-import { AddressLinks, EventPanelById } from "@/components/dashboard/event-detail-panel"
+import { AddressLinks, EventPanelById, isSameAddress, OtherAddressPanel } from "@/components/dashboard/event-detail-panel"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
-import { Filters, List, SelectFilter, type Column, type Option } from "@/components/dashboard/list"
+import { Filters, List, Name, SelectFilter, type Column, type Option } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
@@ -20,10 +20,10 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { useEvents, useIpHistory, useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
-import { PAGE_ROWS, type ListState } from "@/hooks/use-list"
+import { MOST_ROWS, PAGE_ROWS, type ListState } from "@/hooks/use-list"
 import { useNames } from "@/hooks/use-overview"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
+import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, isNotFound, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
@@ -33,9 +33,6 @@ import { cn } from "@/lib/utils"
 const FILTERS = ["ip", "show"] as const
 
 const SHOW_OPTIONS: Option[] = [{ value: "", label: "Reports and rules" }, { value: "reports", label: "Only reports" }, { value: "rules", label: "Only rules" }]
-
-/** The controller answers with at most as many of each. */
-const MOST_ROWS = 1000
 
 /** A rule, or a report. The history has a report without its result until the list of reports is read too. */
 type Entry = RuleRow | Event | IpHistoryEvent
@@ -56,14 +53,16 @@ function useHistory(address: string, show: string, selected: string | null) {
   /** The address whose longer history was asked for. */
   const [longFor, setLongFor] = useState<string | null>(null)
   const isLong = longFor === address
-  const short = useIpHistory(address || null, PAGE_ROWS)
   const long = useIpHistory(isLong && address ? address : null, MOST_ROWS)
-  // The short answer stays until the long one is there.
+  // The short answer stays until the long one is there, and then nobody needs it.
+  const short = useIpHistory(address && !long.data ? address : null, PAGE_ROWS)
   const { data, error, mutate } = long.data ? long : short
   const limit = long.data ? MOST_ROWS : PAGE_ROWS
   const [read, setRead] = useState<{ data: typeof data; at: string } | null>(null)
-  const { data: reports } = useEvents(address ? { q: address, limit } : null)
-  const { rules, context } = useNowView()
+  const longReports = useEvents(long.data ? { q: address, limit: MOST_ROWS } : null)
+  const shortReports = useEvents(address && !longReports.data ? { q: address, limit: PAGE_ROWS } : null)
+  const reports = longReports.data ? longReports : shortReports
+  const { rules, status, context } = useNowView()
   const names = useNames()
 
   if (data && read?.data !== data) setRead({ data, at: new Date(controllerNow()).toISOString() })
@@ -72,17 +71,19 @@ function useHistory(address: string, show: string, selected: string | null) {
   const asked = data && { events: show === "rules" ? [] : data.events, mitigations: show === "reports" ? [] : data.mitigations }
   const since = asked ? wholeSince(asked, limit) : -Infinity
   let rows: Entry[] | undefined
-  // The live list also knows whether a rule is being removed.
   const live = new Map(rules.map((rule) => [rule.mitigation.mitigation_id, rule]))
 
   const rowOf = (listed: Mitigation) => {
-    const { mitigation, state } = live.get(listed.mitigation_id) ?? { mitigation: listed, state: liveMitigationStatus(listed.status) ? ruleState(listed, context) : ENDED }
+    const known = live.get(listed.mitigation_id)
 
-    return ruleRow(mitigation, state, names)
+    // Either read can be the older one. For the same time the live list knows more: also that a rule is being removed.
+    if (known && Date.parse(known.mitigation.updated_at) >= Date.parse(listed.updated_at)) return ruleRow(known.mitigation, known.state, names)
+
+    return ruleRow(listed, listed.status === "withdrawn" || listed.status === "expired" ? ENDED : ruleState(listed, context), names)
   }
 
   if (asked) {
-    const results = new Map((reports?.events ?? []).map((event) => [event.event_id, event]))
+    const results = new Map((reports.data?.events ?? []).map((event) => [event.event_id, event]))
 
     rows = [
       ...asked.events.map((event) => results.get(event.event_id) ?? event),
@@ -106,7 +107,7 @@ function useHistory(address: string, show: string, selected: string | null) {
   useEffect(() => { if (long.data) goOn() }, [long.data])
 
   const list: ListState<Entry> = {
-    rows, isOld: false, hasMore: isCut && limit < MOST_ROWS, error, readAt: read?.at ?? null, retry: () => { void mutate() },
+    rows, isOld: false, hasMore: isCut && "maybe", isFull: limit === MOST_ROWS, error, readAt: read?.at ?? null, retry: () => { void mutate() },
     more: !isLong || long.data ? "idle" : long.error ? "failed" : "loading",
     loadMore: async () => {
       const last = rows?.at(-1)
@@ -119,13 +120,20 @@ function useHistory(address: string, show: string, selected: string | null) {
     },
   }
 
-  // A link can be to a rule that the list leaves out, or that is older than the answer.
+  // A link can be to a rule that the list leaves out, that is older than the answer, or that is about another address.
   const listed = data?.mitigations.find(({ mitigation_id }) => mitigation_id === selected)
   const isUnknown = data !== undefined && selected !== null && !listed && !data.events.some(({ event_id }) => event_id === selected)
   const linked = useMitigation(isUnknown ? selected : null)
   const found = listed ?? (isUnknown ? linked.data : undefined)
+  // The controller answers so when the ID is not that of a rule. Then it can be that of a report.
+  const isNoRule = linked.error !== undefined && (isNotFound(linked.error) || apiErrorStatus(linked.error) === 400)
 
-  return { data, list, rule: found && rowOf(found), isLooking: selected !== null && !error && (data === undefined || (isUnknown && !linked.data && !linked.error)), isCutForGood: isCut && limit === MOST_ROWS }
+  return {
+    data, list, rule: found && rowOf(found), resultsFailed: reports.error !== undefined,
+    active: status === "current" && data ? rules.filter(({ mitigation }) => liveMitigationStatus(mitigation.status) && isSameAddress(mitigation.victim_ip, data.ip)).length : status === "loading" || !data ? undefined : null,
+    /** What to show of the selected item before it is known what it is. */
+    looking: data === undefined ? { error, retry: () => { void mutate() } } : isUnknown && !linked.data && !isNoRule ? { error: linked.error, retry: () => { void linked.mutate() } } : null,
+  }
 }
 
 function What({ entry }: { entry: Entry }) {
@@ -151,9 +159,9 @@ function Amount({ entry }: { entry: Entry }) {
 }
 
 const COLUMNS: Column<Entry>[] = [
-  { label: "What", isMain: true, cell: (entry) => <What entry={entry} />, below: (entry) => <><Result entry={entry} /><span className="shrink-0"><Amount entry={entry} /></span></> },
+  { label: "What", isMain: true, cell: (entry) => <What entry={entry} />, says: (entry) => (isRule(entry) ? entry.label : entry.source), below: (entry) => <><Result entry={entry} /><span className="shrink-0"><Amount entry={entry} /></span></> },
   { label: "Result", className: "w-60", cell: (entry) => <Result entry={entry} /> },
-  { label: "Detector", className: "w-36 whitespace-nowrap @max-4xl:hidden", cell: (entry) => (isRule(entry) ? null : entry.source) },
+  { label: "Detector", className: "w-36 max-w-36 @max-4xl:hidden", cell: (entry) => (isRule(entry) ? null : <Name>{entry.source}</Name>) },
   { label: "Confidence", className: "w-28 text-right tabular-nums @max-5xl:hidden", cell: (entry) => (isRule(entry) ? null : <Confidence value={entry.confidence} />) },
   { label: "Rate or action", className: "w-40 text-right", cell: (entry) => <Amount entry={entry} /> },
 ]
@@ -201,28 +209,29 @@ function IncidentReport({ address }: { address: string }) {
 function History() {
   const { values: { ip: address, show }, change, selected, select } = useUrlFilters(FILTERS)
   const router = useRouter()
-  const { data, list, rule, isLooking, isCutForGood } = useHistory(address, show, selected)
+  const { data, list, rule, active, looking, resultsFailed } = useHistory(address, show, selected)
   const { attacks } = useAttackRates(HOUR)
   const about = [data?.service?.name, data?.customer?.name, data?.customer && `Policy ${data.customer.policy_profile}`].filter(Boolean).join(" · ")
-  // Many reports can stand between the top of the list and a rule that is still there.
-  const live = data?.mitigations.filter(({ status }) => liveMitigationStatus(status)).length ?? 0
+  const isOther = rule !== undefined && data !== undefined && !isSameAddress(rule.mitigation.victim_ip, data.ip)
   const showAll = show === "" ? null : () => change({ show: "" })
 
   return (
     <WithDetails
       id={selected}
       onSelect={select}
-      onOpenPage={rule ? () => router.push(`/mitigations/${rule.id}`) : undefined}
-      panel={selected === null ? null : (props) => (rule ? <RulePanel key={selected} row={rule} attack={attacks.find(({ key }) => key === attackKey(rule.mitigation)) ?? null} {...props} />
-        : isLooking ? <UnloadedPanel name="entry" id={selected} isMissing={false} missing="" error={undefined} onRetry={list.retry} {...props} />
-          : <EventPanelById key={selected} id={selected} {...props} />)}
+      onOpenPage={rule && !isOther ? () => router.push(`/mitigations/${rule.id}`) : undefined}
+      panel={selected === null ? null : (props) => (rule && isOther ? <OtherAddressPanel id={selected} name="rule" address={rule.mitigation.victim_ip} {...props} /> : rule ? <RulePanel key={selected} row={rule} attack={attacks.find(({ key }) => key === attackKey(rule.mitigation)) ?? null} {...props} />
+        : looking ? <UnloadedPanel name="entry" id={selected} isMissing={false} missing="" error={looking.error} onRetry={looking.retry} {...props} />
+          : <EventPanelById key={selected} id={selected} address={data?.ip} {...props} />)}
     >
       <PageHeader
         title={address ? <span className="font-mono">{address}</span> : "One address"}
-        note={address ? about || (data ? "This address belongs to no customer." : null) : "Every report and rule of one address."}
+        note={address ? about || (data ? "No service lists this address. It can still be in the network of a customer." : null) : "Every report and rule of one address."}
         meta={address ? (
           <>
-            {live > 0 && show !== "rules" ? <button type="button" onClick={() => change({ show: "rules" })} className="rounded-sm py-0.5 underline underline-offset-4">{live === 1 ? "1 rule is active" : `${live} rules are active`}</button> : null}
+            {/* Many reports can stand between the top of the list and a rule that is still there. */}
+            {active === null && show !== "rules" ? <span>How many rules are active is not known.</span> : null}
+            {active && show !== "rules" ? <button type="button" onClick={() => change({ show: "rules" })} className="rounded-sm py-0.5 underline underline-offset-4">{active === 1 ? "1 rule is active" : `${active} rules are active`}</button> : null}
             <DivertedIndicator host={address} showUnknown />
           </>
         ) : null}
@@ -236,9 +245,10 @@ function History() {
         <>
           <List
             key={address} name="entries" list={list} columns={show === "rules" ? RULE_COLUMNS : COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={showAll}
-            empty={{ title: "Nothing is recorded for this address", detail: "No detector reported it, and it never had a rule." }}
+            empty={{ title: "Nothing is recorded for this address", detail: "There is no report and no rule for it. Older ones can have been removed." }}
             failure={(error) => (apiErrorCode(error) === "validation_failed" && apiErrorStatus(error) === 400 ? "Enter one valid IP address, without a prefix length." : apiErrorMessage(error, "Its rules stay as they are."))}
-            note={isCutForGood ? "There are older ones, which this page cannot load. Reports and Changes have them." : null}
+            elsewhere="Reports and Rules can find them."
+            note={resultsFailed ? "What came of the reports could not be read, so it can be missing or out of date." : null}
           />
           <AddressLinks address={address} own="history" />
         </>

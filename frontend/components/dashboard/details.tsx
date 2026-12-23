@@ -15,9 +15,12 @@ import { cn } from "@/lib/utils"
 
 // The details beside a list: the same panel, parts and keys on every page that has a list.
 
+/** Without those of a list that is out of use, while the next one is on its way. */
+const items = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)].filter((element) => !element.closest("table[inert]"))
+
 /** The same item can be on the page more than once; the first one that can be seen gets the focus. */
 export function elementOf(id: string): HTMLElement | null {
-  const all = [...document.querySelectorAll<HTMLElement>(`[data-item="${CSS.escape(id)}"]`)]
+  const all = items(`[data-item="${CSS.escape(id)}"]`)
 
   return all.find((element) => element.getClientRects().length > 0) ?? all[0] ?? null
 }
@@ -76,7 +79,7 @@ export function WithDetails({ id, onSelect, panel, onOpenPage, onOtherKey, isWid
     if (!(target instanceof HTMLElement) || target.closest("input, textarea, select, [contenteditable]") || document.querySelector(OTHER_LAYER)) return
 
     if (key === "j" || key === "k") {
-      const ids = [...new Set([...document.querySelectorAll<HTMLElement>("[data-item]")].map(({ dataset }) => dataset.item ?? ""))]
+      const ids = [...new Set(items("[data-item]").map(({ dataset }) => dataset.item ?? ""))]
       const place = id === null ? -1 : ids.indexOf(id)
       const next = ids[key === "j" ? Math.min(ids.length - 1, place + 1) : Math.max(0, place - 1)]
 
@@ -153,7 +156,7 @@ export function PanelFrame({ Title, onClose, title, isAddress = true, href, note
         <div className="flex items-start gap-1">
           <div className="min-w-0 flex-1">
             <Title className={cn("text-base leading-6 font-medium wrap-anywhere", isAddress && "font-mono")}>{title}</Title>
-            <p className="text-muted-foreground">{note}</p>
+            <p className="wrap-anywhere text-muted-foreground">{note}</p>
           </div>
           {href ? <Button variant="ghost" size="icon-sm" nativeButton={false} role="link" aria-label="Open the full page" title="Open the full page (Enter)" render={<Link href={href} />} className="text-muted-foreground"><Maximize2 /></Button> : null}
           <Button variant="ghost" size="icon-sm" aria-label="Close details" onClick={onClose} className="-mr-1.5 text-muted-foreground"><X /></Button>

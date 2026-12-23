@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { AuditEntry } from "@/lib/api"
 import { AuditLogContentLive } from "@/components/dashboard/audit-log-content-live"
@@ -82,6 +82,36 @@ describe("Changes", () => {
     renderApp(<AuditLogContentLive />, { url: "/audit-log?action=long_gone" })
     await waitFor(() => expect(within(screen.getByRole("combobox", { name: "Change" })).getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["All changes", "Report refused", "Rule added", "Rule withdrawn", "Long gone"]))
     expect(controller.calls("GET", "/v1/audit").filter(({ query }) => query.has("include_actions"))).toHaveLength(1)
+  })
+
+  it("says that the filter has only some of the actions, and reads them again", async () => {
+    let isBroken = true
+    controller.route("GET", "/v1/audit", ({ query }) => (query.has("include_actions") && isBroken ? json({ error: "no" }, 500) : json({ entries, count: 4, next_cursor: null, has_more: false, ...(query.has("include_actions") ? { actions: ["create", "reject", "withdraw"] } : null) })))
+    renderApp(<AuditLogContentLive />, { url: "/audit-log" })
+    const note = await screen.findByText("The kinds of change could not be read, so the filter has only those in the list.")
+    const options = () => within(screen.getByRole("combobox", { name: "Change" })).getAllByRole<HTMLOptionElement>("option")
+    await waitFor(() => expect(options().map(({ textContent }) => textContent)).toContain("Account added"))
+    expect(options().at(-1)).toHaveTextContent("The others could not be read")
+    expect(options().at(-1)).toBeDisabled()
+    isBroken = false
+    fireEvent.click(within(note).getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(options().map(({ textContent }) => textContent)).toEqual(["All changes", "Report refused", "Rule added", "Rule withdrawn"]))
+    expect(screen.queryByText(/the filter has only those/)).not.toBeInTheDocument()
+  })
+
+  it("asks every 15 seconds", async () => {
+    vi.useFakeTimers()
+
+    try {
+      renderApp(<AuditLogContentLive />, { url: "/audit-log" })
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      const before = calls().length
+      await act(() => vi.advanceTimersByTimeAsync(30_000))
+      expect(calls()).toHaveLength(before + 2)
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 
   it("has every recorded fact in the details, with links to what they are about", async () => {

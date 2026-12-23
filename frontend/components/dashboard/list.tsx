@@ -103,13 +103,14 @@ export interface Option {
   label: string
 }
 
-/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. */
-export function SelectFilter({ label, value, options, onChange }: { label: string; value: string; options: Option[]; onChange: (value: string) => void }) {
+/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. `rest` says why others are not there. */
+export function SelectFilter({ label, value, options, rest, onChange }: { label: string; value: string; options: Option[]; rest?: string; onChange: (value: string) => void }) {
   const all = options.some((option) => option.value === value) ? options : [...options, { value, label: value }]
 
   return (
     <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className="w-full sm:w-35 @5xl:w-42">
       {all.map((option) => <NativeSelectOption key={option.value} value={option.value}>{option.label}</NativeSelectOption>)}
+      {rest ? <NativeSelectOption disabled>{rest}</NativeSelectOption> : null}
     </NativeSelect>
   )
 }
@@ -180,6 +181,11 @@ export function ExportButton({ name, headers, read, isEmpty }: ExportButtonProps
 
 /* The rows ------------------------------------------------------------------- */
 
+/** A name that a detector or a person chose: one line, whatever it has in it, and in full on hover. */
+export function Name({ children, className }: { children: string; className?: string }) {
+  return <bdi title={children} className={cn("block truncate", className)}>{children}</bdi>
+}
+
 export interface Column<T> {
   label: string
   cell: (row: T) => ReactNode
@@ -187,6 +193,8 @@ export interface Column<T> {
   className?: string
   /** The one that names the row and opens its details. On a narrow table it takes the whole width. */
   isMain?: boolean
+  /** What tells the row from others with the same name, for a screen reader. The time is added. */
+  says?: (row: T) => string
   /** What stands behind the name, outside of the button. */
   after?: (row: T) => ReactNode
   /** The second line of a narrow table, for what its other columns say. The time stands at its end. */
@@ -203,12 +211,14 @@ interface RowProps<T> {
 }
 
 function Row<T>({ row, id, columns, at, isSelected, onSelect }: RowProps<T>) {
+  const { formatTime } = useTimeFormat()
+
   return (
     <tr onClick={() => onSelect(id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-16", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
-      {columns.map(({ label, cell, className, isMain, after, below }) => (isMain ? (
+      {columns.map(({ label, cell, className, isMain, says, after, below }) => (isMain ? (
         <td key={label} className={cn("max-w-0 min-w-0 px-4", className)}>
           <span className="flex min-w-0 items-center gap-2.5">
-            <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}</button>
+            <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}<span className="sr-only">, {says ? `${says(row)}, ` : null}{formatTime(at)}</span></button>
             {after?.(row)}
           </span>
           <span className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground @2xl:hidden">{below?.(row)}<span className="ml-auto shrink-0"><DayTime at={at} /></span></span>
@@ -274,24 +284,36 @@ export interface ListProps<T extends object> {
   empty: { title: string; detail: string; action?: ReactNode }
   /** Why the rows could not be read. */
   failure: (error: Error) => string
+  /** Where the older rows are when the list is full. */
+  elsewhere?: string
   /** What the list leaves out besides older rows. */
   note?: ReactNode
+}
+
+/** How much of everything the rows are. Only an answer that had more says for certain that there is more. */
+function extentWords(name: string, count: number, { hasMore, isFull }: Pick<ListState<never>, "hasMore" | "isFull">, isFiltered: boolean, elsewhere: string): string {
+  if (!hasMore) return count === 1 ? "Only this one." : `All ${count.toLocaleString("en-US")} ${name}${isFiltered ? " that match" : ""}.`
+
+  return `The newest ${count.toLocaleString("en-US")} ${name}. There ${hasMore === "maybe" ? "can be" : "are"} older ones${isFull ? `, which this list cannot show. ${elsewhere}` : "."}`
 }
 
 /**
  * The columns that are given, and the time as the last one. The rows, and what stands in their place: loading, nothing there, nothing for
  * these filters, not readable. Rows that could not be read again stay, and say so.
  */
-export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, onClear, empty, failure, note }: ListProps<T>) {
-  const { rows, isOld, hasMore, error, readAt, retry, loadMore, more } = list
+export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, onClear, empty, failure, elsewhere = "A filter can find them.", note }: ListProps<T>) {
+  const { isOld, hasMore, isFull, error, readAt, retry, loadMore, more } = list
+  // That there was nothing for the filters from before says nothing about these ones.
+  const rows = isOld && list.rows?.length === 0 ? undefined : list.rows
   const days = useDays(rows ?? NOTHING, timeOf)
   const { timeZone } = useTimeFormat()
 
-  const loadAndGoOn = async () => {
+  const loadAndGoOn = async (button: HTMLElement) => {
     const first = await loadMore()
+    const { activeElement: focused } = document
 
-    // Goes on where the button was, which is gone after the last rows.
-    if (first) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
+    // Goes on where the button was, which is gone after the last rows, but not when somebody already went elsewhere.
+    if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
   }
 
   return (
@@ -303,12 +325,14 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
         <div role="status" aria-label={`Loading ${name}`} className="[animation:appear_0s_300ms_both]">
           {[0, 1, 2, 3, 4, 5, 6, 7].map((line) => <div key={line} className="flex h-12 items-center px-4 not-first:border-t"><Skeleton className="h-4 w-full" /></div>)}
         </div>
-      )) : rows.length === 0 ? (onClear ? (
+      )) : rows.length === 0 ? (error ? (
+        <Message icon={Inbox} title={`No ${name} when they were last read`} action={onClear ? <Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button> : null}>There can be some by now.</Message>
+      ) : onClear ? (
         <Message icon={SearchX} title={`No ${name} match these filters`} action={<Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button>}>There may be others outside of them.</Message>
       ) : (
         <Message icon={Inbox} title={empty.title} action={empty.action}>{empty.detail}</Message>
       )) : (
-        <table className={cn("w-full transition-opacity", isOld && "opacity-60")}>
+        <table inert={isOld} className={cn("w-full transition-opacity", isOld && "opacity-60")}>
           <thead>
             <tr className="h-9 bg-muted/40 text-xs text-muted-foreground @max-2xl:sr-only">
               {columns.map(({ label, className, isMain }) => <th key={label} scope="col" className={cn("px-4 text-left font-normal whitespace-nowrap", !isMain && "@max-2xl:hidden", className)}>{label}</th>)}
@@ -326,10 +350,10 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
       {rows && (rows.length > 0 || note) ? (
         <div className="flex min-h-13 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-4 py-2 text-muted-foreground">
           <p className="text-pretty">
-            {rows.length > 0 ? <span role="status" className="tabular-nums">{hasMore ? `The newest ${rows.length.toLocaleString("en-US")} ${name}. There are older ones.` : rows.length === 1 ? "Only this one." : `All ${rows.length.toLocaleString("en-US")} ${name}${onClear ? " that match" : ""}.`}</span> : null}{" "}{note}
+            {rows.length > 0 ? <span role="status" className="tabular-nums">{isOld ? "Loading what matches the filters now…" : extentWords(name, rows.length, list, onClear !== null, elsewhere)}</span> : null}{" "}{note}
             {more === "failed" ? <span role="alert" className="block text-destructive">The older {name} could not be loaded. Try again.</span> : null}
           </p>
-          {hasMore ? <Button variant="outline" size="sm" disabled={isOld} aria-disabled={more === "loading" || undefined} onClick={() => { void loadAndGoOn() }}>{more === "loading" ? <LoaderCircle aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : null}Load more</Button> : null}
+          {hasMore && !isFull ? <Button variant="outline" size="sm" disabled={isOld} aria-disabled={more === "loading" || undefined} onClick={(event) => { void loadAndGoOn(event.currentTarget) }}>{more === "loading" ? <LoaderCircle aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : null}Load more</Button> : null}
         </div>
       ) : null}
     </Card>

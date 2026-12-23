@@ -1,4 +1,4 @@
-import type { Event, EventsResponse, Mitigation, SignalGroup } from "./api"
+import { eventDirection, type Event, type EventsResponse, type Mitigation, type SignalGroup } from "./api"
 import type { CorroborationRequirement } from "./corroboration"
 import type { RuleGroup } from "./rule-state"
 
@@ -130,6 +130,24 @@ function unbanSelects(unban: string, attack: string): boolean {
   return unban === "unknown" || unban === attack || (isUdp(unban) && isUdp(attack))
 }
 
+const saysIncoming = (ban: Event | undefined) => ban !== undefined && eventDirection(ban)?.direction === "incoming"
+
+/**
+ * The reports that an unban ends. When the detector ends an outgoing attack, the controller
+ * leaves a rule whose last report said incoming, so an incoming attack goes on here too.
+ * `LiveRules::OutgoingUnban` in src/db/repository.rs; a report that was paused or found to be
+ * outgoing only did not change the rule.
+ */
+function endedBy(unban: Event, open: Event[]): Set<Event> {
+  const ended = open.filter((ban) => ban.source === unban.source && ban.victim_ip === unban.victim_ip && unbanSelects(unban.vector, ban.vector))
+
+  if (eventDirection(unban)?.direction !== "outgoing") return new Set(ended)
+  // The oldest come first, so the latest one stays.
+  const last = new Map(ended.flatMap((ban) => (ban.outcome === "outgoing_only" || ban.outcome === "paused" ? [] : [[ban.vector, ban]])))
+
+  return new Set(ended.filter((ban) => eventDirection(ban)?.direction === "outgoing" || !saysIncoming(last.get(ban.vector) ?? ban)))
+}
+
 /** The chart and the title ask the same about thousands of reports. */
 const lastOpen = new WeakMap<Event[], { now: number; open: Event[] }>()
 
@@ -156,7 +174,10 @@ export function openReports(events: Event[], now: number): Event[] {
 
   for (const { event } of oldestFirst) {
     if (event.action === "ban") open.push(event)
-    else open = open.filter((ban) => ban.source !== event.source || ban.victim_ip !== event.victim_ip || !unbanSelects(event.vector, ban.vector))
+    else {
+      const ended = endedBy(event, open)
+      open = open.filter((ban) => !ended.has(ban))
+    }
   }
 
   lastOpen.set(events, { now, open })

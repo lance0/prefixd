@@ -484,6 +484,15 @@ describe.each(views)("an address that sends an attack, on the %s", (view) => {
     await open(view)
     await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address. An attack is reported from 1 address."))
   })
+
+  it("is still attacked when only its outgoing attack ends", async () => {
+    live = [rule("one", "203.0.113.1")]
+    const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })
+    events = [report("203.0.113.1", { event_id: "end", action: "unban", outcome: "no_active_mitigation", ...said("outgoing") }), report("203.0.113.1", { ingested_at: at(-30), ...said("incoming") })]
+    await open(view)
+    await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address."))
+    await waitFor(() => expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^1/))
+  })
 })
 
 describe.each(views)("a report that is newer than the rules, on the %s", (view) => {

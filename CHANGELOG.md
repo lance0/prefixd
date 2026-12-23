@@ -684,15 +684,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rules. On a phone the table becomes rows of two lines.
   - The filters are in the address of the page, so a reload, Back and a shared
     link keep them. One click clears them. Old links keep working.
-  - **Load more** replaces page numbers, and the list says when there are older
-    rows. Lists refresh by themselves. Loading, nothing there, nothing for these
-    filters, a failed read and old data each look different.
+  - **Load more** replaces page numbers, up to the newest 1,000 rows, and the
+    list says when there are older ones. Every refresh reads all shown rows
+    again, so a late row or a changed result appears: every 5 seconds for up to
+    100 rows and every 15 for more, and always every 15 in **Changes**. Loading,
+    nothing there, nothing for these filters, a failed read and old data each
+    look different.
   - **Reports** names every outcome. For an outgoing attack it shows the rate
     that the address sends, and the details show both directions.
   - **Changes** lets the controller filter, so a search covers the whole audit
     log and not only the loaded page. The columns can no longer be sorted.
-  - **One address** shows reports and rules in one list. It says which part is
-    left out when an address has more than 1,000 of either.
+  - **One address** shows reports and rules in one list, up to 1,000 of each,
+    and says when there can be older ones. A link to a rule or report of another
+    address says so instead of showing it here.
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
@@ -944,6 +948,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Overview and Live tell outgoing attacks apart.** They no longer say that an
   attack is reported on an address that sends it, and they say when the rule for
   a new attack is not known yet.
+  When a detector ends an outgoing attack, an incoming one on the same address
+  stays open, as its rule does.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially

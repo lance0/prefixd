@@ -4,7 +4,7 @@ import { useMemo } from "react"
 import { useRouter } from "next/navigation"
 import { GroupPanel, groupState } from "@/components/dashboard/correlation/group-details"
 import { WithDetails } from "@/components/dashboard/details"
-import { Filters, List, SelectFilter, SinceFilter, sinceTime, type Column, type Option } from "@/components/dashboard/list"
+import { Filters, List, Name, SelectFilter, SinceFilter, sinceTime, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Confidence } from "@/components/dashboard/report-parts"
 import { Address, StatusDot } from "@/components/dashboard/rule-parts"
@@ -28,12 +28,11 @@ const timeOf = (group: SignalGroup) => group.created_at
 
 // Links from before can have "all" for the attack too.
 const sourceOf = ({ status, vector, since }: Record<(typeof FILTERS)[number], string>): ListSource<SignalGroup> => ({
-  name: "signal-groups", idOf, timeOf, isChanging: true,
-  read: async (page) => {
-    const start = sinceTime(since)
-    const { groups, next_cursor, has_more } = await getSignalGroups({ status: status === "all" ? undefined : status, vector: vector === "all" ? undefined : vector || undefined, start, ...page })
+  name: "signal-groups", idOf,
+  read: async (limit) => {
+    const { groups, has_more } = await getSignalGroups({ status: status === "all" ? undefined : status, vector: vector === "all" ? undefined : vector || undefined, start: sinceTime(since), limit })
 
-    return { rows: groups, next_cursor, has_more, start }
+    return { rows: groups, has_more }
   },
 })
 
@@ -53,11 +52,11 @@ function Wait({ group }: { group: SignalGroup }) {
 const columnsOf = (names: Names): Column<SignalGroup>[] => [
   { label: "Status", className: "w-40", cell: (group) => <State group={group} /> },
   {
-    label: "Address", isMain: true, cell: (group) => <Address>{group.victim_ip}</Address>,
+    label: "Address", isMain: true, cell: (group) => <Address>{group.victim_ip}</Address>, says: (group) => vectorName(group.vector),
     after: (group) => <span className="truncate text-muted-foreground @max-2xl:hidden">{names.byAddress.get(group.victim_ip)?.service}</span>,
     below: (group) => <><State group={group} /><span className="truncate">{vectorName(group.vector)}</span></>,
   },
-  { label: "Attack", className: "w-40 whitespace-nowrap", cell: (group) => vectorName(group.vector) },
+  { label: "Attack", className: "w-40 max-w-40", cell: (group) => <Name>{vectorName(group.vector)}</Name> },
   { label: "Detectors", className: "w-28 text-right tabular-nums @max-4xl:hidden", cell: (group) => group.source_count },
   { label: "Confidence", className: "w-28 text-right tabular-nums", cell: (group) => <Confidence value={group.derived_confidence} /> },
   { label: "Waits for reports", className: "w-40 text-right @max-3xl:hidden", cell: (group) => <Wait group={group} /> },
@@ -68,7 +67,7 @@ export function GroupsTab() {
   const { values, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
   const router = useRouter()
   const names = useNames()
-  const { data: open } = useSignalGroups(OPEN_GROUPS)
+  const { data: open, error: openError } = useSignalGroups(OPEN_GROUPS)
   const columns = useMemo(() => columnsOf(names), [names])
   const list = useList(sourceOf(values), values)
 
@@ -79,7 +78,7 @@ export function GroupsTab() {
       onOpenPage={() => router.push(`/correlation/groups/${selected}`)}
       panel={selected === null ? null : (props) => <GroupPanel key={selected} id={selected} group={list.rows?.find((group) => group.group_id === selected)} {...props} />}
     >
-      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
+      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openError ? " How many are open now is not known." : open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
       <Filters onClear={isFiltered ? clear : null}>
         <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
         <SelectFilter label="Attack" value={values.vector === "all" ? "" : values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />

@@ -117,6 +117,33 @@ describe("reported addresses", () => {
     expect(reported({ ...unban, victim_ip: "203.0.113.10" }, ban)).toEqual(here)
   })
 
+  describe("when the detector ends an outgoing attack", () => {
+    const said = (direction: "incoming" | "outgoing" | null) => ({ raw_details: direction && { _prefixd: { direction } } })
+    const ended = { ...unban, ...said("outgoing") }
+    const older = { ingested_at: at(-120) }
+
+    it.each<[string, Partial<Event>[], boolean]>([
+      ["an incoming attack goes on", [{ ...ban, ...said("incoming"), outcome: "mitigated" }], true],
+      ["one that was paused goes on too", [{ ...ban, ...said("incoming") }], true],
+      ["a report without a direction ends", [{ ...ban, ...said(null) }], false],
+      ["an outgoing report that got the ordinary policy ends", [{ ...ban, ...said("outgoing"), outcome: "mitigated" }], false],
+      ["the last report counts, and it said incoming", [{ ...ban, ...said("incoming"), outcome: "extended" }, { ...ban, ...older, ...said(null), outcome: "mitigated" }], true],
+      ["the last report counts, and it did not", [{ ...ban, ...said(null), outcome: "extended" }, { ...ban, ...older, ...said("incoming"), outcome: "mitigated" }], false],
+      ["a report that changed no rule does not count", [{ ...ban, ...said("outgoing"), outcome: "outgoing_only" }, { ...ban, ...said(null) }, { ...ban, ...older, ...said("incoming"), outcome: "mitigated" }], true],
+      ["the attacks are told apart by their kind", [{ ...ban, ...said("incoming"), vector: "syn_flood", outcome: "mitigated" }, { ...ban, ...said(null), outcome: "mitigated" }], true],
+    ])("%s", (_name, bans, goesOn) => {
+      expect(reported({ ...ended, vector: "unknown" }, ...bans)).toEqual(goesOn ? here : [])
+    })
+
+    it("ends the outgoing attack itself", () => {
+      expect([...sendingAddresses([{ ...event, ...ended }, { ...event, ...ban, ...said("outgoing"), outcome: "outgoing_only" }], now)]).toEqual([])
+    })
+
+    it("is as before for an unban that is incoming or says no direction", () => {
+      for (const direction of ["incoming", null] as const) expect(reported({ ...unban, ...said(direction) }, { ...ban, ...said("incoming"), outcome: "mitigated" })).toEqual([])
+    })
+  })
+
   it("looks back 15 minutes", () => {
     expect(reported({ ...ban, ingested_at: at(-900) })).toEqual(here)
     expect(reported({ ...ban, ingested_at: at(-901) })).toEqual([])
