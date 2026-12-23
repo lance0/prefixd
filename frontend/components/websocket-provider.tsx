@@ -4,7 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import useSWR, { useSWRConfig, type Arguments } from "swr"
 import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
-import { getNotificationPreferences, type NotificationPreferences } from "@/lib/api"
+import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 
@@ -159,6 +159,12 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
     setConnectionState(reconnectAttemptsRef.current === 0 ? "connecting" : "polling")
 
+    const refresh = (matches: (key: Arguments) => boolean) => {
+      // A list that is still on its way can be from before the change that the feed reports.
+      invalidateMitigationRequestCache()
+      void mutate(matches)
+    }
+
     // Browsers report a refused upgrade (401 included) exactly like an outage, so every failure
     // retries. An ended session stops here by unmounting: the next poll gets the coded 401 and
     // RequireAuth drops this provider.
@@ -218,7 +224,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
         // Missed frames are gone: this updates the data and raises no toasts.
         if (gapRef.current) {
           gapRef.current = false
-          void mutate(isLiveKey)
+          refresh(isLiveKey)
         }
       }
 
@@ -234,7 +240,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
-            mutate(isLiveKey)
+            refresh(isLiveKey)
 
             if (showToast) toast.info("Refreshing live data after missed updates")
           }
@@ -275,7 +281,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             }
 
             // Invalidate all mitigation-related keys (including those with params)
-            mutate((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
+            refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
             mutate("stats")
           }
 

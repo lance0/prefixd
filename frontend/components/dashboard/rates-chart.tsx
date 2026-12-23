@@ -49,6 +49,15 @@ const MarkerLine = memo(function MarkerLine({ left, rows, onSelect }: { left: st
   )
 }, (a, b) => a.left === b.left && a.onSelect === b.onSelect && a.rows.length === b.rows.length && a.rows.every((row, index) => row.id === b.rows[index].id))
 
+/** A reported rate of 0 is not the same as no report. */
+function rateWords(bps: number, reported: boolean, unrated: boolean): string {
+  if (bps > 0) return formatBps(bps)
+
+  return unrated ? "No rate" : reported ? formatBps(0) : "No reports"
+}
+
+const totalWords = ({ total, reported, unrated }: Point) => rateWords(total, reported, unrated)
+
 function RateTooltip({ point, series }: { point: Point | undefined; series: Series[] }) {
   const { formatClock } = useTimeFormat()
 
@@ -57,7 +66,7 @@ function RateTooltip({ point, series }: { point: Point | undefined; series: Seri
 
   return (
     <div className="grid min-w-52 gap-2 rounded-lg bg-popover px-3 py-2.5 text-xs text-popover-foreground shadow-lg ring-1 ring-foreground/10">
-      <div className="flex justify-between gap-6 tabular-nums"><span className="text-muted-foreground">{formatClock(point.t)}</span><span className="font-medium">{shown.length > 0 ? formatBps(point.total) : point.unrated ? "No rate" : "No reports"}</span></div>
+      <div className="flex justify-between gap-6 tabular-nums"><span className="text-muted-foreground">{formatClock(point.t)}</span><span className="font-medium">{totalWords(point)}</span></div>
       {shown.length > 0 ? (
         <ul className="grid gap-1.5 border-t pt-2">
           {shown.map(({ key, label, color }) => (
@@ -240,7 +249,7 @@ export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind
       isStill={onSelect === null}
       every={every}
       isFlat={isFlat}
-      words={(index) => (points[index].total > 0 ? formatBps(points[index].total) : points[index].unrated ? "no rate" : "no reports")}
+      words={(index) => totalWords(points[index])}
       tip={(index) => <RateTooltip point={points[index]} series={series} />}
       className={className}
     >
@@ -250,11 +259,11 @@ export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind
 })
 
 /** One attack alone, for the panel and the page of a rule. */
-export function AttackChart({ attack: { times, bps, unrated }, color, className }: { attack: Attack; color: string; className?: string }) {
+export function AttackChart({ attack: { times, bps, reported, unrated }, color, className }: { attack: Attack; color: string; className?: string }) {
   const { formatClock } = useTimeFormat()
 
   const layers = useMemo(() => [{ key: "rate", color, low: bps.map(() => 0), high: bps }], [bps, color])
-  const words = (index: number) => (bps[index] > 0 ? formatBps(bps[index]) : unrated[index] ? "No rate" : "No reports")
+  const words = (index: number) => rateWords(bps[index], reported[index], unrated[index])
 
   return (
     <Plot

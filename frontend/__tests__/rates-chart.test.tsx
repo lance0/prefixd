@@ -31,7 +31,7 @@ it("reads the last rate, and the others with the arrow keys", () => {
 
   // Nothing was reported in the minutes before, which is not a rate of zero.
   for (let step = 0; step < 5; step++) fireEvent.keyDown(chart(), { key: "ArrowLeft" })
-  expect(chart()).toHaveAttribute("aria-valuetext", expect.stringMatching(/no reports$/))
+  expect(chart()).toHaveAttribute("aria-valuetext", expect.stringMatching(/No reports$/))
   expect(container).toHaveTextContent("No reports")
 
   fireEvent.blur(chart())
@@ -46,6 +46,17 @@ it("reads the time under the pointer", () => {
   expect(screen.getByText("6 Gbps", { selector: ".font-medium" })).toBeInTheDocument()
   fireEvent.pointerLeave(chart())
   expect(screen.queryByText("6 Gbps", { selector: ".font-medium" })).not.toBeInTheDocument()
+})
+
+it("reads a reported rate of 0 as a rate, also beside a report without one", () => {
+  const { attacks, ...rest } = attackRates({ events: [report("203.0.113.1", 0.5, 0), { ...report("203.0.113.1", 0.6, null), event_id: "unrated" }], has_more: false }, end, 60 * MINUTE)
+  const { unmount } = render(<RatesChart rates={{ attacks, ...rest }} slotOf={() => 0} />)
+  expect(chart()).toHaveAttribute("aria-valuetext", expect.stringMatching(/, 0\sbps$/))
+  unmount()
+  const { container } = render(<AttackChart attack={attacks[0]} color="red" />)
+  expect(chart()).toHaveAttribute("aria-valuetext", expect.stringMatching(/, 0\sbps$/))
+  // One line without a gap.
+  expect([...container.querySelectorAll("svg path")].map((path) => path.getAttribute("d")?.match(/M/g)?.length)).toEqual([1, 1])
 })
 
 it("draws a gap, and not a rate of zero, where an attack was reported without a rate", () => {

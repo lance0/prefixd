@@ -15,6 +15,8 @@ export interface Attack {
   times: number[]
   /** The rate at each of the `times`, 0 where no rate was reported. */
   bps: number[]
+  /** Which of the `times` have a report, with or without a rate. A rate of 0 there was reported. */
+  reported: boolean[]
   /** Which of the `times` have only reports without a rate. The 0 there is not a rate. */
   unrated: boolean[]
   /** There is no rate for now, although the attack is reported. */
@@ -51,20 +53,24 @@ function timesOf(start: number, end: number): number[] {
   return [...times, end]
 }
 
-function ratesOf(bans: Event[], times: number[]): Pick<Attack, "bps" | "unrated"> {
+function ratesOf(bans: Event[], times: number[]): Pick<Attack, "bps" | "reported" | "unrated"> {
   const rates = times.map(() => 0)
-  const unrated = times.map(() => false)
+  const reported = times.map(() => false)
+  const rated = times.map(() => false)
 
   for (const { bps, ingested_at } of bans) {
     const at = Date.parse(ingested_at)
 
     for (let index = times.findLastIndex((t) => t < at) + 1; index < times.length && times[index] < at + REPORT_HOLDS_MS; index++) {
-      if (bps === null) unrated[index] = true
-      else rates[index] = Math.max(rates[index], bps)
+      reported[index] = true
+
+      if (bps === null) continue
+      rated[index] = true
+      rates[index] = Math.max(rates[index], bps)
     }
   }
 
-  return { bps: rates, unrated: unrated.map((is, index) => is && rates[index] === 0) }
+  return { bps: rates, reported, unrated: reported.map((is, index) => is && !rated[index]) }
 }
 
 interface Built {
@@ -138,10 +144,10 @@ function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
     }
 
     const rates = bans.flatMap(({ bps }) => (bps === null ? [] : [bps]))
-    const { bps, unrated } = ratesOf(bans, times)
+    const drawn = ratesOf(bans, times)
 
     const attack: Attack = {
-      key, address: last.victim_ip, vector: last.vector, times, bps, unrated, isUnrated: rates.length === 0 || (unrated.at(-1) ?? false), last,
+      key, address: last.victim_ip, vector: last.vector, times, ...drawn, isUnrated: rates.length === 0 || (drawn.unrated.at(-1) ?? false), last,
       recent: group.slice(0, 6),
       detectors: [...new Set(bans.map(({ source }) => source))].toSorted(),
       peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,

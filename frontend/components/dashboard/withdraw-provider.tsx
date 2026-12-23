@@ -5,7 +5,7 @@ import { useSWRConfig } from "swr"
 import { WithdrawConfirmDialog, WithdrawnRule, withdrawTitle } from "@/components/dashboard/withdraw-confirm-dialog"
 import { useMitigation } from "@/hooks/use-api"
 import { useSingleWithdrawal } from "@/hooks/use-withdrawal"
-import { liveMitigationStatus, type Mitigation } from "@/lib/api"
+import { invalidateMitigationRequestCache, liveMitigationStatus, type Mitigation } from "@/lib/api"
 
 type OpenWithdraw = (rule: Mitigation, trigger: HTMLElement | null) => void
 
@@ -32,6 +32,8 @@ export function WithdrawProvider({ fallback, rule, children }: WithdrawProviderP
 
   /** The audit entry has the actor and the reason, so it is read again with the lists. */
   const refresh = (...resources: string[]) => {
+    // A list that is still on its way can be from before the withdrawal.
+    invalidateMitigationRequestCache()
     void mutate((key) => resources.includes(String(Array.isArray(key) ? key[0] : key)))
   }
 

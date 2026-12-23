@@ -95,25 +95,33 @@ export interface AttackRatesView extends AttackRates {
   page: ReportPage | undefined
 }
 
-const NOTHING: ReportPage = { events: [], has_more: false }
-
-/** The reported rate of each attack over the last `windowMs`, at most an hour. It moves every 10 seconds. */
-export function useAttackRates(windowMs: number): AttackRatesView {
+/** The reports of the last hour, which all users share. It asks for nothing while `isNeeded` is false. */
+export function useReports(isNeeded = true) {
   const { cache } = useSWRConfig()
 
-  const { data: latest, error } = useSWR<Loaded>(KEY, () => {
+  return useSWR<Loaded>(isNeeded ? KEY : null, () => {
     // SAFETY: only this hook writes under its key.
     const known = cache.get(unstable_serialize(KEY))?.data as Loaded | undefined
 
     return loadReports(known?.page)
   }, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
+}
+
+/** The controller's time in steps of 10 seconds, for what moves with the chart. */
+export const useTick = () => useDeferredValue(useEverySecond((now) => Math.floor(now / 10_000) * 10_000))
+
+const NOTHING: ReportPage = { events: [], has_more: false }
+
+/** The reported rate of each attack over the last `windowMs`, at most an hour. It moves every 10 seconds. */
+export function useAttackRates(windowMs: number): AttackRatesView {
+  const { data: latest, error } = useReports()
 
   // Adding up takes a while with many attacks, so it does not hold up what is due at once.
   const data = useDeferredValue(latest)
   const readAt = data?.readAt ?? null
   // Between two answers the end moves with the clock; without answers it stays.
   const isStale = useEverySecond(() => (data && performance.now() - data.receivedAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
-  const tick = useDeferredValue(useEverySecond((now) => Math.floor(now / 10_000) * 10_000))
+  const tick = useTick()
   const end = isStale && readAt !== null ? readAt : tick
   const page = data?.page
   const rates = useMemo(() => attackRates(page ?? NOTHING, end, windowMs), [page, end, windowMs])

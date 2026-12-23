@@ -144,7 +144,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
           {error ? <div role="alert" className="rounded-lg bg-destructive/10 p-3 text-destructive wrap-anywhere">{error}</div> : null}
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={isSubmitting}>Cancel</Button>
+            <Button type="button" variant="outline" onClick={() => { reset(); onOpenChange(false) }} disabled={isSubmitting}>Cancel</Button>
             <Button type="submit" variant="destructive" disabled={!isValid || isSubmitting}>
               {isSubmitting ? <Submitting /> : `Blackhole ${confirmed ? victimIp : "address"}`}
             </Button>

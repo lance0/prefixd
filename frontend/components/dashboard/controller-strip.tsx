@@ -192,36 +192,36 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
   }
 }
 
-/** Every warning in the order of importance. */
+/**
+ * Every warning in the order of importance. Standby and dry run come first, because
+ * they change what all the others mean; then the serious ones before the milder.
+ */
 function warningsOf(health: HealthResponse, receiptAge: number, formatTime: (value: string) => string, formatMoment: (value: string) => string): Warning[] {
-  const found: (Warning | null)[] = []
+  const mode: Warning[] = []
 
   if (health.status === "standby") {
-    found.push({ id: "standby", serious: false, lead: "Standby.", rest: "This controller cannot change rules." })
+    mode.push({ id: "standby", serious: false, lead: "Standby.", rest: "This controller cannot change rules." })
   }
 
   if (health.mode === "dry-run") {
-    found.push({ id: "mode", serious: false, lead: "Dry run.", rest: "This controller sends no routing changes." })
+    mode.push({ id: "mode", serious: false, lead: "Dry run.", rest: "This controller sends no routing changes." })
   } else if (health.mode !== "enforced") {
-    found.push({ id: "mode", serious: false, lead: "Controller operation mode is unknown.", rest: "Refresh health before acting." })
+    mode.push({ id: "mode", serious: false, lead: "Controller operation mode is unknown.", rest: "Refresh health before acting." })
   }
 
   const lease = leaseWarning(health, receiptAge)
   const router = routerWarning(health)
 
-  found.push(
+  const found = [
     lease,
     router,
     automationWarning(health, formatMoment),
     ...degradedWarnings(health, { lease: lease !== null, router: router !== null }),
     operationsWarning(health, formatTime),
-  )
+    health.auth_mode === "none" ? { id: "auth", serious: false, lead: "Authentication disabled.", rest: "Anyone who can reach this page has full access." } : null,
+  ]
 
-  if (health.auth_mode === "none") {
-    found.push({ id: "auth", serious: false, lead: "Authentication disabled.", rest: "Anyone who can reach this page has full access." })
-  }
-
-  return found.filter((warning) => warning !== null)
+  return [...mode, ...found.filter((warning) => warning !== null).toSorted((a, b) => Number(b.serious) - Number(a.serious))]
 }
 
 /** "88 seconds"; minutes from 2 minutes on, hours from 2 hours on. */

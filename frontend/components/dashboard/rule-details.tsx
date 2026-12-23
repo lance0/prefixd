@@ -13,6 +13,7 @@ import { Proof } from "@/components/dashboard/proof"
 import { Ago, RuleEnd, StatusIcon } from "@/components/dashboard/rule-parts"
 import { RefreshFailureNotice, RuleRecord } from "@/components/dashboard/rule-record"
 import { OriginTag } from "@/components/dashboard/status-pill"
+import { useCoverage } from "@/components/dashboard/overview/parts"
 import { useWithdraw } from "@/components/dashboard/withdraw-provider"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -20,16 +21,17 @@ import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useMitigation } from "@/hooks/use-api"
+import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getIncidentReport, type Mitigation } from "@/lib/api"
+import { getIncidentReport, invalidateMitigationRequestCache, type Mitigation } from "@/lib/api"
 import type { Attack } from "@/lib/attack-rates"
 import { openAddRule } from "@/lib/add-rule"
 import type { Need } from "@/hooks/use-overview"
 import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
-import { canEnd, noRuleWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { canEnd, noRuleWords, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, ruleState } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
@@ -116,6 +118,10 @@ const COLOR = "var(--attack, var(--series-1))"
 
 /** The rate of one attack over the last hour, and its latest reports. */
 function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
+  const rates = useAttackRates(HOUR)
+  // Only what is old or missing for all attacks; the chart shows by itself where this one has no rate.
+  const coverage = useCoverage({ ...rates, attacks: [] })
+
   return (
     <>
       <section aria-label="Reported rate">
@@ -124,9 +130,10 @@ function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
           ? <p className="text-muted-foreground">The detectors sent no rate with their reports.</p>
           : attack.times.length < 2 ? <p className="text-muted-foreground">Too many reports to draw.</p>
           : <AttackChart attack={attack} color={COLOR} className="h-33" />}
+        {coverage ? <p className="mt-2 text-xs text-pretty text-muted-foreground">{coverage}</p> : null}
       </section>
       <section aria-label="Latest reports">
-        <Heading level={level} aside={`${attack.reports} in the last hour`}>Latest reports</Heading>
+        <Heading level={level} aside={rates.shortened ? `${attack.reports} loaded` : `${attack.reports} in the last hour`}>Latest reports</Heading>
         <ul>
           {attack.recent.map((event) => (
             <li key={event.event_id} className="flex h-8 items-center gap-3">
@@ -180,7 +187,11 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
 export function useRefreshRule(id: string) {
   const { mutate } = useSWRConfig()
 
-  return async () => { await Promise.allSettled([mutate(["mitigation", id]), mutate("live-rules")]) }
+  return async () => {
+    // An answer that is still on its way can be from before the change.
+    invalidateMitigationRequestCache()
+    await Promise.allSettled([mutate(["mitigation", id]), mutate("live-rules")])
+  }
 }
 
 type TitleTag = "h2" | ComponentType<{ className?: string; children?: ReactNode }>
@@ -233,12 +244,17 @@ export function RuleTags({ mitigation }: { mitigation: Mitigation }) {
 /** State, facts and reports of a rule. On its page they stand side by side. */
 export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; attack: Attack | null; isPage?: boolean }) {
   const { context } = useNowView()
+  const { status, shortened } = useAttackRates(HOUR)
+
+  // No reports of an attack are normal for a rule that was added by hand, but not when nobody could read them.
+  const missing = status === "failed" ? "The reports could not be loaded. The page keeps trying." : shortened || status === "stale" ? "No report of it is loaded." : null
+  const reports = attack ? <AttackReports attack={attack} level={isPage ? "h2" : undefined} /> : missing ? <p className="text-muted-foreground">{missing}</p> : null
 
   if (isPage) {
     return (
       <div className="grid gap-x-10 gap-y-6 rounded-xl bg-card p-5 ring-1 ring-foreground/10 lg:grid-cols-2">
         <div className="space-y-4"><StateText row={row} /><RuleFacts row={row} attack={attack} /></div>
-        {attack ? <div className="space-y-6"><AttackReports attack={attack} level="h2" /></div> : null}
+        {reports ? <div className="space-y-6">{reports}</div> : null}
       </div>
     )
   }
@@ -248,7 +264,7 @@ export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; att
       <StateText row={row} />
       <div className="flex flex-wrap gap-2 empty:hidden"><RuleTags mitigation={row.mitigation} /></div>
       <RuleFacts row={row} attack={attack} />
-      {attack ? <AttackReports attack={attack} /> : null}
+      {reports}
       <section aria-label="What is proven"><Heading>What is proven</Heading><Proof mitigation={row.mitigation} context={context} /></section>
     </>
   )
@@ -300,6 +316,7 @@ export function AttackPanel({ address, vector, service, attack, need, Title, onC
   need: Need | null
 }) {
   const { canWithdraw } = usePermissions()
+  const { status } = useNowView()
   const history = `/ip-history?ip=${encodeURIComponent(address)}`
 
   return (
@@ -313,6 +330,7 @@ export function AttackPanel({ address, vector, service, attack, need, Title, onC
     >
       {need
         ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={need.problem} rest={need.detail} />
+        : status !== "current" ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`${RULE_UNKNOWN}.`} rest={status === "loading" ? "The rules are still loading." : "The rules could not be read."} />
         : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="No rule" rest={attack ? `${noRuleWords(attack)}.` : null} />}
       {attack ? <AttackReports attack={attack} /> : <p className="text-muted-foreground">No report of it is loaded.</p>}
       <Link href={history} className="flex w-fit items-center gap-2 rounded-sm text-muted-foreground hover:text-foreground"><History aria-hidden="true" className="size-3.5" />History of this address</Link>

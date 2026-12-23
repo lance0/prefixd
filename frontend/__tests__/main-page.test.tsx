@@ -5,7 +5,7 @@ import { MainPage } from "@/components/dashboard/overview/main-page"
 import { WebSocketProvider } from "@/components/websocket-provider"
 import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
 import type { Operator } from "@/lib/auth"
-import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
@@ -284,6 +284,76 @@ describe.each(views)("the %s", (view) => {
     expect(screen.queryByText("No active rules")).not.toBeInTheDocument()
   })
 
+  it("does not say that a rule has no reports when they could not be read", async () => {
+    controller.route("GET", "/v1/events", () => failure(500))
+    await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    expect(await details()).toHaveTextContent("The reports could not be loaded.")
+    expect(screen.queryByText("No reports")).not.toBeInTheDocument()
+  })
+
+  it("does not call an attack one without a rule while the rules cannot be read", async () => {
+    controller.route("GET", "/v1/mitigations", () => failure(500))
+    events.push(report("198.51.100.50", { outcome: "failed" }))
+    await open(view)
+    expect(await screen.findByText("Attacks without a rule could not all be read.")).toBeInTheDocument()
+    expect(document.body).not.toHaveTextContent(/No rule\b|Its rule has ended/)
+
+    if (view === "overview") {
+      expect(screen.getByRole("tab", { name: /^Active/ })).toHaveTextContent(/^Active\s*$/)
+    } else {
+      expect(screen.getAllByText("Whether it has a rule is not known").length).toBeGreaterThan(0)
+      fireEvent.click(await item("198.51.100.50"))
+      expect(await details()).toHaveTextContent("Whether it has a rule is not known.")
+    }
+  })
+
+  it("does not call old reports current, on the page or in the details", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      const { mutate } = await open(view)
+      fireEvent.click(await item("203.0.113.1"))
+      expect(await details()).not.toHaveTextContent("No new reports since")
+      controller.route("GET", "/v1/events", () => failure(500))
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      await act(() => vi.advanceTimersByTimeAsync(20_000))
+      await act(async () => { await mutate()("live-rules") })
+      await waitFor(() => expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent(/No new reports since \d\d:\d\d\./))
+      await waitFor(() => expect(screen.getByText(/^Reported traffic/, { selector: "dt" }).parentElement).toHaveTextContent(/out of date/i))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("counts at least the attacks that are loaded when the reports do not reach back far enough", async () => {
+    controller.route("GET", "/v1/events", () => list("events", [report("203.0.113.1"), report("203.0.113.2", { ingested_at: at(-400) })], true))
+    await open(view)
+    await item("203.0.113.1")
+    await waitFor(() => expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^1\+/))
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = await details()
+    expect(await within(panel).findByText(/Older reports are not loaded, so this begins at/)).toBeInTheDocument()
+    expect(panel).not.toHaveTextContent("in the last hour")
+  })
+
+  it("reads the rules again after a withdrawal, also while an older answer is on its way", async () => {
+    controller.route("POST", "/v1/mitigations/one/withdraw", () => json({ ...live[0], status: "withdrawn", withdrawn_at: at(0) }))
+    const { mutate } = await open(view)
+    await item("203.0.113.1")
+    press("j")
+    press("w")
+    const dialog = await screen.findByRole("alertdialog")
+    const slow = deferred<Response>()
+    let isWithdrawn = false
+    controller.route("GET", "/v1/mitigations", ({ query }) => (!query.get("status")?.includes("active") ? list("mitigations", []) : isWithdrawn ? list("mitigations", [live[1]]) : slow.promise))
+    act(() => { void mutate()("live-rules") })
+    isWithdrawn = true
+    fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "over" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
+    await waitFor(() => expect(document.querySelector('[data-item="one"]')).not.toBeInTheDocument())
+  })
+
   it("keeps the details of a rule that ended meanwhile", async () => {
     const { mutate } = await open(view)
     fireEvent.click(await item("203.0.113.1"))
@@ -305,6 +375,7 @@ it("does not call routers connected from an old answer", async () => {
   controller.route("GET", "/v1/health/detail", () => failure(500))
   await act(() => mutate()("health-detail"))
   await waitFor(() => expect(screen.queryByText("Automation is on")).not.toBeInTheDocument())
+  expect(screen.getByText("Routers connected", { selector: "dt" }).nextElementSibling).toHaveTextContent("Unknown")
 })
 
 describe("the rules table", () => {
@@ -338,6 +409,26 @@ describe("the rules table", () => {
     expect(await screen.findByText(/The first 50 of 60\./)).toBeInTheDocument()
     expect(document.querySelectorAll("tbody tr")).toHaveLength(50)
   })
+})
+
+it("the Live view goes on with the rules when no reports arrive", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+
+  try {
+    const { mutate } = await open("live")
+    await item("203.0.113.1")
+    controller.route("GET", "/v1/events", () => failure(500))
+    await act(() => vi.advanceTimersByTimeAsync(20 * 60_000))
+    live = [rule("one", "203.0.113.1", { created_at: at(-60), updated_at: at(-60), expires_at: at(840) })]
+    await act(async () => { await mutate()("live-rules") })
+    const rules = await screen.findByRole("region", { name: "Rules" })
+    await waitFor(() => expect(within(rules).getAllByRole("listitem")).toHaveLength(1))
+    const left = (element: HTMLElement) => Number.parseFloat(element.style.left)
+    // It was added a minute ago, so its bar begins before now.
+    await waitFor(() => expect(left(within(rules).getByTitle(/^Drop, /))).toBeLessThan(left(within(rules).getByText("Now"))))
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it("the Live view shows at most eight attacks as cards and names the rest", async () => {

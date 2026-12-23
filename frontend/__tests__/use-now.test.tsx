@@ -132,6 +132,43 @@ describe("what is going on now", () => {
     expect(result.current.refused).toEqual([])
   })
 
+  it("does not show an old outcome as the last one when later reports are not loaded", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const later = { ...report("203.0.113.9", "mitigated"), event_id: "later", ingested_at: at(-3) }
+
+      return query.has("outcome")
+        ? json({ events: [report("198.51.100.40", "failed")], count: 1, next_cursor: null, has_more: false })
+        : json({ events: [later], count: 1, next_cursor: null, has_more: true })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    expect(result.current.refused.map(({ victim_ip, outcome }) => [victim_ip, outcome])).toEqual([["198.51.100.40", undefined]])
+    expect(addressesInNeed(result.current)).toBeNull()
+  })
+
+  it("finds the later outcome of an attack behind hundreds of other reports", async () => {
+    const others = Array.from({ length: 400 }, (_, index) => ({ ...report("203.0.113.9", "mitigated"), event_id: `other-${index}`, ingested_at: at(-2) }))
+    events = [...others, { ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }, report("198.51.100.40", "failed")]
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const limit = Number(query.get("limit"))
+      const found = query.has("outcome") ? events.filter(({ outcome }) => outcome === "failed") : events
+
+      return json({ events: found.slice(0, limit), count: 1, next_cursor: null, has_more: found.length > limit })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not say that an attack has no rule when the rules could not be read", async () => {
+    groups = [group("198.51.100.40")]
+    events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "failed")]
+    controller.route("GET", "/v1/mitigations", () => failure(503))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ status: "failed", attacks: "known" }))
+    expect(result.current).toMatchObject({ waiting: [], refused: [] })
+  })
+
   it("does not count from old reports when they cannot be read again", async () => {
     const { result, handles } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))

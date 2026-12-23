@@ -2227,7 +2227,11 @@ async fn handle_ban_with_adapter(
                     reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
                 }
             }
-            record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
+            if record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await
+                && record.outcome == EventOutcome::NotOwned
+            {
+                crate::observability::metrics::count_not_owned(&event.source);
+            }
         }
     }
     drop(mitigation_guard);
@@ -2480,9 +2484,9 @@ async fn record_event_outcome(
     event_id: Uuid,
     record: &EventOutcomeRecord,
     turn: &Turn,
-) {
+) -> bool {
     if turn.ensure().is_err() {
-        return;
+        return false;
     }
     if let Err(error) = repo
         .record_event_outcome(event_id, record, Some(turn.held()))
@@ -2494,7 +2498,9 @@ async fn record_event_outcome(
             %error,
             "failed to record event outcome"
         );
+        return false;
     }
+    true
 }
 
 /// Commit this ban as `paused` and answer it. A failure leaves the answer
