@@ -340,6 +340,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
+  tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
+  rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
+  install contract checks that a newer tarball's units equal those at the tag,
+  and the deployment guide directs local unit changes to drop-ins.
 - **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
   `prefixdctl mitigations get` prints the detail API's `export_evidence` in
   words: when it was read, how many Established sessions have the rule in their
@@ -968,6 +973,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A locked table can no longer stall a full reconciliation pass indefinitely
+  during inventory reads, signal expiry or cache cleanup. Each read or write
+  preparation has five seconds. A failed read never counts as an empty inventory.
+  Each pass expires up to 10,000 signal groups and removes up to 10,000 expired
+  corroborating signals, oldest first. Later passes drain the remaining backlog.
 - **Detector reports with destination port 0 no longer make a port 0 rule.**
   Flow records use 0 for fragments or unknown ports, which a FlowSpec port
   component never matches. Policy removes 0 before allowed-port filtering,
