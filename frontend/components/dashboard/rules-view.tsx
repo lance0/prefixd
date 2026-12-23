@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { useConfigInventory, useMitigation, usePops } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
-import { useList, type ListSource } from "@/hooks/use-list"
+import { refreshInterval, useList, type ListSource } from "@/hooks/use-list"
 import { steadyState } from "@/hooks/use-now"
 import { useNames, useSteady } from "@/hooks/use-overview"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -25,6 +25,7 @@ import { useUrlFilters } from "@/hooks/use-url-filters"
 import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
+import { controllerNow } from "@/lib/controller-clock"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { isSearchable } from "@/lib/search-text"
 
@@ -127,11 +128,13 @@ function Rules() {
   const { data: popRows, error: popsError } = usePops()
   const list = useList(sourceOf(values), values)
   const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
-  const rowOf = (rule: Mitigation) => ruleRow(rule, steadyState(rule, context), names)
+  // Of these rows, not of the live rules that the rest of the page reads. A longer list is read less often, which alone does not make it old.
+  const rowsAgeMs = list.readAt === null ? null : controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0))
+  const rowOf = (rule: Mitigation) => ruleRow(rule, steadyState(rule, { ...context, freshness: { ...context.freshness, rowsAgeMs } }), names)
   const rows = useSteady((list.rows ?? NOTHING).map(rowOf))
 
   const listed = rows.find(({ id }) => id === selected)
-  const linked = useMitigation(list.rows && !listed ? selected : null)
+  const linked = useMitigation((list.rows || list.error) && !listed ? selected : null)
   const open = listed ?? (linked.data && rowOf(linked.data))
   const onRuleKey = useRuleKeys(open)
   const isMissing = linked.error !== undefined && isNotFound(linked.error)

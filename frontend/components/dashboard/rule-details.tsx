@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
+import { steadyState } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { getIncidentReport, invalidateMitigationRequestCache, type Mitigation } from "@/lib/api"
 import type { Attack } from "@/lib/attack-rates"
@@ -34,7 +35,7 @@ import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { playbookHref } from "@/lib/playbook-words"
 import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { heldNote, ruleState } from "@/lib/rule-state"
+import { heldNote } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
 
@@ -43,13 +44,15 @@ const AttackChart = dynamic(() => import("@/components/dashboard/rates-chart").t
   loading: () => <Skeleton className="h-33" />,
 })
 
-/** The rule as every view shows it, from its record and what is known about the speaker now. */
-export function useRuleRow(mitigation: Mitigation): RuleRow {
+function useRowOf(): (mitigation: Mitigation) => RuleRow {
   const { context } = useNowView()
   const names = useNames()
 
-  return ruleRow(mitigation, ruleState(mitigation, context), names)
+  return (mitigation) => ruleRow(mitigation, steadyState(mitigation, context), names)
 }
+
+/** The rule as every view shows it, from its record and what is known about the speaker now. */
+export const useRuleRow = (mitigation: Mitigation): RuleRow => useRowOf()(mitigation)
 
 /** The state in words. "Active" says what is known, and what routers leave out. */
 function StateText({ row }: { row: RuleRow }) {
@@ -161,11 +164,16 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
 }
 
 /** The keys of an open `RulePanel`, for the page around it. */
-export function useRuleKeys(row: RuleRow | null | undefined): (key: string) => boolean {
+export function useRuleKeys(listed: RuleRow | null | undefined): (key: string) => boolean {
+  // As in the panel: the rule's own record is newer than the list, and decides for the button and for the key.
+  const { data } = useMitigation(listed?.id ?? null)
+  const rowOf = useRowOf()
   const withdraw = useWithdraw()
   const { canWithdraw } = usePermissions()
 
   return (key) => {
+    const row = listed && rowOf(data ?? listed.mitigation)
+
     if (key !== "w" || !row || !canWithdraw || !canEnd(row)) return false
     withdraw(row.mitigation, elementOf(row.id))
 

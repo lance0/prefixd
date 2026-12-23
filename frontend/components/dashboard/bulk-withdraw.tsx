@@ -682,5 +682,8 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
     </>
   )
 
-  return { above, picking: { picked: selectedIds, canPick, onPick, label, allLabel: "Select all active rules in the list" } }
+  // The same object until a box changes, so that the rows are not drawn again each second.
+  const picking = useMemo(() => ({ picked: selectedIds, canPick, onPick, label, allLabel: "Select all active rules in the list" }), [selectedIds, onPick])
+
+  return { above, picking }
 }
