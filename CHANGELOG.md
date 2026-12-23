@@ -361,6 +361,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Open all matching rules or reports from dashboard search.** Source-only
+  rules show the source prefix instead of just `any`. Rule details explain
+  why a lifetime cannot be extended. Viewers can see which actions need an
+  operator, and other warnings no longer hide the authentication notice.
 - **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
   With `reports_end: true` for a source, an attack stays open until its detector
   ends it. The Reports page and `GET /v1/events` show open attacks and whether
