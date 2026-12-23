@@ -1,6 +1,8 @@
 //! ADR 045, section 6: which rules an unban ends while other attacks are open.
 use super::*;
 
+mod compare;
+
 const OTHER: &str = "alertmanager";
 const ALERTS: &str = "/v1/signals/alertmanager";
 

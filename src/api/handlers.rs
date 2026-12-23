@@ -1535,7 +1535,8 @@ pub(crate) async fn handle_unban_with_selection(
     // details, need.
     let vector = input.vector;
     let outgoing = !episode && input.direction == Some(crate::domain::Direction::Outgoing);
-    let event = AttackEvent::from_input(input);
+    let mut event = AttackEvent::from_input(input);
+    event.ingested_at = state.clock.now();
     // Everything above only reads and stays cancellable. From here the decision,
     // its commit and the renewal bound it lowers belong to a task that also owns
     // the lifecycle guard: a client that disconnects cannot release the lock or
@@ -1549,7 +1550,7 @@ pub(crate) async fn handle_unban_with_selection(
             vector,
             episode: event.external_event_id.clone().filter(|_| episode),
             outgoing,
-            at: state.clock.now(),
+            at: event.ingested_at,
         };
         move |state: Arc<AppState>| async move {
             let terms = crate::domain::UnbanTerms {
