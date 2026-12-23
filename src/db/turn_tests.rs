@@ -1,5 +1,6 @@
 //! A write belongs to the turn its inputs were read in. These run it against
 //! PostgreSQL, where it can wait for a lock, for a connection or in COMMIT.
+use super::postgres_server::SharedDatabase;
 use super::*;
 use crate::bgp::GuardedRule;
 use crate::config::{BlackholeConfig, OperationMode, QuotasConfig};
@@ -13,8 +14,10 @@ use crate::observability::CreationActor;
 use crate::scrubber::{Diversion, DiversionStatus, ScrubberProfile};
 use chrono::{DateTime, Utc};
 use sqlx::AssertSqlSafe;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
-use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use testcontainers::ContainerAsync;
 use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
@@ -23,20 +26,34 @@ const ADMISSION_LOCK: &str = "SELECT pg_advisory_xact_lock(1886545528, 190352216
 
 const SYNC_PROBE_APP: &str = "prefixd-sync-rep-probe";
 
-/// A migrated database. Dropping the container removes it.
-pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
-    let container = Postgres::default()
-        .with_tag(crate::db::test_postgres_tag())
-        .with_startup_timeout(Duration::from_secs(60))
-        .with_host_config_modifier(|config| {
-            config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
-        })
-        .start()
+#[allow(
+    dead_code,
+    reason = "holds the shared database or dedicated container alive until the test ends"
+)]
+pub(crate) enum TestPostgres {
+    Shared(SharedDatabase),
+    Own(Box<ContainerAsync<Postgres>>),
+}
+
+fn migrate_template(url: &str) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let url = url.to_string();
+    Box::pin(async move {
+        init_postgres_pool(&url).await.unwrap().close().await;
+    })
+}
+
+/// A migrated database copied from the test program's shared template.
+pub(crate) async fn postgres() -> (SharedDatabase, PgPool) {
+    let database = crate::db::postgres_server::database(migrate_template).await;
+    let pool = init_postgres_pool(database.connection_string())
         .await
         .unwrap();
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    (database, pool)
+}
+
+/// A migrated container dedicated to one test that changes the whole server.
+pub(crate) async fn postgres_own() -> (ContainerAsync<Postgres>, PgPool) {
+    let (container, url) = crate::db::postgres_server::own_container().await;
     (container, init_postgres_pool(&url).await.unwrap())
 }
 
@@ -124,7 +141,7 @@ pub(crate) async fn configure_synchronous_standby(
             let waiter: Option<i32> = sqlx::query_scalar(
                 "SELECT pid FROM pg_stat_activity
                  WHERE wait_event = 'SyncRep' AND application_name = $1
-                   AND pid <> pg_backend_pid()
+                   AND pid <> pg_backend_pid() AND datname = current_database()
                  LIMIT 1",
             )
             .bind(SYNC_PROBE_APP)
@@ -169,7 +186,9 @@ pub(crate) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
     let gone = async {
         loop {
             let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND datname = current_database())",
+                )
                     .bind(backend)
                     .fetch_one(pool)
                     .await
@@ -193,6 +212,7 @@ pub(crate) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
                 "SELECT pid FROM pg_stat_activity
                  WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
                    AND application_name = $1 AND pid <> pg_backend_pid()
+                   AND datname = current_database()
                  LIMIT 1",
             )
             .bind(application)
@@ -221,7 +241,7 @@ pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
                 "the writer waits for the lock"
             );
             let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid() LIMIT 1",
+                "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid() AND datname = current_database() LIMIT 1",
             )
             .bind(query)
             .fetch_optional(pool)
@@ -685,7 +705,7 @@ async fn no_wait_before_commit_outlives_its_limit() {
     // the wait, the server must not go on waiting for the row.
     let waiting = async {
         while sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock')",
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database())",
         )
         .fetch_one(&pool)
         .await

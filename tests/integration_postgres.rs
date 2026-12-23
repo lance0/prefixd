@@ -8234,7 +8234,8 @@ async fn test_shared_quota_pool_wait_uses_whole_deadline() {
 #[tokio::test]
 async fn test_shared_quota_deadline_does_not_fail_a_slow_commit() {
     use prefixd::db::RepositoryTrait;
-    let context = TestContext::new().await;
+    // Reads pg_locks without a database filter; keep its own server.
+    let context = TestContext::new_own_server().await;
     // A deferred trigger runs inside COMMIT, so this commit takes 4s of server work.
     sqlx::raw_sql(
         "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$;
@@ -10073,7 +10074,8 @@ mod api_tokens {
                 loop {
                     let waiting: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%api_tokens%')",
+                         WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%api_tokens%'
+                           AND datname = current_database())",
                     )
                     .bind(blocker)
                     .fetch_one(&ctx.pool)

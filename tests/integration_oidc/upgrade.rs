@@ -21,7 +21,7 @@ const RELEASED: usize = 26;
 /// An empty database with the released migrations applied by their own SQL, so
 /// nothing later can be in it.
 async fn released() -> (ContainerAsync<Postgres>, String, PgPool) {
-    let (container, url) = common::start_postgres().await;
+    let (container, url) = common::start_postgres_own().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let history = &MIGRATIONS[..RELEASED];
     assert_eq!(history.last().unwrap().0 as usize, RELEASED);

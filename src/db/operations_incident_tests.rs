@@ -303,7 +303,7 @@ async fn blocked_by(pool: &PgPool, holder: i32, count: i64) {
     let waiting = async {
         loop {
             let blocked: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND datname = current_database()",
             )
             .bind(holder)
             .fetch_one(pool)
