@@ -756,8 +756,8 @@ async fn list_page_reads_pending_withdrawals_in_one_query() {
         .filter(|event| event["target"] == "sqlx::query")
         .filter(|event| {
             let statement = event["fields"]["db.statement"].as_str().unwrap_or_default();
-            // The session cleanup runs in the background.
-            !["tower_sessions", "oidc_identities", "oidc_logins"]
+            // Session and sign-in cleanup runs in the background.
+            !["tower_sessions", "oidc_"]
                 .iter()
                 .any(|table| statement.contains(table))
         })
