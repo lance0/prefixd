@@ -367,6 +367,7 @@ async fn import_safelist(
         .bind(removals)
         .execute(&mut *tx)
         .await?;
+        crate::db::Repository::end_safelisted_attacks_on(&mut tx, prefixes).await?;
         tx.commit().await
     };
     tokio::time::timeout(POLL_INTERVAL, import)

@@ -267,6 +267,7 @@ pub fn test_settings() -> Settings {
             max_ttl_seconds: 1800,
             reconciliation_interval_seconds: 30,
             unban_hold_seconds: 0,
+            open_attack_max_age_seconds: Default::default(),
         },
         storage: StorageConfig {
             connection_string: String::new(), // Will be set by TestContext

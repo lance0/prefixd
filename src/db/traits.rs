@@ -125,6 +125,8 @@ pub struct EventListParams {
     pub vector: Option<String>,
     /// Any of these outcomes; `not_recorded` matches events without one.
     pub outcomes: Option<Vec<crate::domain::EventOutcome>>,
+    /// Only these events.
+    pub ids: Option<Vec<Uuid>>,
 }
 
 /// Observed-rule filters. Pages follow the storage order, newest first.
@@ -464,6 +466,7 @@ pub trait RepositoryTrait: Send + Sync {
     /// committed in between returns `AlreadyRecorded`. `guard`, when the ingest
     /// path passes it, is entered after the writes and immediately before
     /// COMMIT; a controller that lost the fence since preparation commits nothing.
+    /// The same transaction ends the open attacks that `ends` selects (ADR 045).
     #[allow(
         clippy::too_many_arguments,
         reason = "Commit one prepared unban plan under the injected clock and fence epoch"
@@ -477,6 +480,7 @@ pub trait RepositoryTrait: Send + Sync {
         _target_ids: &[Uuid],
         _now: DateTime<Utc>,
         _guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
+        _ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
         Err(crate::error::PrefixdError::Internal(
             "deferred detector unbans are unsupported by this repository".into(),
@@ -516,6 +520,41 @@ pub trait RepositoryTrait: Send + Sync {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
+
+    /// The attacks of `pop` in `scope` (ADR 045), with every stored end applied.
+    /// Rules are judged live at `now`.
+    async fn attacks(
+        &self,
+        pop: &str,
+        scope: crate::domain::AttackScope<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<crate::domain::AttackRow>>;
+    /// Store these ends. The earliest end of an attack counts, so storing one
+    /// twice is harmless. COMMIT has no deadline here.
+    async fn end_attacks(
+        &self,
+        ends: &[crate::domain::AttackEnding],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
+    /// Store the end of a batch of attacks of `pop` that reached `max_age`, so that
+    /// a longer one does not open them again. COMMIT has no deadline here.
+    async fn end_aged_attacks(
+        &self,
+        pop: &str,
+        max_age: chrono::TimeDelta,
+        now: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
+    /// Rules that attacks of `pop`, open under `policy`, lost since `since`: how
+    /// many, and the `limit` that ended last.
+    async fn lost_rules(
+        &self,
+        pop: &str,
+        policy: &crate::domain::AttackPolicy,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::domain::LostRule>)>;
 
     // Audit Log
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()>;
@@ -756,7 +795,8 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Persist one immutable withdrawal, or return the pending one. `fence` is
     /// checked last, after every lock wait and right before COMMIT: a controller
-    /// that lost it since the caller's reads stores nothing.
+    /// that lost it since the caller's reads stores nothing. A person's new
+    /// request also ends the attacks that have no other live rule (ADR 045).
     async fn begin_withdrawal(
         &self,
         request: &WithdrawalRequest,
@@ -837,6 +877,8 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Option<Mitigation>>;
 
     // Safelist
+    /// Both ways to add an entry end the open attacks it covers, at every POP
+    /// (ADR 045).
     async fn insert_safelist(
         &self,
         prefix: &str,

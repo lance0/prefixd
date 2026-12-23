@@ -211,6 +211,14 @@ fn version_from_source<T>(
     ConfigVersion::new(value, revision, Some(path))
 }
 
+/// Sources that a reload would turn on, and the configuration they are off in. Any
+/// change since can have opened attacks, also if it was undone.
+struct TurnedOn {
+    loaded_at: DateTime<Utc>,
+    off_at: DateTime<Utc>,
+    sources: std::collections::HashSet<String>,
+}
+
 impl AppState {
     /// Test fixture constructor: reads the current files from disk. Production
     /// uses [`AppState::with_loaded_config`] and supplies the exact startup
@@ -650,6 +658,33 @@ impl AppState {
         turn: &crate::fence::Turn,
         confirmation: Option<&str>,
     ) -> std::result::Result<ReloadReport, ReloadError> {
+        let mut ended = None;
+        loop {
+            // Every ban needs the locks that a reload holds, so the ends are
+            // stored between two attempts. The next one reads the files again.
+            let turned_on = match self.try_reload(turn, confirmation, ended.as_ref()).await? {
+                Ok(report) => return Ok(report),
+                Err(turned_on) => turned_on,
+            };
+            crate::scheduler::end_attacks_of_sources(
+                self,
+                turn,
+                &turned_on.sources,
+                turned_on.off_at,
+            )
+            .await?;
+            ended = Some(turned_on);
+        }
+    }
+
+    /// One attempt. It publishes nothing and returns the sources that it would turn
+    /// on, unless `ended` says that their earlier attacks were ended (ADR 045).
+    async fn try_reload(
+        &self,
+        turn: &crate::fence::Turn,
+        confirmation: Option<&str>,
+        ended: Option<&TurnedOn>,
+    ) -> std::result::Result<std::result::Result<ReloadReport, TurnedOn>, ReloadError> {
         let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
         let required = |name: &'static str| {
             crate::config::read_required(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
@@ -842,6 +877,23 @@ impl AppState {
                 return Err(ReloadError::Unconfirmed(review));
             }
         }
+        // A refused reload ends no attack, so this follows the review.
+        let turned_on = TurnedOn {
+            loaded_at: *self.correlation_loaded_at.read().await,
+            off_at: Utc::now(),
+            sources: crate::scheduler::sources_turned_on(
+                self,
+                &correlation_guard.value,
+                &correlation,
+            ),
+        };
+        let ended = ended.is_some_and(|ended| {
+            ended.loaded_at == turned_on.loaded_at && ended.sources == turned_on.sources
+        });
+        if !turned_on.sources.is_empty() && !ended {
+            return Ok(Err(turned_on));
+        }
+
         // Take the remaining guards, then publish without any further await.
         let mut inventory_loaded_at = self.inventory_loaded_at.write().await;
         let mut playbooks_loaded_at = self.playbooks_loaded_at.write().await;
@@ -904,14 +956,14 @@ impl AppState {
             // Key names only; values may hold secrets.
             tracing::warn!(keys = ?restart_required, "prefixd.yaml changes need a restart");
         }
-        Ok(ReloadReport {
+        Ok(Ok(ReloadReport {
             protection,
             reloaded,
             restart_required,
             mode_changes,
             observe_switches,
             observe_switches_incomplete,
-        })
+        }))
     }
 
     /// Compare file alerting with the running copy using the same serialized
