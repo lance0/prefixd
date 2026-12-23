@@ -28,6 +28,14 @@ struct MockSpeakerBindings {
     pops: HashMap<String, Uuid>,
 }
 
+/// The attack columns of one ban event (ADR 045).
+#[derive(Clone)]
+struct StoredAttack {
+    mode: crate::config::OperationMode,
+    refused: i32,
+    ended: Option<(DateTime<Utc>, crate::domain::AttackEnd)>,
+}
+
 struct StoredUnban {
     pop: String,
     targets: Vec<Uuid>,
@@ -37,6 +45,11 @@ struct StoredUnban {
 pub struct MockRepository {
     speaker_bindings: Mutex<MockSpeakerBindings>,
     events: Mutex<Vec<AttackEvent>>,
+    attacks: Mutex<HashMap<Uuid, StoredAttack>>,
+    /// Every read of open attacks fails, as an unavailable database does.
+    pub fail_attack_reads: std::sync::atomic::AtomicBool,
+    /// Every separate write of an attack's end fails.
+    pub fail_attack_ends: std::sync::atomic::AtomicBool,
     /// Each stored unban's replay record: its POP and targets, by event ID.
     unban_replays: Mutex<HashMap<Uuid, StoredUnban>>,
     /// Every unban replay write fails, as an unavailable database does.
@@ -135,6 +148,11 @@ pub struct MockRepository {
     pub lose_unban_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub after_event_insert: Mutex<Option<std::sync::Arc<MockPause>>>,
+    #[cfg(test)]
+    pub before_attack_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// Between the read of attacks and its answer.
+    #[cfg(test)]
+    pub after_attack_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     #[cfg(test)]
     pub before_event_outcome: Mutex<Option<std::sync::Arc<MockPause>>>,
     #[cfg(test)]
@@ -316,6 +334,28 @@ type MockGroupEventLink = (
     Option<chrono::DateTime<chrono::Utc>>,
 );
 
+/// PostgreSQL's `inet &&`.
+fn safelist_overlaps(prefix: &str, target: &str) -> Result<bool> {
+    use ipnet::IpNet;
+    let parse = |text: &str| -> Result<IpNet> {
+        text.parse::<IpNet>()
+            .or_else(|_| text.parse::<std::net::IpAddr>().map(IpNet::from))
+            .map(|prefix| prefix.trunc())
+            .map_err(|_| PrefixdError::InvalidRequest("invalid safelist address or prefix".into()))
+    };
+    let (prefix, target) = (parse(prefix)?, parse(target)?);
+    Ok(target.contains(&prefix) || prefix.contains(&target))
+}
+
+/// `live_rule_sql!` of the PostgreSQL repository.
+fn is_live(rule: &Mitigation, withdrawals: &[WithdrawalRequest], now: DateTime<Utc>) -> bool {
+    rule.is_active()
+        && rule.expires_at > now
+        && !withdrawals.iter().any(|request| {
+            request.mitigation_id == rule.mitigation_id && request.completed_at.is_none()
+        })
+}
+
 fn is_incoming(event: &AttackEvent) -> bool {
     event
         .raw_details
@@ -342,6 +382,55 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 }
 
 impl MockRepository {
+    /// The stored end of an attack, or its stored unban with the same ID, which
+    /// can come before the ban.
+    fn attack_end(
+        attack: &StoredAttack,
+        ban: &AttackEvent,
+        events: &[AttackEvent],
+        unbans: &HashMap<Uuid, StoredUnban>,
+    ) -> Option<(DateTime<Utc>, crate::domain::AttackEnd)> {
+        attack.ended.or_else(|| {
+            Self::own_unban(ban, events, unbans)
+                .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban))
+        })
+    }
+
+    fn own_unban<'a>(
+        ban: &AttackEvent,
+        events: &'a [AttackEvent],
+        unbans: &HashMap<Uuid, StoredUnban>,
+    ) -> Option<&'a AttackEvent> {
+        events
+            .iter()
+            .filter(|unban| {
+                unban.source == ban.source
+                    && unban.external_event_id == ban.external_event_id
+                    && unban.victim_ip == ban.victim_ip
+                    && unban.ingested_at >= ban.ingested_at - crate::domain::MAX_ATTACK_AGE
+                    && (unbans.get(&unban.event_id))
+                        .is_some_and(|stored| Some(&stored.pop) == ban.ban_admission_pop.as_ref())
+            })
+            .min_by_key(|unban| unban.ingested_at)
+    }
+
+    /// End every open attack that `ends` selects.
+    fn end_matching(
+        &self,
+        end: crate::domain::AttackEnd,
+        at: DateTime<Utc>,
+        ends: impl Fn(&AttackEvent) -> bool,
+    ) {
+        let events = self.events.lock().unwrap();
+        for (id, attack) in self.attacks.lock().unwrap().iter_mut() {
+            if attack.ended.is_none()
+                && (events.iter()).any(|event| event.event_id == *id && ends(event))
+            {
+                attack.ended = Some((at, end));
+            }
+        }
+    }
+
     fn observed_write(&self, fence: Option<crate::fence::HeldEpoch<'_>>) -> Result<()> {
         let mut fail = self.fail_observed_writes.lock().unwrap();
         if *fail > 0 {
@@ -529,6 +618,9 @@ impl MockRepository {
             speaker_bindings: Mutex::new(MockSpeakerBindings::default()),
             events: Mutex::new(Vec::new()),
             unban_replays: Mutex::new(HashMap::new()),
+            attacks: Default::default(),
+            fail_attack_reads: Default::default(),
+            fail_attack_ends: Default::default(),
             fail_unban_records: Default::default(),
             fail_event_outcomes: Default::default(),
             observed_rules: Default::default(),
@@ -538,6 +630,10 @@ impl MockRepository {
             before_observation: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
+            #[cfg(test)]
+            before_attack_read: Default::default(),
+            #[cfg(test)]
+            after_attack_read: Default::default(),
             #[cfg(test)]
             before_event_outcome: Default::default(),
             #[cfg(test)]
@@ -1321,6 +1417,14 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         self.events.lock().unwrap().push(event.clone());
+        if let Some(mode) = event.attack_mode {
+            let attack = StoredAttack {
+                mode,
+                refused: 0,
+                ended: None,
+            };
+            self.attacks.lock().unwrap().insert(event.event_id, attack);
+        }
         #[cfg(test)]
         pause_once(&self.after_event_insert).await;
         Ok(())
@@ -1363,7 +1467,16 @@ impl RepositoryTrait for MockRepository {
             .map(|target| target.request.mitigation_id)
             .collect();
         match self
-            .begin_unban_plan(event, pop, targets, &[], &ids, chrono::Utc::now(), None)
+            .begin_unban_plan(
+                event,
+                pop,
+                targets,
+                &[],
+                &ids,
+                chrono::Utc::now(),
+                None,
+                None,
+            )
             .await?
         {
             crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
@@ -1387,6 +1500,7 @@ impl RepositoryTrait for MockRepository {
         target_ids: &[Uuid],
         now: chrono::DateTime<chrono::Utc>,
         guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
+        ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
         if self
             .fail_unban_records
@@ -1560,6 +1674,23 @@ impl RepositoryTrait for MockRepository {
             *mitigations = next_mitigations;
             *withdrawals = prepared;
             self.audit.lock().unwrap().extend(staged_audit);
+            drop(events);
+            if let Some(unban) = ends {
+                let vectors = unban.vectors();
+                self.end_matching(crate::domain::AttackEnd::Unban, unban.at, |event| {
+                    event.ban_admission_pop.as_deref() == Some(&unban.pop)
+                        && event.source == unban.source
+                        && event.victim_ip == unban.victim_ip
+                        && match &unban.episode {
+                            Some(id) => event.external_event_id.as_ref() == Some(id),
+                            None => {
+                                event.victim_ip == unban.victim_ip
+                                    && vectors.contains(&event.vector.as_str())
+                                    && !(unban.outgoing && is_incoming(event))
+                            }
+                        }
+                });
+            }
             crate::domain::UnbanCommit {
                 updated: updated_rows,
                 requests,
@@ -1647,8 +1778,198 @@ impl RepositoryTrait for MockRepository {
                 .outcome
                 .outcome_reason
                 .clone_from(&record.outcome_reason);
+            if record.outcome != crate::domain::EventOutcome::Failed
+                && let Some(attack) = self.attacks.lock().unwrap().get_mut(&event_id)
+            {
+                attack.refused = i32::from(record.rules_refused);
+            }
         }
         Ok(())
+    }
+
+    async fn attacks(
+        &self,
+        pop: &str,
+        scope: crate::domain::AttackScope<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<crate::domain::AttackRow>> {
+        #[cfg(test)]
+        pause_once(&self.before_attack_read).await;
+        if self
+            .fail_attack_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("seeded attack read failure".into()));
+        }
+        let mut rows: Vec<_> = {
+            let mitigations = self.mitigations.lock().unwrap();
+            let withdrawals = self.withdrawals.lock().unwrap();
+            let stored = self.events.lock().unwrap();
+            let attacks = self.attacks.lock().unwrap();
+            let unbans = self.unban_replays.lock().unwrap();
+            stored
+                .iter()
+                .filter(|event| event.ban_admission_pop.as_deref() == Some(pop))
+                .filter_map(|event| {
+                    let attack = attacks.get(&event.event_id)?;
+                    let ended = Self::attack_end(attack, event, &stored, &unbans);
+                    Some((event, attack, ended))
+                })
+                .filter(|(event, _, ended)| match scope {
+                    crate::domain::AttackScope::OpenAfter(time) => {
+                        ended.is_none() && event.ingested_at > time
+                    }
+                    crate::domain::AttackScope::OpenOf(time, sources) => {
+                        ended.is_none()
+                            && event.ingested_at > time
+                            && sources.contains(&event.source)
+                    }
+                    crate::domain::AttackScope::Events(ids) => ids.contains(&event.event_id),
+                })
+                .map(|(event, attack, ended)| {
+                    let linked = &event.outcome.outcome_mitigation_ids;
+                    let live: Vec<_> = (mitigations.iter())
+                        .filter(|m| linked.contains(&m.mitigation_id))
+                        .filter(|m| is_live(m, &withdrawals, now))
+                        .map(|m| m.expires_at)
+                        .collect();
+                    crate::domain::AttackRow {
+                        event_id: event.event_id,
+                        source: event.source.clone(),
+                        victim_ip: event.victim_ip.clone(),
+                        vector: event.vector.clone(),
+                        ingested_at: event.ingested_at,
+                        outcome: event.outcome.outcome,
+                        outcome_reason: event.outcome.outcome_reason.clone(),
+                        attack_mode: attack.mode.as_str().into(),
+                        rules_refused: attack.refused,
+                        ended_at: ended.map(|(at, _)| at),
+                        ended_by: ended.map(|(_, by)| by.as_str().into()),
+                        rules_linked: linked.len() as i64,
+                        rules_live: live.len() as i64,
+                        live_until: live.into_iter().min(),
+                    }
+                })
+                .collect()
+        };
+        #[cfg(test)]
+        pause_once(&self.after_attack_read).await;
+        rows.sort_by_key(|row| (row.ingested_at, row.event_id));
+        Ok(rows)
+    }
+
+    async fn end_attacks(
+        &self,
+        ends: &[crate::domain::AttackEnding],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if ends.is_empty() {
+            return Ok(());
+        }
+        if self
+            .fail_attack_ends
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("seeded attack end failure".into()));
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        for (id, end, at) in ends {
+            self.end_matching(*end, *at, |event| event.event_id == *id);
+        }
+        Ok(())
+    }
+
+    async fn end_aged_attacks(
+        &self,
+        pop: &str,
+        max_age: chrono::TimeDelta,
+        now: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let old = self
+            .attacks(
+                pop,
+                crate::domain::AttackScope::OpenAfter(DateTime::UNIX_EPOCH),
+                now,
+            )
+            .await?;
+        let ends: Vec<_> = (old.iter())
+            .map(|row| {
+                (
+                    row.event_id,
+                    crate::domain::AttackEnd::MaxAge,
+                    row.ingested_at + max_age,
+                )
+            })
+            .filter(|(_, _, limit)| *limit <= now)
+            .collect();
+        self.end_attacks(&ends, fence).await
+    }
+
+    async fn lost_rules(
+        &self,
+        pop: &str,
+        policy: &crate::domain::AttackPolicy,
+        since: DateTime<Utc>,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<(u64, Vec<crate::domain::LostRule>)> {
+        let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        let events = self.events.lock().unwrap();
+        let attacks = self.attacks.lock().unwrap();
+        let unbans = self.unban_replays.lock().unwrap();
+        let mut lost = Vec::new();
+        for event in events.iter().filter(|event| {
+            event.ban_admission_pop.as_deref() == Some(pop)
+                && event.ingested_at > now - policy.max_age
+                && policy.sources.contains(&event.source)
+                && matches!(
+                    event.outcome.outcome,
+                    crate::domain::EventOutcome::Mitigated
+                        | crate::domain::EventOutcome::Extended
+                        | crate::domain::EventOutcome::DryRun
+                )
+                && (attacks.get(&event.event_id)).is_some_and(|attack| {
+                    attack.mode == policy.mode
+                        && Self::attack_end(attack, event, &events, &unbans).is_none()
+                })
+        }) {
+            for rule in mitigations.iter().filter(|m| {
+                (event.outcome.outcome_mitigation_ids).contains(&m.mitigation_id)
+                    && !is_live(m, &withdrawals, now)
+            }) {
+                let ended = withdrawals
+                    .iter()
+                    .find(|request| request.mitigation_id == rule.mitigation_id)
+                    .map(|request| request.requested_at)
+                    .or(rule.withdrawn_at)
+                    .unwrap_or(rule.expires_at)
+                    .min(rule.expires_at);
+                if ended >= since {
+                    lost.push(crate::domain::LostRule {
+                        event_id: event.event_id,
+                        source: event.source.clone(),
+                        vector: event.vector.clone(),
+                        opened_at: event.ingested_at,
+                        rule_ended_at: ended,
+                        rule: rule.clone(),
+                    });
+                }
+            }
+        }
+        lost.sort_by_key(|lost| {
+            (
+                std::cmp::Reverse(lost.rule_ended_at),
+                lost.rule.mitigation_id,
+                lost.event_id,
+            )
+        });
+        let total = lost.len() as u64;
+        lost.truncate(limit as usize);
+        Ok((total, lost))
     }
 
     async fn find_ban_event_by_external_id(
@@ -1681,14 +2002,67 @@ impl RepositoryTrait for MockRepository {
     async fn begin_ban_admission(
         &self,
         pop: &str,
-        source: &str,
-        external_id: Option<&str>,
-    ) -> Result<(AutomationControl, Option<AttackEvent>)> {
-        let previous = match external_id {
-            Some(id) => self.find_ban_event_by_external_id(source, id).await?,
+        input: &AttackEvent,
+    ) -> Result<super::BanAdmission> {
+        use super::DetectorEnd;
+        let previous = match input.external_event_id.as_deref() {
+            Some(id) => {
+                self.find_ban_event_by_external_id(&input.source, id)
+                    .await?
+            }
             None => None,
         };
-        Ok((self.automation_row(pop), previous))
+        let outgoing = previous.is_none().then(|| input.outgoing_only()).flatten();
+        let mut admission = super::BanAdmission {
+            control: self.automation_row(pop),
+            previous,
+            outgoing,
+            end: None,
+        };
+        if let Some(event) = admission.candidate(input) {
+            let events = self.events.lock().unwrap();
+            let unban = Self::own_unban(event, &events, &self.unban_replays.lock().unwrap())
+                .map(|row| row.event_id);
+            admission.end = if let Some(id) = unban {
+                Some(DetectorEnd::Paired(id))
+            } else {
+                self.attacks
+                    .lock()
+                    .unwrap()
+                    .get(&event.event_id)
+                    .and_then(|attack| {
+                        matches!(attack.ended, Some((_, crate::domain::AttackEnd::Unban)))
+                            .then_some(DetectorEnd::Recorded)
+                    })
+            };
+        }
+        Ok(admission)
+    }
+
+    async fn store_ended_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        audit: &AuditEntry,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut events = self.events.lock().unwrap();
+        if stored {
+            let row = events
+                .iter_mut()
+                .find(|row| row.event_id == event.event_id && row.recoverable())
+                .ok_or(PrefixdError::BanAdmissionChanged)?;
+            row.outcome = event.outcome.clone();
+            row.attack_mode = None;
+            self.attacks.lock().unwrap().remove(&event.event_id);
+        } else {
+            events.push(event.clone());
+        }
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(())
     }
 
     async fn store_paused_ban(
@@ -1730,6 +2104,7 @@ impl RepositoryTrait for MockRepository {
                 })
                 .ok_or(PrefixdError::BanAdmissionChanged)?;
             row.outcome = record;
+            self.attacks.lock().unwrap().remove(&event.event_id);
         } else {
             let mut row = event.clone();
             row.outcome = record;
@@ -1849,6 +2224,12 @@ impl RepositoryTrait for MockRepository {
                     .outcomes
                     .as_ref()
                     .is_none_or(|outcomes| outcomes.contains(&e.outcome.outcome))
+            })
+            .filter(|e| {
+                filters
+                    .ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&e.event_id))
             })
             .filter(|e| {
                 query.as_ref().is_none_or(|q| {
@@ -2287,6 +2668,19 @@ impl RepositoryTrait for MockRepository {
         }
         commit()?;
         withdrawals.push(request.clone());
+        if request.actor_type == "operator" {
+            let at = request.requested_at;
+            self.end_matching(crate::domain::AttackEnd::Withdrawal, at, |event| {
+                let linked = &event.outcome.outcome_mitigation_ids;
+                event.ban_admission_pop.as_deref() == Some(&request.pop)
+                    && linked.contains(&request.mitigation_id)
+                    && !mitigations.iter().any(|m| {
+                        linked.contains(&m.mitigation_id)
+                            && m.mitigation_id != request.mitigation_id
+                            && is_live(m, &withdrawals, at)
+                    })
+            });
+        }
         Ok(request.clone())
     }
 
@@ -3599,6 +3993,10 @@ impl RepositoryTrait for MockRepository {
             reason: reason.map(String::from),
             expires_at: None,
         });
+        drop(safelist);
+        self.end_matching(crate::domain::AttackEnd::Safelist, Utc::now(), |event| {
+            safelist_overlaps(prefix, &event.victim_ip).unwrap_or(false)
+        });
         Ok(())
     }
 
@@ -3646,36 +4044,18 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn is_safelisted(&self, target: &str) -> Result<bool> {
-        use ipnet::IpNet;
-        use std::net::IpAddr;
-        use std::str::FromStr;
-
         #[cfg(test)]
         run_once(&self.on_safelist_read);
         #[cfg(test)]
         if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(PrefixdError::StorageUnavailable);
         }
-
-        let parse = |text: &str| -> Result<IpNet> {
-            text.parse::<IpNet>()
-                .or_else(|_| IpAddr::from_str(text).map(IpNet::from))
-                .map(|prefix| prefix.trunc())
-                .map_err(|_| {
-                    crate::error::PrefixdError::InvalidRequest(
-                        "invalid safelist address or prefix".into(),
-                    )
-                })
-        };
-        let candidate = parse(target)?;
-        let entries = self.safelist.lock().unwrap();
-        for entry in entries.iter() {
-            let protected = parse(&entry.prefix)?;
-            if candidate.contains(&protected) || protected.contains(&candidate) {
+        safelist_overlaps(target, target)?;
+        for entry in self.safelist.lock().unwrap().iter() {
+            if safelist_overlaps(&entry.prefix, target)? {
                 return Ok(true);
             }
         }
-
         Ok(false)
     }
 
@@ -4778,6 +5158,7 @@ mod unban_plan_tests {
                     &crate::fence::ControllerFence::new(true),
                     0,
                 )),
+                None,
             )
             .await
             .unwrap()
@@ -4826,7 +5207,16 @@ mod unban_plan_tests {
                 fence.set(regained);
             }
             let outcome = repo
-                .begin_unban_plan(&event, POP, &[], &[], &[], event.ingested_at, Some(&guard))
+                .begin_unban_plan(
+                    &event,
+                    POP,
+                    &[],
+                    &[],
+                    &[],
+                    event.ingested_at,
+                    Some(&guard),
+                    None,
+                )
                 .await;
             if recorded {
                 assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
@@ -4870,6 +5260,7 @@ mod unban_plan_tests {
                 std::slice::from_ref(&item),
                 &item_ids,
                 now,
+                None,
                 None,
             )
         };

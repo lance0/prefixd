@@ -37,6 +37,7 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
   const [type, setType] = useState(saved?.type || "detector")
   const [mode, setMode] = useState<SourceMode>(saved?.mode ?? "primary")
   const [dimensions, setDimensions] = useState<MatchDimension[]>(saved?.match_dimensions ?? [])
+  const [tellsEnd, setTellsEnd] = useState(saved?.reports_end === true)
   const isConfirming = mode === "corroborating"
   const own = name.trim()
 
@@ -46,6 +47,8 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
     confidence_mapping: saved?.confidence_mapping ?? {},
     mode,
     match_dimensions: isConfirming ? dimensions : [],
+    // A detector that only confirms others cannot have it.
+    reports_end: isConfirming ? undefined : tellsEnd === (saved?.reports_end === true) ? saved?.reports_end : tellsEnd,
   }
 
   const needed = [...(own ? [] : ["a name"]), ...(isConfirming && dimensions.length === 0 ? ["what it matches by"] : [])]
@@ -60,7 +63,7 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
       title={saved ? `Edit ${known}` : known ? `Set up ${known}` : "Add a detector"}
       description={saved ? undefined : "For one that sends its reports itself, like FastNetMon or a script. prefixd takes them also without settings."}
       draft={{ name: own, settings }}
-      typed={JSON.stringify([name, weight, type, mode, dimensions])}
+      typed={JSON.stringify([name, weight, type, mode, dimensions, tellsEnd])}
       errors={errors}
       needed={needed}
       prefix={`source '${own}': `}
@@ -90,7 +93,15 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
               <p id={`${id}-dimensions-help`} className="mt-1.5 text-xs text-muted-foreground">One of them is enough. Its reports must say at least one.</p>
               <FieldError inDialog id={`${id}-dimensions`} message={errorOf("dimensions")} />
             </fieldset>
-          ) : null}
+          ) : (
+            <div>
+              <div className="flex items-center gap-2">
+                <Checkbox id={`${id}-end`} aria-describedby={`${id}-end-help`} checked={tellsEnd} disabled={editor.busy} onCheckedChange={setTellsEnd} />
+                <Label htmlFor={`${id}-end`} className="font-normal">Tells when an attack ends</Label>
+              </div>
+              <p id={`${id}-end-help`} className="mt-1.5 text-xs text-muted-foreground">prefixd then shows an attack as open until its end, and warns when an open one has no rule. No rule changes.</p>
+            </div>
+          )}
           <div className="grid gap-3.5 @md:grid-cols-2">
             <TextField label="Weight" number value={weight} error={errorOf("weight")} help={`Its confidence counts: ${settings.weight >= 0 ? weightWords(settings.weight).toLowerCase() : "not known"}. 1 is in full, 0.5 is half.`} onChange={setWeight} />
             <Field inDialog id={`${id}-type`} label="Kind" help="Only a word for people.">

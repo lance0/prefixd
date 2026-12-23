@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
+  Accept `attack_already_ended` as a successful response and event outcome.
+- **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
+  It adds nullable columns and an index to `events` and the table `attack_ends`,
+  and blocks `events` while the index is built. Upgrade all controllers that
+  share the database together. A job with the
+  [retention SQL](docs/how-to/troubleshooting.md#database-growth)
+  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
+  remove it from filters and mutes before downgrading.
 - **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
   Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
   override to `timers` before upgrading. Startup, reload and `--check`
@@ -74,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–035 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–036 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -348,6 +357,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
+  With `reports_end: true` for a source, an attack stays open until its detector
+  ends it. The Reports page and `GET /v1/events` show open attacks and whether
+  their rules are live, `prefixd_open_attacks` counts them, and the new
+  `attack.unprotected` alert names those without a rule. New installs have the
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
+  version only shows and alerts. It does not keep a rule alive past its TTL.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload
@@ -1063,6 +1079,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   even on success. Native batches still return `207` for rejected items.
   If the speaker cannot list local routes before an unleased detector
   blackhole, the item now requests a retry with `storage_unavailable`.
+- **Playbook saves, checks and reloads now check the limits the next start
+  will use.** A playbook that fits the running timers and blackhole limits but
+  not `prefixd.yaml` on disk is refused before it can prevent a restart, with
+  the message naming `after the next restart (prefixd.yaml)`. The next-start
+  check uses the configured backend's capabilities, keeping the running
+  speaker's where they are stricter for the same backend. A next-start refusal
+  becomes a warning when the running playbooks already have the same issue
+  under those limits, so playbooks can be repaired one at a time. FlowSpec TTL
+  conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
+  parsed (including a FIFO or device), a save still succeeds and returns a
+  warning without the file's contents.
+- A late ban no longer creates or extends a rule after its matching unban
+  arrived first, including when the ban was waiting for a withdrawal.
+- Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
+- Detector unbans release the rule lock between saved withdrawals and before
+  refusal audits. Each withdrawal limits database reads and write preparation
+  to five seconds total. The [13-second unban deadline](docs/reference/api.md)
+  covers all targets together. Unconfirmed withdrawals return
+  `503 withdrawal_incomplete` and reconciliation retries pending operations.
+  A completion COMMIT in progress can still hold the lock past the response.
+- **Standby takeover warns about lost customer protection.** After importing
+  the configured safelist, prefixd checks for customers whose addresses are
+  fully exempt in either address family. An unavailable check only logs a warning.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard

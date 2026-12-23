@@ -987,7 +987,8 @@ async fn preview_sends_the_request_as_written_and_reports_the_verdict() {
     };
     let none = json!({"status": "no_match", "code": "no_playbook", "rules": []});
     let refused = json!({"error": "validation failed", "code": "validation_failed", "details":
-        {"errors": ["playbooks[0].match.vector: invalid type or value", "bad\u{1b}[31m"]}});
+        {"errors": ["playbooks[0].match.vector: invalid type or value", "bad\u{1b}[31m",
+        "after the next restart (prefixd.yaml): playbook \"rtbh\" blackhole step ttl_seconds 450 exceeds blackhole.max_ttl_seconds 300"]}});
     let mut incomplete = preview_report(json!({}));
     incomplete.as_object_mut().unwrap().remove("not_checked");
     for (status, body, exit, expected) in [
@@ -1033,7 +1034,7 @@ async fn preview_sends_the_request_as_written_and_reports_the_verdict() {
             StatusCode::BAD_REQUEST,
             refused,
             6,
-            "validation failed\n  playbooks[0].match.vector: invalid type or value\n  bad\\u{1b}[31m",
+            "validation failed\n  playbooks[0].match.vector: invalid type or value\n  bad\\u{1b}[31m\n  after the next restart (prefixd.yaml): playbook \"rtbh\" blackhole step ttl_seconds 450 exceeds blackhole.max_ttl_seconds 300",
         ),
         (
             StatusCode::SERVICE_UNAVAILABLE,

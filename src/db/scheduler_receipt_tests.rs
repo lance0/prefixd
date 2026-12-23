@@ -128,7 +128,7 @@ async fn speaker_audit_statement_cancel_logs_57014_and_rolls_back() {
         .await
         .unwrap();
     assert!(cancelled);
-    let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let error = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("cancelled INSERT returns")
         .unwrap_err();
@@ -182,7 +182,7 @@ async fn speaker_audit_server_lock_timeout_logs_55p03_and_rolls_back() {
         .unwrap();
     let (logs, _capture) = capture_timeouts();
     let error = tokio::time::timeout(
-        Duration::from_secs(5),
+        EVENT_WAIT,
         repo.insert_speaker_audit(&entry, id, (&fence, epoch)),
     )
     .await
@@ -245,7 +245,7 @@ async fn delayed_speaker_audit_commit_ack_survives_budget_and_post_dispatch_epoc
     tokio::time::resume();
     assert!(early.is_pending(), "COMMIT was cancelled: {early:?}");
     barrier.rollback().await.unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let outcome = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("delayed COMMIT acknowledged");
     outcome.unwrap();
@@ -289,7 +289,7 @@ async fn durable_lost_speaker_audit_commit_reply_keeps_row_after_sync_rep_termin
         .await
         .unwrap();
     assert!(terminated);
-    let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let error = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("terminated COMMIT returns")
         .unwrap_err();
@@ -343,7 +343,7 @@ async fn rolled_back_lost_speaker_audit_commit_reply_leaves_no_row() {
         .await
         .unwrap();
     assert!(terminated);
-    let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let error = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("terminated COMMIT returns")
         .unwrap_err();
@@ -383,7 +383,7 @@ async fn speaker_audit_refuses_commit_after_epoch_loss_without_unknown_log() {
     fence.set(false);
     fence.set(true);
     blocker.rollback().await.unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let error = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("stale epoch returns")
         .unwrap_err();

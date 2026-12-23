@@ -2365,7 +2365,7 @@ mod tests {
             BlackholeSpeaker, ExportObserver, FaultyBlackholes, FlowSpecReader, FlowSpecWriter,
             MockAnnouncer, PeerObserver, PeerStatus,
         },
-        db::MockRepository,
+        db::{MockRepository, postgres_server::EVENT_WAIT},
         domain::{
             ActionParams, ActionType, AttackVector, FlowSpecAction, MatchCriteria, Mitigation,
             MitigationIntent, execute_withdrawal, request_withdrawal,
@@ -4593,7 +4593,7 @@ mod tests {
             .with_app_state(state.clone());
             let mut repair = Box::pin(reconciler.sync_announcements());
             assert!(futures_util::poll!(&mut repair).is_pending());
-            tokio::time::timeout(Duration::from_secs(5), speaker.observed.notified())
+            tokio::time::timeout(EVENT_WAIT, speaker.observed.notified())
                 .await
                 .unwrap();
             let guard = state.mitigation_lock.lock().await;
@@ -4661,9 +4661,7 @@ mod tests {
                 "repair must wait for lifecycle lock: {change}"
             );
             drop(guard);
-            let result = tokio::time::timeout(Duration::from_secs(5), repair)
-                .await
-                .unwrap();
+            let result = tokio::time::timeout(EVENT_WAIT, repair).await.unwrap();
             assert_eq!(result.is_err(), change == "invalid", "{change}");
             assert_eq!(
                 inner.announcements.load(SeqCst),
@@ -6707,12 +6705,9 @@ mod tests {
             let reconciler = reconciler.clone();
             async move { reconciler.reconcile().await }
         });
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            speaker.blackhole_read_entered.notified(),
-        )
-        .await
-        .expect("the inventory snapshot is ready");
+        tokio::time::timeout(EVENT_WAIT, speaker.blackhole_read_entered.notified())
+            .await
+            .expect("the inventory snapshot is ready");
         speaker
             .inner
             .announce_blackhole(&changed, crate::fence::fixture::auth())
@@ -7652,6 +7647,7 @@ mod tests {
                 &[row.mitigation_id],
                 start,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -7817,7 +7813,7 @@ mod tests {
         speaker.inner.restart().await;
         lease.renew_once(speaker.as_ref()).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), lease.readd_requested())
+            tokio::time::timeout(EVENT_WAIT, lease.readd_requested())
                 .await
                 .is_ok(),
             "a refused renewal must wake the reconciler, not wait for its poll"
@@ -8014,7 +8010,7 @@ mod tests {
 
         speaker.inner.restart().await;
         lease.probe_restart(speaker.as_ref()).await;
-        tokio::time::timeout(Duration::from_millis(100), lease.readd_requested())
+        tokio::time::timeout(EVENT_WAIT, lease.readd_requested())
             .await
             .expect("incarnation change wakes reconciliation without waiting for its poll");
         assert_eq!(speaker.renewals.load(SeqCst), 0);

@@ -481,6 +481,12 @@ export function correlationReview(before: CorrelationConfig, after: CorrelationC
 
     if (old.weight !== next.weight) summary.push(`Source "${name}" weight changed from ${old.weight} to ${next.weight}.`)
 
+    if ((old.reports_end ?? false) !== (next.reports_end ?? false)) {
+      summary.push(next.reports_end
+        ? `Source "${name}" now keeps its attacks open until it reports their end.`
+        : `Source "${name}" no longer keeps attacks open. Its open attacks end now.`)
+    }
+
     if (old.type !== next.type || JSON.stringify(old.match_dimensions ?? []) !== JSON.stringify(next.match_dimensions ?? []) ||
       JSON.stringify(old.confidence_mapping) !== JSON.stringify(next.confidence_mapping)) {
       summary.push(`Source "${name}" settings changed.`)

@@ -294,6 +294,8 @@ mitigation ID. `mitigation.withdrawn` and `mitigation.expired` resolve it with
 the same key, so include all three events or incidents stay open.
 `event.not_owned` groups warnings by network and detector. The deduplication
 key stays the same across restarts. Close the incident by hand.
+`attack.unprotected` groups warnings by POP and customer in the same way and
+has no resolve.
 `event.outgoing_only` triggers an incident whose deduplication key is the
 stored event ID and has no resolve; close it by hand. `events_url` defaults to
 `https://events.pagerduty.com/v2/enqueue`. An account
@@ -327,7 +329,8 @@ destination whose filter lists only withdrawal or expiry opens no alerts at
 all. To alert only on new mitigations, send only `mitigation.created` there.
 
 `event.not_owned` uses the same network and detector key as PagerDuty for
-its alias. Close the alert by hand.
+its alias. Close the alert by hand. `attack.unprotected` uses one alias per POP
+and customer, also closed by hand.
 `event.outgoing_only` creates an alert whose alias is the stored event ID and
 is never closed by prefixd; close it by hand.
 
@@ -444,6 +447,34 @@ prefixd sends these events:
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
+| `attack.unprotected` | An open attack has no rule, lost some of its rules to a refusal, or has no stored answer. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+
+### Open attacks without a rule
+
+`attack.unprotected` is one message per customer with a count and up to ten
+attacks: address, vector, source, time of the first report and the reason. The
+first message is sent within about five seconds. More attacks of the same
+customer within five minutes wait for one summary. The same attack is not
+repeated, except once more when it loses its last live rule. The metric
+`prefixd_open_attacks` is the reminder. Delivery is at most once: a message that
+no destination could queue is tried again, but a failed send is not.
+
+prefixd creates no rule for these attacks and extends none. Open **Reports**
+in the dashboard, filter on open attacks without a rule, and create a manual
+mitigation where one is still needed.
+
+- An attack without a stored answer is reported while its rule is still live,
+  because a resend cannot extend that rule. The message has the time at which
+  the rule ends, and does not wait for the summary if that is close.
+- There is no message when a person withdrew the rule, when no playbook matched,
+  when corroboration is missing or for a safelisted address. `event.not_owned`
+  covers addresses outside the inventory.
+- One pass sends at most eight messages. Other customers wait for the next pass,
+  five seconds later.
+- After a restart or a takeover, each customer with such an attack is reported
+  once more under the same incident key. A failed read sends nothing.
+
+### Uncovered addresses
 
 For `event.not_owned`, check the address against customer inventory. Add
 missing coverage, or mute reports for the address at the detector if it
@@ -471,8 +502,8 @@ not filter values either; a file or editor save that lists them is refused
 with guidance to set [`operations: true`](#send-operational-incidents)
 instead.
 
-Add `event.outgoing_only` and `event.not_owned` separately to explicit
-`events` lists to receive those warnings.
+Add `event.outgoing_only`, `event.not_owned` and `attack.unprotected` separately
+to explicit `events` lists to receive those warnings.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the
@@ -572,7 +603,8 @@ Opsgenie alert by hand. A row closed by hand with the
 [upgrade guide's SQL](upgrading.md#operations-incidents-and-migration-031)
 sends no `operations.recovered`, so close the provider incident too.
 PagerDuty and Opsgenie also leave every `event.outgoing_only` incident open for
-a person to close; prefixd sends no resolve for it.
+a person to close; prefixd sends no resolve for it. The same holds for
+`attack.unprotected`.
 
 Dashboard notification mutes and quiet hours for `operations.degraded` and
 `operations.recovered` apply to dashboard toasts only; they don't change what
@@ -639,6 +671,7 @@ details.
 | `mitigation.expired` | Mitigation Expired | info | `TTL expired for 203.0.113.10 (udp_flood)` |
 | `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
 | `event.not_owned` | Uncovered Address | warning | `No customer covers 203.0.113.10 in 203.0.113.0/24. Report from fastnetmon: 100000 pps, 1000000000 bps. Add the address to inventory or mute it at the detector if it is not yours. Further reports for this network from this source stay silent for one hour.` |
+| `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 

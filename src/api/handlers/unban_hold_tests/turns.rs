@@ -4,6 +4,8 @@
 //! and is answered as such.
 
 use super::*;
+#[cfg(all(test, feature = "test-utils"))]
+mod postgres;
 use crate::bgp::{BlackholeSpeaker, FlowSpecReader};
 use crate::domain::MitigationStatus;
 use crate::observability::metrics::METRICS_TEST_LOCK;
@@ -949,8 +951,8 @@ async fn a_prefix_ownership_refusal_is_not_counted_by_an_ended_turn() {
             f.state.clone(),
             f.state.repo.as_ref(),
             &grant,
-            input,
-            super::super::BanMapping::Direct,
+            AttackEvent::from_input(input),
+            &super::super::BanMapping::Direct,
             &mut trace,
             &turn,
         ));

@@ -866,6 +866,20 @@ export interface Event {
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
   raw_details?: JsonValue
+  /** The attack that this ban opened. Null for none, absent from older controllers. */
+  attack?: Attack | null
+}
+
+export interface Attack {
+  state: "open" | "ended" | "unknown"
+  /** Absent once ended. */
+  coverage?: "all" | "some" | "none" | "unknown"
+  rules_refused: number
+  rules_live: number
+  rule_expires_at?: string
+  closes_at: string
+  ended_at?: string
+  ended_by?: string
 }
 
 export interface EventDirection {
@@ -888,7 +902,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "unban_deferred", "paused", "not_recorded",
+  "no_active_mitigation", "attack_already_ended", "unban_deferred", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]
@@ -2214,6 +2228,8 @@ export interface EventQuery {
   vector?: string
   /** Comma-separated outcomes. */
   outcome?: string
+  /** Only open attacks, by comma-separated coverage. */
+  attack?: string
   limit?: number
   cursor?: string
   start?: string
@@ -2231,7 +2247,7 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 
   if (params?.end) searchParams.set("end", params.end)
 
-  for (const name of ["q", "source", "vector", "outcome"] as const) {
+  for (const name of ["q", "source", "vector", "outcome", "attack"] as const) {
     if (params?.[name] !== undefined) searchParams.set(name, params[name])
   }
 
@@ -2515,6 +2531,8 @@ export interface ReloadResponse {
   observe_switches?: ObserveSwitchReport[]
   /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
   observe_switches_incomplete?: boolean
+  /** Limit issues the next start would only warn about. */
+  warnings?: string[]
   /** Address and customer protection counts for the applied reload; absent from older controllers. */
   protection?: ProtectionLossImpact
   timestamp: string
@@ -2587,6 +2605,8 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
   const notes: string[] = []
 
   if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  for (const warning of outcome.warnings ?? []) notes.push(warning)
 
   const switches = outcome.observe_switches ?? []
 
@@ -2907,6 +2927,8 @@ export interface ConfigPlaybooksResponse {
   revision: string
   /** Present when the save or check moves an enforced playbook to observe. */
   observe_switches?: ObserveSwitchReport[]
+  /** Limit issues that only warn, such as unreadable next-start limits. */
+  warnings?: string[]
 }
 
 // Editors save against these answers, so a read must not join one that started before a save.
@@ -3282,6 +3304,8 @@ export interface SourceConfig {
   confidence_mapping: Record<string, number>
   mode?: SourceMode
   match_dimensions?: MatchDimension[]
+  /** The source reports the end of each attack. Missing or null means off. */
+  reports_end?: boolean | null
 }
 
 export interface WebhookFieldMap {

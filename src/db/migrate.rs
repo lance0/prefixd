@@ -194,8 +194,13 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
     ),
     (
         35,
+        "open_attacks",
+        include_str!("../../migrations/035_open_attacks.sql"),
+    ),
+    (
+        36,
         "observed_direction",
-        include_str!("../../migrations/035_observed_direction.sql"),
+        include_str!("../../migrations/036_observed_direction.sql"),
     ),
 ];
 

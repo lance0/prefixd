@@ -1,4 +1,5 @@
 mod api_token;
+mod attack;
 mod automation;
 mod blackhole;
 mod destination;
@@ -20,6 +21,7 @@ mod vpn_scope;
 mod withdrawal;
 
 pub use api_token::*;
+pub use attack::*;
 pub use automation::*;
 pub use blackhole::*;
 pub use destination::*;

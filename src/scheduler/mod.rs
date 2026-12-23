@@ -1,3 +1,6 @@
+mod attacks;
+pub use attacks::run_open_attacks;
+pub(crate) use attacks::{end_attacks_of_sources, read_attacks, sources_turned_on};
 pub(crate) mod operations;
 pub use operations::{run_incident_evaluator, run_withdrawal_observer};
 mod reconcile;

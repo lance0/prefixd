@@ -433,6 +433,34 @@ fn check_accepts_the_shipped_configuration_and_names_skipped_checks() {
     }
     assert!(stdout.contains("skipped: playbook checks"), "{stdout}");
     assert_eq!(stderr.trim_end(), icmp_warning(directory.path()));
+    let ages = "on, maximum age 21600 s for police and 3600 s for discard";
+    let sources = |stdout: &str| -> Vec<String> {
+        let lines = stdout
+            .lines()
+            .filter(|line| line.starts_with("open attacks: "));
+        lines.map(Into::into).collect()
+    };
+    assert_eq!(
+        sources(&stdout),
+        [
+            format!("open attacks: alertmanager: {ages}"),
+            format!("open attacks: fastnetmon: {ages}"),
+        ]
+    );
+    // An installation from before the setting: off, and named.
+    let path = directory.path().join("correlation.yaml");
+    let older = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, older.replace("    reports_end: true\n", "")).unwrap();
+    let output = check(directory.path());
+    assert!(output.status.success());
+    let off = "off; it has no reports_end key, see the upgrade guide";
+    assert_eq!(
+        sources(&String::from_utf8(output.stdout).unwrap()),
+        [
+            format!("open attacks: alertmanager: {off}"),
+            format!("open attacks: fastnetmon: {off}"),
+        ]
+    );
     // No `oidc` block, so nothing mentions single sign-on.
     assert_eq!(sso_words(&stdout), Vec::<String>::new(), "{stdout}");
 }
