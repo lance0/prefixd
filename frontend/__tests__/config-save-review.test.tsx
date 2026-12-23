@@ -395,6 +395,68 @@ describe("no-change notices inside edit dialogs", () => {
     expect(correlationReview(on, off).summary).toEqual(['Source "fastnetmon" no longer keeps attacks open. Its open attacks end now.'])
   })
 
+  it("keeps heartbeat settings untouched while editing a source, including through a mode change", async () => {
+    const saved = {
+      ...correlation(),
+      sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 90, heartbeat_traffic: true } },
+    }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Weight" }), { target: { value: "2" } })
+    fireEvent.click(within(dialog).getByRole("radio", { name: /Only confirms others/ }))
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "customer" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    const sent = bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon
+    expect(sent).toMatchObject({
+      weight: 2,
+      mode: "corroborating",
+      match_dimensions: ["customer_id"],
+      heartbeat_interval_seconds: 90,
+      heartbeat_traffic: true,
+    })
+  })
+
+  it("keeps absent heartbeat settings absent when a source is saved", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Weight" }), { target: { value: "2" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    const sent = bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon
+    expect(sent).toMatchObject({ weight: 2 })
+    expect(sent).not.toHaveProperty("heartbeat_interval_seconds")
+    expect(sent).not.toHaveProperty("heartbeat_traffic")
+  })
+
+  it("names changed heartbeat settings in the review", () => {
+    const watching = { ...correlation(), sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 90 } } }
+    const changed = { ...correlation(), sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 120 } } }
+    const withTraffic = { ...watching, sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 90, heartbeat_traffic: true } } }
+    const plain = { ...correlation(), sources: { fastnetmon: source } }
+
+    expect(correlationReview(plain, watching).summary).toEqual(['Source "fastnetmon" heartbeat interval set to 90s.'])
+    expect(correlationReview(watching, changed).summary).toEqual(['Source "fastnetmon" heartbeat interval changed from 90s to 120s.'])
+    expect(correlationReview(watching, plain).summary).toEqual(['Source "fastnetmon" heartbeat interval removed.'])
+    expect(correlationReview(watching, withTraffic).summary).toEqual(['Source "fastnetmon" heartbeat now expects traffic progress.'])
+    expect(correlationReview(withTraffic, watching).summary).toEqual(['Source "fastnetmon" heartbeat no longer expects traffic progress.'])
+    expect(correlationReview(withTraffic, { ...plain, sources: {} }).summary).toEqual([
+      'Source "fastnetmon" removed.',
+      'Source "fastnetmon" heartbeat interval removed.',
+      'Source "fastnetmon" heartbeat no longer expects traffic progress.',
+    ])
+    expect(correlationReview(withTraffic, withTraffic)).toMatchObject({ changed: false, summary: [] })
+  })
+
   it("announces no changes inside the adapter edit dialog", async () => {
     detectorsPage()
     await inDetails("radware", "Edit webhook")

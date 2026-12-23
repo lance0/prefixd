@@ -3286,6 +3286,10 @@ export interface SourceConfig {
   match_dimensions?: MatchDimension[]
   /** The source reports the end of each attack. Missing or null means off. */
   reports_end?: boolean | null
+  /** Maximum gap between heartbeats in seconds. Missing means no heartbeat watch. */
+  heartbeat_interval_seconds?: number
+  /** The heartbeat watch expects traffic counters to advance. Missing means off. */
+  heartbeat_traffic?: boolean
 }
 
 export interface WebhookFieldMap {

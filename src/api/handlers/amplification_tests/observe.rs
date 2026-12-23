@@ -22,6 +22,8 @@ fn loaded(books: &str) -> Fixture {
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
         *playbooks = Playbooks::from_yaml(books).unwrap();

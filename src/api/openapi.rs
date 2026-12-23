@@ -48,6 +48,7 @@ use crate::error::ApiErrorCode;
         crate::scrubber::api::withdraw,
         super::handlers::health,
         super::handlers::health_detail,
+        super::handlers::heartbeat::heartbeat,
         super::handlers::health_peers,
         super::handlers::doctor,
         super::handlers::ready,
@@ -296,6 +297,7 @@ use crate::error::ApiErrorCode;
     ),
     tags(
         (name = "health", description = "Health and status endpoints"),
+        (name = "detectors", description = "Detector heartbeats"),
         (name = "speaker", description = "Read-only local speaker observation"),
         (name = "events", description = "Attack event ingestion"),
         (name = "automation", description = "Pause automatic mitigations at this POP"),
@@ -377,7 +379,12 @@ impl utoipa::Modify for TokenResponses {
             .into_iter()
             .flatten()
             {
-                for (status, text) in [("503", UNAVAILABLE), ("403", OTHER_POP)] {
+                let unavailable = if path == "/v1/detectors/heartbeat" {
+                    "API token store unavailable"
+                } else {
+                    UNAVAILABLE
+                };
+                for (status, text) in [("503", unavailable), ("403", OTHER_POP)] {
                     match operation.responses.responses.entry(status.into()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
                             entry.insert(utoipa::openapi::Response::new(text).into());
