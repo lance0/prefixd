@@ -10,6 +10,8 @@ import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhoo
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
 import { alertingReview, correlationReview, playbookReview, sameConfigValue } from "@/lib/config-change-review"
 import { confirmSaveReview, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { windowWidth } from "./support/list-page"
+import { editPlaybook, findPlaybooks } from "./support/playbook-editor"
 
 const controller = useFakeController()
 const PLAYBOOKS = "/v1/config/playbooks"
@@ -116,8 +118,10 @@ beforeEach(() => {
 describe("the review dialog shows the request body", () => {
   it("matches the form playbook request", async () => {
     const routes = setupPlaybookRoutes()
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
+    await findPlaybooks()
+    editPlaybook("edge")
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "edited" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
 
@@ -136,6 +140,7 @@ describe("the review dialog shows the request body", () => {
 
   it("keeps an explicit YAML null in the review and sends it", async () => {
     const routes = setupPlaybookRoutes()
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
     fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
     const yamlBox = screen.getByLabelText("Playbooks YAML")
@@ -167,6 +172,7 @@ describe("the review dialog shows the request body", () => {
 
   it("matches the YAML playbook request", async () => {
     const routes = setupPlaybookRoutes()
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
     fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
     const yamlBox = screen.getByLabelText("Playbooks YAML")
@@ -615,8 +621,10 @@ describe("secrets in the review", () => {
 describe("the dialog follows the draft", () => {
   it("closes on a new revision and keeps the playbook draft", async () => {
     const routes = setupPlaybookRoutes()
+    windowWidth(1440)
     const app = renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
+    await findPlaybooks()
+    editPlaybook("edge")
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "mine" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await screen.findByRole("dialog")
@@ -647,6 +655,7 @@ describe("the dialog follows the draft", () => {
     controller.route("GET", ALERTING, () => json({ destinations: [{ type: "slack", webhook_url: "***", channel: "#old" }], events: [], revision: "rev-1" }))
     controller.route("GET", CORRELATION, () => json({ config: correlation(), loaded_at: "2026-12-22T08:00:00Z", revision: "corr-1" }))
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: ["alerting"], restart_required: [], timestamp: "2026-12-22T08:05:00Z" }))
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
     const reload = await screen.findByRole("button", { name: "Reload" })
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
@@ -663,8 +672,10 @@ describe("the dialog follows the draft", () => {
 
 it("closes on Escape and returns focus to the save button", async () => {
   setupPlaybookRoutes()
+  windowWidth(1440)
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-  fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
+  await findPlaybooks()
+    editPlaybook("edge")
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "edited" } })
   const save = screen.getByRole("button", { name: /Save all/ })
   save.focus()
@@ -678,6 +689,7 @@ it("closes on Escape and returns focus to the save button", async () => {
 
 it("sends nothing for a no-op YAML edit and says so", async () => {
   const routes = setupPlaybookRoutes()
+  windowWidth(1440)
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
   fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
   const yamlBox = screen.getByLabelText("Playbooks YAML")

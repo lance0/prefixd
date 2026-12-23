@@ -619,6 +619,36 @@ withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
+### Systemd units in the release tarball
+
+Releases after 0.30.0 carry the systemd units under `systemd/` in
+`prefixd-linux-*.tar.gz`: `prefixd.service`, the GoBGP drop-in under
+`prefixd.service.d/` and the rustbgpd drop-in under `rustbgpd.service.d/`.
+Releases through v0.30.0 have no units in the tarball; keep using the copy in
+that release's source checkout for those versions.
+
+Unpack the tarball for your architecture and compare its unit with the
+installed one:
+
+```bash
+tar -xzf prefixd-linux-amd64.tar.gz systemd
+diff -u /etc/systemd/system/prefixd.service systemd/prefixd.service
+```
+
+If the installed unit has local changes, move them to a drop-in first with
+`sudo systemctl edit prefixd`; installing the new unit replaces the whole file.
+A release can change `ExecStart`, security settings or the default `RUST_LOG`,
+and a drop-in overrides those only where it sets them. Then install the unit and
+check the result with its drop-ins before restarting prefixd:
+
+```bash
+sudo install -m 0644 systemd/prefixd.service /etc/systemd/system/prefixd.service
+sudo systemctl daemon-reload
+systemctl cat prefixd
+```
+
+Compare the GoBGP and rustbgpd drop-ins in the same way if you installed them.
+
 ### Monitor rustbgpd read aborts
 
 Replace log filters for “local intent changed during the read” with

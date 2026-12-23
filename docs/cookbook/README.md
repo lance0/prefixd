@@ -11,6 +11,7 @@ installed or enforced a rule.
 |--------|------------------|-----------|
 | [Manual mitigation and withdrawal](manual-mitigation.md) | You need to mitigate one target by hand, then withdraw it with a reason the audit log keeps | Both profiles in the [dated profile qualification](../reference/qualification/speaker-profiles-2026-10-18.md): exact local rules, withdrawal, original actor and reason, rule absence |
 | [Dry-run rollout](dry-run-rollout.md) | You want to watch policy decisions on real signals before prefixd announces anything | The controller test suite runs in dry-run by default; a reconciliation unit test checks that dry-run sends no speaker call. Integration tests check that dry-run mitigations are never announced after the switch and that enforced startup refuses them until they are retired. The mode switch itself is not in a dated qualification. |
+| [Walk an attack from report to review](attack-to-review.md) | An attack has arrived: follow the detector report through the rule, extension, withdrawal and morning review, including stuck cases | The [dated attack walkthrough](../reference/qualification/attack-to-review-2026-12-23.md) runs every command on an image built from the current main tree and the `rustbgpd` profile with the FRR lab peer: one detector report to extension, confirmed withdrawal, audit, address history, incident report and speaker-restart recovery. It proves speaker export to a peer, not router enforcement. |
 
 ## Flows without a recipe yet
 

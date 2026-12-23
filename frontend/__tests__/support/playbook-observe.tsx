@@ -2,6 +2,8 @@ import { cleanup, fireEvent, screen } from "@testing-library/react"
 import { afterEach, beforeEach } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import type { ConfigPlaybook, ConfigPlaybooksResponse, ConfirmedTakeover, EventPreview, ObserveSwitchReport, PreviewRule } from "@/lib/api"
+import { windowWidth } from "./list-page"
+import { editPlaybook, findPlaybooks } from "./playbook-editor"
 import { type FakeController, json, operatorResponse, renderApp, signIn } from "./fake-controller"
 
 export const PLAYBOOKS = "/v1/config/playbooks"
@@ -145,8 +147,9 @@ export function playbookObserveTools(controller: FakeController) {
   }
 
   async function openConfig() {
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    await screen.findByText(/First enforced match wins/)
+    await findPlaybooks()
   }
 
   async function startSwitch(loaded: ConfigPlaybooksResponse, put: (body: PutBody) => Response | Promise<Response>) {
@@ -160,7 +163,7 @@ export function playbookObserveTools(controller: FakeController) {
       return put(body)
     })
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: /Observe/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
 

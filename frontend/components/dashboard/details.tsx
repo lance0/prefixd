@@ -15,12 +15,12 @@ import { cn } from "@/lib/utils"
 
 // The details beside a list: the same panel, parts and keys on every page that has a list.
 
-/** Without those of a list that is out of use, while the next one is on its way. */
-const items = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)].filter((element) => !element.closest("table[inert]"))
+/** Without those of a list that is out of use, while the next one is on its way, and those of a page that is not shown. */
+const items = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)].filter((element) => !element.closest("table[inert], [hidden]"))
 
-/** The same item can be on the page more than once; the first one that can be seen gets the focus. */
+/** The same item can be on the page more than once; the first one that can be seen gets the focus. A button that opens other details has `data-opens`. */
 export function elementOf(id: string): HTMLElement | null {
-  const all = items(`[data-item="${CSS.escape(id)}"]`)
+  const all = items(`[data-item="${CSS.escape(id)}"], [data-opens="${CSS.escape(id)}"]`)
 
   return all.find((element) => element.getClientRects().length > 0) ?? all[0] ?? null
 }

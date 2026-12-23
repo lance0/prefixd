@@ -44,10 +44,12 @@ export function outcomeOf({ outcome, port_coverage: coverage }: Pick<Event, "out
 
   if (!coverage) return found
   const { omitted, refused, unknown, port_zero_reported: hasPortZero = false } = coverage
+  // With an answer lost, nobody knows about every rule.
+  const lost = known === "guardrail_rejected" ? "A limit refused at least one rule for this attack." : found.sentence
   const isMade = known === "mitigated" || known === "extended" || known === "dry_run"
 
   return isMade && omitted.length + refused.length > 0 ? { ...found, label: `${found.label}, not for all ports`, tone: "warn" }
-    : unknown.length > 0 ? { ...found, label: `${found.label}, ports unknown` }
+    : unknown.length > 0 ? { ...found, label: `${found.label}, ports unknown`, sentence: lost }
       : isMade && hasPortZero ? { ...found, label: `${found.label}, not for port 0`, tone: "warn" } : found
 }
 

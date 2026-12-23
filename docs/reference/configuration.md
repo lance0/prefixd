@@ -1993,19 +1993,32 @@ still extend it.
 Changing or removing `mode` needs a reload, not a restart. Without `mode`, a
 playbook enforces.
 
-**In the dashboard**, **Playbooks** has a **Mode** choice for
-each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
-and an existing one keeps its mode. Every save sends `mode` for every playbook.
-Admins see the choice; Operators and Viewers see the mode and the **Observe**
-badge but cannot change it. The page counts the playbooks that observe only
-and says that prefixd records what an observing playbook would have done with
-live reports, for now only in the API. **Settings → System** lists observing
-playbooks from health detail. The page and **Add rule** say that the first
-enforced match wins.
+**In the dashboard**, **Playbooks** lists the playbooks in the order they are
+tried, each with the attack it answers and what its first step does. Selecting
+one shows its conditions, all steps, a link to the reports of that kind of attack
+and a search of the rules for it. Neither selects by playbook. Admins can edit,
+move and remove a playbook there. Its form has a **Mode** choice: **Observe** or
+**Enforce**. A new playbook starts at **Observe** and an existing one keeps its
+mode. Every save sends `mode` for every playbook. Operators and Viewers see the
+mode but cannot change it. **Settings → System** lists observing playbooks from
+health detail. **Add rule** says that the first enforced match wins.
+
+For an observing playbook, the details show **What it would have done** in the
+selected time, 7 days by default: how many reports it would have answered, how
+many rules it would have added, why rules would have been refused, and the
+newest records with their address and report. The counts cover the settings that
+observe now. Records under the same name with other settings are listed apart,
+because every edit of the policy starts a new count. The page says when there
+are no records in that time, when the read failed, when the records are cut off,
+and when an older controller keeps none. The
+[API reference](api.md) describes the same records.
+
+**Test a report** opens beside the list or the form. Admins can test the draft
+or the loaded playbooks; Operators test the loaded ones.
 
 The YAML editor writes `mode` for every loaded playbook. An edited entry
 without `mode` shows `Playbook #N: Say mode: enforce or mode: observe.` and
-blocks saving, previewing the draft, and switching to the Form view. Changing an
+blocks saving, testing the draft, and switching to the Form view. Changing an
 observing playbook to `enforce`, or adding a new enforced playbook in YAML,
 shows the same new-reports-only notice as the Form.
 
@@ -2142,14 +2155,14 @@ A draft gets the same checks as a save, so a draft that a save would refuse is
 refused here with the same errors. Try a sample just below each floor as well,
 and one for every playbook you moved.
 
-**In the dashboard**, open **Playbooks → Test a sample attack**.
+**In the dashboard**, open **Playbooks → Test a report**.
 
 1. Choose **Your draft**, which is exactly what **Save all** or **Apply** would
    send, or **Loaded playbooks**. Operators can't save playbooks, so they test
    the loaded ones. Viewers don't see the panel.
-2. Enter the source, victim and vector. Add rates, ports or confidence only if
-   the detector reports them: `0` is a measured value, and an empty field is a
-   missing one.
+2. Enter the address or network, the detector and the attack. Add rates, ports
+   or confidence only if the detector reports them: `0` is a measured value, and
+   an empty field is a missing one.
 3. Press **Test**. The result says which playbooks it tested, and lists any
    sample ports that the service's [allowed ports](#allowed-ports) leave out. It
    goes out of date when you change the draft or the sample, switch views, save

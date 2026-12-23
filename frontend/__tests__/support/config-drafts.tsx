@@ -6,6 +6,8 @@ import ConfigPage from "@/app/(dashboard)/config/page"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
 import { confirmSaveReview, deferred, failure, type FakeController, json, operatorResponse, renderApp, settle, signIn } from "./fake-controller"
+import { itemIds, windowWidth } from "./list-page"
+import { editPlaybook, findPlaybooks } from "./playbook-editor"
 
 export const PLAYBOOKS = "/v1/config/playbooks"
 export const ALERTING = "/v1/config/alerting"
@@ -171,7 +173,11 @@ export const editors: Editor[] = [
     path: PLAYBOOKS,
     key: "config-playbooks",
     render: () => renderApp(<ConfigPage />, { url: "/config?tab=playbooks" }),
-    open: async () => { fireEvent.click(await screen.findByRole("button", { name: /^Edit playbook/ })) },
+    open: async () => {
+      windowWidth(1440)
+      await findPlaybooks()
+      editPlaybook(itemIds()[0] ?? "")
+    },
     field: () => screen.getByLabelText("Name"),
     save: () => screen.getByRole("button", { name: /Save all|Saving/ }),
     body: (value) => ({ playbooks: [playbook(value)] }),

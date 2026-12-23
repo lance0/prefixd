@@ -2328,17 +2328,79 @@ export function getAllAuditEntries(params: Omit<AuditQuery, "limit" | "cursor" |
 export interface ObservedRule {
   observation_id: string
   sequence: number
+  event_id: string
+  victim_ip: string
+  observed_at: string
   playbook: string
+  /** Changes when the playbook is edited, not when it is renamed or switched. */
+  playbook_hash: string
+  scope_hash: string
   result: "would_apply" | "refused" | "awaiting_corroboration" | "not_evaluated"
+  code: string | null
   reason: string | null
+  /** Null, like the action, when policy refused before it made a rule. */
+  match_criteria: { dst_prefix: string; protocol: number | null; dst_ports: number[]; src_ports?: number[]; fragment?: FragmentMatch | null; packet_length?: PacketLengthRange | null } | null
   action_type: Mitigation["action_type"] | null
   rate_bps: number | null
+  /** For one that would apply. An extended rule keeps its own action and rate, which are the effective ones. */
+  effect: "create" | "extend" | null
+  effective_action_type: Mitigation["action_type"] | null
+  effective_rate_bps: number | null
 }
 
-export async function getObservedRules(eventId: string): Promise<ObservedRule[]> {
-  const { observations } = await fetchApi<{ observations: ObservedRule[] }>(`/v1/playbooks/observations/rules?${new URLSearchParams({ event_id: eventId })}`)
+interface ObservedRulesQuery {
+  event_id?: string
+  playbook?: string
+  start?: string
+  limit?: number
+}
 
-  return observations
+const observedQuery = (query: ObservedRulesQuery) =>
+  new URLSearchParams(Object.entries(query).flatMap(([name, value]) => (value === undefined ? [] : [[name, String(value)]])))
+
+interface ObservedRulesResponse {
+  observations: ObservedRule[]
+  has_more: boolean
+}
+
+export async function getObservedRules(query: ObservedRulesQuery): Promise<ObservedRulesResponse> {
+  return fetchApi<ObservedRulesResponse>(`/v1/playbooks/observations/rules?${observedQuery(query)}`)
+}
+
+/** What was recorded for one policy. An edit of the playbook starts another version. */
+export interface ObservedVersion {
+  playbook: string
+  playbook_hash: string
+  /** A playbook observes with exactly this policy now, under any name. */
+  observing: boolean
+  first_observed_at: string
+  last_observed_at: string
+  /** Distinct reports. */
+  events: number
+  /** Records by result; one report has one for each rule. */
+  results: Record<ObservedRule["result"], number>
+  /** Records that were refused or not evaluated, by code. */
+  refusals: Record<string, number>
+  /** Reports that it would have answered, by what really came of them. */
+  real_outcomes: Record<string, number>
+  added_rules: number
+  added_rule_seconds: number
+}
+
+export interface ObservedTotals {
+  start: string
+  end: string
+  /** The oldest record that is still kept, whatever the filters. */
+  oldest_kept: string | null
+  playbooks: ObservedVersion[]
+  has_more: boolean
+  /** Playbooks that observe now and have no record for their policy in this time. */
+  observing_without_records: string[]
+  not_checked: string[]
+}
+
+export async function getObservedTotals(query: Pick<ObservedRulesQuery, "playbook" | "start">): Promise<ObservedTotals> {
+  return fetchApi<ObservedTotals>(`/v1/playbooks/observations?${observedQuery(query)}`)
 }
 
 export interface AuditEntry {

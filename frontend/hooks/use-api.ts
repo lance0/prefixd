@@ -222,7 +222,7 @@ export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
 
 /** It is written with the report, so it is read once. */
 export function useObservedRules(eventId: string) {
-  return useSWR(["observed-rules", eventId], () => api.getObservedRules(eventId), { revalidateOnFocus: false })
+  return useSWR(["observed-rules", eventId], async () => (await api.getObservedRules({ event_id: eventId })).observations, { revalidateOnFocus: false })
 }
 
 /** `null` skips the request, e.g. for a role that cannot read the audit. */

@@ -1,11 +1,11 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi, type MockInstance } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { diffLines } from "@/lib/config-revision"
 import { confirmSaveReview, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 import type { createDocuments } from "./support/config-drafts"
 import {
-  ALERTING, PLAYBOOKS, configDraftTools, conflict, editors, installConfigDrafts, LiveSearchParams,
+  ALERTING, PLAYBOOKS, configDraftTools, conflict, editors, installConfigDrafts,
   playbook, registerDraftEditorSuite,
 } from "./support/config-drafts"
 
@@ -191,17 +191,17 @@ describe("the draft in the review", () => {
 
 describe("leaving with unsaved changes", () => {
   it.each([
-    ["playbooks", "/config?tab=playbooks", editors[0], "Alerting"],
-    ["alerting", "/config?tab=alerting", editors[1], "Playbooks"],
-  ])("keeps the %s draft while another tab is open", async (_name, url, editor, other) => {
-    renderApp(<LiveSearchParams url={url}><ConfigPage /></LiveSearchParams>, { url })
+    ["playbooks", "/config?tab=playbooks", editors[0], "/config?tab=alerting", "Alerts"],
+    ["alerting", "/config?tab=alerting", editors[1], "/config", "Playbooks"],
+  ])("keeps the %s draft while the other page is open", async (_name, url, editor, other, title) => {
+    renderApp(<ConfigPage />, { url })
     await editor.open()
     type(editor, editor.values.mine)
-    const mine = screen.getByRole("tab", { selected: true })
-    fireEvent.click(screen.getByRole("tab", { name: other }))
-    expect(screen.getByRole("tab", { name: other })).toHaveAttribute("aria-selected", "true")
+    act(() => window.history.pushState(null, "", other))
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(title)
     expect(editor.field()).not.toBeVisible()
-    fireEvent.click(mine)
+    act(() => window.history.back())
+    await waitFor(() => expect(editor.field()).toBeVisible())
     expect(editor.field()).toBeVisible()
     expect(editor.field()).toHaveDisplayValue(editor.values.mine)
   })

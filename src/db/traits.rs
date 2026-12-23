@@ -1131,7 +1131,7 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Vec<SignalGroup>>;
     /// Count currently open signal groups.
     async fn count_open_groups(&self) -> Result<u32>;
-    /// Expire and report only the open groups claimed by this sweep.
+    /// Expire and report one batch of open groups, oldest deadline first.
     async fn expire_signal_groups(&self) -> Result<()>;
     /// List currently open signal groups (status = 'open'). Used by the
     /// reconcile loop's confidence-decay refresh path. No pagination —
@@ -1184,7 +1184,7 @@ pub trait RepositoryTrait: Send + Sync {
         dims: &crate::correlation::EventDimensions,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::correlation::CorroboratingSignal>>;
-    /// Delete corroborating signals whose `expires_at` is in the past.
+    /// Delete one batch of expired corroborating signals, oldest deadline first.
     /// Returns `CorroboratorSweepStats` so the scheduler can attribute
     /// `CORROBORATOR_EXPIRED_TOTAL` to signals that expired *without* ever
     /// attaching, while still GCing attached rows from the cache.
