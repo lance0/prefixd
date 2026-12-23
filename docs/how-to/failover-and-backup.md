@@ -90,6 +90,26 @@ With **both controllers stopped**, leased rules lapse within one lease of
 the last renewal, plus queue lag. GoBGP and unleased rustbgpd rules can stay
 past expiry. See [injection lease](../reference/speaker-backends.md#injection-lease).
 
+### Single-controller outages with the shipped timers
+
+A 30-second FlowSpec rule stayed on rustbgpd **30 seconds past expiry**
+when the controller stopped, but **177 seconds past expiry** when only
+PostgreSQL stopped. In the second case the controller kept renewing the
+shared lease against the later deadline.
+
+Separate container runs on 2026-12-23 UTC used prefixd 0.30.0, PostgreSQL
+16.16, rustbgpd 0.89.1 or GoBGP 4.10.0, a 30-second reconciliation interval
+and a 60-second rustbgpd lease. Each stop used `SIGKILL`.
+
+| Outage | Local speaker observation | After restart |
+|---|---|---|
+| Controller stopped, leased FlowSpec (30 and 300 s) and leased blackhole (30 s) | rustbgpd logged all three withdrawals together 59.61 s after stop. | Only the 300-second rule returned. |
+| PostgreSQL stopped, leased FlowSpec (30 and 120 s) | rustbgpd withdrew both rules 86.63 s after the later deadline, within the 120-second bound. | prefixd marked both expired. Neither returned. |
+| Controller stopped, GoBGP FlowSpec or an unleased rustbgpd blackhole (30 s each) | Both remained present after 66 s in separate runs. | prefixd withdrew each and marked it expired within 0.5 s of the start command. |
+
+The measurements include command and sampling delays. They describe local
+speaker state, not a recovery guarantee, route export or router enforcement.
+
 ## Back up a recoverable set
 
 Choose a maximum acceptable loss of recent decisions. For example, take a
