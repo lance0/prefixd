@@ -891,6 +891,16 @@ impl MockRepository {
     }
 }
 
+// Match the database's oldest-first limit without reordering the stored rows.
+fn expiry_cutoff<T: Ord + Copy>(keys: impl Iterator<Item = T>) -> Option<T> {
+    let batch = super::EXPIRY_BATCH as usize;
+    if keys.size_hint().1.is_some_and(|n| n <= batch) {
+        return None;
+    }
+    let mut keys = keys.collect::<Vec<_>>();
+    (keys.len() > batch).then(|| *keys.select_nth_unstable(batch).1)
+}
+
 #[async_trait]
 impl RepositoryTrait for MockRepository {
     async fn list_diversions(&self, pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
@@ -4322,11 +4332,16 @@ impl RepositoryTrait for MockRepository {
     async fn expire_signal_groups(&self) -> Result<()> {
         let mut groups = self.signal_groups.lock().unwrap();
         let now = Utc::now();
-        for group in groups.iter_mut() {
-            if group.status == SignalGroupStatus::Open && group.window_expires_at <= now {
-                group.status = SignalGroupStatus::Expired;
-                super::record_group_timeout(group);
-            }
+        let cutoff = expiry_cutoff(groups.iter().filter_map(|g| {
+            (g.status == SignalGroupStatus::Open).then_some((g.window_expires_at, g.group_id))
+        }));
+        for group in groups.iter_mut().filter(|g| {
+            g.status == SignalGroupStatus::Open
+                && g.window_expires_at <= now
+                && cutoff.is_none_or(|key| (g.window_expires_at, g.group_id) < key)
+        }) {
+            group.status = SignalGroupStatus::Expired;
+            super::record_group_timeout(group);
         }
         Ok(())
     }
@@ -4476,8 +4491,9 @@ impl RepositoryTrait for MockRepository {
         let mut unattached: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
         let mut attached = 0u64;
+        let cutoff = expiry_cutoff(cache.iter().map(|s| (s.expires_at, s.signal_id)));
         cache.retain(|s| {
-            if s.expires_at > now {
+            if s.expires_at > now || cutoff.is_some_and(|key| (s.expires_at, s.signal_id) >= key) {
                 return true;
             }
             if s.attached_group_ids.is_empty() {

@@ -967,6 +967,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A locked table can no longer stall a full reconciliation pass indefinitely
+  during inventory reads, signal expiry or cache cleanup. Each read or write
+  preparation has five seconds. A failed read never counts as an empty inventory.
+  Each pass expires up to 10,000 signal groups and removes up to 10,000 expired
+  corroborating signals, oldest first. Later passes drain the remaining backlog.
 - **Detector reports with destination port 0 no longer make a port 0 rule.**
   Flow records use 0 for fragments or unknown ports, which a FlowSpec port
   component never matches. Policy removes 0 before allowed-port filtering,
