@@ -98,6 +98,7 @@ reached:
 | `SeeLateRenewal` | A renewal lands after the old deadline and saves the rule |
 | `SeeRenewalWaits`, `SeeUnbanWaits` | A renewal waits for the COMMIT of an unban, and an unban for that of a renewal |
 | `SeeUnbanAgain` | An unban starts over |
+| `SeeTwoStores`, `SeeTwoLinks` | A second ban stores its event, or creates another rule, while that COMMIT of the first ban is in flight |
 | `SeeEarlyEnd` | The end of host JSON ban B comes before B, while A is open: A ends, and B is stored as ended |
 | `SeeSameFirst`, `SeeSameLast`, `SeeOwnerLast`, `SeeOwnerFirst` | Each order in the result table |
 | `SeeMixed`, `SeeAllThree` | One unban keeps one rule and ends another; one keeps, holds and withdraws |
@@ -223,27 +224,25 @@ for a long TTL, a shorter one writes last, and an unban then ends the rule early
 
 ### Measured runs
 
-2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The runner took 104
-seconds, and 190 with one control at a time (`JOBS=1`). All 27 actions were reached, and each
-of the 43 guards has a control that fails or, for `old holder`, a run without it that
-holds. 71 expected failures were caught, witnesses and limits included. "Changes" is
-`Budget`. "Some" and "all" are the layouts above, "one" is a shared source with
-`alert`.
+2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The runner took 111
+seconds. All 27 actions were reached, and each of the 43 guards has a control that
+fails or, for `old holder`, a run without it that holds. 73 expected failures were
+caught, witnesses and limits included. "Changes" is `Budget`. "Some" and "all" are the
+layouts above, "one" is a shared source with `alert`.
 
 | Bounds | Layouts | Rules | Changes | Distinct states | Seconds |
 |---|---|---:|---:|---:|---:|
 | Base | some | 2 | 0 | 327,085 | 5 |
-| Base | some | 1 | 1 | 1,347,699 | 15 |
-| Lease bound | one | 1 | 1 | 296,031 | 6 |
-| Upgrade, with `RulesEnd` | one | 1 | 1 | 345,510 | 25 |
-| Deep | all | 2 | 0 | 962,598 | 14 |
-| Deep | some | 2 | 1 | 12,982,259 | 266 |
-| Deep | all | 1 | 1 | 3,879,572 | 42 |
-| Deep | some | 1 | 2 | 17,423,592 | 281 |
-| Deep | one | 2 | 2 | 22,424,251 | 870 |
-| Deep | one | 3 | 0 | 304,455 | 13 |
-| Deep, upgrade, with `RulesEnd` | one | 2 | 1 | 2,886,559 | 432 |
-| Deep, age 4 | some | 1 | 1 | 2,073,212 | 26 |
+| Base | some | 1 | 1 | 1,362,745 | 19 |
+| Lease bound | one | 1 | 1 | 299,951 | 7 |
+| Upgrade, with `RulesEnd` | one | 1 | 1 | 349,803 | 27 |
+| Deep | all | 2 | 0 | 962,598 | 17 |
+| Deep | some | 2 | 1 | 13,172,374 | 277 |
+| Deep | all | 1 | 1 | 3,894,618 | 56 |
+| Deep | some | 1 | 2 | 17,924,583 | 301 |
+| Deep | one | 2 | 2 | 23,533,716 | 523 |
+| Deep | one | 3 | 0 | 304,455 | 7 |
+| Deep, upgrade, with `RulesEnd` | one | 2 | 1 | 2,947,340 | 336 |
+| Deep, age 4 | some | 1 | 1 | 2,096,460 | 24 |
 
-The deep runs took 33 minutes and at most 1.3 GB of state files. The ones for one
-layout still collected coverage then, which they no longer do.
+The deep runs took 26 minutes and at most 1.3 GB of state files.

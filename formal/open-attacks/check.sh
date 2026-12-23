@@ -58,6 +58,7 @@ run() {
         echo "holds: $1"
         if [[ $fault != none ]]; then echo "$fault" >> "$work/caught"; fi
         grep -E 'states generated, .*distinct states found|Finished in' run.log | tail -2
+        if [[ ! -f $work/covered ]]; then rm -rf "$dir"; return; fi
         awk '/^<.* line .* of module OpenAttacks>:/ && $NF ~ /:[1-9][0-9]*$/ {print substr($1,2)}' run.log >> "$work/covered"
     else
         echo "$fault" >> "$work/caught"
@@ -184,6 +185,8 @@ none|SeeEarlyEnd|Budget=0 Shapes=JsonShape Rules={1}
 none|SeeRenewalWaits|Rules={1}
 none|SeeUnbanWaits|Rules={1}
 none|SeeUnbanAgain|Rules={1}
+none|SeeTwoStores|Rules={1}
+none|SeeTwoLinks|
 none|SeeLateRenewal|Rules={1}
 none|StopStays|Budget=0 Rules={1}
 none|EntryEndsAll|Rules={1}
