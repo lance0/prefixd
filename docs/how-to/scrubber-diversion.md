@@ -272,9 +272,9 @@ extend an unhealthy profile's lease. Recovery never clears the latch by itself.
 
 ## Preview, confirm and withdraw
 
-Use **Scrubbers** in the dashboard: inspect the configured targets and readiness,
-explicitly re-arm the profile, then preview a host match and confirm the exact
-traffic selector, target and profile revision. For a pair, the preview and the
+Use **Settings → Scrubbers** in the dashboard: inspect the configured targets and
+readiness, explicitly re-arm the profile, then choose **Divert traffic**, preview
+a host match and confirm the exact traffic selector, target and profile revision. For a pair, the preview and the
 confirmation string also cover the return leg, shown as `destination: any` with
 its source host, ports, flags, peers and community. Editing a field invalidates
 that preview. Withdrawal returns traffic to ordinary routing, potentially exposing
