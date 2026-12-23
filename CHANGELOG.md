@@ -369,6 +369,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   during the gap, linked to Rules. It follows the rule notification
   preferences and quiet hours. When the answer fails or is incomplete, the
   message only says that rules may have changed.
+- **See the setup steps on a new install.** Overview and Live show what is
+  left to connect until a first report is stored.
 - **Turn off single-key shortcuts in display preferences.** Search still
   opens with Ctrl+K or Command+K. The dashboard announces the sign-in check
   and offers a retry if the controller cannot answer.

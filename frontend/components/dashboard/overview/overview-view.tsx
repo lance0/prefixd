@@ -3,7 +3,7 @@
 import { memo, useDeferredValue, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowDown, ArrowUp, ShieldCheck, TriangleAlert } from "lucide-react"
-import { BigRate, canDraw, endedNote, highestWords, NothingDrawn, openWords, RatesChart, Ready, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, highestWords, NothingDrawn, openWords, RatesChart, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, RouterNote, RuleAction, RuleEnd, RuleRate, Spark, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -16,6 +16,7 @@ import { seriesOf } from "@/lib/rates-chart"
 import { matchWords, vectorName, type RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 import { Legend } from "./legend"
+import { Setup } from "./setup"
 
 function Stat({ label, value, note, aside }: { label: string; value: ReactNode; note: ReactNode; aside?: ReactNode }) {
   return (
@@ -216,7 +217,7 @@ export const OverviewView = memo(function OverviewView({ data, selection }: { da
       <Traffic slotOf={data.slotOf} />
       <div className={cn("grid grid-cols-[minmax(0,1fr)] gap-4", isQuiet && "@4xl:grid-cols-[2fr_1fr]")}>
         <RulesTable data={data} selection={selection} />
-        {isQuiet ? <Ready health={data.health} /> : null}
+        {isQuiet ? <Setup data={data} /> : null}
       </div>
     </div>
   )

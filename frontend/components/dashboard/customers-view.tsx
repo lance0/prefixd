@@ -30,6 +30,7 @@ const COLUMNS = "@2xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,.7fr)_
 const PAGE = 100
 const NO_RULES = new Map<string, never>()
 const LINK = "rounded-sm py-0.5 underline underline-offset-4"
+const INVENTORY_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#inventoryyaml"
 
 const number = (value: number) => value.toLocaleString("en-US")
 const several = (count: number, one: string) => `${number(count)} ${count === 1 ? one : `${one}s`}`
@@ -141,7 +142,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
               <span>{facts.isCut ? "At least " : ""}{several(facts.unowned, "report")} in the last 24 hours {facts.unowned === 1 ? "was" : "were"} about addresses that no customer has. <Link href="/events?outcome=not_owned&since=24h" className={LINK}>See {facts.unowned === 1 ? "it" : "them"}</Link></span>
             </p>
           ) : null}
-          {customers.length === 0 ? <EmptyState title="No customers" description="No address has a customer, so no report makes a rule." />
+          {customers.length === 0 ? <EmptyState title="No customers" description="No address has a customer, so no report makes a rule." action={<a href={INVENTORY_GUIDE} target="_blank" rel="noopener noreferrer" className={LINK}>Inventory guide<span className="sr-only"> (opens in a new tab)</span></a>} />
             : rows.length === 0 ? <EmptyState {...show === "active" && !rules ? { title: "Not known which customers have active rules", description: "The rules could not be read." } : { title: "No customer matches", description: "The search looks at names, IDs, prefixes, services and their addresses." }} />
               : <CustomerRows rows={rows.slice(0, limit)} facts={facts} selected={selected} onSelect={select} />}
           {rows.length > limit ? (
