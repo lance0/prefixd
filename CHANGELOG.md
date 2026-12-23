@@ -1354,6 +1354,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[Set up directory sign-in on a Compose install](docs/how-to/oidc.md#compose-install-step-by-step).**
+  The walkthrough starts from the quickstart stack and adds a certificate,
+  HTTPS nginx, a client-secret file, configuration, start and check commands,
+  and the local Admin fallback for an issuer outage. The optional
+  `docker-compose.https.yml` and `configs/nginx-https.conf` files provide one
+  HTTPS ingress example and callback logging. The guide also states Keycloak's
+  required ECDSA and EdDSA key providers and records the dated Compose test
+  coverage.
 - **[Run a standby and restore a backup](docs/how-to/failover-and-backup.md).**
   The guide includes a local drill for controller loss, PostgreSQL outages,
   replica promotion and recovery with live speaker rules.

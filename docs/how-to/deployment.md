@@ -1066,122 +1066,65 @@ destinations and scrubbers have their own policy; see
 
 ### HTTPS via nginx (Recommended for Production)
 
-The most common production setup terminates TLS at nginx. This keeps certificate management in one place and the internal Docker network unencrypted:
+The most common production setup terminates TLS at nginx. This keeps certificate
+management in one place and leaves the internal Docker network unencrypted.
+[`configs/nginx-https.conf`](../../configs/nginx-https.conf) is the shipped
+configuration for this stack. It serves TLS 1.3 with HTTP/2, sends HSTS,
+redirects HTTP to HTTPS, proxies the dashboard, API and WebSocket feed, keeps
+the callback query out of logs with `Referrer-Policy: no-referrer`, exposes
+`/openapi.json`, and blocks `/metrics` on the public ingress. It answers as the
+default server with `server_name _`; set a `server_name` when other sites share
+the nginx instance.
 
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name prefixd.example.com;
-
-    ssl_certificate     /etc/nginx/ssl/server.crt;
-    ssl_certificate_key /etc/nginx/ssl/server.key;
-    ssl_protocols       TLSv1.3;
-    ssl_ecdh_curve      X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1;
-
-    # HSTS - enforce HTTPS for browsers
-    add_header Strict-Transport-Security "max-age=63072000" always;
-
-    resolver 127.0.0.11 valid=10s;
-    set $dashboard dashboard:3000;
-    set $api prefixd:8080;
-
-    location = /v1/ws/feed {
-        proxy_pass http://$api;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Request-ID $request_id;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_read_timeout 86400s;
-    }
-
-    # The dashboard enforces its own browser deadlines (60 s default; 60 s +
-    # 3 s per bulk target, up to 290 s; 70 s for alert tests). This 600 s proxy
-    # timeout sits above them and still bounds other clients.
-    location /v1/ {
-        proxy_pass http://$api;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Request-ID $request_id;
-        proxy_read_timeout 600s;
-    }
-
-    location /api/prefixd/ {
-        proxy_pass http://$dashboard;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Request-ID $request_id;
-        proxy_read_timeout 600s;
-    }
-
-    location / {
-        proxy_pass http://$dashboard;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header X-Request-ID $request_id;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-    }
-}
-
-# Redirect HTTP to HTTPS
-server {
-    listen 80;
-    server_name prefixd.example.com;
-    return 301 https://$host$request_uri;
-}
-```
-
-The dashboard ends API requests itself: 60 seconds by default, 60 seconds plus
-3 seconds per target, up to 290 seconds, for a bulk withdrawal, and 70 seconds
-for an alert destination test. The WebSocket route keeps the long read
-timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations use a
-600-second read timeout so nginx does not cut those requests off first and can
-still bound other clients. If you keep your own nginx configuration, add the
+Its locations match [`configs/nginx.conf`](../../configs/nginx.conf) apart from
+HTTPS-only directives; `scripts/check-nginx-locations.py` checks that they stay
+aligned. The dashboard ends API requests itself: 60 seconds by default, 60
+seconds plus 3 seconds per target, up to 290 seconds, for a bulk withdrawal, and
+70 seconds for an alert destination test. The WebSocket route keeps the long
+read timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations
+use a 600-second read timeout so nginx does not cut those requests off first and
+can still bound other clients. If you keep your own nginx configuration, add the
 `/api/prefixd/` location with the same read timeout; otherwise large bulk
 withdrawals are cut off after the proxy's 60-second default and shown as
 unknown. Splitting the WebSocket route is optional for your own configuration.
 
-With nginx built against OpenSSL 3.5 or later, this matches the native
-listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default
-TLS 1.3 cipher suites, which are the same three suites. Check the OpenSSL
-version with `nginx -V`. An older OpenSSL does not know the ML-KEM groups and
-nginx refuses to start with them; use `ssl_ecdh_curve secp384r1;` until you
-can upgrade. That keeps P-384 but offers no post-quantum key exchange, so it
-does not match the native listener. FIPS-mode clients can use
-SecP256r1MLKEM768 or P-384. TLS 1.3 needs OpenSSL 1.1.1 or later.
-`ssl_ciphers` applies only to TLS 1.2 and earlier, so the example omits it.
+[`docker-compose.https.yml`](../../docker-compose.https.yml) enables the
+example. It replaces the nginx configuration, publishes HTTPS and HTTP on
+`${PREFIXD_HTTPS_PORT:-443}` and `${PREFIXD_HTTP_PORT:-80}`, mounts
+`.prefixd/tls/server.crt` and `.prefixd/tls/server.key` at `/etc/nginx/ssl/`,
+and loads `.prefixd/oidc.env` when present. Enable it in `.env`:
 
-Mount your certificates into the nginx container:
-
-```yaml
-# docker-compose.yml override
-nginx:
-  volumes:
-    - ./configs/nginx.conf:/etc/nginx/conf.d/default.conf
-    - ./certs/server.crt:/etc/nginx/ssl/server.crt:ro
-    - ./certs/server.key:/etc/nginx/ssl/server.key:ro
-  ports:
-    - "443:443"
-    - "80:80"
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
 ```
 
-This example has no SSO rules. Before you enable SSO, add the ones in
-[the next section](#keep-the-sso-callback-out-of-proxy-logs).
+If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.https.yml` to
+that line instead, and list an existing `docker-compose.override.yml` last:
+Compose reads only the files on that line. The overlay uses Compose's raw
+`env_file` format, which requires Docker Compose 2.30.0 or later; older Compose
+refuses the file. `.prefixd/oidc.env` is optional for HTTPS without directory
+sign-in. When `http.auth.oidc` is configured and the file is missing, `prefixd
+--check` and startup refuse the missing secret.
 
+Replace `.prefixd/tls/server.crt` and `.prefixd/tls/server.key` with a CA-issued
+certificate and key for the dashboard hostname, or change the paths in the
+overlay. For a local trial, the [Compose sign-in
+walkthrough](oidc.md#compose-install-step-by-step) generates a self-signed P-384
+pair there. `.prefixd` is ignored by Git. The HTTP redirect assumes HTTPS on
+port 443; update `configs/nginx-https.conf` if moving HTTPS to another port.
 Once browsers reach prefixd over HTTPS, delete `secure_cookies: false` from
 `configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml` for the GoBGP profile)
 and restart the controller, so session cookies carry the `Secure` attribute.
+
+With nginx built against OpenSSL 3.5 or later, `configs/nginx-https.conf`
+matches the native listener: TLS 1.3 only, the same key exchange groups, and
+OpenSSL's default TLS 1.3 cipher suites, which are the same three suites. Check
+the OpenSSL version with `nginx -V`. An older OpenSSL does not know the ML-KEM
+groups and nginx refuses to start with them; use `ssl_ecdh_curve secp384r1;`
+until you can upgrade. That keeps P-384 but offers no post-quantum key exchange,
+so it does not match the native listener. FIPS-mode clients can use
+SecP256r1MLKEM768 or P-384. TLS 1.3 needs OpenSSL 1.1.1 or later. `ssl_ciphers`
+applies only to TLS 1.2 and earlier, so the configuration omits it.
 
 > **Let's Encrypt**: For automated certificate renewal, use certbot with the nginx plugin or mount certificates from an external certbot container.
 
@@ -1198,21 +1141,25 @@ application firewall in front of prefixd:
   including errors. Otherwise, an error page shown there can send the full URL
   with later requests, such as the one for `/favicon.ico`.
 
-The shipped [`configs/nginx.conf`](../../configs/nginx.conf) does all three. To
-use the same rules in your own nginx configuration, copy its `log_format
-without_query` outside the `server` block, and both `location = …/callback`
-blocks inside the HTTPS `server` block. With the example above, also set
-`X-Forwarded-Proto` to `https` in those blocks. nginx does not inherit the
-server's `add_header` lines into a location that has its own, so repeat your
-`Strict-Transport-Security` header in each block too. An nginx error entry always
+Both shipped files do all three: [`configs/nginx.conf`](../../configs/nginx.conf)
+for plain HTTP and [`configs/nginx-https.conf`](../../configs/nginx-https.conf)
+for HTTPS. To use the same rules in your own nginx configuration, copy
+`log_format without_query` outside the `server` block and both
+`location = …/callback` blocks inside it. Set `X-Forwarded-Proto` to `https` or
+`$scheme` on a TLS server. nginx does not inherit the server's `add_header`
+lines into a location that has its own, so repeat `Strict-Transport-Security` in
+each callback block too, as the HTTPS file does. An nginx error entry always
 includes the full request line, so these blocks discard error entries. The
 controller still logs its own sign-in failures.
 
 An HTTP-to-HTTPS redirect server also logs the URLs it receives. Register only the
 `https://` callback with your issuer, so the code never goes to that server.
 
-To check the shipped file, run `scripts/test-nginx-logs.sh`. To check another
-file, pass its path. The test needs Docker, the `dashboard:3000` and
+To check either shipped file, run `scripts/test-nginx-logs.sh configs/nginx.conf`
+or `scripts/test-nginx-logs.sh configs/nginx-https.conf`; CI runs both.
+`scripts/check-nginx-locations.py configs/nginx.conf configs/nginx-https.conf`
+checks that their locations differ only in HTTPS-only directives. To check
+another file, pass its path. The test needs Docker, the `dashboard:3000` and
 `prefixd:8080` upstream names, and `openssl` for an HTTPS file. It uses port 80
 for an HTTP file and port 443 for an HTTPS file. For an HTTPS file, the script
 generates a throwaway self-signed certificate and mounts it at the paths named by
