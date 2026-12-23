@@ -892,7 +892,7 @@ impl AppState {
         // A refused reload ends no attack, so this follows the review.
         let turned_on = TurnedOn {
             loaded_at: *self.correlation_loaded_at.read().await,
-            off_at: Timestamp::now(),
+            off_at: self.clock.now(),
             sources: crate::scheduler::sources_turned_on(
                 self,
                 &correlation_guard.value,

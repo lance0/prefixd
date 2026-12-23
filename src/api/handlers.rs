@@ -2022,9 +2022,75 @@ type BanPolicy = (
     crate::correlation::CorrelationConfig,
 );
 
+/// Only a ban first received in this request can spend part of its TTL
+/// in admission. A stored retry must still fit the entire step (ADR 045 §4).
+#[derive(Clone, Copy, Default)]
+enum AdmissionAge {
+    #[default]
+    Untracked,
+    Fresh(Timestamp),
+    Retry(Timestamp),
+}
+
+impl AdmissionAge {
+    fn deadline(
+        self,
+        state: &AppState,
+        action: ActionType,
+        proposed: Timestamp,
+    ) -> crate::error::Result<Timestamp> {
+        let received = match self {
+            Self::Untracked => return Ok(proposed),
+            Self::Fresh(at) | Self::Retry(at) => at,
+        };
+        let ages = state.settings.timers.open_attack_max_age_seconds;
+        let max_seconds = match action {
+            ActionType::Police => ages.police,
+            ActionType::Discard => ages.discard,
+            ActionType::Blackhole | ActionType::Mark => return Ok(proposed),
+        };
+        let stop = received
+            .checked_add(jiff::SignedDuration::from_secs(max_seconds.into()))
+            .unwrap_or(Timestamp::MAX);
+        if proposed > stop && matches!(self, Self::Retry(_)) {
+            crate::observability::metrics::GUARDRAIL_REJECTIONS
+                .with_label_values(&["AttackAgeExceeded"])
+                .inc();
+            return Err(PrefixdError::GuardrailViolation(
+                GuardrailError::AttackAgeExceeded {
+                    action: action.as_str(),
+                    max_seconds,
+                },
+            ));
+        }
+        Ok(proposed.min(stop))
+    }
+
+    fn apply(
+        self,
+        state: &AppState,
+        rule: &mut Mitigation,
+        ttl: u32,
+        now: Timestamp,
+        previous: Option<Timestamp>,
+    ) -> crate::error::Result<()> {
+        if matches!(self, Self::Untracked) {
+            return Ok(());
+        }
+        let proposed = now + jiff::SignedDuration::from_secs(ttl.into());
+        let deadline = self.deadline(state, rule.action_type, proposed)?;
+        // A longer deadline from another holder stands. The hold may never
+        // outlast the rule, even if admission used some of the first TTL.
+        rule.expires_at = previous.map_or(deadline, |old| old.max(deadline));
+        rule.unban_hold_until = rule.unban_hold_until.map(|hold| hold.min(rule.expires_at));
+        Ok(())
+    }
+}
+
 /// What a ban did, for recording its outcome after any return.
 #[derive(Default)]
 struct BanTrace {
+    age: AdmissionAge,
     event: Option<AttackEvent>,
     wait_until: Option<tokio::time::Instant>,
     waiting_for_withdrawal: bool,
@@ -2164,7 +2230,17 @@ async fn handle_ban_with_adapter(
         && !trace.renewal_denied
     {
         let actor = grant.creation_actor(trace.automation_revision);
-        match renew_after_refusal(&state, repo.as_ref(), event, policy, &actor, &turn).await {
+        match renew_after_refusal(
+            &state,
+            repo.as_ref(),
+            event,
+            trace.age,
+            policy,
+            &actor,
+            &turn,
+        )
+        .await
+        {
             Ok(Some((rule, extension))) => {
                 renewed = Some(rule);
                 if let Some(observing) = &mut trace.observing {
@@ -2600,7 +2676,16 @@ async fn admit_ban(
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
     let mut input = input;
-    input.ingested_at = Timestamp::now();
+    let tracked = correlation_config.reports_end(&input.source)
+        && input
+            .external_event_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty());
+    input.ingested_at = if tracked {
+        state.clock.now()
+    } else {
+        Timestamp::now()
+    };
     input.ban_admission_pop = Some(state.settings.pop.clone());
     let crate::db::BanAdmission {
         control: automation,
@@ -2653,16 +2738,18 @@ async fn admit_ban(
         event.attack_mode = None;
         // ADR 045: without an ID, a replay could open the same attack forever.
         // An outgoing-only report and a paused ban below open none.
-        if correlation_config.reports_end(&event.source)
-            && event
-                .external_event_id
-                .as_deref()
-                .is_some_and(|id| !id.is_empty())
-        {
+        if tracked {
             event.attack_mode = Some(state.settings.mode);
         }
         event
     };
+    if tracked && event.attack_mode.is_some() {
+        trace.age = if retry {
+            AdmissionAge::Retry(event.ingested_at)
+        } else {
+            AdmissionAge::Fresh(event.ingested_at)
+        };
+    }
     trace.event = Some(event.clone());
     trace.automation_revision = automation.revision;
 
@@ -2830,6 +2917,24 @@ async fn admit_ban(
             .inc();
         tracing::warn!(error = %error, "blackhole playbook refused for this source");
         return Err(AppError(error));
+    }
+    // Reject a late retry before storing signals or touching any sibling.
+    // Repeat at each write with the clock used for the actual deadline.
+    if let AdmissionAge::Retry(_) = trace.age
+        && let Ok(decision) = &decision
+    {
+        let now = state.clock.now();
+        for selected in &decision.intents {
+            let intent = &selected.intent;
+            trace
+                .age
+                .deadline(
+                    &state,
+                    intent.action_type,
+                    now + jiff::SignedDuration::from_secs(intent.ttl_seconds.into()),
+                )
+                .map_err(|error| AppError(turn.refuse(error)))?;
+        }
     }
     // Owners are checked per rule. When every rule is refused here, nothing is
     // stored, so the same detector event remains retryable.
@@ -3227,6 +3332,7 @@ async fn admit_ban(
                     &state,
                     repo,
                     &event,
+                    trace.age,
                     playbooks,
                     candidates,
                     select,
@@ -3431,6 +3537,7 @@ async fn admit_ban(
                     &intent,
                     event.event_id,
                     state.clock.now(),
+                    trace.age,
                 )?;
                 existing.deferred_by = None;
                 if let Some(observing) = &mut trace.observing {
@@ -3506,12 +3613,15 @@ async fn admit_ban(
                     return Err(error);
                 }
 
+                let now = state.clock.now();
+                let ttl = intent.ttl_seconds;
                 let mut mitigation = Mitigation::from_intent_at(
                     intent,
                     event.victim_ip.clone(),
                     decision.vector,
-                    state.clock.now(),
+                    now,
                 );
+                trace.age.apply(&state, &mut mitigation, ttl, now, None)?;
                 crate::guardrails::validate_total_lifetime(
                     mitigation.expires_at - mitigation.created_at,
                     state.settings.guardrails.max_lifetime_seconds,
@@ -3837,6 +3947,7 @@ fn extend_detector_rule(
     intent: &MitigationIntent,
     event_id: Uuid,
     now: Timestamp,
+    age: AdmissionAge,
 ) -> crate::error::Result<()> {
     if rule.action_type == ActionType::Blackhole {
         crate::guardrails::extend_blackhole(
@@ -3852,6 +3963,7 @@ fn extend_detector_rule(
             .validate(intent.ttl_seconds)?;
         let previous = rule.expires_at;
         rule.extend_ttl(intent.ttl_seconds, event_id, now, intent.unban_hold_seconds);
+        age.apply(state, rule, intent.ttl_seconds, now, Some(previous))?;
         if rule.expires_at > previous {
             crate::guardrails::validate_total_lifetime(
                 rule.expires_at - rule.created_at,
@@ -3952,6 +4064,7 @@ async fn renew_after_refusal(
     state: &AppState,
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
+    age: AdmissionAge,
     (playbooks, correlation): &BanPolicy,
     actor: &crate::observability::CreationActor,
     turn: &Turn,
@@ -4021,6 +4134,7 @@ async fn renew_after_refusal(
         state,
         repo,
         event,
+        age,
         playbooks,
         candidates,
         |copy: &AttackEvent| select_one(&policy, copy, context.as_ref(), &scope),
@@ -4085,6 +4199,7 @@ async fn renew_earned_rule(
     state: &AppState,
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
+    age: AdmissionAge,
     playbooks: &crate::config::Playbooks,
     candidates: Vec<Mitigation>,
     select: impl Fn(&AttackEvent) -> Option<(crate::policy::SelectedIntent, Vec<u16>)>,
@@ -4156,12 +4271,20 @@ async fn renew_earned_rule(
     // The row keeps its last event, so a waiting alert never takes over the
     // episode whose resolution withdraws this rule.
     let mut renewed = rule.clone();
+    let now = state.clock.now();
     renewed.extend_ttl(
         intent.ttl_seconds,
         rule.last_event_id,
-        state.clock.now(),
+        now,
         intent.unban_hold_seconds,
     );
+    age.apply(
+        state,
+        &mut renewed,
+        intent.ttl_seconds,
+        now,
+        Some(rule.expires_at),
+    )?;
     if renewed.expires_at > rule.expires_at
         && crate::guardrails::validate_total_lifetime(
             renewed.expires_at - renewed.created_at,

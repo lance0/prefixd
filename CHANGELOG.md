@@ -733,6 +733,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **[Handle late retries of interrupted bans](docs/how-to/upgrading.md#late-detector-reports).**
+  With `reports_end` on, `police` and `discard` deadlines count from first
+  receipt. A retry that cannot fit the full TTL returns `attack_age_exceeded`
+  instead of creating or extending a rule.
 - **An unban leaves a rule that another open attack still needs.** With
   [`reports_end`](docs/reference/configuration.md#open-attacks) on for any source,
   the first of two attacks on one rule no longer ends the rule for both, and the

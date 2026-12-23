@@ -600,6 +600,21 @@ on resend. That response adds
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
 
+For a ban first stored with `reports_end: true` and a nonempty ID, the
+controller limits each new `police` or `discard` deadline to the earlier of
+the current time plus the step TTL and first receipt plus the action's
+`timers.open_attack_max_age_seconds`. This can cost a new rule the processing
+time when the TTL equals the age. An existing later deadline stands.
+
+A recoverable retry while the source still reports ends must fit the **full**
+TTL. Equality fits. One microsecond past the limit gives `422
+attack_age_exceeded` (`guardrail_rejected`), not a shorter rule. Batches and
+signal adapters carry the same code in the affected result. The controller
+uses its wall clock, not the detector timestamp or elapsed time since restart.
+PostgreSQL stores first receipt to microseconds. Keep controller clocks in sync:
+a clock ahead can refuse a retry early and one behind can accept it late.
+Untracked bans, blackholes and ordinary duplicates have no new age check.
+
 A new event whose request stops after storage but before admission can resume
 with the same ID on its original POP. It keeps its original UUID and payload
 and rechecks current policy and guardrails. Another POP returns a scope-conflict
@@ -6888,6 +6903,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `invalid_action` | 422 | FlowSpec action is invalid |
 | `ttl_required` | 422 | TTL is required but absent |
 | `ttl_out_of_bounds` | 422 | TTL is outside configured bounds |
+| `attack_age_exceeded` | 422 | A retried ban's full TTL would exceed the maximum attack age from first receipt |
 | `lifetime_cap_exceeded` | 422 | Total FlowSpec lifetime exceeds the cap |
 | `prefix_length_violation` | 422 | Destination prefix length violates bounds |
 | `safelisted` | 422 | Target overlaps the safelist |

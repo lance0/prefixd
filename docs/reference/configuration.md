@@ -761,7 +761,9 @@ timers:
 `open_attack_max_age_seconds` limits how long an [open attack](#open-attacks)
 stays open without an end from its detector. Each value is from 3600 to 86400
 seconds. An attack closes at the longer of the two, counted from the time the
-controller received the ban. In this version the age ends no rule.
+controller received the ban. Each action's own age limits the deadline at
+[ban admission](api.md#interrupted-ban-retries). Lowering the age does not
+shorten a rule already installed.
 
 Expiry is checked once per reconciliation pass, so a rule can stay up to one
 `reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
@@ -1066,8 +1068,8 @@ With `reports_end: true` for a source, prefixd keeps each of its attacks open
 until the end arrives, shows which open attacks have no rule and sends
 [`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
 
-**This version only shows and alerts. It does not keep a rule alive, extend a
-TTL or create a rule again.** Set a playbook TTL that covers the attack, or
+**An open attack does not automatically renew or recreate a rule.**
+Set a playbook TTL that covers the attack, or
 create a manual mitigation when the alert arrives.
 
 ```yaml

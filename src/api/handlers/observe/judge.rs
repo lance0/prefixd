@@ -446,7 +446,14 @@ fn extend(
         guardrails(state).validate_rule(intent, live.now.safelisted)?;
     }
     let mut rule = owner.clone();
-    extend_detector_rule(state, &mut rule, intent, event.event_id, ban.observing.at)?;
+    extend_detector_rule(
+        state,
+        &mut rule,
+        intent,
+        event.event_id,
+        ban.observing.at,
+        crate::api::handlers::AdmissionAge::Untracked,
+    )?;
     Ok(Applied {
         effect: ObservedEffect::Extend,
         rule,

@@ -1120,7 +1120,7 @@ pub async fn update_correlation_config(
         if ended == Some(loaded_at) || turned_on.is_empty() {
             break guard;
         }
-        let off_at = jiff::Timestamp::now();
+        let off_at = state.clock.now();
         // Not under the guard: every ban reads this configuration. The checks
         // above then run again.
         drop(guard);

@@ -2,9 +2,9 @@
 
 ## Status
 
-Accepted 2026-12-22. Slice 1 is built. Of slice 2, the unban of §6 is built, with
-`rule_kept`. Renewal, the stop, `attack.ending` and the refusals that depend on the
-age are not.
+Accepted 2026-12-22. Slice 1 is built. Slice 2 includes the unban of §6 with
+`rule_kept`, the playbook TTL check and admission by age. Renewal and
+`attack.ending` are not built.
 
 ## Amendment 2026-12-23: renewing a shared rule
 
@@ -247,8 +247,11 @@ The age is a hard stop for automatic work. A rule's stop is the latest of its
 holders' receipt times plus the age for its action, or `max_lifetime_seconds` if
 that comes first. No renewal passes it. The stop is checked when a deadline is
 written: if the later holder then ends, the stop moves back, and the rule can
-outlive it by less than one TTL. A late retry of a failed ban is refused if its TTL
-would pass it. The attack itself closes at the longer of the two ages, so a discard
+outlive it by less than one TTL. For a tracked ban first received in this request,
+use the earlier of now plus the step TTL and first receipt plus the action's maximum
+age, so processing time alone cannot refuse a new attack. For a retry of a stored
+ban, refuse rather than shorten the step if now plus its TTL exceeds that same
+limit; equality fits. The attack itself closes at the longer of the two ages, so a discard
 that stopped after an hour stays visible. A person can still extend the rule by
 hand.
 
@@ -263,7 +266,7 @@ source. It works with correlation off.
   have no key.
 - The check refuses a playbook TTL longer than the age for its action, a
   corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without
-  `fields.source_id` or without an unban mapping. No TTL is shortened silently.
+  `fields.source_id` or without an unban mapping. The check never rewrites a TTL.
 - The upgrade notes say how to turn it on, and that Alertmanager needs
   `send_resolved: true`. prefixd cannot see that setting.
 

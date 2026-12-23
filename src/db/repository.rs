@@ -745,7 +745,7 @@ impl Repository {
                    -- Only version 2 reserved _prefixd for controller metadata.
                    CASE WHEN schema_version <> 2 AND jsonb_typeof(raw_details) = 'object'
                         THEN raw_details - '_prefixd' ELSE raw_details END AS raw_details,
-                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
+                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop, attack_mode
             FROM events
             WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
             ORDER BY ingested_at DESC, event_id DESC
