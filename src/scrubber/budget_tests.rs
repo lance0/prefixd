@@ -192,7 +192,7 @@ async fn arm_needs_inventory_and_a_confirmed_audit_in_the_same_epoch() {
     // waiting. Keep the table locked until PostgreSQL's local limit fires.
     tokio::time::timeout(Duration::from_secs(6), async {
         while sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state <> 'idle')",
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND state <> 'idle' AND datname = current_database())",
         )
         .bind(reader)
         .fetch_one(&pool)

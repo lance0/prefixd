@@ -155,11 +155,17 @@ pub async fn run_child(
     started: Option<tokio::sync::oneshot::Sender<(String, String)>>,
     limit: impl Future<Output = ()>,
 ) -> std::process::Output {
-    let (container, database) = common::start_postgres().await;
+    let (container_id, database, _own, _shared) = if started.is_some() {
+        // The killed-child test observes its child-owned container disappear.
+        let (container, url) = common::start_postgres_own().await;
+        let id = container.id().to_owned();
+        (id, url, Some(container), None)
+    } else {
+        let (database, url) = common::start_postgres().await;
+        (String::new(), url, None, Some(database))
+    };
     if let Some(started) = started {
-        started
-            .send((container.id().to_owned(), database.clone()))
-            .unwrap();
+        started.send((container_id, database.clone())).unwrap();
     }
     let directory = tempfile::tempdir().unwrap();
     let (ca, certificate, key) = crate::tls::loopback_certificates();

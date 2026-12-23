@@ -1,0 +1,232 @@
+//! One PostgreSQL container per test program. The first test migrates a
+//! template database; each test copies it and drops its copy afterwards.
+#![allow(
+    dead_code,
+    reason = "Shared fixture module is compiled into the lib and each integration crate; not every helper is used in each."
+)]
+
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, PgPool};
+use std::future::Future;
+use std::pin::Pin;
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use testcontainers_modules::postgres::Postgres;
+
+/// Image tag for disposable PostgreSQL fixtures. An empty value counts as unset.
+pub fn postgres_tag() -> String {
+    std::env::var("PREFIXD_TEST_POSTGRES_TAG")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or_else(|| "16-alpine".to_string())
+}
+
+const TEMPLATE_DATABASE: &str = "prefixd_template";
+
+fn max_connections() -> u64 {
+    let threads = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|threads| *threads > 0)
+        .or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(|count| count.get() as u64)
+        })
+        .unwrap_or(4);
+    threads.saturating_mul(32).clamp(256, 4096)
+}
+
+pub type MigrateTemplate = fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+struct SharedServer {
+    _container: ContainerAsync<Postgres>,
+    _watch_stdin: Option<ChildStdin>,
+    base_url: String,
+    copy_lock: tokio::sync::Mutex<()>,
+}
+
+static SERVER: tokio::sync::OnceCell<SharedServer> = tokio::sync::OnceCell::const_new();
+static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+/// DROP DATABASE emits a ProcSignalBarrier; concurrent drops can wait on each
+/// other for 60 s, so serialize them.
+static DROP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn image_request(trust_auth: bool) -> testcontainers::ContainerRequest<Postgres> {
+    let image = if trust_auth {
+        Postgres::default().with_host_auth()
+    } else {
+        Postgres::default()
+    };
+    image
+        .with_tag(postgres_tag())
+        .with_startup_timeout(Duration::from_secs(60))
+        .with_host_config_modifier(|config| {
+            config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
+        })
+}
+
+async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
+    // Trust authentication avoids a password wait on a connection left in
+    // flight when a test drops its database.
+    let request = image_request(true).with_cmd([
+        "-c".to_string(),
+        "fsync=off".to_string(),
+        "-c".to_string(),
+        format!("max_connections={}", max_connections()),
+    ]);
+    let container = request
+        .start()
+        .await
+        .expect("Failed to start Postgres container");
+    let container_id = container.id().to_string();
+    let watch_stdin = watch_container(&container_id);
+    let host = container.get_host().await.expect("Failed to get host");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("Failed to get port");
+    let base_url = format!("postgres://postgres:postgres@{host}:{port}");
+    let admin = connect_admin(&base_url)
+        .await
+        .expect("Failed to connect to shared Postgres server");
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE \"{TEMPLATE_DATABASE}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("Failed to create template database");
+    admin.close().await;
+    migrate(&format!("{base_url}/{TEMPLATE_DATABASE}")).await;
+    SharedServer {
+        _container: container,
+        _watch_stdin: watch_stdin,
+        base_url,
+        copy_lock: tokio::sync::Mutex::new(()),
+    }
+}
+
+async fn connect_admin(base_url: &str) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&format!("{base_url}/postgres"))
+        .await
+}
+
+/// Remove the static server when the test program exits, including a panic,
+/// Ctrl-C or SIGKILL, since Rust does not run Drop for statics. The pipe stays
+/// open until this process exits; its EOF releases the detached shell.
+fn watch_container(container_id: &str) -> Option<ChildStdin> {
+    if std::env::var("TESTCONTAINERS_COMMAND")
+        .ok()
+        .is_some_and(|command| command.eq_ignore_ascii_case("keep"))
+    {
+        return None;
+    }
+    let script = "id=$1; cat >/dev/null; docker rm -f \"$id\" >/dev/null 2>&1 || true";
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", script, "sh", container_id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    match command.spawn() {
+        Ok(mut child) => child.stdin.take(),
+        Err(error) => {
+            eprintln!("failed to start PostgreSQL container cleanup: {error}");
+            None
+        }
+    }
+}
+
+pub struct SharedDatabase {
+    name: String,
+    url: String,
+    base_url: String,
+}
+
+impl SharedDatabase {
+    pub fn connection_string(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for SharedDatabase {
+    fn drop(&mut self) {
+        let base_url = self.base_url.clone();
+        let name = self.name.clone();
+        let dropped = std::thread::Builder::new()
+            .name("postgres-drop".to_string())
+            .spawn(move || {
+                let _serialized = DROP_LOCK
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build database drop runtime");
+                runtime.block_on(async {
+                    let Ok(admin) = connect_admin(&base_url).await else {
+                        return;
+                    };
+                    let sql = format!("DROP DATABASE \"{name}\" WITH (FORCE)");
+                    if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(&admin).await {
+                        eprintln!("failed to drop test database {name}: {error}");
+                    }
+                    admin.close().await;
+                });
+            });
+        if let Ok(handle) = dropped {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Create a fresh database copied from the migrated template.
+pub async fn database(migrate: MigrateTemplate) -> SharedDatabase {
+    let server = SERVER
+        .get_or_init(|| async { start_shared_server(migrate).await })
+        .await;
+    let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let name = format!("prefixd_test_{}_{sequence}", std::process::id());
+    let _copy = server.copy_lock.lock().await;
+    let admin = connect_admin(&server.base_url)
+        .await
+        .expect("Failed to connect to shared Postgres server");
+    sqlx::query(AssertSqlSafe(format!(
+        "CREATE DATABASE \"{name}\" TEMPLATE \"{TEMPLATE_DATABASE}\""
+    )))
+    .execute(&admin)
+    .await
+    .unwrap_or_else(|error| panic!("Failed to copy template database to {name}: {error}"));
+    admin.close().await;
+    SharedDatabase {
+        url: format!("{}/{}", server.base_url, name),
+        base_url: server.base_url.clone(),
+        name,
+    }
+}
+
+/// Start a container that a single test owns and drops.
+pub async fn own_container() -> (ContainerAsync<Postgres>, String) {
+    let container = image_request(false)
+        .with_cmd(["-c", "fsync=off"])
+        .start()
+        .await
+        .expect("Failed to start Postgres container");
+    let host = container.get_host().await.expect("Failed to get host");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("Failed to get port");
+    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    (container, url)
+}

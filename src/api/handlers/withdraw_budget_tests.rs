@@ -300,7 +300,7 @@ async fn wait_no_lock_waiters(pool: &PgPool) {
     let wait = async {
         loop {
             let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'withdraw-budget' AND state <> 'idle')",
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'withdraw-budget' AND state <> 'idle' AND datname = current_database())",
                 )
                 .fetch_one(pool)
                 .await

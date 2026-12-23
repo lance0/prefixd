@@ -9,7 +9,8 @@ use crate::correlation::{
     SourceMode,
 };
 use crate::db::turn_tests::{
-    configure_synchronous_standby, lock_waiter, wait_backend_gone, wait_sync_rep,
+    TestPostgres, configure_synchronous_standby, lock_waiter, postgres_own, wait_backend_gone,
+    wait_sync_rep,
 };
 use crate::observability::metrics::METRICS_TEST_LOCK;
 use axum::http::StatusCode;
@@ -183,7 +184,7 @@ fn correlated_settings() -> Settings {
 }
 
 struct Ban {
-    _container: testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
+    _container: TestPostgres,
     pool: PgPool,
     single: PgPool,
     speaker: Arc<FaultyBlackholes>,
@@ -191,8 +192,14 @@ struct Ban {
     app: axum::Router,
 }
 
-async fn fixture(settings: Settings) -> Ban {
-    let (container, pool) = postgres().await;
+async fn fixture_with(settings: Settings, own: bool) -> Ban {
+    let (container, pool) = if own {
+        let (container, pool) = postgres_own().await;
+        (TestPostgres::Own(Box::new(container)), pool)
+    } else {
+        let (database, pool) = postgres().await;
+        (TestPostgres::Shared(database), pool)
+    };
     let single = lifecycle_pool(&pool, BAN_APP).await;
     let speaker = Arc::new(FaultyBlackholes::default());
     let state = ban_state(&single, speaker.clone(), settings, default_playbooks());
@@ -205,6 +212,15 @@ async fn fixture(settings: Settings) -> Ban {
         state,
         app,
     }
+}
+
+async fn fixture(settings: Settings) -> Ban {
+    fixture_with(settings, false).await
+}
+
+/// A fixture that changes synchronous_standby_names for the whole server.
+async fn fixture_own(settings: Settings) -> Ban {
+    fixture_with(settings, true).await
 }
 
 type Held = sqlx::Transaction<'static, sqlx::Postgres>;
@@ -1011,7 +1027,7 @@ async fn lose_commit_reply(ban: &Ban, pid: i32) {
 #[tokio::test]
 async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let ban = fixture(ban_settings()).await;
+    let ban = fixture_own(ban_settings()).await;
     require_missing_standby(&ban).await;
     let body = udp_event("lost-event", "203.0.113.41");
     let (logs, _capture) = capture_timeouts();
@@ -1043,7 +1059,7 @@ async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
 #[tokio::test]
 async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let ban = fixture(ban_settings()).await;
+    let ban = fixture_own(ban_settings()).await;
     // The event is stored before the rule commits; keep that first transaction
     // from waiting on the standby so the rule commit is the one that waits.
     sqlx::raw_sql(

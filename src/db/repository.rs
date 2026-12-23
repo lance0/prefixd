@@ -6329,28 +6329,11 @@ mod checked_timestamp_rows {
     use super::*;
     use chrono::{TimeZone, Timelike};
     use sqlx::AssertSqlSafe;
-    use testcontainers::{ImageExt, runners::AsyncRunner};
-    use testcontainers_modules::postgres::Postgres;
 
     // Exercise actual FromRow implementations, including rows private to this module.
     #[tokio::test]
     async fn every_owned_timestamp_row_checks_binary_values_and_preserves_valid_dates() {
-        let container = Postgres::default()
-            .with_tag(crate::db::test_postgres_tag())
-            .with_startup_timeout(std::time::Duration::from_secs(60))
-            .with_host_config_modifier(|config| {
-                config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
-            })
-            .start()
-            .await
-            .unwrap();
-        let host = container.get_host().await.unwrap();
-        let port = container.get_host_port_ipv4(5432).await.unwrap();
-        let pool = PgPool::connect(&format!(
-            "postgres://postgres:postgres@{host}:{port}/postgres"
-        ))
-        .await
-        .unwrap();
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
         let valid = [
             "1969-12-31T23:59:59.123456Z"
                 .parse::<DateTime<Utc>>()
@@ -6515,7 +6498,6 @@ mod checked_timestamp_rows {
             assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
         }
         pool.close().await;
-        container.rm().await.unwrap();
     }
 }
 #[cfg(all(test, feature = "test-utils"))]
@@ -6574,6 +6556,7 @@ mod unban_plan_under_lock {
                     "SELECT EXISTS (
                         SELECT FROM pg_stat_activity a JOIN pg_locks l USING (pid)
                         WHERE a.pid=$1 AND a.state='idle in transaction'
+                          AND a.datname = current_database()
                           AND l.locktype='advisory' AND l.granted
                           AND EXISTS (SELECT FROM pg_locks w WHERE NOT w.granted
                               AND w.locktype='advisory' AND a.pid=ANY(pg_blocking_pids(w.pid))))",

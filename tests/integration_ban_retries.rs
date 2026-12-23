@@ -156,7 +156,8 @@ async fn postgres_cancelled_event_before_admission_recovers_once() {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM safelist%')",
+                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM safelist%'
+                  AND datname = current_database())",
             )
             .bind(blocker)
             .fetch_one(&ctx.pool)
@@ -405,7 +406,8 @@ async fn postgres_retry_waits_for_a_cancelled_requests_inflight_commit() {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = 'COMMIT')",
+                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = 'COMMIT'
+                  AND datname = current_database())",
             )
             .bind(blocker)
             .fetch_one(&ctx.pool)
@@ -427,7 +429,8 @@ async fn postgres_retry_waits_for_a_cancelled_requests_inflight_commit() {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                 WHERE wait_event_type = 'Lock' AND query LIKE '%FOR UPDATE%'
-                  AND query NOT LIKE '%pg_stat_activity%')",
+                  AND query NOT LIKE '%pg_stat_activity%'
+                  AND datname = current_database())",
             )
             .fetch_one(&ctx.pool)
             .await
@@ -542,7 +545,8 @@ async fn postgres_extension_waits_for_pending_withdrawal_commit_then_refuses() {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = 'COMMIT')",
+                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query = 'COMMIT'
+                  AND datname = current_database())",
             )
             .bind(blocker)
             .fetch_one(&ctx.pool)
@@ -566,7 +570,8 @@ async fn postgres_extension_waits_for_pending_withdrawal_commit_then_refuses() {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                 WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT * FROM mitigations%FOR UPDATE'
-                  AND query NOT LIKE '%pg_stat_activity%')",
+                  AND query NOT LIKE '%pg_stat_activity%'
+                  AND datname = current_database())",
             )
             .fetch_one(&ctx.pool)
             .await
@@ -678,7 +683,8 @@ async fn postgres_outcome_write_is_bounded_while_event_row_stays_locked() {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'UPDATE events SET outcome%')",
+                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'UPDATE events SET outcome%'
+                  AND datname = current_database())",
             )
             .bind(blocker)
             .fetch_one(&ctx.pool)
@@ -733,7 +739,8 @@ async fn postgres_duplicate_lookup_is_bounded_while_matching_event_stays_locked(
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM events%FOR UPDATE%')",
+                WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM events%FOR UPDATE%'
+                  AND datname = current_database())",
             )
             .bind(blocker)
             .fetch_one(&ctx.pool)
@@ -851,7 +858,7 @@ async fn postgres_unfinished_ban_stays_on_its_original_pop_across_restart() {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM safelist%'")
+                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM safelist%' AND datname = current_database()")
                     .bind(blocker).fetch_one(pool).await.unwrap();
                 if waiting >= count { break; }
                 tokio::task::yield_now().await;
@@ -944,7 +951,7 @@ async fn postgres_concurrent_fresh_bans_reserve_one_global_event_and_pop() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiters: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO events%'")
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO events%' AND datname = current_database()")
                 .bind(blocker).fetch_one(&ctx.pool).await.unwrap();
             if waiters == 2 { break; }
             tokio::task::yield_now().await;

@@ -1,6 +1,8 @@
 //! Records on PostgreSQL: order, bounds, the list, and no part in real work.
 use super::*;
-use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter, postgres, wait_sync_rep};
+use crate::db::turn_tests::{
+    configure_synchronous_standby, lock_waiter, postgres, postgres_own, wait_sync_rep,
+};
 use crate::db::{ObservedListParams, Repository, RepositoryTrait};
 use crate::domain::MAX_OBSERVED_RULES;
 use sqlx::PgPool;
@@ -182,7 +184,8 @@ async fn get_report(app: &axum::Router, request: axum::http::request::Builder) -
 #[tokio::test]
 async fn a_mark_and_a_retry_wait_for_an_insert_whose_reply_is_lost() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let writer = Repository::new(small_pool(&pool, 2).await);
     let row = sample().await;
     let rows = copies(&row, 2);
@@ -247,7 +250,8 @@ async fn stuck_and_canceled_listings_take_no_connection_from_a_ban() {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
                  WHERE wait_event_type = 'Lock' AND query LIKE '%FROM observed_rules%'
-                   AND application_name = 'observed-writer' AND pid <> pg_backend_pid()",
+                   AND application_name = 'observed-writer' AND pid <> pg_backend_pid()
+                   AND datname = current_database()",
             )
             .fetch_one(&pool)
             .await

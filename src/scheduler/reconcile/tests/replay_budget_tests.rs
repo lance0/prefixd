@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::db::turn_tests::{
-    configure_synchronous_standby, postgres, wait_backend_gone, wait_sync_rep,
+    configure_synchronous_standby, postgres, postgres_own, wait_backend_gone, wait_sync_rep,
 };
 use crate::db::{ListParams, Repository, RepositoryTrait};
 use crate::domain::{DeferredUnban, FlowSpecRule, WithdrawalRequest};
@@ -357,7 +357,8 @@ async fn wait_waiting(pool: &PgPool, pid: i32) {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE pid = $1 AND wait_event_type = 'Lock')",
+                 WHERE pid = $1 AND wait_event_type = 'Lock'
+                   AND datname = current_database())",
             )
             .bind(pid)
             .fetch_one(pool)
@@ -395,7 +396,8 @@ async fn wait_blocked(pool: &PgPool, blocker: i32, what: &str) {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                  WHERE $1 = ANY(pg_blocking_pids(pid))
-                   AND application_name = $2 AND wait_event_type = 'Lock')",
+                   AND application_name = $2 AND wait_event_type = 'Lock'
+                   AND datname = current_database())",
             )
             .bind(blocker)
             .bind(APP)
@@ -418,7 +420,8 @@ async fn wait_app_idle(pool: &PgPool) {
         loop {
             let busy: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE application_name = $1 AND state IS DISTINCT FROM 'idle')",
+                 WHERE application_name = $1 AND state IS DISTINCT FROM 'idle'
+                   AND datname = current_database())",
             )
             .bind(APP)
             .fetch_one(pool)
@@ -876,7 +879,8 @@ async fn phase_pool(pool: &PgPool, gate: Arc<PhaseGate>, application: &str) -> P
 
 #[tokio::test]
 async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit() {
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let _metrics = METRICS_TEST_LOCK.lock().await;
     for (blackhole, host) in [(false, 41u8), (true, 42u8)] {
         let gate = Arc::new(PhaseGate::new());
@@ -1021,7 +1025,8 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
 
 #[tokio::test]
 async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let _metrics = METRICS_TEST_LOCK.lock().await;
     for (finish, host) in [(false, 51u8), (true, 52u8)] {
         let f = fixture(&pool, FlowKind::Expiry, host).await;

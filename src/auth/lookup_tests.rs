@@ -858,7 +858,7 @@ async fn credential_reads_leave_the_last_pool_slot_for_a_writer() {
 
 async fn lock_waiters(observer: &PgPool, query: &str) -> i64 {
     sqlx::query_scalar(
-        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1",
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND datname = current_database()",
     )
     .bind(query)
     .fetch_one(observer)
