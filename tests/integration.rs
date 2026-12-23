@@ -2430,6 +2430,22 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
     assert!(
         scrape.contains(r#"prefixd_speaker_capability{backend="mock",capability="rule_reader"} 1"#)
     );
+    for read in [
+        "ListFlowSpecRoutes",
+        "GuardedListFlowSpecRoutes",
+        "ListReceivedRoutes",
+        "ListPathExportDispositions",
+        "ListFlowSpecExportDispositions",
+        "BatchListPathExportDispositions",
+        "BatchListFlowSpecExportDispositions",
+    ] {
+        for outcome in ["failed", "recovered"] {
+            let zero = format!(
+                r#"prefixd_rustbgpd_read_aborts_total{{outcome="{outcome}",read="{read}"}} 0"#
+            );
+            assert!(scrape.lines().any(|line| line == zero), "{zero}");
+        }
+    }
 }
 
 #[tokio::test]

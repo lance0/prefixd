@@ -464,6 +464,13 @@ withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
+### Monitor rustbgpd read aborts
+
+Replace log filters for “local intent changed during the read” with
+`prefixd_rustbgpd_read_aborts_total{outcome="failed"}`. Check the
+[read and outcome labels](../reference/api.md#speaker-series) before comparing
+counts: a single failed walk can include several aborted attempts.
+
 ### PostgreSQL 16 minimum
 
 PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. prefixd
