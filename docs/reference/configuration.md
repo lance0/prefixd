@@ -263,9 +263,10 @@ they connect to:
   groups and cipher suites as prefixd's HTTPS listener, X25519MLKEM768
   first. rustbgpd v0.88.0 offers X25519MLKEM768 and P-384 for gRPC TLS.
   A direct connection negotiates X25519MLKEM768. A classical-only
-  TLS-terminating proxy must support P-384, which it requests with a
-  HelloRetryRequest. A server or proxy that offers only TLS 1.2, or
-  only X25519 and P-256, fails the handshake, and the controller does not
+  TLS-terminating proxy must support P-384. The client sends key shares for
+  both groups, so neither needs an extra round trip. A server or proxy that
+  offers only TLS 1.2, or only X25519 and P-256, fails the handshake, and the
+  controller does not
   start. The reason: this connection carries every route change, and both ends
   are software the operator deploys, so nothing needs the older protocol or the
   weaker groups. The client verifies the server against `ca_cert_path` alone
