@@ -66,7 +66,7 @@ export function subjectOf({ victim_ip: address, details, target_id: target, targ
   if (typeof name === "string") return { text: name, isAddress: false }
 
   // The target of a protected address is its prefix.
-  return target === null ? null : { text: target, isAddress: type === "safelist" || type === "prefix" }
+  return target === null || target === undefined ? null : { text: target, isAddress: type === "safelist" || type === "prefix" }
 }
 
 export const reasonOf = ({ details }: Pick<AuditEntry, "details">): string | null => (typeof details.reason === "string" && details.reason !== "" ? details.reason : null)

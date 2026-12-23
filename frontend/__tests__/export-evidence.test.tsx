@@ -124,6 +124,21 @@ describe("export to peers", () => {
     expect(within(region).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
   })
 
+  it("labels a peer without a session and leaves it out of the Established count", () => {
+    render(<ExportEvidence evidence={evidence({
+      peers: [peer("192.0.2.10", "committed"), peer("192.0.2.11", "not_established", "not_established")],
+      counts: { committed: 1, withheld: 0, pending: 0 },
+    })} />)
+    const { region, peers } = section()
+
+    expect(region).toHaveTextContent("Committed to 1 of 1 Established peer")
+    expect(peers).toEqual([
+      ["ok", "192.0.2.10Committed to peer (Adj-RIB-Out)"],
+      ["muted", "192.0.2.11No session, so sent nothing"],
+    ])
+    expect(region).not.toHaveTextContent("not_established")
+  })
+
   it("never labels a committed export as installed or enforced", () => {
     render(<ExportEvidence evidence={evidence({ peers: [peer("192.0.2.10", "committed")], counts: { committed: 1, withheld: 0, pending: 0 } })} />)
     expect(section().region.textContent).not.toMatch(/install|enforc/i)

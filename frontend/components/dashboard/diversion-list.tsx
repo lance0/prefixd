@@ -22,9 +22,10 @@ function exportWords(observation: DiversionExportObservation | null | undefined,
   if (!observation) return { text: "not known yet", isKnown: false }
 
   if (isOld || observation.error) return { text: "not known now", isKnown: false }
-  const sent = observation.peers.filter(({ disposition }) => disposition === "committed").length
+  const established = observation.peers.filter(({ disposition }) => disposition !== "not_established")
+  const sent = established.filter(({ disposition }) => disposition === "committed").length
 
-  return observation.peers.length === 0 ? { text: "no router", isKnown: false } : { text: `${sent} of ${observation.peers.length} ${observation.peers.length === 1 ? "router" : "routers"}`, isKnown: sent > 0 }
+  return established.length === 0 ? { text: "no router", isKnown: false } : { text: `${sent} of ${established.length} ${established.length === 1 ? "router" : "routers"}`, isKnown: sent > 0 }
 }
 
 /** Each leg keeps its own evidence. After a failed read it is about the past, never empty or current. */
@@ -51,7 +52,7 @@ function ExportEvidence({ label, observation, now, isOld }: { label: string; obs
               return (
                 <li key={peer.peer_address} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2">
                   <span className="font-mono text-[13px] whitespace-nowrap">{peer.peer_address}</span>
-                  <span className="flex flex-wrap items-center gap-2">{peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
+                  <span className="flex flex-wrap items-center gap-2">{peer.disposition !== "not_established" && peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
                 </li>
               )
             })}

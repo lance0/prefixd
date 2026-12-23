@@ -76,11 +76,12 @@ function exportedLine(mitigation: Mitigation, context: RuleStateContext, peerNam
     case "no_local_route":
       return { label, value: "None. The speaker does not hold the rule.", tone: "bad", at }
     case "observed": {
-      const committed = evidence.peers.flatMap((peer) => (peer.disposition === "committed" ? [peerName(peer.peer_address)] : []))
+      const established = evidence.peers.filter((peer) => peer.disposition !== "not_established")
+      const committed = established.flatMap((peer) => (peer.disposition === "committed" ? [peerName(peer.peer_address)] : []))
 
       if (committed.length === 0) return { label, value: "None", tone: "bad", at }
 
-      return { label, value: `${committed.length} of ${evidence.peers.length}, ${new Intl.ListFormat("en-US").format(committed)}`, tone: "known", at }
+      return { label, value: `${committed.length} of ${established.length}, ${new Intl.ListFormat("en-US").format(committed)}`, tone: "known", at }
     }
   }
 }

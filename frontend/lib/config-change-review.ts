@@ -237,12 +237,12 @@ const destinationLabel = (dest: AlertingDestination, index: number) => `${DEST_L
 
 function maskDestination(dest: ReviewDestination, counterpart: ReviewDestination | undefined, side: "before" | "after"): ReviewDestination {
   const copy = { ...dest }
-  const mask = (value: string, old: string | undefined) => (side === "after" && old !== value ? "changed" : "***")
+  const mask = (value: string, old: string | null | undefined) => (side === "after" && old !== value ? "changed" : "***")
 
   for (const [field] of SECRET_FIELDS) {
     const value = dest[field]
 
-    if (value !== undefined && value !== "") copy[field] = mask(value, counterpart?.[field])
+    if (typeof value === "string" && value !== "") copy[field] = mask(value, counterpart?.[field])
   }
 
   if (dest.headers) {

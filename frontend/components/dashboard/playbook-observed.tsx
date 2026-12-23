@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useList, type ListState } from "@/hooks/use-list"
 import { useSWR } from "@/hooks/use-swr"
-import { apiErrorCode, apiErrorMessage, getObservedRules, getObservedTotals, EVENT_OUTCOMES, type ObservedRule, type ObservedTotals, type ObservedVersion } from "@/lib/api"
+import { apiErrorCode, apiErrorMessage, formatRoutingScope, getObservedRules, getObservedTotals, EVENT_OUTCOMES, type ObservedRule, type ObservedTotals, type ObservedVersion } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { OUTCOMES as REPORT_OUTCOMES } from "@/lib/report"
 import { answeredBy, groupRecords, notCheckedWords, observedWords, reasonWords, secondsWords, versionsOf } from "@/lib/playbook-words"
@@ -185,7 +185,7 @@ function Observation({ record, reports }: { record: ObservedRule; reports: numbe
         {href ? <Link href={href} className="min-w-0 rounded-sm font-mono text-[13px] font-medium wrap-anywhere hover:underline">{address}</Link> : <span className="min-w-0 font-mono text-[13px] font-medium wrap-anywhere">{address}</span>}
         <Link href={`/events?id=${encodeURIComponent(record.event_id)}`} className="shrink-0 rounded-sm text-muted-foreground underline underline-offset-4 hover:text-foreground">{reports === 1 ? "Report" : `Newest of ${reports} reports`}<span className="sr-only"> about {address}</span></Link>
       </p>
-      <p className="text-pretty">{observedWords(record)}{match && record.action_type ? <span className="text-muted-foreground"> · <span className="wrap-anywhere">{describeMatch({ ...match, action_type: record.action_type })}</span></span> : null}</p>
+      <p className="text-pretty">{observedWords(record)}{match && record.action_type ? <span className="text-muted-foreground"> · <span className="wrap-anywhere">{describeMatch({ ...match, action_type: record.action_type })}</span></span> : null}{match?.scope ? <span className="text-muted-foreground"> · <span className="wrap-anywhere">{formatRoutingScope(match.scope)}</span></span> : null}</p>
       {reason || code ? <p className="text-pretty wrap-anywhere text-muted-foreground">{reason ?? reasonWords(code ?? "")}</p> : null}
     </li>
   )

@@ -1169,6 +1169,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard export evidence and attack reports.** A configured peer without a
+  BGP session now reads "No session, so sent nothing" and is left out of the
+  router count. Streamed attack reports with no recorded detector show
+  "Unknown detector".
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**
