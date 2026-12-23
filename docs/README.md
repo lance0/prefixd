@@ -81,7 +81,8 @@ Follow a procedure for a specific task.
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
 | Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
-| [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the detector notify script. |
+| [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
+| [Alertmanager Watchdog](how-to/detectors/alertmanager.md) | Check the notification path independently of attack alerts. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
 | [Kentik](how-to/detectors/kentik.md) | Connect one incoming host alarm through a custom webhook, starting in dry-run. |
 | [Wanguard 9](how-to/detectors/wanguard.md) | Connect one incoming host anomaly through a signed webhook, starting in dry-run. |

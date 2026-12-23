@@ -1,6 +1,6 @@
 # ADR 047: Know when a detector goes silent
 
-**2026-12-23. Receiver and authenticated health detail implemented; alerts and senders proposed.**
+**2026-12-23. Receiver, authenticated health detail, [Community sender](../how-to/detectors/fastnetmon.md#community-heartbeats) and [Watchdog recipe](../how-to/detectors/alertmanager.md) implemented. Incidents proposed.**
 
 A quiet link, a stopped detector, a revoked token and a blocked callback can
 all leave the same empty event list. A running collector can stop receiving

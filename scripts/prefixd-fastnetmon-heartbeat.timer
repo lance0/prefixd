@@ -1,0 +1,11 @@
+[Unit]
+Description=Check FastNetMon Community every 30 seconds
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=30s
+AccuracySec=1s
+RandomizedDelaySec=3s
+
+[Install]
+WantedBy=timers.target
