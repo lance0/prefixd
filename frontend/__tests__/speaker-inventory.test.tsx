@@ -55,8 +55,8 @@ describe("local FlowSpec inventory", () => {
     const details = rows[0].querySelector("details")
     expect(details?.querySelector("pre")?.textContent).toBe(JSON.stringify(routes[0], null, 2))
     expect(details?.querySelector("summary")).toHaveTextContent("Full rule for 203.0.113.10/32")
-    expect(screen.getByText(/does not prove export, router receipt or enforcement/)).toBeInTheDocument()
-    expect(screen.getByText(/Excludes blackholes/)).toBeInTheDocument()
+    expect(screen.getByText(/does not prove that a router got a rule or applies it/)).toBeInTheDocument()
+    expect(screen.getByText(/Blackholes are left out/)).toBeInTheDocument()
     expect(screen.getByText(/does not establish this controller's ownership or a lease deadline/)).toBeInTheDocument()
     expect(controller.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /v1/speaker/routes"])
     expect(screen.queryByRole("button", { name: /withdraw/i })).not.toBeInTheDocument()
@@ -71,7 +71,7 @@ describe("local FlowSpec inventory", () => {
     await act(async () => { pending.resolve(json({ ...inventory(), routes: [] })) })
     expect(await screen.findByText("The speaker holds no rules")).toBeInTheDocument()
     expect(screen.getByText("0 rules")).toBeInTheDocument()
-    expect(screen.getByText(/complete empty FlowSpec inventory/)).toBeInTheDocument()
+    expect(screen.getByText(/a complete, empty list/)).toBeInTheDocument()
   })
 
   it("does not infer ownership or a lease from an empty injection owner", async () => {
