@@ -154,11 +154,11 @@ stopping the stack, building from source and troubleshooting.
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/wall-attacks-dark.webp">
-    <img src="docs/images/wall-attacks.webp" width="412" alt="Wall mode during five simulated attacks, in large letters: the total reported traffic with its chart, cards with the rate and rule of four attacks, and all five rules with their time left.">
+    <img src="docs/images/wall-attacks.webp" width="416" alt="Wall mode during five simulated attacks, in large letters: the total reported traffic with its chart, cards with the rate and rule of four attacks, and all five rules with their time left.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/wall-quiet-dark.webp">
-    <img src="docs/images/wall-quiet.webp" width="412" alt="Wall mode without attacks: a green shield and the words All quiet, above the state of automation, mode, speaker and routers.">
+    <img src="docs/images/wall-quiet.webp" width="416" alt="Wall mode without attacks: a green shield and the words All quiet, above the state of automation, mode, speaker and routers.">
   </picture>
 </p>
 
