@@ -180,7 +180,7 @@ describe("directory accounts", () => {
   it("shows a failed list as a failure", async () => {
     controller.route("GET", ACCOUNTS, () => failure(500))
     await renderUsers()
-    expect(await screen.findByText("Unable to load directory accounts")).toBeInTheDocument()
+    expect(await screen.findByText("The directory accounts could not be loaded")).toBeInTheDocument()
     expect(screen.queryByText("No directory accounts")).not.toBeInTheDocument()
   })
 })
@@ -204,7 +204,7 @@ describe("directory accounts without SSO", () => {
     controller.route("GET", ACCOUNTS, () => failure(500))
     await renderLocalAdmin()
     expect(screen.queryByText("Directory accounts")).not.toBeInTheDocument()
-    expect(screen.queryByText("Unable to load directory accounts")).not.toBeInTheDocument()
+    expect(screen.queryByText("The directory accounts could not be loaded")).not.toBeInTheDocument()
   })
 
   it.each([

@@ -86,7 +86,7 @@ function LoginForm() {
           <CardDescription>
             {apiOnly
               ? "mTLS is for API clients. The dashboard server cannot forward your browser’s client certificate."
-              : "Use your operator account to manage mitigations."}
+              : "Sign in with your account."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -110,7 +110,7 @@ function LoginForm() {
               {healthLoading || authLoading
                 ? "Checking authentication…"
                 : !health
-                  ? "Unable to determine authentication mode. Reload to try again."
+                  ? "How to sign in could not be read. Reload to try again."
                   : "Opening dashboard…"}
             </p>
           ) : (

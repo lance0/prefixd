@@ -20,7 +20,7 @@ const back = { href: "/correlation/groups", label: "Attacks" }
 /** One attack, with every report of it and what it still needs. */
 export default function SignalGroupDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
-  const { data: group, error, mutate } = useSignalGroupDetail(id)
+  const { data: group, error, isOld, mutate } = useSignalGroupDetail(id)
   const names = useNames()
   const retry = () => { void mutate() }
 
@@ -35,7 +35,7 @@ export default function SignalGroupDetailPage({ params }: { params: Promise<{ id
     )
   }
 
-  const { label, tone } = groupState(group)
+  const { label, tone } = groupState(group, isOld)
   const own = names.byAddress.get(group.victim_ip)
 
   return (
@@ -46,7 +46,7 @@ export default function SignalGroupDetailPage({ params }: { params: Promise<{ id
         meta={<><span className="flex items-center gap-2"><StatusDot tone={tone} />{label}</span><span className="text-muted-foreground">{[vectorName(group.vector), own?.service, own?.customer].filter(Boolean).join(" · ")}</span></>}
       />
       {error ? <Card className="py-0"><div className="px-4"><StaleState title="This attack could not be read again." readAt={null} onRetry={retry} /></div></Card> : null}
-      <GroupSummary group={group} isPage />
+      <GroupSummary group={group} isOld={isOld} isPage />
       <AddressLinks address={group.victim_ip} />
     </div>
   )

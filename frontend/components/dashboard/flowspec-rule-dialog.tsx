@@ -659,8 +659,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           ? "Rule intent saved; announcement unconfirmed and destination belongs to no customer"
           : "Rule intent saved; announcement unconfirmed", {
           description: unowned
-            ? `${form.victimIp} is saved for reconciliation. Check speaker state and mitigation details.`
-            : "Intent is saved for reconciliation. Check speaker state and mitigation details.",
+            ? `${form.victimIp} is saved, and the controller keeps trying to send it. The page of the rule shows whether the speaker holds it.`
+            : "It is saved, and the controller keeps trying to send it. The page of the rule shows whether the speaker holds it.",
         })
       } else if (unowned) {
         toast.warning("Destination belongs to no customer; rule saved", { description: form.victimIp })
@@ -854,7 +854,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           <DialogHeader className="pr-8">
             <DialogTitle>{fromPlaybook ? "Add rule" : "Add a custom rule"}</DialogTitle>
             <DialogDescription>
-              Added as a manual rule, audited under your account. The controller checks ownership, safelists and limits before it saves the rule.
+              Added as a manual rule, audited under your account. The controller checks ownership, protected addresses and limits before it saves the rule.
             </DialogDescription>
           </DialogHeader>
 
@@ -863,12 +863,12 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
               {fromPlaybook ? (
                 <Field
                   id="fs-vector"
-                  label="Attack vector"
+                  label="Attack"
                   help={playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
                     : appliedPrefill && !appliedCurrent
                       ? "The playbook match changed after fields were filled; those fields were not updated. Choose the vector again to update them."
                       : appliedCurrent && prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
-                        : "Fills in protocol, action, rate and TTL from the first general enforcing playbook for this vector."}
+                        : "Fills in protocol, action, rate and TTL from the first general enforcing playbook for this attack."}
                 >
                   <NativeSelect
                     id="fs-vector"
@@ -1147,7 +1147,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                       <p className="text-muted-foreground">Checked <time dateTime={admission.checked_at}>{formatTime(admission.checked_at)}</time>.</p>
                     </>
                   ) : admissionError ? <p className="text-warning">{admissionError}</p>
-                    : <p className="text-muted-foreground">Optional: check ownership, safelists, limits and adapter support first.</p>}
+                    : <p className="text-muted-foreground">Optional: check ownership, protected addresses, limits and adapter support first.</p>}
                   {ownershipUnchecked ? <p className="text-warning">{admission?.candidate ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}</p> : null}
                   {knownWarning && admission?.warning !== knownWarning ? <div role="alert" className="rounded-lg bg-warning/10 p-2 text-warning">{knownWarning}</div> : null}
                 </div>

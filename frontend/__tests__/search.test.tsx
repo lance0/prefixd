@@ -175,6 +175,18 @@ describe("search", () => {
     expect(screen.queryByText("Nothing found.")).not.toBeInTheDocument()
   })
 
+  it("does not give the state of a rule that could not be read again", async () => {
+    serve()
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: mitigation.victim_ip } })
+    expect(await screen.findByText("active")).toBeInTheDocument()
+    controller.route("GET", "/v1/mitigations", () => failure(503))
+    fireEvent.focus(window)
+    expect(await screen.findByText("Rules could not be searched. There may be matches.")).toBeInTheDocument()
+    expect(screen.queryByText("active")).not.toBeInTheDocument()
+    expect(screen.getByText("out of date")).toBeInTheDocument()
+  })
+
   it.each([
     ["outgoing_only", "syn flood, fastnetmon, outgoing attack"],
     ["not_owned", "syn flood, fastnetmon, not a customer address"],

@@ -81,18 +81,18 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     try {
       const result = await extendMitigation(mitigation.mitigation_id, ttl, reason.trim())
       await refresh()
-      toast.success(result.extended ? "Saved lifetime extended" : "Existing expiry already meets the requested lifetime; no change recorded")
+      toast.success(result.extended ? "The rule was extended" : "The rule already lasts that long. Nothing was changed.")
       setOpen(false)
     } catch (error_) {
       await refresh()
-      const error = error_ instanceof Error ? error_ : new Error("Failed to update lifetime")
+      const error = error_ instanceof Error ? error_ : new Error("The rule could not be extended")
 
       if (requestOutcomeUnknown(error)) {
-        setError("Could not confirm the lifetime update; the outcome is unknown. Refresh the mitigation and audit before retrying; the update may have been saved.")
+        setError("Nobody knows whether the rule was extended, because the controller did not confirm it. Look at the end of the rule before you try again.")
       } else if (apiErrorRefused(error)) {
         setError(apiErrorMessage(error))
       } else {
-        setError("Could not confirm the lifetime update. Refresh the mitigation and audit before retrying; the update may have been saved.")
+        setError("The controller did not confirm the longer time, but it may be saved. Look at the end of the rule before you try again.")
       }
     } finally {
       setBusy(false)
@@ -115,8 +115,8 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     {eligible && <DialogTrigger render={<Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button>} />}
     <DialogContent showCloseButton={!busy}>
       <DialogHeader>
-        <DialogTitle>Extend saved FlowSpec lifetime</DialogTitle>
-        <DialogDescription>Keep this exact match and action for longer. The controller rechecks current ownership and safety policy. Router enforcement remains independently observed.</DialogDescription>
+        <DialogTitle>Extend lifetime</DialogTitle>
+        <DialogDescription>The rule stays longer and does not change otherwise. The controller checks again whether it is allowed.</DialogDescription>
       </DialogHeader>
       <form onSubmit={submit} className="space-y-4">
         <div className="overflow-hidden rounded-md border border-border"><FlowSpecPreview {...mitigation} /></div>
@@ -124,23 +124,23 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
         <div className="space-y-2">
           <Label htmlFor="extension-ttl">Remaining lifetime (seconds)</Label>
           <Input id="extension-ttl" type="number" min={minimum} max={maximum} step={1} value={ttlInput} disabled={busy} onChange={(event) => setTtlInput(event.target.value)} aria-describedby="extension-bounds" />
-          <p id="extension-bounds" className="text-xs text-muted-foreground">{minimum}–{maximum} seconds from the database update, rather than seconds added to the old expiry.</p>
+          <p id="extension-bounds" className="text-xs text-muted-foreground">{minimum}–{maximum} seconds from now, not added to the time that is left.</p>
         </div>
         <dl className="space-y-2 rounded-md border border-border bg-muted/40 p-3 text-sm">
-          <div><dt className="text-muted-foreground">Current expiry</dt><dd>{formatTime(mitigation.expires_at, now)}</dd></div>
-          <div><dt className="text-muted-foreground">{unchanged ? "Estimated expiry (unchanged)" : "Estimated new expiry"}</dt><dd>{formatTime(unchanged ? mitigation.expires_at : proposed, now)}</dd></div>
+          <div><dt className="text-muted-foreground">Ends</dt><dd>{formatTime(mitigation.expires_at, now)}</dd></div>
+          <div><dt className="text-muted-foreground">{unchanged ? "Would end (unchanged)" : "Would end"}</dt><dd>{formatTime(unchanged ? mitigation.expires_at : proposed, now)}</dd></div>
         </dl>
-        <p className="text-xs text-muted-foreground">The saved expiry is never shortened. The database clock determines the result; a horizon already covered at the update writes no revision or audit entry.</p>
-        {!eligible && <p role="status" className="text-sm text-warning">This mitigation is no longer eligible for a lifetime extension. Review its current status and audit before taking further action.</p>}
+        <p className="text-xs text-muted-foreground">The time is never made shorter. The clock of the database decides. If the rule already lasts that long, nothing is saved or recorded.</p>
+        {!eligible && <p role="status" className="text-sm text-warning">This rule can no longer be extended. Look at its state and its changes first.</p>}
         <div className="space-y-2">
           <Label htmlFor="extension-reason">Reason for extending</Label>
-          <Textarea id="extension-reason" required value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} placeholder="Why does this mitigation need more time?" aria-describedby="extension-reason-help" />
-          <p id="extension-reason-help" className="text-xs text-muted-foreground">{reasonBytes} / 1,024 UTF-8 bytes. Required; saved with your identity and the old and new expiry.</p>
+          <Textarea id="extension-reason" required value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} placeholder="Why does this rule need more time?" aria-describedby="extension-reason-help" />
+          <p id="extension-reason-help" className="text-xs text-muted-foreground">{reasonBytes} / 1,024 UTF-8 bytes. Required. It is saved with your name and the old and new end.</p>
         </div>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
-          <Button type="submit" disabled={!eligible || !valid || busy}>{busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}{unchanged ? "Confirm lifetime check" : "Confirm extension"}</Button>
+          <Button type="submit" disabled={!eligible || !valid || busy}>{busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}{unchanged ? "Check again" : "Extend"}</Button>
         </DialogFooter>
       </form>
     </DialogContent>

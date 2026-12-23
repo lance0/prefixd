@@ -59,9 +59,9 @@ describe("list states", () => {
     serveMitigations(controller, loaded([]))
     renderApp(<RulesView />)
     await screen.findByText("No active rules")
-    expect(within(status()).getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["Any status", "Active", "Being removed", "Ended", "Time ran out", "Withdrawn"])
+    expect(within(status()).getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["Any status", "Active", "Being removed", "Ended", "Expired", "Withdrawn"])
 
-    for (const [name, asked] of [["Ended", "expired,withdrawn"], ["Time ran out", "expired"], ["Withdrawn", "withdrawn"], ["Being removed", "withdrawing"]]) {
+    for (const [name, asked] of [["Ended", "expired,withdrawn"], ["Expired", "expired"], ["Withdrawn", "withdrawn"], ["Being removed", "withdrawing"]]) {
       await choose(status(), name)
       await waitFor(() => expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("status")).toBe(asked))
     }

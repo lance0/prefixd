@@ -1,12 +1,15 @@
 import type { ReactNode } from "react"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { liveMitigationStatus, type Mitigation } from "@/lib/api"
+import { OBSERVATION_SCOPE_LABEL } from "@/hooks/use-speaker-evidence"
 import { evidenceReadAt, exportIsEarlier, notChecked, rowsAreStale, seenInSpeaker, type RuleStateContext } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 interface ProofLine {
   label: string
   value: ReactNode
+  /** What the value does not prove. */
+  note?: string
   /** `known` is evidence, `bad` a failure that needs a person, `unknown` everything else. */
   tone: "known" | "bad" | "unknown"
   /** Controller time of the evidence. */
@@ -30,8 +33,14 @@ function heldLine(mitigation: Mitigation, context: RuleStateContext): ProofLine 
   if (rowsAreStale(context.freshness)) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
 
   switch (seenInSpeaker(mitigation, context)) {
-    case "confirmed":
-      return { label, value: "Yes, a matching rule", tone: "known", at }
+    case "confirmed": {
+      const { speaker } = context.speakerEvidence
+      // A blackhole is in no list of the speaker. It is looked up by its address, also without the owner.
+      const list = mitigation.action_type !== "blackhole" && speaker.state === "ready" ? ` Seen in: ${OBSERVATION_SCOPE_LABEL[speaker.observation_scope]}.` : ""
+      const note = `Who added it is not checked, so the same rule from another program counts too.${list}`
+
+      return { label, value: "Yes, a matching rule", note, tone: "known", at }
+    }
     case "failed":
       return { label, value: "No", tone: "bad", at }
     case "not_yet":
@@ -104,11 +113,12 @@ export function Proof({ mitigation, context, peerName = (address) => address }: 
   return (
     <table aria-label="What is proven" className="w-full border-collapse text-left [&_:is(th,td)]:py-1 [&_:is(th,td)]:align-top [&_:is(th,td)]:font-normal [&_:is(th,td):not(:last-child)]:pr-4">
       <tbody>
-        {proofLines(mitigation, context, peerName).map(({ label, value, tone, at }) => (
+        {proofLines(mitigation, context, peerName).map(({ label, value, note, tone, at }) => (
           <tr key={label}>
             <th scope="row" className="w-2/5 text-muted-foreground">{label}</th>
             <td className={cn("wrap-anywhere", tone === "unknown" && "text-muted-foreground")}>
               {tone === "bad" ? <strong className="font-medium text-destructive">{value}</strong> : value}
+              {note ? <span className="block text-pretty text-muted-foreground">{note}</span> : null}
             </td>
             <td className="whitespace-nowrap text-right text-muted-foreground">
               {at ? <time dateTime={at} title={formatTime(at, context.now)}>{formatMoment(at, context.now)}</time> : null}

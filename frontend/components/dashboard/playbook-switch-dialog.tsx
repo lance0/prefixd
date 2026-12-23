@@ -2,9 +2,9 @@
 
 import { useEffect, useId, useMemo, useState } from "react"
 import { Checkbox } from "@/components/ui/checkbox"
+import { RuleAction } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { takeoverConsequence, type ConfirmedTakeover, type ObserveSwitchReport } from "@/lib/api"
-import { ActionBadge } from "./action-badge"
 
 function requiredPairs(reports: ObserveSwitchReport[]): ConfirmedTakeover[] {
   const pairs: ConfirmedTakeover[] = []
@@ -79,7 +79,7 @@ export function SwitchConfirmationSection({
                 <ul className="space-y-1">
                   {takeovers.map((takeover) => (
                     <li key={`${takeover.playbook}-${takeover.action}`} className="flex flex-wrap items-center gap-2">
-                      <ActionBadge actionType={takeover.action} />
+                      <RuleAction rule={{ action_type: takeover.action, rate_bps: null }} />
                       <span className="font-mono [overflow-wrap:anywhere]">{takeover.playbook}</span>
                     </li>
                   ))}
@@ -111,7 +111,7 @@ export function SwitchConfirmationSection({
                       {liveRules.map((rule) => (
                         <li key={rule.mitigation_id} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm bg-muted/40 px-2 py-1">
                           <span className="font-mono [overflow-wrap:anywhere]">{rule.victim_ip}</span>
-                          <ActionBadge actionType={rule.action_type} rateBps={rule.rate_bps} />
+                          <RuleAction rule={rule} />
                           <span className="text-muted-foreground">
                             expires <time dateTime={rule.expires_at} className="tabular-nums">{formatTime(rule.expires_at)}</time>
                           </span>

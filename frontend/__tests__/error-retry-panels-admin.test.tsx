@@ -34,7 +34,7 @@ describe("a panel whose retry fails again", { timeout: 15_000 }, () => {
 
     while (reads.waiting() > 0) await reads.failAll()
 
-    const text = "Unable to determine authentication mode. Reload to try again."
+    const text = "How to sign in could not be read. Reload to try again."
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(text))
 
     await act(async () => { void mutate()(() => true) })
@@ -50,13 +50,13 @@ describe("a panel whose retry fails again", { timeout: 15_000 }, () => {
 
     while (reads.waiting() > 0) await reads.failAll()
 
-    expect(await screen.findByText("Unable to load the protected addresses")).toBeInTheDocument()
+    expect(await screen.findByText("The protected addresses could not be loaded")).toBeInTheDocument()
 
     controller.route("GET", "/v1/safelist", () => json([{
       prefix: "198.51.100.1/32", reason: "loopback", added_by: "alice", added_at: "2026-12-21T00:00:00Z", expires_at: null,
     }]))
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     expect(await screen.findByText("198.51.100.1/32")).toBeInTheDocument()
-    expect(screen.queryByText("Unable to load the protected addresses")).not.toBeInTheDocument()
+    expect(screen.queryByText("The protected addresses could not be loaded")).not.toBeInTheDocument()
   })
 })
