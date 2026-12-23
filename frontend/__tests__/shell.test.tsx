@@ -208,6 +208,13 @@ describe("what needs a person", () => {
       await load("203.0.113.1", "203.0.113.2")
       await wait(10_000)
       expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      // The same text again is a change again, or a screen reader says nothing.
+      const before = news.firstChild
+      await load("203.0.113.1")
+      await load("203.0.113.1", "203.0.113.2")
+      await wait(10_000)
+      expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      expect(news.firstChild).not.toBe(before)
     } finally {
       vi.useRealTimers()
     }

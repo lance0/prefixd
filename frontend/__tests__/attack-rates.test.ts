@@ -59,6 +59,13 @@ describe("the reported rate of each attack", () => {
     expect(attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, 15 * MINUTE)).toMatchObject({ shortened: false, span: [end - 15 * MINUTE, end] })
   })
 
+  it("needs the reports before the first point too", () => {
+    const oldest = (ago: number) => attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", ago, 5e9)], true), end, HOUR)
+    // One that is not loaded, from 61.5 minutes ago, would still count at the first point.
+    expect(oldest(61)).toMatchObject({ shortened: true, span: [end - 59 * MINUTE, end] })
+    expect(oldest(62.1)).toMatchObject({ shortened: false, span: [end - HOUR, end] })
+  })
+
   it("keeps a report without a rate apart from a rate of zero", () => {
     const { attacks } = attackRates(page([report("203.0.113.1", 1, null), report("203.0.113.2", 1, 0)]), end, HOUR)
     expect(attacks.map(({ peak }) => peak)).toEqual([null, 0])

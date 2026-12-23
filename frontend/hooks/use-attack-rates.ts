@@ -36,6 +36,11 @@ interface Loaded {
   receivedAt: number
 }
 
+/** When each report was last in an answer, on the monotonic clock. Only the newest are read again, so the others can have changed since. */
+const seen = new WeakMap<Event, number>()
+
+export const seenAt = (event: Event) => seen.get(event) ?? Number.NEGATIVE_INFINITY
+
 function same(a: Event, b: Event): boolean {
   return a.event_id === b.event_id && a.outcome === b.outcome
 }
@@ -62,11 +67,16 @@ async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
     const answer = await getEvents({ limit: PAGE, start: from, cursor })
     // The first answer also sets the clock.
     readAt = controllerNow()
-    wanted = readAt - HOUR - REPORT_HOLDS_MS
+    // A minute more, because the chart ends at the last tick and not at this answer.
+    wanted = readAt - HOUR - REPORT_HOLDS_MS - MINUTE
+    const arrivedAt = performance.now()
+
     read.push(...answer.events.map((event) => {
       const last = held.get(event.event_id)
+      const kept = last && same(last, event) ? last : event
+      seen.set(kept, arrivedAt)
 
-      return last && same(last, event) ? last : event
+      return kept
     }))
     cursor = answer.next_cursor ?? undefined
     more = answer.has_more
@@ -78,7 +88,7 @@ async function loadReports(known: ReportPage | undefined): Promise<Loaded> {
   const older = known && again !== null && !more ? known.events.filter(({ ingested_at }) => Date.parse(ingested_at) < again) : []
   const all = [...read, ...older]
   const beyond = known && !more ? known.has_more : more
-  // The first one before the hour stays, as the proof that nothing is missing after it.
+  // The first one before that stays, as the proof that nothing is missing after it.
   const end = all.findIndex(({ ingested_at }) => Date.parse(ingested_at) < wanted)
   const kept = Math.min(end === -1 ? all.length : end + 1, MOST_REPORTS)
   const page: ReportPage = { events: kept < all.length ? all.slice(0, kept) : all, has_more: beyond || kept < all.length }

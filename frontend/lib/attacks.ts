@@ -177,6 +177,22 @@ const REFUSED: ReadonlySet<string> = new Set(["failed", "guardrail_rejected", "c
  */
 export const REFUSED_OR_OVER = [...REFUSED, "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
 
+/**
+ * The loaded reports and the refusals as one list. A report can get another outcome under the same
+ * ID, so the newer answer counts, also when that one is no refusal any more.
+ */
+export function mergeRefusals(reports: Event[], refusals: ReportPage & { receivedAt: number }, seenAt: (report: Event) => number): Event[] {
+  const isNewer = (report: Event) => seenAt(report) > refusals.receivedAt
+
+  const older = reports.flatMap((report) => {
+    if (isNewer(report)) return []
+
+    return REFUSED.has(report.outcome ?? "") && reportsCover(refusals, Date.parse(report.ingested_at)) ? [{ ...report, outcome: undefined }] : [report]
+  })
+
+  return [...new Map([...older, ...refusals.events, ...reports.filter(isNewer)].map((report) => [report.event_id, report])).values()]
+}
+
 /** The latest report of each open attack that was refused a rule and has none. */
 export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
   // The oldest come first, so the latest one stays.

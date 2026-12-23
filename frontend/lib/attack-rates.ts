@@ -109,9 +109,9 @@ export function attackRates(page: ReportPage, end: number, windowMs: number): At
 
 function addUp(page: ReportPage, end: number, windowMs: number): AttackRates {
   const wanted = end - windowMs
-  const shortened = !reportsCover(page, wanted)
+  // A point looks back, so the first one also needs the reports before it.
+  const shortened = !reportsCover(page, wanted - REPORT_HOLDS_MS)
   const oldest = page.events.at(-1)
-  // A point looks back, so the first one that is known comes a little after the oldest report.
   const start = shortened && oldest ? Math.min(end, Date.parse(oldest.ingested_at) + REPORT_HOLDS_MS) : wanted
   const times = timesOf(start, end)
   const groups = new Map<string, Event[]>()

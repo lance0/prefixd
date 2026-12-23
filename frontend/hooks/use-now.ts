@@ -4,14 +4,14 @@ import { useMemo } from "react"
 import useSWR from "swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { useConfigPlaybooks, useCorrelationConfig, useEvents, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
-import { useReports } from "@/hooks/use-attack-rates"
+import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
+import { seenAt, useReports } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useFreshnessState } from "@/hooks/use-data-freshness"
 import { useWebSocket } from "@/hooks/use-websocket"
-import { getAllMitigations, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
+import { getAllMitigations, getEvents, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
-import { RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
+import { mergeRefusals, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { STALE_AFTER_MS } from "@/lib/freshness"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
@@ -36,6 +36,8 @@ export function useRulesReadAt(): number | null {
 
   return data?.receivedAt ?? null
 }
+
+const fetchRefusals = async () => ({ ...await getEvents({ outcome: REFUSED_OR_OVER, limit: 1000 }), receivedAt: performance.now() })
 
 let loaded = new Map<string, { text: string; mitigation: Mitigation }>()
 
@@ -117,7 +119,7 @@ export function useNow(): NowView {
     return waitingAttack(group, { requirement, events: [], liveRules: rows, now }) ? [{ group, requirement }] : []
   })
 
-  const refusals = useEvents({ outcome: REFUSED_OR_OVER, limit: 1000 })
+  const refusals = useSWR(["events", "refusals"], fetchRefusals, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
   const refusalEvents = refusals.data?.events ?? NO_EVENTS
   // The other reports only say why an attack has no rule, so most of the time nobody needs them.
   const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
@@ -127,7 +129,7 @@ export function useNow(): NowView {
   const latest = read?.events ?? NO_EVENTS
   const latestOf = useMemo(() => Map.groupBy(latest, attackKey), [latest])
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
-  const known = useMemo(() => [...new Map([...latest, ...refusalEvents].map((event) => [event.event_id, event])).values()], [latest, refusalEvents])
+  const known = useMemo(() => (refusals.data ? mergeRefusals(latest, refusals.data, seenAt) : latest), [latest, refusals.data])
   // A later report that settled the attack is not among the refusals, so all reports since then must be here.
   const isLatest = (report: Event) => read !== undefined && reportsCover(read, Date.parse(report.ingested_at))
   const refused = refusedAttacks(known, rows, now).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))

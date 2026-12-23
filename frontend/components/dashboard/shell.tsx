@@ -25,10 +25,11 @@ const ANNOUNCE_EVERY_MS = 10_000
 
 /**
  * "New: 203.0.113.9 needs you." for each address that was not there before. The first list is not
- * news; it is complete once no rule is still being `checked` against the speaker.
+ * news; it is complete once no rule is still being `checked` against the speaker. The `count`
+ * tells two messages with the same text apart.
  */
-function useNews(addresses: string[] | null | undefined, checked: boolean): string {
-  const [news, setNews] = useState("")
+function useNews(addresses: string[] | null | undefined, checked: boolean): { text: string; count: number } {
+  const [news, setNews] = useState({ text: "", count: 0 })
   const known = useRef<Set<string> | null>(null)
   const saidAt = useRef(Number.NEGATIVE_INFINITY)
   // Joined, so the same list in a new array changes nothing.
@@ -55,7 +56,8 @@ function useNews(addresses: string[] | null | undefined, checked: boolean): stri
     const say = () => {
       saidAt.current = performance.now()
       known.current = new Set(current)
-      setNews(added.length === 1 ? `New: ${added[0]} needs you.` : `New: ${added.length} addresses need you.`)
+      const text = added.length === 1 ? `New: ${added[0]} needs you.` : `New: ${added.length} addresses need you.`
+      setNews(({ count }) => ({ text, count: count + 1 }))
     }
 
     const timer = setTimeout(say, Math.max(0, saidAt.current + ANNOUNCE_EVERY_MS - performance.now()))
@@ -66,12 +68,12 @@ function useNews(addresses: string[] | null | undefined, checked: boolean): stri
   return news
 }
 
-/** Says what is new to a screen reader. */
+/** Says what is new to a screen reader. A new element, because the same text in the old one is not read again. */
 export function News() {
   const view = useNowView()
-  const news = useNews(addressesInNeed(view), view.rules.every(({ state }) => state.id !== "checking"))
+  const { text, count } = useNews(addressesInNeed(view), view.rules.every(({ state }) => state.id !== "checking"))
 
-  return <span role="status" aria-label="News" className="sr-only">{news}</span>
+  return <span role="status" aria-label="News" className="sr-only">{text ? <span key={count}>{text}</span> : null}</span>
 }
 
 /** Tells the page how much of the window the bar and its warnings take, for what sticks below them. */
