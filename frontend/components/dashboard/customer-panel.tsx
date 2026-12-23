@@ -1,9 +1,8 @@
 "use client"
 
-import { useState, type ReactNode } from "react"
 import Link from "next/link"
 import { CircleDashed, Shield } from "lucide-react"
-import { Heading, Id, MoreLink, PanelFrame, Statement, type PanelProps } from "@/components/dashboard/details"
+import { Heading, Id, MoreLink, PanelFrame, Several, Statement, type PanelProps } from "@/components/dashboard/details"
 import { addressHref } from "@/components/dashboard/event-detail-panel"
 import { ReportRate, ReportResult } from "@/components/dashboard/report-parts"
 import { Ago, RuleEnd, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
@@ -14,21 +13,7 @@ import { diversionWords } from "@/lib/diversion"
 import { playbookHref } from "@/lib/playbook-words"
 import { actionWords, vectorName } from "@/lib/rule-row"
 
-const FIRST = 5
-
 const number = (value: number) => value.toLocaleString("en-US")
-
-/** The first ones, and the rest when somebody asks for them. */
-function Several<T>({ all, first = FIRST, what, children }: { all: T[]; first?: number; what: string; children: (one: T, index: number) => ReactNode }) {
-  const [isOpen, setIsOpen] = useState(false)
-
-  return (
-    <>
-      <ul className="-mt-1">{(isOpen ? all : all.slice(0, first)).map(children)}</ul>
-      {all.length > first ? <button type="button" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="rounded-sm py-0.5 text-muted-foreground underline underline-offset-4 hover:text-foreground">{isOpen ? `Only the first ${first}` : `All ${number(all.length)} ${what}`}</button> : null}
-    </>
-  )
-}
 
 const TARGET = "min-w-0 rounded-sm font-mono text-[13px] underline-offset-4 wrap-anywhere hover:underline"
 

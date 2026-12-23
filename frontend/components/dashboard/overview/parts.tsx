@@ -163,7 +163,7 @@ export function readiness(health: HealthResponse): Check[] {
   return [
     { label: "Automation", value: isOn ? "On" : automation?.state === "paused" ? "Paused" : "Unknown", tone: isOn ? "ok" : "warn" },
     { label: "Mode", value: mode === "enforced" ? "Enforced" : mode === "dry-run" ? "Dry run" : "Unknown", tone: mode === "enforced" ? "ok" : "warn" },
-    { label: "Speaker", value: isConnected ? "Connected" : "Not connected", tone: isConnected ? "ok" : "bad" },
+    { label: "Speaker", value: isConnected ? "Connected" : gobgp.status === "unsupported" ? "Not known" : "Not connected", tone: isConnected ? "ok" : gobgp.status === "unsupported" ? "muted" : "bad" },
     ...(routers ? [{ label: "Routers", value: `${routers.up} of ${routers.watched} connected`, tone: routers.up >= routers.watched ? "ok" as const : "bad" as const }] : []),
   ]
 }

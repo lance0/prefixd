@@ -5539,7 +5539,8 @@ present only with leased FlowSpec or leased blackholes, as in the shipped
 rustbgpd configuration; GoBGP and unleased deployments have none. When it is
 present and `has_leased_intent` is true, its `state` must be `live` and
 `renewal_overdue` false. **Settings → System** in the dashboard shows
-the status, version and POP, but not the mode, backend or lease.
+the status, version, POP, mode, backend and lease in words; the exact fields are
+only in health detail.
 
 `no_established_peer` means the speaker holds the rule, but no router peer
 session is Established, so no router receives it. That is expected where no
@@ -6303,7 +6304,7 @@ rollback cannot tell the two releases' changes apart. Then:
 
    From the controller host, or through an SSH tunnel to that address, sign in
    at `http://localhost`, adding `:$ingress_port` if you changed it, as a
-   local Admin. In **Administration → Users**, delete each account listed as
+   local Admin. In **Settings → Access**, delete each account listed as
    `delete account`, and set a new password for each one listed as
    `reset password` and give it to the account's owner.
    Both end the account's restored sessions. Accounts created after the backup
@@ -6735,7 +6736,7 @@ detailed health during a database outage means the credential store is
 unavailable, even with a session cookie. Public liveness cannot establish
 database or routing health.
 
-In `credentials` mode, sign in to the dashboard, inspect **Administration → API
+In `credentials` mode, sign in to the dashboard, inspect **Settings → Access → API
 tokens**, and confirm **Mitigate now** opens the manual rule form with the
 operator as actor. Exercise a controlled detector ban and unban for each
 integration; in `credentials` mode, also confirm its scoped token cannot read

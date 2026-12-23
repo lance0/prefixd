@@ -373,18 +373,19 @@ step 2, then **repeat them after step 3**.
    starting with the emergency Admin.** Someone who was an Admin could have changed
    any of them. Do not rely on logs alone to rule that out.
 5. **Review every account and API token the person could have created or used.**
-   Find them by the account's audit ID, shown in the same table:
+   Find them by the account's audit ID, shown in the same list:
 
    ```bash
    prefixdctl tokens list --created-by oidc:ACCOUNT-ID
    ```
 
-   Look for the same ID under **Created by** in **Settings → Access** or
-   `prefixdctl operators list`, or in `created_by` from `GET /v1/operators`.
+   Look for the same ID with the search in **Settings → Access**, under
+   **Created by** in `prefixdctl operators list`, or in `created_by` from
+   `GET /v1/operators`.
    For each local account you find, and each account whose password the person
    knew or could have changed, look for the accounts and tokens **it** created.
-   Repeat until you find nothing new. Include accounts marked **Not recorded**
-   (`null` in JSON) and tokens made with `prefixdctl`. A creator does not tell
+   Repeat until you find nothing new. Include accounts whose creator is not
+   recorded (`null` in JSON) and tokens made with `prefixdctl`. A creator does not tell
    you who knows the password.
 
    Delete those accounts or reset their passwords, and revoke the tokens. After

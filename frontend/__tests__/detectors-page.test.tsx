@@ -164,6 +164,18 @@ describe("the details of a detector", () => {
     expect(within(details()).getByRole("link", { name: /Guide for FastNetMon/ })).toHaveAttribute("href", expect.stringContaining("/how-to/detectors/fastnetmon.md"))
   })
 
+  it.each([
+    ["outgoing_only", "Outgoing attack"],
+    ["not_owned", "Not a customer address"],
+  ] as const)("say in words what came of a report that is %s", async (outcome, words) => {
+    controller.route("GET", "/v1/events", () => json({ events: reports.map((report) => ({ ...report, outcome })), count: 3, next_cursor: null, has_more: false }))
+    await open("/correlation?id=fastnetmon")
+    await settle()
+    const last = within(details()).getByRole("region", { name: "What it reported last" })
+    expect(last).toHaveTextContent(words)
+    expect(last).not.toHaveTextContent(outcome)
+  })
+
   it("say what stops it from counting", async () => {
     await open("/correlation?id=radware")
     expect(details()).toHaveTextContent("Its webhook is off")

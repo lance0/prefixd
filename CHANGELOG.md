@@ -816,6 +816,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checks and its confirmation are the same as before.
   - The rules that the speaker holds moved from the inventory page to
     **System**, below the running settings.
+- **Access and System have the new look.**
+  - **Access** is one page for people, directory accounts and API tokens. It
+    names the tokens that are about to expire or that expired in use, and
+    **Show** lists who can change rules or what has no use recorded for 30
+    days. The search also finds what somebody created.
+  - The details of a person say what the role may do, how to take the access
+    away, and which tokens that person made; those keep working after the
+    account is deleted. Rotating and revoking a token moved to its details.
+    Every confirmation, role check and one-time secret is the same.
+  - A lost answer to adding or deleting an account, to a new password or to
+    creating a token is called unknown, not failed. For a token, the dialog
+    names the one to look for and revoke, because its secret is lost.
+  - **System** answers whether the controller works, what it may do (mode,
+    automation, location), and which speaker and routers it has. Routers are one
+    list with the problems first and how long each session is up. Whatever could
+    not be read says **Not known** or that the read failed.
+  - The last reports of a detector and the search say what came of each report,
+    also for an outgoing attack and an address that no customer owns.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.

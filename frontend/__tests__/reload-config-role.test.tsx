@@ -6,7 +6,7 @@ import AdminPage from "@/app/(dashboard)/admin/page"
 import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
-const reloadButton = { name: "Reload configuration" }
+const reloadButton = { name: "Reload" }
 
 function PermissionProbe() {
   const { settled, role } = usePermissions()
