@@ -27,13 +27,15 @@ export function useWakeLock() {
       }
     }
 
-    void ask()
-    document.addEventListener("visibilitychange", ask)
-    const timer = setInterval(ask, 60_000)
+    const keep = () => { void ask() }
+
+    keep()
+    document.addEventListener("visibilitychange", keep)
+    const timer = setInterval(keep, 60_000)
 
     return () => {
       isOver = true
-      document.removeEventListener("visibilitychange", ask)
+      document.removeEventListener("visibilitychange", keep)
       clearInterval(timer)
       void lock?.release()
     }

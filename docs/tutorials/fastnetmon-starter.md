@@ -90,6 +90,8 @@ thresholds are yours to set:
      per-host peak, and set `sflow = on` if you use sFlow. For NetFlow v5, set
      `netflow_sampling_ratio` to your router's sampling rate. The shipped
      threshold and 20-second `ban_time` suit only the demo.
+     The 120-second UDP rule covers that demo window. Before increasing
+     `ban_time`, [size rule TTLs and quotas](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
 2. Describe the same prefixes in `configs/inventory.yaml`. prefixd creates no
    rule for an address that no customer there owns. See the
    [inventory reference](../reference/configuration.md#inventoryyaml).

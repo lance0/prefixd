@@ -38,7 +38,7 @@ export async function copyText(text: string): Promise<boolean> {
     textarea.style.position = "fixed"
     textarea.style.top = "-1000px"
     textarea.style.opacity = "0"
-    document.body.appendChild(textarea)
+    document.body.append(textarea)
     textarea.select()
 
     return document.execCommand("copy")

@@ -92,7 +92,7 @@ export function LocalFlowSpecInventory() {
             </Table>
           )}
           <p className="border-t px-4 py-2 text-xs text-muted-foreground">
-            Injection owner identifies the speaker injection only; it does not establish this controller's ownership or a lease deadline.
+            Injection owner identifies the speaker injection only; it does not establish this controller&apos;s ownership or a lease deadline.
           </p>
         </>
       )}

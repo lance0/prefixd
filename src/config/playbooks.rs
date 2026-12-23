@@ -432,13 +432,8 @@ impl Playbooks {
         Ok(())
     }
 
-    /// Rule checks that depend on settings and the selected speaker (ADR 028):
-    /// the fragment and packet-length opt-ins, `max_ports` for static source
-    /// ports, and speaker capability. Startup, reload and save run them in
-    /// dry-run and enforced modes alike. Returns every error found.
-    /// Every settings- and speaker-dependent playbook check, shared by startup,
-    /// reload and save: the ADR 028 match checks and the ADR 027 blackhole
-    /// enablement, TTL cap and lease gate. Returns every error found.
+    /// Fatal even at startup. FlowSpec TTL conflicts are separate so an upgrade
+    /// can still start and serve the unaffected playbooks.
     pub fn check_settings(
         &self,
         settings: &crate::config::Settings,
@@ -468,6 +463,74 @@ impl Playbooks {
         }
         errors.extend(self.unban_hold_errors(settings));
         errors
+    }
+
+    /// Checks the step admission selects; later steps never run. Each narrowed
+    /// rule inherits its step's TTL, so the step is reported once.
+    pub(crate) fn ttl_issues(&self, settings: &crate::config::Settings) -> Vec<(bool, String)> {
+        use crate::guardrails::{TtlBounds, validate_total_lifetime};
+        let config = &settings.guardrails;
+        let bounds = TtlBounds::resolve(config, &settings.timers);
+        let mut issues = Vec::new();
+        for book in &self.playbooks {
+            let observing = book.is_observing();
+            let mode = if observing { "observe" } else { "enforce" };
+            let Some(step) = self.get_initial_step(book) else {
+                continue;
+            };
+            if step.action == Some(PlaybookAction::Blackhole) {
+                continue;
+            }
+            let ttl = step.ttl_seconds;
+            let mut report = |reason: String| {
+                issues.push((
+                    observing,
+                    format!(
+                        "playbook {:?} ({mode}) step[0]: ttl_seconds {ttl} {reason}",
+                        book.name
+                    ),
+                ));
+            };
+            if let Err(crate::error::PrefixdError::GuardrailViolation(
+                crate::error::GuardrailError::TtlOutOfBounds { min, max, .. },
+            )) = bounds.validate(ttl)
+            {
+                let source = |value: Option<u32>| {
+                    if value.is_some() {
+                        "guardrails"
+                    } else {
+                        "timers"
+                    }
+                };
+                if ttl < min {
+                    report(format!(
+                        "is below {}.min_ttl_seconds {min}",
+                        source(config.min_ttl_seconds)
+                    ));
+                } else {
+                    report(format!(
+                        "exceeds {}.max_ttl_seconds {max}",
+                        source(config.max_ttl_seconds)
+                    ));
+                }
+            }
+            if let Some(cap) = config.max_lifetime_seconds
+                && validate_total_lifetime(chrono::Duration::seconds(ttl.into()), Some(cap))
+                    .is_err()
+            {
+                report(format!("exceeds guardrails.max_lifetime_seconds {cap}"));
+            }
+        }
+        issues
+    }
+
+    pub(crate) fn ttl_errors(
+        &self,
+        settings: &crate::config::Settings,
+    ) -> impl Iterator<Item = String> {
+        self.ttl_issues(settings)
+            .into_iter()
+            .filter_map(|(observing, issue)| (!observing).then_some(issue))
     }
 
     /// A playbook override must fit the only step that runs, and a blackhole
@@ -809,6 +872,9 @@ impl Playbooks {
     /// Log the non-fatal warnings once playbooks take effect, at startup,
     /// reload and `PUT /v1/config/playbooks`.
     pub fn log_warnings(&self, settings: &crate::config::Settings, inventory: &Inventory) {
+        for (_, warning) in self.ttl_issues(settings) {
+            tracing::warn!(%warning, "FlowSpec TTL would fail admission");
+        }
         for warning in self.inventory_warnings(inventory) {
             tracing::warn!(%warning, "playbook names an unknown customer or service");
         }

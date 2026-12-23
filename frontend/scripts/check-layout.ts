@@ -40,7 +40,7 @@ function appRoutes(): string[] {
   const app = resolve(import.meta.dirname, "../app")
 
   return readdirSync(app, { recursive: true, encoding: "utf8" }).flatMap((file) =>
-    /(^|\/)page\.tsx$/.test(file) ? [`/${file.replace(/\/?page\.tsx$/, "").replace(/\([^)]*\)\/?/g, "")}`] : [],
+    /(^|\/)page\.tsx$/.test(file) ? [`/${file.replace(/\/?page\.tsx$/, "").replaceAll(/\([^)]*\)\/?/g, "")}`] : [],
   ).sort()
 }
 
@@ -62,7 +62,7 @@ function measure(): string[] {
   const defects = new Set<string>()
   const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)]
   const shown = (element: HTMLElement) => element.checkVisibility({ visibilityProperty: true }) && !element.closest(".sr-only") && getComputedStyle(element).clipPath === "none"
-  const name = (element: HTMLElement) => `"${(element.textContent.trim() || element.getAttribute("aria-label") || element.tagName).replace(/\s+/g, " ").slice(0, 30)}"`
+  const name = (element: HTMLElement) => `"${(element.textContent.trim() || element.getAttribute("aria-label") || element.tagName).replaceAll(/\s+/g, " ").slice(0, 30)}"`
   const { scrollWidth, clientWidth } = document.documentElement
 
   if (scrollWidth > clientWidth) defects.add(`scrolls sideways: ${scrollWidth - clientWidth} px`)
@@ -76,7 +76,7 @@ function measure(): string[] {
     const control = target.closest("label") ?? target
     const after = getComputedStyle(control, "::after")
     const own = control.getBoundingClientRect().height
-    const height = after.position === "absolute" && after.content !== "none" ? Math.max(own, parseFloat(after.height)) : own
+    const height = after.position === "absolute" && after.content !== "none" ? Math.max(own, Number.parseFloat(after.height)) : own
 
     // A small box beside its own label is hit through the label.
     if (shown(target) && height < 24 && !document.querySelector(`label[for="${CSS.escape(target.id)}"]`)) defects.add(`small target ${name(target)}: ${height.toFixed(0)} px high`)
@@ -102,7 +102,7 @@ async function measurePopups(page: Page): Promise<string[]> {
       // Let the 120 ms fade finish, so a transform does not move the box.
       await page.waitForTimeout(200)
       const box = await popup.last().boundingBox()
-      const { width, height } = page.viewportSize()!
+      const { width, height } = page.viewportSize() ?? { width: 0, height: 0 }
       const wide = await popup.last().evaluate((element) => element.scrollWidth > element.clientWidth)
 
       if (wide) defects.push(`popup of "${label}" scrolls sideways`)

@@ -21,6 +21,22 @@ Monitor `short delivery` and budget errors. Overflow still gets up to three
 attempts. `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 
+## Check FlowSpec playbook TTLs
+
+Before upgrading, run the new binary's `prefixd --check --config /etc/prefixd`
+against the files for each POP. A first step with a FlowSpec TTL outside the
+admission limits now fails, naming the playbook, step, value and setting.
+Later steps never run, so their TTLs are not checked against these limits.
+Shorten or lengthen the step to fit, or review capacity before raising the
+limit. For FastNetMon Community,
+[check the ban window and quotas](detectors/fastnetmon.md#cover-the-community-ban-window).
+
+An enforced conflict blocks reload and dashboard saves. Reload checks the
+candidate playbooks against both the running limits and `prefixd.yaml` on
+disk. Restart to apply changed limits. Startup still serves other playbooks:
+`prefixdctl status` and the log warn about conflicts, and admission still
+refuses an affected rule. Observing steps warn without blocking a save.
+
 ## Uncovered address warnings
 
 Unfiltered alert destinations now receive `event.not_owned` for bans outside

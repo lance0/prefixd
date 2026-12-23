@@ -666,6 +666,34 @@ reason `Detector unban: fastnetmon`.
 
 Each ban uses a unique `event_id`, which prevents permanent duplicate collisions after a ban→withdraw→re-ban cycle and allows ongoing attacks to extend TTL through scope matching.
 
+### Cover the Community ban window
+
+FastNetMon Community reports a ban once. The shipped `udp_flood` rule
+expires after 120 seconds, not when FastNetMon clears the ban. For a
+`ban_time` of 1900 seconds, budget another 200 seconds for the periodic
+unban check and delivery: set `ttl_seconds: 2100` on each FlowSpec step
+Community can select, including fallbacks. This margin is not a guarantee.
+FastNetMon can keep an IPv4 ban while the attack continues. After the TTL
+there is no rule unless another report or an operator creates one. If the
+unban is lost, legitimate traffic can instead be limited or dropped for
+the full TTL.
+
+Raise `timers.max_ttl_seconds` from 1800 to at least 2100 in `prefixd.yaml`.
+If set, `guardrails.max_ttl_seconds` overrides that limit and
+`guardrails.max_lifetime_seconds` limits the total time from creation.
+Both must allow 2100. Restart with the new settings before saving longer
+steps. Run `prefixd --check --config /etc/prefixd` on the complete files.
+
+Longer rules occupy quota longer. Size `quotas.max_active_per_customer`
+(default 20) for simultaneous victims times the rules per ban, plus other
+active rules. With `guardrails.max_ports: 5`, eight eligible destination
+ports can take two rules, so 20 such victims need 40 slots. Amplification
+rules can split source ports separately and add a fragment rule. Check
+`max_active_per_pop` (200), `max_active_global` (500) and the router's
+filter capacity before raising limits. `max_new_per_minute` (30) counts
+new rules at the POP, not reports: 40 new rules in one minute need at
+least 40, plus room for other admissions, including blackholes.
+
 ### Blackholes (RTBH)
 
 FastNetMon Community users usually mitigate with remotely triggered blackhole
@@ -676,6 +704,8 @@ playbook's step is `action: blackhole` and the event's `source` is listed in
 traffic to the victim, so it is opt-in at every layer. In `prefixd.yaml`:
 
 ```yaml
+timers:
+  max_ttl_seconds: 2100          # FlowSpec police step below
 blackhole:
   enabled: true
   next_hop_ipv4: 192.0.2.66        # the routers' discard next hop
@@ -702,14 +732,14 @@ playbooks:
       min_bps: 10000000000
     steps:
       - action: blackhole
-        ttl_seconds: 1900   # at or above FastNetMon's ban_time
+        ttl_seconds: 1900   # separate blackhole cap; drops all traffic
   - name: udp_flood_police
     match:
       vector: udp_flood
     steps:
       - action: police
         rate_bps: 5000000
-        ttl_seconds: 1900
+        ttl_seconds: 2100
 ```
 
 Without `min_bps`, every FastNetMon UDP ban becomes a blackhole. A ban that

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
   Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
+- **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
+  Run the new `prefixd --check` before upgrading. An enforced playbook whose
+  first step is outside admission limits now blocks reload and save. Startup
+  warns instead.
 - **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
   Add `event.not_owned` to explicit alert filters. Unfiltered destinations
   receive it automatically. Remove it from filters and mutes before downgrading.
@@ -886,6 +890,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   standby, `prefixd_flowspec_export_read_errors` no longer stays at 1 or more
   because of an inventory failure; a stored route whose own read failed still
   counts.
+- **Development only: the dashboard is linted with
+  [Cloudflare's shared Oxlint rules](https://github.com/cloudflare/oxlint-config).**
+  `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
+  anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
+  information, so it reports promises that nobody handles.
 
 ### Fixed
 
@@ -894,6 +903,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that outgoing unbans preserve incoming bans.
   Large packet dumps no longer exceed the command-line limit. Source
   port counts use the full dump even when the recorded text is truncated.
+- Report FlowSpec playbook TTL conflicts in `prefixdctl status` and
+  authenticated health detail. The FastNetMon guide now pairs the police
+  step with a timer limit that permits it.
 - **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
   the sender** when incoming traffic is below a tenth of outgoing traffic in
   both packets and bits. Check the warning: FastNetMon Community may not

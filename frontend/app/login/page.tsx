@@ -62,9 +62,9 @@ function LoginForm() {
       setSignedIn(true)
       await login({ username, password })
       router.push("/")
-    } catch (err) {
+    } catch (error_) {
       setSignedIn(false)
-      setError(err instanceof Error ? err.message : "Login failed")
+      setError(error_ instanceof Error ? error_.message : "Login failed")
     } finally {
       setIsLoading(false)
     }
