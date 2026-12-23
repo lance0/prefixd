@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
+  Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
+  override to `timers` before upgrading. Startup, reload and `--check`
+  refuse the old keys. Update settings clients and the dashboard together.
+  The shipped `prefixd.yaml` replaces `prefixd.yaml.example` and defaults
+  to enforced mode rather than dry-run.
 - **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
   Upgrade the dashboard with the controller and update inventory and IP history
   clients that require `policy_profile`. Delete the key from `inventory.yaml`
@@ -1000,6 +1006,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/compose-bootstrap.sh` waits for the controller's `/v1/health` before
+  reading the database, so a run immediately after `docker compose up` no
+  longer fails with `relation "operators" does not exist` while startup
+  migrations are still running. See the
+  [cold start](docs/reference/qualification/cold-start-2026-12-23.md).
+- Repeat detector bans can no longer refresh a host FlowSpec rule with a
+  playbook TTL outside the timer bounds. Observe mode reports the same refusal.
 - A locked table can no longer stall a full reconciliation pass indefinitely
   during inventory reads, signal expiry or cache cleanup. Each read or write
   preparation has five seconds. A failed read never counts as an empty inventory.

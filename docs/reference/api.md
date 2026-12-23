@@ -4828,6 +4828,8 @@ health status, readiness or public liveness.
 `playbook_ttl_warnings` lists strings naming loaded playbooks whose FlowSpec
 first step would fail the running TTL or total lifetime limits, including
 observing playbooks. These warnings do not change `status` or readiness.
+A repeat ban cannot use an out-of-bounds step to refresh a live FlowSpec
+rule. The rule reports `ttl_out_of_bounds` just as on creation.
 
 `observing_playbooks` lists the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
@@ -5214,7 +5216,7 @@ Returns the running daemon configuration with sensitive fields redacted (allowli
     "bgp": { "mode": "sidecar", "local_asn": 65010, "default_scope": "global", "vpn_scopes": { "TRANSIT": { "family": "ipv4", "rd": "64500:40", "route_targets": ["64500:777"], "allow_source_only": false } }, "neighbors": [{ "name": "172.30.30.3", "address": "172.30.30.3", "peer_asn": 65001, "afi_safi": ["ipv4-flowspec"] }] },
     "guardrails": { "require_ttl": true, "dst_prefix_minlen": 32, "dst_prefix_maxlen": 32, "max_ports": 5 },
     "quotas": { "max_active_per_customer": 20, "max_active_global": 500 },
-    "timers": { "default_ttl_seconds": 120, "reconciliation_interval_seconds": 30 },
+    "timers": { "default_ttl_seconds": 120, "min_ttl_seconds": 30, "max_ttl_seconds": 1800, "reconciliation_interval_seconds": 30 },
     "storage": { "connection_string": "[redacted]" },
     "observability": { "log_format": "json", "log_level": "info" },
     "safelist": { "count": 3 },
