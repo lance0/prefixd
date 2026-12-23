@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
+  Detector reports no longer create a rule for port 0. A report with only port
+  0 now skips playbooks with `require_top_ports: true` and can match a later,
+  broader playbook, including a blackhole. Before upgrading, preview a report
+  without ports for every source and size limit: it shows the new result.
+  Existing rules stay unchanged, and manual port 0
+  rules remain allowed.
 - **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
   Broad safelist additions and large inventory losses now need confirmation.
   Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
@@ -928,6 +935,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Detector reports with destination port 0 no longer make a port 0 rule.**
+  Flow records use 0 for fragments or unknown ports, which a FlowSpec port
+  component never matches. Policy removes 0 before allowed-port filtering,
+  the eight-port limit and rule splitting, so a report of only 0 behaves like
+  no ports. The event keeps the reported list, and `port_coverage` records
+  `port_zero_reported` when a destination-port outcome is stored and cannot
+  cover non-first fragments. Manual rules on port 0 are unchanged. See
+  [upgrade notes](docs/how-to/upgrading.md#destination-port-0).
 - IP history and incident reports name the customer of an address from its
   configured prefix as well as from listed service assets. A report by
   mitigation ID follows the saved customer and keeps a saved service ID; the
