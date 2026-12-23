@@ -4,11 +4,12 @@ import { describe, expect, it, vi } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
 import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
-import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import type { AlertingDestination, ConfigPlaybook } from "@/lib/api"
 import { confirmSaveReview, json, renderApp, useFakeController } from "./support/fake-controller"
 import { expectUniqueIds, setupConfigurationLabels } from "./support/configuration-labels"
+import { itemButton, windowWidth } from "./support/list-page"
+import { editPlaybook, findPlaybooks, renderEditor } from "./support/playbook-editor"
 
 const controller = useFakeController()
 
@@ -115,22 +116,24 @@ describe("operator configuration accessible names", () => {
 
   it("keeps unsaved matchers and inventory choices across form and YAML switches", async () => {
     const customers = [
-      { customer_id: "east", services: [{ service_id: "dns" }] },
-      { customer_id: "west", services: [{ service_id: "web" }] },
+      { customer_id: "east", services: [{ service_id: "dns", assets: [] }] },
+      { customer_id: "west", services: [{ service_id: "web", assets: [] }] },
     ]
 
     controller.route("GET", "/v1/config/inventory", () => json({ customers }))
     const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood", customer_id: "east", service_id: "dns" }, steps: [{ action: "discard", ttl_seconds: 300 }] }]
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z", revision: "playbooks-rev-1" }))
     controller.route("PUT", "/v1/config/playbooks", () => json({ playbooks, loaded_at: "2026-10-24T00:00:00Z", revision: "playbooks-rev-2" }))
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit playbook udp" }))
+    await findPlaybooks()
+    editPlaybook("udp")
     await waitFor(() => expect(screen.queryAllByText(/Loading inventory/)).toHaveLength(0))
     fireEvent.click(screen.getByLabelText("Service"))
     expect(screen.getByRole("option", { name: "dns" })).toBeVisible()
     expect(screen.queryByRole("option", { name: "web" })).toBeNull()
     await choose(screen.getByLabelText("Service"), "Any service")
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "custom" } })
+    fireEvent.change(screen.getByLabelText("Detector"), { target: { value: "custom" } })
     fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
     fireEvent.click(screen.getByRole("button", { name: "YAML" }))
     const yaml = screen.getByLabelText("Playbooks YAML")
@@ -140,7 +143,7 @@ describe("operator configuration accessible names", () => {
     expect(yaml.value).not.toContain("service_id")
     fireEvent.change(yaml, { target: { value: yaml.value.replace("min_pps: 0", "min_pps: 0\n      min_bps: 5000000000") } })
     fireEvent.click(screen.getByRole("button", { name: "Form" }))
-    expect(screen.getByText(/Source: custom.*Customer: east.*≥ 0 pps.*≥ 5,000,000,000 bps/)).toBeVisible()
+    expect(itemButton("udp")).toHaveAccessibleName(/^UDP flood of 5.Gbps and 0.pps or more, reported by custom, for east\./)
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/playbooks")).toHaveLength(1))
@@ -154,13 +157,13 @@ describe("operator configuration accessible names", () => {
       { action: "police", rate_bps: 1_000_000, ttl_seconds: 600, require_confidence_at_least: 0.8, require_persistence_seconds: 30 },
     ] }]
 
-    renderApp(<PlaybookEditor playbooks={playbooks} onSave={vi.fn()} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
+    renderEditor({ playbooks, onSave: vi.fn() })
+    editPlaybook("udp")
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("udp")
-    expect(within(screen.getByRole("combobox", { name: "Vector" })).getByRole("option", { selected: true })).toHaveTextContent("udp_flood")
+    expect(within(screen.getByRole("combobox", { name: "Attack" })).getByRole("option", { selected: true })).toHaveTextContent("UDP flood")
     expect(screen.getAllByRole("spinbutton", { name: "Rate (bps)" })).toHaveLength(2)
-    expect(screen.getByRole("spinbutton", { name: "Min confidence" })).toHaveValue(0.8)
-    expect(screen.getByRole("spinbutton", { name: "Min persist (s)" })).toHaveValue(30)
+    expect(screen.getByRole("spinbutton", { name: "Minimum confidence (0–1)" })).toHaveValue(0.8)
+    expect(screen.getByRole("spinbutton", { name: "After an attack of (seconds)" })).toHaveValue(30)
     expect(screen.getAllByLabelText("Action")).toHaveLength(2)
     expect(screen.getAllByLabelText("TTL (seconds)")).toHaveLength(2)
     expectUniqueIds()
@@ -178,11 +181,13 @@ describe("operator configuration accessible names", () => {
     cleanup()
 
     const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood" }, steps: [{ action: "police", rate_bps: 5_000_000, ttl_seconds: 300 }] }]
-    renderApp(<PlaybookEditor playbooks={playbooks} onSave={vi.fn()} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
-    const steps = screen.getByRole("group", { name: "Steps" })
-    expect(within(steps).getByRole("spinbutton", { name: "Rate (bps)" })).toBeVisible()
-    expect(within(steps).getByRole("button", { name: "Add step" })).toBeVisible()
+    renderEditor({ playbooks, onSave: vi.fn() })
+    editPlaybook("udp")
+    const form = within(screen.getByRole("region", { name: "Edit udp" }))
+    expect(form.getByRole("group", { name: "Mode" })).toBeVisible()
+    expect(form.getByRole("spinbutton", { name: "Rate (bps)" })).toBeVisible()
+    fireEvent.click(form.getByText("Later steps"))
+    expect(form.getByRole("button", { name: "Add step" })).toBeVisible()
   })
 
   it("announces correlation errors and links each to the field it describes", async () => {
@@ -212,8 +217,8 @@ describe("operator configuration accessible names", () => {
 
   it("announces playbook validation errors", () => {
     const playbooks: ConfigPlaybook[] = [{ name: "udp", match: { vector: "udp_flood" }, steps: [{ action: "police", rate_bps: 5_000_000, ttl_seconds: 300 }] }]
-    renderApp(<PlaybookEditor playbooks={playbooks} onSave={vi.fn()} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp" }))
+    renderEditor({ playbooks, onSave: vi.fn() })
+    editPlaybook("udp")
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "" } })
     expect(screen.getByText('Playbook "#1": name is required').closest('[role="alert"]')).not.toBeNull()
   })

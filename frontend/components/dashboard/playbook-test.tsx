@@ -1,10 +1,9 @@
 "use client"
 
-import { useEffect, useId, useImperativeHandle, useRef, useState, type FormEvent, type ReactNode, type Ref } from "react"
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useCorrelationConfig } from "@/hooks/use-api"
@@ -15,17 +14,15 @@ import {
 } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { detectorSources } from "@/lib/detector-sources"
-import { ActionBadge } from "./action-badge"
+import { VECTORS } from "@/lib/playbook-mode"
+import { secondsWords, thenWords } from "@/lib/playbook-words"
+import { vectorName } from "@/lib/rule-row"
+import { PanelFrame, type PanelProps } from "./details"
 import { describeMatch } from "./flowspec-preview"
-import { VECTORS, type EditorDraft } from "./playbook-editor"
-import { StatusPill } from "./status-pill"
+import { Field } from "./form-parts"
+import type { EditorDraft } from "./playbook-editor"
 
 type Kind = PreviewPolicy["kind"]
-
-export interface PlaybookTestHandle {
-  /** The draft changed: mark the result out of date and drop any answer still on its way. */
-  invalidate: () => void
-}
 
 const TESTED = {
   draft: "Tested your draft",
@@ -58,27 +55,42 @@ function toSample(text: SampleText): SampleBan {
   return sample
 }
 
+/** The button that opened the test, which gets the focus back. A playbook has no such name in the list. */
+export type TestOpener = "test:page" | "test:form"
+
+export interface PlaybookTest {
+  /** Null while it is closed. */
+  openFrom: TestOpener | null
+  setOpenFrom: (from: TestOpener | null) => void
+  text: SampleText
+  edit: (patch: Partial<SampleText>) => void
+  kind: Kind
+  setKind: (kind: Kind) => void
+  /** Whether a draft can be tested, or only what is loaded. */
+  hasDraft: boolean
+  outcome: Outcome | null
+  pending: boolean
+  busy: boolean
+  submit: (event: FormEvent) => void
+  /** The draft changed: mark the result out of date and drop any answer still on its way. */
+  invalidate: () => void
+}
+
 /**
- * Tests a sample attack against the draft or the loaded playbooks. `draft` is read only when
- * Test is pressed; leave it out for someone who cannot edit, who then tests the loaded ones.
+ * The test of a sample report against the draft or the loaded playbooks. `draft` is read only
+ * when Test is pressed; leave it out for someone who cannot edit, who then tests the loaded ones.
+ * The page keeps it, so the sample and its answer are still there when the panel opens again.
  */
-export function PlaybookTest({ draft, loaded, busy = false, ref }: {
-  draft?: () => EditorDraft | null
-  loaded: ConfigPlaybooksResponse
-  busy?: boolean
-  ref?: Ref<PlaybookTestHandle>
-}) {
-  const id = useId()
-  const { data: correlation } = useCorrelationConfig()
-  const [open, setOpen] = useState(false)
+export function usePlaybookTest({ draft, loaded, busy = false }: { draft?: () => EditorDraft | null; loaded: ConfigPlaybooksResponse | undefined; busy?: boolean }): PlaybookTest {
   const [kind, setKind] = useState<Kind>(draft ? "draft" : "loaded")
+  const [openFrom, setOpenFrom] = useState<TestOpener | null>(null)
   const [text, setText] = useState(EMPTY)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [pending, setPending] = useState(false)
   // The test on screen. Compared by identity: an edit made and undone still ends it.
   const running = useRef<object | null>(null)
 
-  function invalidate() {
+  const invalidate = useCallback(() => {
     if (running.current) {
       running.current = null
       setPending(false)
@@ -86,11 +98,10 @@ export function PlaybookTest({ draft, loaded, busy = false, ref }: {
     } else {
       setOutcome((previous) => previous && !previous.stale ? { ...previous, stale: true } : previous)
     }
-  }
+  }, [])
 
-  useImperativeHandle(ref, () => ({ invalidate }), [])
   // Another person's save or reload, once this page reads it.
-  useEffect(invalidate, [loaded.revision, loaded.loaded_at])
+  useEffect(invalidate, [invalidate, loaded?.revision, loaded?.loaded_at])
   useReloadBoundary(invalidate)
 
   function edit(patch: Partial<SampleText>) {
@@ -146,74 +157,78 @@ export function PlaybookTest({ draft, loaded, busy = false, ref }: {
     setOutcome(next)
   }
 
+  return {
+    openFrom, text, edit, kind, hasDraft: draft !== undefined, outcome, pending, busy, invalidate,
+    setOpenFrom: (next) => {
+      setOpenFrom(next)
+
+      if (next !== "test:form" || kind === "draft") return
+      setKind("draft")
+      invalidate()
+    },
+    setKind: (next) => { setKind(next); invalidate() },
+    submit: (event) => { void submit(event) },
+  }
+}
+
+/** In the details: a sample report, and which playbook answers it. */
+export function PlaybookTestPanel({ test, ...props }: PanelProps & { test: PlaybookTest }) {
+  const { text, edit, kind, setKind, hasDraft, outcome, pending, busy, submit } = test
+  const id = useId()
+  const { data: correlation } = useCorrelationConfig()
+
   const field = (key: keyof SampleText, label: string, props: React.ComponentProps<"input">) => (
-    <div className="min-w-0 space-y-1">
-      <Label htmlFor={`${id}-${key}`} className="text-muted-foreground">{label}</Label>
-      <Input id={`${id}-${key}`} value={text[key]} onChange={(event) => edit({ [key]: event.target.value })} className="h-8 font-mono text-xs" autoComplete="off" {...props} />
-    </div>
+    <Field id={`${id}-${key}`} label={label}>
+      <Input id={`${id}-${key}`} value={text[key]} onChange={(event) => edit({ [key]: event.target.value })} autoComplete="off" spellCheck={false} {...props} />
+    </Field>
   )
 
   const amount = { inputMode: "numeric", pattern: "[0-9]{1,15}", title: "Digits only, for example 5000000", placeholder: "Not reported" } as const
   const ports = { pattern: String.raw`\s*[0-9]{1,5}(\s*,\s*[0-9]{1,5})*\s*`, title: "Port numbers separated by commas, for example 53, 123", placeholder: "Not reported" } as const
 
   return (
-    <details className="rounded-md border bg-card" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer rounded-md px-4 py-3 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring">
-        Test a sample attack
-      </summary>
-      {open && <div className="space-y-4 border-t p-4">
-        <form aria-label="Sample attack" onSubmit={(event) => { void submit(event) }} className="space-y-3">
-          {draft ? (
-            <fieldset className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-              <legend className="sr-only">Playbooks to test</legend>
-              {(["draft", "loaded"] as const).map((target) => (
-                <label key={target} className="flex min-h-8 items-center gap-2">
-                  <input type="radio" name={`${id}-kind`} className="accent-primary" checked={kind === target} onChange={() => { setKind(target); invalidate() }} />
-                  {target === "draft" ? "Your draft" : "Loaded playbooks"}
-                </label>
-              ))}
-            </fieldset>
-          ) : (
-            <p className="text-xs text-muted-foreground">Tests the loaded playbooks.</p>
-          )}
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {field("source", "Source", { required: true, list: `${id}-sources`, placeholder: "fastnetmon" })}
-            <datalist id={`${id}-sources`}>
-              {detectorSources(correlation?.config).matchSources.map((source) => <option key={source} value={source} />)}
-            </datalist>
-            {field("victim_ip", "Victim IP or prefix", { required: true, placeholder: "203.0.113.10" })}
-            <div className="min-w-0 space-y-1">
-              <Label htmlFor={`${id}-vector`} className="text-muted-foreground">Vector</Label>
-              <NativeSelect
-                id={`${id}-vector`}
-                size="sm"
-                className="w-full"
-                value={text.vector}
-                onChange={(event) => edit({ vector: event.target.value })}
-              >
-                {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vector}</NativeSelectOption>)}
-              </NativeSelect>
-            </div>
-            {field("confidence", "Confidence (0–1)", { type: "number", min: 0, max: 1, step: "any", placeholder: "Not reported" })}
-            {field("bps", "Bits/s (bps)", amount)}
-            {field("pps", "Packets/s (pps)", amount)}
-            {field("top_dst_ports", "Top destination ports", ports)}
-            {field("top_src_ports", "Top source ports", ports)}
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <Button type="submit" size="sm" disabled={busy} aria-disabled={pending || undefined} className="aria-disabled:opacity-50">
-              {pending && <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-              Test
-            </Button>
-            <p className="min-w-0 flex-1 basis-56 text-xs text-muted-foreground">This is only a test. Nothing is saved or sent.</p>
-          </div>
-        </form>
-        <div role="status" className="space-y-2">
-          {pending ? <p className="text-sm text-muted-foreground">Testing…</p> : outcome && <Verdict {...outcome} />}
+    <PanelFrame {...props} title="Test a report" isAddress={false} note="A made-up one, to see what would answer it. Nothing is saved or sent.">
+      <form aria-label="Sample report" onSubmit={submit} className="space-y-4">
+        {hasDraft ? (
+          <fieldset className="flex rounded-lg bg-muted p-[3px]">
+            <legend className="sr-only">Playbooks to test</legend>
+            {(["draft", "loaded"] as const).map((target) => (
+              <label key={target} className="flex h-7 flex-1 cursor-pointer items-center justify-center rounded-md font-medium text-muted-foreground hover:text-foreground has-checked:bg-background has-checked:text-foreground has-checked:shadow-xs has-focus-visible:ring-3 has-focus-visible:ring-ring/50 max-md:h-9 dark:has-checked:bg-foreground/12">
+                <input type="radio" name={`${id}-kind`} className="sr-only" checked={kind === target} onChange={() => setKind(target)} />
+                {target === "draft" ? "Your draft" : "Loaded playbooks"}
+              </label>
+            ))}
+          </fieldset>
+        ) : (
+          <p className="text-muted-foreground">Tests the loaded playbooks.</p>
+        )}
+        <div className="grid grid-cols-2 gap-x-3 gap-y-3.5">
+          {field("victim_ip", "Address or network", { required: true, placeholder: "203.0.113.10" })}
+          {field("source", "Detector", { required: true, list: `${id}-sources`, placeholder: "fastnetmon" })}
+          <datalist id={`${id}-sources`}>
+            {detectorSources(correlation?.config).matchSources.map((source) => <option key={source} value={source} />)}
+          </datalist>
+          <Field id={`${id}-vector`} label="Attack">
+            <NativeSelect id={`${id}-vector`} className="w-full" value={text.vector} onChange={(event) => edit({ vector: event.target.value })}>
+              {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vectorName(vector)}</NativeSelectOption>)}
+            </NativeSelect>
+          </Field>
+          {field("confidence", "Confidence (0–1)", { type: "number", min: 0, max: 1, step: "any", placeholder: "Not reported" })}
+          {field("bps", "Bits/s (bps)", amount)}
+          {field("pps", "Packets/s (pps)", amount)}
+          {field("top_dst_ports", "Destination ports", ports)}
+          {field("top_src_ports", "Source ports", ports)}
         </div>
-        {outcome?.report && <Report report={outcome.report} />}
-      </div>}
-    </details>
+        <Button type="submit" disabled={busy} aria-disabled={pending || undefined} className="w-full aria-disabled:opacity-50">
+          {pending && <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+          Test
+        </Button>
+      </form>
+      <div role="status" className="space-y-2 empty:hidden">
+        {pending ? <p className="text-muted-foreground">Testing…</p> : outcome && <Verdict {...outcome} />}
+      </div>
+      {outcome?.report && <Report report={outcome.report} />}
+    </PanelFrame>
   )
 }
 
@@ -223,15 +238,16 @@ const words = (code: string) => code.replaceAll("_", " ")
 function Verdict({ report, errors, stale }: Outcome) {
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2">
-        {stale && <StatusPill tone="warning">Out of date</StatusPill>}
-        {report && <StatusPill tone="neutral">{TESTED[report.policy.kind]}</StatusPill>}
-      </div>
-      {stale && <p className="text-sm">{report || errors.length ? "Something changed since this test. Test again." : "Something changed while this test ran, so its answer was dropped. Test again."}</p>}
+      {stale ? <p className="text-pretty text-warning"><strong className="font-medium">Out of date.</strong> {report || errors.length ? "Something changed since this test. Test again." : "Something changed while this test ran, so its answer was dropped. Test again."}</p> : null}
       {errors.map((error, index) => (
-        <p key={`${error}-${index}`} className={`text-xs text-destructive [overflow-wrap:anywhere] ${index ? "font-mono" : "font-medium"}`}>{error}</p>
+        <p key={`${error}-${index}`} className={`text-destructive wrap-anywhere ${index ? "font-mono text-[13px]" : "font-medium"}`}>{error}</p>
       ))}
-      {report && <p className="text-base font-medium [overflow-wrap:anywhere]">{headline(report)}</p>}
+      {report ? (
+        <div className={stale ? "text-muted-foreground" : undefined}>
+          <p className="text-base font-medium text-pretty wrap-anywhere">{headline(report)}</p>
+          <p className="mt-0.5 text-muted-foreground">{TESTED[report.policy.kind]}</p>
+        </div>
+      ) : null}
     </>
   )
 }
@@ -247,7 +263,7 @@ function headline({ policy, inventory }: EventPreview): ReactNode {
     const matched = policy.attempts.find((tried) => tried.selected)
 
     return matched?.selected
-      ? <>No rule. <span className="font-mono">{matched.entries[matched.selected - 1].playbook}</span> matches, but {FALLBACKS.no_reflector_ports}, and no {attempt?.vector} playbook matches.</>
+      ? <>No rule. <span className="font-mono">{matched.entries[matched.selected - 1].playbook}</span> matches, but {FALLBACKS.no_reflector_ports}, and no {vectorName(attempt?.vector ?? "")} playbook matches.</>
       : "No playbook matches this attack, so there is no rule."
   }
 
@@ -277,41 +293,44 @@ function Report({ report }: { report: EventPreview }) {
   const { policy, inventory } = report
 
   return (
-    <div className="space-y-4 text-sm">
-      {policy.rules.length > 0 && (
-        <ol aria-label="Rules" className="space-y-2">
-          {policy.rules.map((rule, index) => <Rule key={index} rule={rule} />)}
-        </ol>
-      )}
-      {policy.omitted_dst_ports.length > 0 && (
-        <p className="text-warning [overflow-wrap:anywhere]">Destination ports left out, over the limit: {policy.omitted_dst_ports.join(", ")}</p>
-      )}
-      {policy.disallowed_dst_ports.length > 0 && (
-        <p className="text-warning [overflow-wrap:anywhere]">Destination ports not allowed for {policy.disallowed_protocol?.toUpperCase()} by this service&apos;s inventory: {policy.disallowed_dst_ports.join(", ")}</p>
-      )}
-      {policy.port_zero_reported && (
-        <p className="text-warning [overflow-wrap:anywhere]">Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments.</p>
-      )}
-      <div className="space-y-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+    <div className="space-y-6">
+      {policy.rules.length > 0 || policy.omitted_dst_ports.length > 0 || policy.disallowed_dst_ports.length > 0 || policy.port_zero_reported ? (
+        <div className="space-y-2">
+          {policy.rules.length > 0 ? <Rules label="Rules" rules={policy.rules} /> : null}
+          {policy.omitted_dst_ports.length > 0 ? (
+            <p className="text-pretty text-warning wrap-anywhere">Destination ports left out, over the limit: {policy.omitted_dst_ports.join(", ")}</p>
+          ) : null}
+          {policy.disallowed_dst_ports.length > 0 ? (
+            <p className="text-pretty text-warning wrap-anywhere">Destination ports not allowed for {policy.disallowed_protocol?.toUpperCase()} by this service&apos;s inventory: {policy.disallowed_dst_ports.join(", ")}</p>
+          ) : null}
+          {policy.port_zero_reported ? <PortZero /> : null}
+        </div>
+      ) : null}
+      <ObservedSection observed={policy.observed ?? []} />
+      {policy.attempts.map((attempt, index) => (
+        <Attempt key={attempt.vector} attempt={attempt} abandoned={index < policy.attempts.length - 1} />
+      ))}
+      <div className="space-y-1 border-t pt-4 text-pretty text-muted-foreground wrap-anywhere">
         <p className="text-foreground">{report.notice}</p>
-        {policy.correlation_enabled && policy.thresholds && (
+        {policy.correlation_enabled && policy.thresholds ? (
           <p>
             Correlation is on. This playbook needs {policy.thresholds.min_sources} {policy.thresholds.min_sources === 1 ? "source" : "sources"} and{" "}
             {formatConfidence(policy.thresholds.confidence_threshold)} confidence. Not checked here.
           </p>
-        )}
+        ) : null}
         <p>Not checked: {report.not_checked.map(words).join(", ")}.</p>
         <p>
-          {inventory.customer_id && <>Customer {inventory.customer_id}{inventory.service_id && `, service ${inventory.service_id}`}. </>}
+          {inventory.customer_id ? <>Customer {inventory.customer_id}{inventory.service_id ? `, service ${inventory.service_id}` : null}. </> : null}
           POP {report.pop}, {report.mode} mode, {formatTime(report.read_at)}.
         </p>
       </div>
-      {policy.attempts.map((attempt, index) => (
-        <Attempt key={attempt.vector} attempt={attempt} abandoned={index < policy.attempts.length - 1} />
-      ))}
-      <ObservedSection observed={policy.observed ?? []} />
     </div>
   )
+}
+
+/** In the words of the details of a report. */
+function PortZero() {
+  return <p className="text-pretty text-warning">Port 0 was reported (fragments or unknown ports). <span className="block text-muted-foreground">Rules with destination ports don&apos;t cover later fragments.</span></p>
 }
 
 function ObservedSection({ observed }: { observed: NonNullable<EventPreview["policy"]["observed"]> }) {
@@ -320,72 +339,51 @@ function ObservedSection({ observed }: { observed: NonNullable<EventPreview["pol
   if (observed.length === 0) return null
 
   return (
-    <section aria-labelledby={id} className="space-y-2 border-t pt-3">
-      <h3 id={id} className="text-xs font-medium">Would have answered if enforced</h3>
-      {observed.map((entry) => (
-        <div key={entry.playbook} className="space-y-1 rounded-md bg-muted/40 px-3 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <h4 className="font-mono text-xs font-medium [overflow-wrap:anywhere]">{entry.playbook}</h4>
-            {entry.status === "selected" && <StatusPill tone="neutral">Would answer</StatusPill>}
-            {entry.status === "too_large" && <StatusPill tone="warning">Too large</StatusPill>}
+    <section aria-labelledby={id}>
+      <h3 id={id} className="mb-2 font-medium">Would have answered if enforced</h3>
+      <div className="divide-y">
+        {observed.map((entry) => (
+          <div key={entry.playbook} className="space-y-1 py-2.5 first:pt-0">
+            <h4 className="font-mono text-[13px] wrap-anywhere">{entry.playbook}</h4>
+            {entry.status === "too_large" ? <p className="text-pretty text-warning">Too large to list: its rules would take this answer over the 256-rule preview limit, so they are left out.</p> : null}
+            {entry.status === "refused" ? <p className="text-warning">Refused: {words(entry.code ?? "no reason given")}.</p> : null}
+            {entry.status === "selected" && entry.rules.length === 0 ? <p className="text-muted-foreground">Would make no rules.</p> : null}
+            {entry.rules.length > 0 ? <Rules label={`Rules if ${entry.playbook} were enforced`} rules={entry.rules} /> : null}
+            {entry.omitted_dst_ports.length > 0 ? <p className="text-pretty text-warning wrap-anywhere">Destination ports left out, over the limit: {entry.omitted_dst_ports.join(", ")}</p> : null}
+            {entry.port_zero_reported ? <PortZero /> : null}
           </div>
-          {entry.status === "too_large" ? (
-            <p className="text-xs text-warning">
-              Too large to list: its rules would take this answer over the 256-rule preview limit, so they are left out.
-            </p>
-          ) : null}
-          {entry.status === "refused" ? (
-            <p className="text-xs text-warning">Refused: {words(entry.code ?? "no reason given")}.</p>
-          ) : null}
-          {entry.status === "selected" && entry.rules.length === 0 ? (
-            <p className="text-xs text-muted-foreground">Would make no rules.</p>
-          ) : null}
-          {entry.rules.length > 0 ? (
-            <ol aria-label={`Rules if ${entry.playbook} were enforced`} className="space-y-2">
-              {entry.rules.map((rule, index) => <Rule key={index} rule={rule} />)}
-            </ol>
-          ) : null}
-          {entry.omitted_dst_ports.length > 0 ? (
-            <p className="text-xs text-warning [overflow-wrap:anywhere]">
-              Destination ports left out, over the limit: {entry.omitted_dst_ports.join(", ")}
-            </p>
-          ) : null}
-          {entry.port_zero_reported ? (
-            <p className="text-xs text-warning [overflow-wrap:anywhere]">Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments.</p>
-          ) : null}
-        </div>
-      ))}
+        ))}
+      </div>
     </section>
   )
 }
 
 const CHECKS = {
-  passed: { tone: "neutral", label: "Configuration checks passed" },
-  refused: { tone: "danger", label: "Refused as a new rule" },
-  not_run: { tone: "warning", label: "Not checked" },
+  passed: { className: "text-muted-foreground", label: "Configuration checks passed" },
+  refused: { className: "text-destructive", label: "Refused as a new rule" },
+  not_run: { className: "text-warning", label: "Not checked" },
 } as const
 
-function Rule({ rule }: { rule: PreviewRule }) {
-  const { scope, ...match } = rule.match_criteria
-  // An unknown value is never shown as a pass.
-  const check = CHECKS[rule.check] ?? CHECKS.not_run
-
+function Rules({ label, rules }: { label: string; rules: PreviewRule[] }) {
   return (
-    <li className="space-y-1 rounded-md bg-muted/40 px-3 py-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <ActionBadge actionType={rule.action_type} rateBps={rule.rate_bps} />
-        <code className="min-w-0 font-mono text-sm [overflow-wrap:anywhere]">{match.dst_prefix} {describeMatch({ ...match, action_type: rule.action_type })}</code>
-      </div>
-      <p className="text-xs text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
-        {[
-          rule.rate_bps !== null && `${rule.rate_bps.toLocaleString("en-US")} bps`,
-          `TTL ${rule.ttl_seconds} s`,
-          rule.unban_hold_seconds > 0 && `unban hold ${rule.unban_hold_seconds} s`,
-          scope && formatRoutingScope(scope),
-        ].filter(Boolean).join(" · ")}
-      </p>
-      <StatusPill tone={check.tone}>{check.label}{rule.code && `: ${words(rule.code)}`}</StatusPill>
-    </li>
+    <ol aria-label={label} className="space-y-2">
+      {rules.map((rule, index) => {
+        const { scope, ...match } = rule.match_criteria
+        // An unknown value is never shown as a pass.
+        const check = CHECKS[rule.check] ?? CHECKS.not_run
+
+        return (
+          <li key={index} className="rounded-lg border px-3 py-2.5">
+            <p className="font-medium">{thenWords({ steps: [{ action: rule.action_type, rate_bps: rule.rate_bps, ttl_seconds: rule.ttl_seconds }] })}</p>
+            <p className="font-mono text-[13px] wrap-anywhere">{match.dst_prefix} {describeMatch({ ...match, action_type: rule.action_type })}</p>
+            {rule.rate_bps === null ? null : <p className="text-muted-foreground tabular-nums">{rule.rate_bps.toLocaleString("en-US")} bps</p>}
+            {rule.unban_hold_seconds > 0 ? <p className="text-muted-foreground">If the attack ends, it stays for {secondsWords(rule.unban_hold_seconds)} after the last report, but not past its own time</p> : null}
+            {scope ? <p className="text-muted-foreground wrap-anywhere">{formatRoutingScope(scope)}</p> : null}
+            <p className={check.className}>{check.label}{rule.code ? `: ${words(rule.code)}` : null}</p>
+          </li>
+        )
+      })}
+    </ol>
   )
 }
 
@@ -413,16 +411,16 @@ function Attempt({ attempt, abandoned }: { attempt: PreviewAttempt; abandoned: b
 
   return (
     <section aria-labelledby={id}>
-      <h3 id={id} className="text-xs font-medium">
-        {attempt.fallback_reason ? `Tried again as ${attempt.vector}: ${FALLBACKS[attempt.fallback_reason]}` : `Playbooks tried for ${attempt.vector}`}
+      <h3 id={id} className="mb-1 font-medium">
+        {attempt.fallback_reason ? `Tried again as ${vectorName(attempt.vector)}: ${FALLBACKS[attempt.fallback_reason]}` : `Playbooks tried for ${vectorName(attempt.vector)}`}
       </h3>
-      <ol className="mt-1 divide-y text-xs">
+      <ol className="divide-y">
         {attempt.entries.map((entry, index) => {
           const failure = entry.failure && (FAILURES.get(entry.failure) ?? words(entry.failure))
 
           return (
-            <li key={index} className="grid gap-x-3 py-1.5 [overflow-wrap:anywhere] sm:grid-cols-2">
-              <span className="font-mono">{index + 1}. {entry.playbook}</span>
+            <li key={index} className="py-1.5 wrap-anywhere">
+              <span className="block font-mono text-[13px]">{index + 1}. {entry.playbook}</span>
               <span className={entry.result === "selected" && !abandoned ? "font-medium" : "text-muted-foreground"}>
                 {entry.result === "selected" ? abandoned ? "Matches, but makes no rule" : "Wins"
                   : entry.result === "shadowed" ? `Would match, but #${entry.shadowed_by} comes first`

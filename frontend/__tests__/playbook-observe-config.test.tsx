@@ -3,16 +3,15 @@ import { useSWRConfig } from "swr"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
-import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
-import { OBSERVING_LIVE_REPORTS_NOTE } from "@/components/dashboard/playbook-observe-summary"
-import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import { REQUEST_OUTCOME_UNKNOWN_MESSAGE, type ConfigPlaybook, type ConfigPlaybooksResponse } from "@/lib/api"
-import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, json, renderApp, useFakeController } from "./support/fake-controller"
 import {
   file, MIXED_SWITCH_MESSAGE, parsePut, PLAYBOOKS, playbook, playbookObserveTools, PREVIEW, previewReport, type PutBody,
   setupPlaybookObserve, switchReport,
 } from "./support/playbook-observe"
+import { itemButton, windowWidth } from "./support/list-page"
+import { editPlaybook, findPlaybooks, openPlaybook, renderEditor } from "./support/playbook-editor"
 
 const controller = useFakeController()
 
@@ -37,15 +36,16 @@ function PlaybookRefreshProbe() {
 }
 
 async function openConfigWithRefreshProbe() {
+  windowWidth(1440)
   renderApp(<><ConfigPage /><PlaybookRefreshProbe /></>, { url: "/config?tab=playbooks" })
-  await screen.findByText(/First enforced match wins/)
+  await findPlaybooks()
 }
 
 describe("playbook mode in the editor", () => {
   it("starts a new dashboard playbook at observe and explains both modes", async () => {
     const onSave = vi.fn<(playbooks: ConfigPlaybook[]) => Promise<void>>().mockResolvedValue(undefined)
 
-    render(<PlaybookEditor playbooks={[playbook("edge")]} onSave={onSave} saving={false} />)
+    renderEditor({ playbooks: [playbook("edge")], onSave })
     fireEvent.click(screen.getByRole("button", { name: "Add playbook" }))
     expect(screen.getByRole("radio", { name: "Observe" })).toBeChecked()
     expect(screen.getByRole("radio", { name: "Observe" })).toHaveAccessibleDescription(/Observe skips this playbook/)
@@ -60,12 +60,12 @@ describe("playbook mode in the editor", () => {
   it("keeps an existing playbook's mode and sends mode for every playbook", async () => {
     const onSave = vi.fn<(playbooks: ConfigPlaybook[]) => Promise<void>>().mockResolvedValue(undefined)
 
-    render(<PlaybookEditor playbooks={[playbook("edge"), playbook("tuned", "observe")]} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    renderEditor({ playbooks: [playbook("edge"), playbook("tuned", "observe")], onSave })
+    editPlaybook("edge")
     expect(screen.getByRole("radio", { name: /^Enforce/ })).toBeChecked()
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "60" } })
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook tuned" }))
+    editPlaybook("tuned")
     expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
@@ -75,30 +75,16 @@ describe("playbook mode in the editor", () => {
     expect(saved[0].steps[0].ttl_seconds).toBe(60)
   })
 
-  it("shows the observe badge, count and live-report note without implying protection", async () => {
+  it("tells which playbooks only observe, without implying protection", async () => {
     setupConfig(file([playbook("edge"), playbook("tuned", "observe"), playbook("copy", "observe")]))
     await openConfig()
-    expect(screen.getByText("2 playbooks observe only and install no rules.")).toBeVisible()
-    expect(screen.getByText(OBSERVING_LIVE_REPORTS_NOTE)).toBeVisible()
-    expect(screen.getAllByText("Observe")).toHaveLength(2)
-    const tuned = screen.getByText("tuned").closest('[data-slot="card"]')!
-    expect(tuned).toHaveTextContent("Observes only. Installs no rules.")
-    expect(tuned.textContent).not.toMatch(/protect/i)
-  })
-
-  it.each(["operator", "viewer"] as const)("lets a %s see the mode but not change it", async (role) => {
-    signIn(controller, "credentials", operatorResponse(role))
-    setupConfig(file([playbook("edge"), playbook("tuned", "observe")]))
-    await openConfig()
-    expect(screen.getByText("1 playbook observes only and installs no rules.")).toBeVisible()
-    expect(screen.getAllByText("Observe").length).toBeGreaterThan(0)
-    expect(screen.queryByRole("radio")).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Add playbook" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /^Edit playbook/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "YAML" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Form" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /Save all|Apply/ })).not.toBeInTheDocument()
-    expect(screen.getByText("tuned")).toBeVisible()
+    expect(screen.getByText(/^3 playbooks/)).toHaveTextContent("3 playbooks, 2 only observe")
+    expect(itemButton("edge")).toHaveAccessibleName(/^UDP flood\. Limit to 8.Mbps for 2.min\. edge, enforced$/)
+    expect(itemButton("tuned")).toHaveAccessibleName(/^UDP flood\. Would limit to 8.Mbps for 2.min\. tuned, observes$/)
+    openPlaybook("tuned")
+    const details = screen.getByRole("complementary", { name: "Details" })
+    expect(details).toHaveTextContent("It only observes, so it makes no rules. Playbooks below it can still answer.")
+    expect(details.textContent).not.toMatch(/protect/i)
   })
 
   it("rejects an unknown mode in YAML", () => {
@@ -130,7 +116,7 @@ describe("playbook mode in the editor", () => {
 ` } })
     fireEvent.click(screen.getByRole("button", { name: "Form" }))
     expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+    expect(screen.queryByRole("button", { name: /Save all/ })).not.toBeInTheDocument()
   })
 
   it("round-trips mode between YAML and the form and saves it from YAML", async () => {
@@ -156,7 +142,7 @@ describe("playbook mode in the editor", () => {
     expect(yamlBox.value).toContain("mode: observe")
     fireEvent.change(yamlBox, { target: { value: yamlBox.value.replace("name: edge\n    mode: enforce", "name: edge\n    mode: observe") } })
     fireEvent.click(screen.getByRole("button", { name: "Form" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     expect(screen.getByRole("radio", { name: /^Observe/ })).toBeChecked()
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
     fireEvent.click(screen.getByRole("button", { name: "YAML" }))
@@ -178,10 +164,9 @@ describe("playbook mode in the editor", () => {
     expect(screen.getByText("Playbook #1: Say mode: enforce or mode: observe.")).toBeVisible()
     expect(screen.getByRole("button", { name: "Form" })).toBeDisabled()
     expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()
-    fireEvent.click(screen.getByText("Test a sample attack"))
-    await screen.findByRole("form", { name: "Sample attack" })
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "fastnetmon" } })
-    fireEvent.change(screen.getByLabelText("Victim IP or prefix"), { target: { value: "203.0.113.10" } })
+    fireEvent.click(screen.getByRole("button", { name: "Test a report" }))
+    fireEvent.change(screen.getByLabelText("Detector"), { target: { value: "fastnetmon" } })
+    fireEvent.change(screen.getByLabelText("Address or network"), { target: { value: "203.0.113.10" } })
     fireEvent.click(screen.getByRole("button", { name: "Test" }))
     expect(await screen.findByText(/Your draft has errors, so it was not tested:/)).toBeVisible()
     expect(controller.calls("POST", PREVIEW)).toHaveLength(0)
@@ -224,7 +209,7 @@ describe("switching to observe", () => {
     expect(sent[1].confirm_takeover).toEqual([{ playbook: "edge", takes_over: "catch-all", action: "discard" }])
     expect(sent[1]).not.toHaveProperty("check_only")
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(await screen.findByText("1 playbook observes only and installs no rules.")).toBeVisible()
+    expect(await screen.findByText(/^3 playbooks/)).toHaveTextContent("3 playbooks, 1 only observes")
   })
 
   it("shows the controller refusal for a mixed switch and keeps the draft", async () => {
@@ -235,7 +220,7 @@ describe("switching to observe", () => {
       details: { errors: [MIXED_SWITCH_MESSAGE] },
     }, 400))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "renamed" } })
     fireEvent.click(screen.getByRole("radio", { name: /^Observe/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
@@ -277,10 +262,10 @@ describe("switching to observe", () => {
       details: { errors: [MIXED_SWITCH_MESSAGE] },
     }, 400))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: /^Observe/ }))
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook second" }))
+    editPlaybook("second")
     fireEvent.click(screen.getByRole("radio", { name: /^Observe/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     expect(await screen.findByText(MIXED_SWITCH_MESSAGE)).toBeVisible()
@@ -299,7 +284,7 @@ describe("switching to observe", () => {
       details: { errors: [MIXED_SWITCH_MESSAGE] },
     }, 400))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: /^Observe/ }))
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "60" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
@@ -455,9 +440,10 @@ describe("switching to observe", () => {
 
       return json(loaded)
     })
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-    await screen.findByRole("button", { name: "Edit playbook edge" })
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    await findPlaybooks()
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog")
@@ -489,7 +475,7 @@ describe("switching to observe", () => {
       details: { reason },
     }, 409))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "61" } })
     current = file([playbook("edge")], revision)
@@ -511,7 +497,7 @@ describe("switching to observe", () => {
     const pending = deferred<Response>()
     controller.route("PUT", PLAYBOOKS, () => pending.promise)
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
@@ -546,7 +532,7 @@ describe("switching to observe", () => {
       return pending.promise
     })
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
@@ -588,7 +574,7 @@ describe("switching to observe", () => {
       return pending.promise
     })
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
@@ -612,7 +598,7 @@ describe("switching to observe", () => {
       return pending.promise
     })
     await openConfigWithRefreshProbe()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog")
@@ -648,7 +634,7 @@ describe("switching to observe", () => {
       return pending.promise
     })
     await openConfigWithRefreshProbe()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog")
@@ -683,7 +669,7 @@ describe("switching to observe", () => {
       return pending.promise
     })
     await openConfigWithRefreshProbe()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog")
@@ -706,7 +692,7 @@ describe("switching to observe", () => {
     controller.route("PUT", PLAYBOOKS, () => pending.promise)
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: [], restart_required: [], timestamp: "2026-12-22T08:01:00Z" }))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
@@ -724,7 +710,7 @@ describe("switching to observe", () => {
     const pending = deferred<Response>()
     controller.route("PUT", PLAYBOOKS, () => pending.promise)
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(controller.calls("PUT", PLAYBOOKS)).toHaveLength(1))
@@ -821,7 +807,7 @@ describe("switching to observe", () => {
       return json({ code: "conflict_config_revision", error: "configuration changed", details: { reason: "version_changed" } }, 409)
     })
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     fireEvent.click(screen.getByRole("radio", { name: "Observe" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog")
@@ -844,7 +830,7 @@ describe("switching to enforce", () => {
       details: { errors: ['playbook[1] ("edge") can never be selected: playbook[0] comes first'] },
     }, 400))
     await openConfig()
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook edge" }))
+    editPlaybook("edge")
     expect(screen.getByText(/Enforce applies this playbook to new reports; an attack already running gets no rule if its detector keeps sending the same event ID/)).toBeVisible()
     fireEvent.click(screen.getByRole("radio", { name: /^Enforce/ }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
@@ -859,11 +845,12 @@ describe("switching to enforce", () => {
 describe("observing playbooks in the test panel and status page", () => {
   it("shows observing previews after the real result and handles too_large", async () => {
     controller.route("POST", PREVIEW, () => json(previewReport()))
-    renderApp(<PlaybookTest loaded={file([playbook("edge"), playbook("tuned", "observe")])} />, { withoutAuth: true })
-    fireEvent.click(screen.getByText("Test a sample attack"))
-    await screen.findByRole("form", { name: "Sample attack" })
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "fastnetmon" } })
-    fireEvent.change(screen.getByLabelText("Victim IP or prefix"), { target: { value: "203.0.113.10" } })
+    setupConfig(file([playbook("edge"), playbook("tuned", "observe")]))
+    await openConfig()
+    fireEvent.click(screen.getByRole("button", { name: "Test a report" }))
+    fireEvent.change(screen.getByLabelText("Detector"), { target: { value: "fastnetmon" } })
+    fireEvent.change(screen.getByLabelText("Address or network"), { target: { value: "203.0.113.10" } })
+    fireEvent.click(screen.getByRole("radio", { name: "Loaded playbooks" }))
     fireEvent.click(screen.getByRole("button", { name: "Test" }))
     const heading = await screen.findByRole("heading", { name: "Would have answered if enforced" })
     const real = screen.getByRole("list", { name: "Rules" })
