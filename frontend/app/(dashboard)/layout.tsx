@@ -13,8 +13,8 @@ export default function DashboardGroupLayout({
   children: React.ReactNode
 }) {
   return (
-    // Reading the query string needs a Suspense boundary in a prerendered page.
-    <Suspense fallback={null}>
+    // Reading the query string needs a Suspense boundary, and the prerendered page then has only its fallback.
+    <Suspense fallback={<RequireAuth>{null}</RequireAuth>}>
       <DashboardFrame>
         <RequireAuth>
           <WebSocketProvider>

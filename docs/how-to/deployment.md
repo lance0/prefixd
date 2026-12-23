@@ -390,8 +390,8 @@ For a screen that runs for weeks:
   keyboard can leave wall mode and then has the rights of that account.
 - Start the browser in its kiosk mode with the address above, for example
   `chromium --kiosk <address>`. After a prefixd upgrade the page loads itself
-  again, and a browser that is in full screen only through the button leaves it
-  then.
+  again, at most once an hour, and a browser that is in full screen only through
+  the button leaves it then.
 - A sign-in lasts at most 30 days, also while the page is in use. Then the screen
   says **Signed out**. After the next sign-in the browser returns to the wall.
 - Turn off the screen saver and the sleep settings of the computer and of the

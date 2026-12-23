@@ -131,7 +131,7 @@ const NO_RULE = new Map<string, string>([
   ["safelisted", "The address is protected"], ["not_owned", "Not a customer address"], ["no_playbook", "No playbook matches"],
   ["guardrail_rejected", "A limit refused it"], ["paused", "Automation is paused"], ["awaiting_corroboration", "Waiting for another detector"],
   ["failed", "The rule could not be added"], ["conflict", "Conflicts with another rule"], ["dry_run", "Dry run"],
-  ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
+  ["outgoing_only", "The address sends the attack"], ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
 ])
 
 /** For an attack that is in no list of rules while that list is old or missing. */

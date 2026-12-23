@@ -98,6 +98,14 @@ async function pass(milliseconds: number) {
   for (let left = milliseconds; left > 0; left -= 1000) await act(() => vi.advanceTimersByTimeAsync(Math.min(1000, left)))
 }
 
+/** The page was loaded an hour ago. */
+function age() {
+  const now = performance.now.bind(performance)
+  vi.spyOn(performance, "now").mockImplementation(() => now() + 3_600_000)
+}
+
+const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
+
 const title = () => screen.getByRole("heading", { level: 1 })
 const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported/i))
 const exit = () => screen.getByRole("button", { name: "Leave wall mode" })
@@ -204,6 +212,24 @@ describe("what it shows", () => {
     open(WALL.href)
     expect(await screen.findByText("All quiet")).toBeInTheDocument()
     expect(screen.getByText(/^Updated .* ago$/)).toBeInTheDocument()
+  })
+
+  it.each([["rules", "/v1/mitigations"], ["reports", "/v1/events"], ["groups", "/v1/signal-groups"]])("does not say so when the %s never came", async (_, path) => {
+    live = []
+    events = []
+    controller.route("GET", path, () => failure(500))
+    open(WALL.href)
+    await screen.findByText(/not loaded$|could not all be read/)
+    await pass(20_000)
+    expect(screen.getByText(/not loaded$|could not all be read/)).toBeInTheDocument()
+    expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
+  })
+
+  it("says why an outgoing attack has no rule", async () => {
+    live = []
+    controller.route("GET", "/v1/events", () => list("events", [{ ...report("203.0.113.1"), outcome: "outgoing_only" }]))
+    open(WALL.href)
+    expect(await screen.findByRole("region", { name: "Attacks" })).toHaveTextContent("No rule. The address sends the attack")
   })
 
   it("announces a new attack without a rule once", async () => {
@@ -317,10 +343,10 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     expect(router.replace).not.toHaveBeenCalled()
   })
 
-  it("loads the page again once after an upgrade, when the server has the page", async () => {
+  it("loads the page again after an upgrade, when the server has the page", async () => {
     const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
-    const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
-    const first = open(WALL.href)
+    age()
+    open(WALL.href)
     await settled()
     await pass(90_000)
     expect(reload).not.toHaveBeenCalled()
@@ -334,21 +360,25 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     expect(reload).toHaveBeenCalledOnce()
     await pass(180_000)
     expect(reload).toHaveBeenCalledOnce()
+  })
 
-    // The loaded page meets a proxy that answers with the old version for a moment.
-    first.unmount()
-    version("test")
+  // Two servers behind one address can answer with different versions in turn, for good.
+  it("waits with that until the page is an hour old", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
+    controller.route("GET", "/", () => new Response("<!doctype html>"))
     open(WALL.href)
-    version("test")
     await settled()
     version("next")
     await pass(180_000)
+    expect(reload).not.toHaveBeenCalled()
+    age()
+    await pass(61_000)
     expect(reload).toHaveBeenCalledOnce()
   })
 
   it("tries again for a version whose page was not there the first time", async () => {
     const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
-    const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
+    age()
     open(WALL.href)
     await settled()
     version("next")
@@ -375,16 +405,16 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
     const answered = deferred<Response>()
     controller.route("GET", "/", () => answered.promise)
+    age()
     const { unmount } = open(WALL.href)
     await settled()
-    controller.route("GET", "/v1/health", () => json({ status: "ok", version: "next", auth_mode: "credentials" }))
+    version("next")
     await pass(70_000)
     expect(controller.calls("GET", "/")).toHaveLength(1)
     unmount()
     answered.resolve(new Response("<!doctype html>"))
     await pass(1_000)
     expect(reload).not.toHaveBeenCalled()
-    expect(sessionStorage.getItem("prefixd-reloaded-for")).toBeNull()
   })
 
   it("asks again for the screen to stay on when the browser took it back", async () => {

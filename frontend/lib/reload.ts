@@ -4,10 +4,9 @@ export const page = { reload: () => { window.location.reload() } }
 /**
  * Loads the page again, but only once the server has it. Otherwise the browser
  * would show its own error page, and at a screen on a wall nobody tries again.
- * `signal` ends the attempt, also when the server has already answered. `before`
- * runs only when the page will load.
+ * `signal` ends the attempt, also when the server has already answered.
  */
-export async function reloadWhenUp(signal: AbortSignal, before?: () => void): Promise<boolean> {
+export async function reloadWhenUp(signal: AbortSignal): Promise<boolean> {
   try {
     const answer = await fetch(window.location.href, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
 
@@ -19,7 +18,6 @@ export async function reloadWhenUp(signal: AbortSignal, before?: () => void): Pr
   }
 
   if (signal.aborted) return false
-  before?.()
   page.reload()
 
   return true
