@@ -117,7 +117,7 @@ it("discards an in-flight test result when configuration is saved", async () => 
 })
 
 describe("alerting panel options", () => {
-  it.each(["event.not_owned", "event.outgoing_only"])("adds %s globally and removes it from an explicit destination filter", async (event) => {
+  it.each(["event.not_owned", "event.outgoing_only", "attack.unprotected"])("adds %s globally and removes it from an explicit destination filter", async (event) => {
     const saved = [{ ...destinations[0], events: ["mitigation.expired", event] }]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: ["mitigation.created"], revision: "alerting-rev-1" }))
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "alerting-rev-2" }))

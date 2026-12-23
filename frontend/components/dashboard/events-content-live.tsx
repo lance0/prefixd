@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from "react"
 import Link from "next/link"
 import { Eye, Search, Filter, RefreshCw, Download } from "lucide-react"
-import { EVENT_OUTCOME_LABELS, EventOutcomePill, Tag } from "@/components/dashboard/status-pill"
+import { AttackPill, EVENT_OUTCOME_LABELS, EventOutcomePill, Tag } from "@/components/dashboard/status-pill"
 import { EventPortCoverage } from "./event-port-coverage"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -21,7 +21,9 @@ import { downloadCsv } from "@/lib/csv"
 
 /** Every outcome that means the event did not mitigate because it was refused or failed. */
 const REFUSED_OUTCOMES = "guardrail_rejected,safelisted,conflict,failed"
-const NO_FILTERS = { q: "", source: "", vector: "", outcome: "" }
+/** Open attacks without a rule that is certain to be there. */
+const UNPROTECTED = "none,unknown"
+const NO_FILTERS = { q: "", source: "", vector: "", outcome: "", attack: "" }
 
 function validFilter(value: string): boolean {
   return !value.includes("\0") && new TextEncoder().encode(value).length <= 256
@@ -42,7 +44,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
   const [exportError, setExportError] = useState<string | null>(null)
   const exportInFlight = useRef(false)
   const listRef = useRef<HTMLElement>(null)
-  const params = { q: filters.q || undefined, source: filters.source || undefined, vector: filters.vector || undefined, outcome: filters.outcome || undefined }
+  const params = { q: filters.q || undefined, source: filters.source || undefined, vector: filters.vector || undefined, outcome: filters.outcome || undefined, attack: filters.attack || undefined }
   const { data: eventsResp, error, isLoading, mutate } = useEvents({ ...params, limit: 20, cursor: cursors.at(-1) })
   const events = eventsResp?.events
   const currentPage = cursors.length
@@ -181,6 +183,19 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
               <NativeSelectOption key={outcome} value={outcome}>{EVENT_OUTCOME_LABELS[outcome]}</NativeSelectOption>
             ))}
           </NativeSelect>
+          <NativeSelect
+            className="w-full sm:w-56"
+            aria-label="Attack"
+            value={drafts.attack || "all"}
+            onChange={(event) => {
+              const value = event.target.value
+              changeFilter("attack", value === "all" ? "" : value)
+            }}
+          >
+            <NativeSelectOption value="all">All events</NativeSelectOption>
+            <NativeSelectOption value={`all,some,${UNPROTECTED}`}>Open attacks</NativeSelectOption>
+            <NativeSelectOption value={UNPROTECTED}>Open attacks without a rule</NativeSelectOption>
+          </NativeSelect>
           <p className="w-full text-xs text-muted-foreground">
             Events refused before they were stored have no row here; see the{" "}
             <Link href="/audit-log" className="rounded-sm underline hover:text-foreground">audit log</Link>
@@ -254,6 +269,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
                       <TableCell className="min-w-0 p-0 md:px-3 md:py-2">
                         <EventOutcomePill outcome={event.outcome} />
                         <EventPortCoverage event={event} />
+                        {event.attack && <AttackPill attack={event.attack} className="ml-1" />}
                         {event.outcome_reason && (
                           <span className="mt-1 block max-w-40 truncate text-xs text-muted-foreground md:max-w-64" title={event.outcome_reason}>
                             {event.outcome_reason}

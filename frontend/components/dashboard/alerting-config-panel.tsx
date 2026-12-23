@@ -37,6 +37,7 @@ const EVENT_TYPES = [
   "mitigation.expired",
   "event.not_owned",
   "event.outgoing_only",
+  "attack.unprotected",
 ] as const
 
 const DEST_LABELS: Record<DestType, string> = {

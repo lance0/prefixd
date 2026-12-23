@@ -582,6 +582,8 @@ function SourceDialog({
     confidence_mapping: initialConfig?.confidence_mapping ?? {},
     mode,
     match_dimensions: mode === "corroborating" ? matchDims : [],
+    // Set in the file or the API, not here. A corroborating source cannot have it.
+    reports_end: mode === "primary" ? initialConfig?.reports_end : undefined,
   }
 
   const fields = JSON.stringify([name, weight, type, mode, matchDims])

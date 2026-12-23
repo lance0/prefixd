@@ -1,6 +1,6 @@
 import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
-import { EVENT_OUTCOMES, type EventOutcome, type Mitigation, type SignalGroup } from "@/lib/api"
+import { EVENT_OUTCOMES, type Attack, type EventOutcome, type Mitigation, type SignalGroup } from "@/lib/api"
 
 /**
  * Status colour is reserved for state. Every pill pairs a dot (or icon) and a
@@ -132,6 +132,33 @@ export function EventOutcomePill({ outcome }: { outcome?: string | null }) {
   const known = EVENT_OUTCOMES.find((value) => value === outcome) ?? "not_recorded"
 
   return <StatusPill tone={eventOutcomeTone(known)}>{EVENT_OUTCOME_LABELS[known]}</StatusPill>
+}
+
+const ATTACK_ENDS = new Map([
+  ["unban", "by the detector"],
+  ["withdrawal", "by withdrawal"],
+  ["safelist", "by the safelist"],
+  ["setting", "by a setting change"],
+  ["max_age", "at the maximum age"],
+  ["mode", "by a mode change"],
+])
+
+/** An open attack is never shown as healthy: a live rule is not proof of enforcement. */
+export function AttackPill({ attack, className }: { attack: Attack; className?: string }) {
+  if (attack.state === "ended") {
+    return <StatusPill tone="neutral" className={className}>Attack ended {ATTACK_ENDS.get(attack.ended_by ?? "")}</StatusPill>
+  }
+
+  switch (attack.coverage) {
+    case "all":
+      return <StatusPill tone="info" className={className}>Attack open</StatusPill>
+    case "some":
+      return <StatusPill tone="warning" className={className}>Attack open, some rules missing</StatusPill>
+    case "none":
+      return <StatusPill tone="danger" className={className}>Attack open, no rule</StatusPill>
+    default:
+      return <StatusPill tone="danger" className={className}>Attack open, rule unknown</StatusPill>
+  }
 }
 
 interface StatusPillProps {

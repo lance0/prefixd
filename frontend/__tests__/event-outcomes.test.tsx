@@ -4,7 +4,7 @@ import { SWRConfig } from "swr"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { EventOutcomePill, eventOutcomeTone } from "@/components/dashboard/status-pill"
-import { EVENT_OUTCOMES, type Event } from "@/lib/api"
+import { EVENT_OUTCOMES, type Attack, type Event } from "@/lib/api"
 import { json, renderApp, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -122,6 +122,41 @@ describe("event outcomes", () => {
     // The unfiltered page is back; SWR may serve it from cache without a new request.
     await screen.findByRole("link", { name: "203.0.113.10" })
     expect(screen.getByRole("link", { name: "203.0.113.12" })).toBeInTheDocument()
+  })
+
+  it("shows open attacks and why one has no rule, and filters on them", async () => {
+    const attack = { state: "open", rules_refused: 0, rules_live: 1, closes_at: "2026-11-14T06:00:00Z" } as const
+
+    const attacks: [Attack | null, string, string][] = [
+      [{ ...attack, coverage: "all", rule_expires_at: "2026-11-14T00:02:00Z" }, "Attack open", "info"],
+      [{ ...attack, coverage: "some", rules_refused: 1 }, "Attack open, some rules missing", "warning"],
+      [{ ...attack, coverage: "none", rules_live: 0 }, "Attack open, no rule", "danger"],
+      [{ ...attack, state: "unknown", coverage: "unknown" }, "Attack open, rule unknown", "danger"],
+      [{ ...attack, state: "ended", ended_at: "2026-11-14T00:01:00Z", ended_by: "unban" }, "Attack ended by the detector", "neutral"],
+      [null, "", ""],
+    ]
+
+    const events = attacks.map(([value], index) => ({ ...rows[0], event_id: `event-${index}`, attack: value }))
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
+    renderEvents()
+    await screen.findByText("Attack open, no rule")
+    const [, ...shown] = screen.getAllByRole("row")
+
+    for (const [index, [, label, tone]] of attacks.entries()) {
+      if (label) expect(within(shown[index]).getByText(label)).toHaveAttribute("data-tone", tone)
+      else expect(within(shown[index]).queryByText(/Attack/)).not.toBeInTheDocument()
+    }
+
+    fireEvent.click(within(shown[2]).getByRole("button", { name: "View event details" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText("Attack open, no rule")).toBeVisible()
+    expect(dialog.getByText(/^No live rule\./)).toBeVisible()
+    fireEvent.click(dialog.getByRole("button", { name: "Close panel" }))
+
+    await choose(screen.getByRole("combobox", { name: "Attack" }), "Open attacks without a rule")
+    await waitFor(() => expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("attack")).toBe("none,unknown"))
+    await choose(screen.getByRole("combobox", { name: "Attack" }), "Open attacks")
+    await waitFor(() => expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("attack")).toBe("all,some,none,unknown"))
   })
 
   it("maps every outcome to a labeled tone and unknown values to not recorded", () => {

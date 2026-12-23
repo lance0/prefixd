@@ -355,6 +355,28 @@ describe("no-change notices inside edit dialogs", () => {
     expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
   })
 
+  it("keeps reports_end when a source is saved", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: { ...source, reports_end: true } } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    const dialog = await screen.findByRole("dialog", { name: "Edit source: fastnetmon" })
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Weight" }), { target: { value: "2" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    const put = bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body)
+    expect(put.config.sources.fastnetmon).toMatchObject({ weight: 2, reports_end: true })
+  })
+
+  it("names a changed reports_end in the review", () => {
+    const on = { ...correlation(), sources: { fastnetmon: { ...source, reports_end: true } } }
+    const off = { ...correlation(), sources: { fastnetmon: source } }
+    expect(correlationReview(off, on).summary).toEqual(['Source "fastnetmon" now keeps its attacks open until it reports their end.'])
+    expect(correlationReview(on, off).summary).toEqual(['Source "fastnetmon" no longer keeps attacks open. Its open attacks end now.'])
+  })
+
   it("announces no changes inside the adapter edit dialog", async () => {
     renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
     fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" }))

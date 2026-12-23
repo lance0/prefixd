@@ -6,7 +6,7 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import { EventOutcomePill, Tag } from "./status-pill"
+import { AttackPill, EventOutcomePill, Tag } from "./status-pill"
 import { EventPortCoverage } from "./event-port-coverage"
 import { Field, FieldList } from "./field"
 import { ConfidenceBar } from "./confidence-bar"
@@ -143,6 +143,19 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
                   </Link>
                 ))}
               </Field>
+              {event.attack && (
+                <Field label="Attack" className="sm:col-span-2">
+                  <AttackPill attack={event.attack} />
+                  <span className="mt-1 block text-sm tabular-nums">
+                    {event.attack.ended_at
+                      ? `Ended ${formatTime(event.attack.ended_at)}`
+                      : event.attack.rule_expires_at
+                        ? `Next rule deadline ${formatTime(event.attack.rule_expires_at)}`
+                        : "No live rule. Create a manual mitigation if the attack still needs one."}
+                  </span>
+                  {event.attack.rules_refused > 0 && <span className="block text-sm">Rules refused: {event.attack.rules_refused}</span>}
+                </Field>
+              )}
             </FieldList>
 
             <Card>
