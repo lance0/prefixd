@@ -970,6 +970,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
   anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
   information, so it reports promises that nobody handles.
+- **Outage checks target one Compose stack.** `scripts/chaos-test.py` replaces
+  `scripts/chaos-test.sh`. It uses the rendered Compose project and service
+  names, follows `PREFIXD_API`, fails on an ambiguous or mismatched stack,
+  waits for explicit states, restores stopped services on any exit, checks the
+  rustbgpd and GoBGP speaker outages, and withdraws only its own
+  sample-inventory rules.
 
 ### Fixed
 
