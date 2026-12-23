@@ -11631,7 +11631,7 @@ async fn unban_replay_is_keyed_by_pop_postgres_mock_parity() {
                 external_event_id: Some("u-1".into()),
                 victim_ip: "203.0.113.90".into(),
                 target_ids: vec![a, b],
-                deferred_ids: vec![],
+                ..Default::default()
             })
         );
         let found_b = repo
@@ -11668,41 +11668,70 @@ fn atomic_unban_event(id: &str) -> prefixd::domain::AttackEvent {
     )
 }
 
-async fn atomic_unban_targets(
-    ctx: &TestContext,
-) -> Vec<prefixd::domain::PreparedDetectorWithdrawal> {
+/// Two live rules for the victim of `atomic_unban_event`, from the same detector.
+async fn atomic_unban_targets(ctx: &TestContext) -> Vec<prefixd::domain::Mitigation> {
     let mut targets = Vec::new();
-    for prefix in ["203.0.113.90/32", "203.0.113.91/32"] {
-        let m = inventory_mitigation(
-            prefix,
+    for port in [53, 123] {
+        let mut ban = atomic_unban_event(&format!("ban-{port}"));
+        ban.action = "ban".into();
+        ctx.repo.insert_event(&ban).await.unwrap();
+        let mut m = inventory_mitigation(
+            "203.0.113.90/32",
             "atomic-pop",
             jiff::Timestamp::now(),
             MitigationStatus::Active,
         );
+        m.match_criteria.dst_ports = vec![port];
+        m.scope_hash = m.match_criteria.scope_hash_for(m.action_type);
+        m.triggering_event_id = ban.event_id;
+        m.last_event_id = ban.event_id;
         ctx.repo.insert_mitigation(&m).await.unwrap();
         // PostgreSQL timestamps have microsecond precision: use the stored revision.
-        let m = ctx
-            .repo
-            .get_mitigation(m.mitigation_id)
-            .await
-            .unwrap()
-            .unwrap();
-        targets.push(
-            prefixd::domain::prepare_detector_withdrawal(
-                ctx.repo.as_ref(),
-                &m,
-                "alertmanager",
-                "detector",
-                "token:original",
-                "original episode resolution".into(),
-                false,
-                None,
-            )
-            .await
-            .unwrap(),
-        );
+        let stored = ctx.repo.get_mitigation(m.mitigation_id).await.unwrap();
+        targets.push(stored.unwrap());
     }
     targets
+}
+
+async fn begin_atomic_unban(
+    repo: &dyn prefixd::db::RepositoryTrait,
+    event: &prefixd::domain::AttackEvent,
+) -> prefixd::error::Result<prefixd::domain::UnbanCommit> {
+    let clock = prefixd::clock::SystemClock;
+    let terms = prefixd::domain::UnbanTerms {
+        ends: prefixd::domain::ObservedUnban {
+            pop: "atomic-pop".into(),
+            source: event.source.clone(),
+            victim_ip: event.victim_ip.clone(),
+            vector: event.attack_vector(),
+            episode: None,
+            outgoing: false,
+            at: jiff::Timestamp::now(),
+        },
+        actor_type: "detector",
+        actor: "token:original",
+        speaker_delete_required: false,
+        binding: None,
+        attacks: None,
+        clock: &clock,
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    };
+    match repo.begin_unban_plan(event, &terms, None).await? {
+        prefixd::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit),
+        outcome => panic!("the event was stored before: {outcome:?}"),
+    }
+}
+
+fn assert_atomic_intent(
+    request: &prefixd::domain::WithdrawalRequest,
+    rule: &prefixd::domain::Mitigation,
+) {
+    let route = prefixd::domain::mitigation_rule(rule).unwrap();
+    assert_eq!(request.mitigation_id, rule.mitigation_id);
+    assert_eq!(request.rule_json, serde_json::to_string(&route).unwrap());
+    assert_eq!(request.actor, "token:original");
+    assert_eq!(request.reason, "Detector unban: alertmanager");
+    assert_eq!(request.detector_source.as_deref(), Some("alertmanager"));
 }
 
 async fn wait_for_unban_sql_wait(ctx: &TestContext, query: &str) {
@@ -11720,7 +11749,7 @@ async fn wait_for_unban_sql_wait(ctx: &TestContext, query: &str) {
 #[tokio::test]
 async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres() {
     let ctx = TestContext::new().await;
-    let targets = atomic_unban_targets(&ctx).await;
+    atomic_unban_targets(&ctx).await;
     let unrelated = inventory_mitigation(
         "203.0.113.92/32",
         "atomic-pop",
@@ -11749,8 +11778,7 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
     // A populated withdrawal must still validate the entire ownership inventory.
     let refused = atomic_unban_event("populated-corrupt-inventory");
     assert!(
-        ctx.repo
-            .begin_unban(&refused, "atomic-pop", &targets)
+        begin_atomic_unban(ctx.repo.as_ref(), &refused)
             .await
             .is_err()
     );
@@ -11762,7 +11790,8 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
     assert_eq!(count, 0);
     assert!(ctx.repo.pending_withdrawals(None).await.unwrap().is_empty());
 
-    let event = atomic_unban_event("empty-corrupt-inventory");
+    let mut event = atomic_unban_event("empty-corrupt-inventory");
+    event.victim_ip = "203.0.113.99".into();
     let key = serde_json::to_string(&(
         "prefixd:unban",
         "atomic-pop",
@@ -11779,7 +11808,7 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
     let write = {
         let repo = ctx.repo.clone();
         let event = event.clone();
-        tokio::spawn(async move { repo.begin_unban(&event, "atomic-pop", &[]).await })
+        tokio::spawn(async move { begin_atomic_unban(repo.as_ref(), &event).await })
     };
     tokio::time::timeout(EVENT_WAIT, async {
         loop {
@@ -11801,12 +11830,12 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let requests = tokio::time::timeout(EVENT_WAIT, write)
+    let commit = tokio::time::timeout(EVENT_WAIT, write)
         .await
         .unwrap()
         .unwrap()
         .expect("empty unban does not decode unrelated inventory");
-    assert!(requests.is_empty());
+    assert!(commit.requests.is_empty() && commit.targets.is_empty());
     let replay = ctx
         .repo
         .find_unban_replay("atomic-pop", "alertmanager", "empty-corrupt-inventory")
@@ -11994,15 +12023,10 @@ async fn atomic_unban_storage_failure_rolls_back_every_target_postgres() {
     let targets = atomic_unban_targets(&ctx).await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION reject_unban_target() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.mitigation_id = '{}'::uuid THEN RAISE EXCEPTION 'seeded intent failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_unban_target BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_unban_target();",
-        targets[1].request.mitigation_id
+        targets[1].mitigation_id
     ))).execute(&ctx.pool).await.unwrap();
     let event = atomic_unban_event("atomic-failure");
-    assert!(
-        ctx.repo
-            .begin_unban(&event, "atomic-pop", &targets)
-            .await
-            .is_err()
-    );
+    assert!(begin_atomic_unban(ctx.repo.as_ref(), &event).await.is_err());
     assert!(
         ctx.repo
             .find_unban_replay("atomic-pop", "alertmanager", "atomic-failure")
@@ -12011,7 +12035,7 @@ async fn atomic_unban_storage_failure_rolls_back_every_target_postgres() {
             .is_none()
     );
     assert!(ctx.repo.pending_withdrawals(None).await.unwrap().is_empty());
-    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE action = 'unban'")
         .fetch_one(&ctx.pool)
         .await
         .unwrap();
@@ -12020,18 +12044,10 @@ async fn atomic_unban_storage_failure_rolls_back_every_target_postgres() {
         .execute(&ctx.pool)
         .await
         .unwrap();
-    let requests = ctx
-        .repo
-        .begin_unban(&event, "atomic-pop", &targets)
-        .await
-        .unwrap();
-    assert_eq!(requests.len(), 2);
-    for (request, prepared) in requests.iter().zip(&targets) {
-        assert_eq!(request.operation_id, prepared.request.operation_id);
-        assert_eq!(request.rule_json, prepared.request.rule_json);
-        assert_eq!(request.actor, "token:original");
-        assert_eq!(request.reason, "original episode resolution");
-        assert_eq!(request.detector_source.as_deref(), Some("alertmanager"));
+    let commit = begin_atomic_unban(ctx.repo.as_ref(), &event).await.unwrap();
+    assert_eq!(commit.requests.len(), 2);
+    for (request, rule) in commit.requests.iter().zip(&targets) {
+        assert_atomic_intent(request, rule);
     }
 }
 
@@ -12046,13 +12062,12 @@ async fn atomic_unban_cancel_before_commit_rolls_back_postgres() {
         .unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION block_unban_target() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.mitigation_id = '{}'::uuid THEN PERFORM pg_advisory_xact_lock(1886545528, 337301); END IF; RETURN NEW; END $$; CREATE TRIGGER block_unban_target BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION block_unban_target();",
-        targets[1].request.mitigation_id
+        targets[1].mitigation_id
     ))).execute(&ctx.pool).await.unwrap();
     let write = {
         let repo = ctx.repo.clone();
         tokio::spawn(async move {
-            repo.begin_unban(&atomic_unban_event("cancel-before"), "atomic-pop", &targets)
-                .await
+            begin_atomic_unban(repo.as_ref(), &atomic_unban_event("cancel-before")).await
         })
     };
     wait_for_unban_sql_wait(&ctx, "INSERT INTO withdrawal_requests%").await;
@@ -12076,16 +12091,6 @@ async fn atomic_unban_cancel_before_commit_rolls_back_postgres() {
 async fn atomic_unban_cancel_during_commit_keeps_complete_intent_postgres() {
     let ctx = TestContext::new().await;
     let targets = atomic_unban_targets(&ctx).await;
-    let expected: Vec<_> = targets
-        .iter()
-        .map(|t| {
-            (
-                t.request.operation_id,
-                t.request.mitigation_id,
-                t.request.rule_json.clone(),
-            )
-        })
-        .collect();
     let mut blocker = ctx.pool.acquire().await.unwrap();
     sqlx::query("SELECT pg_advisory_lock(1886545528, 337302)")
         .execute(&mut *blocker)
@@ -12097,8 +12102,7 @@ async fn atomic_unban_cancel_during_commit_keeps_complete_intent_postgres() {
     let write = {
         let repo = ctx.repo.clone();
         tokio::spawn(async move {
-            repo.begin_unban(&atomic_unban_event("cancel-commit"), "atomic-pop", &targets)
-                .await
+            begin_atomic_unban(repo.as_ref(), &atomic_unban_event("cancel-commit")).await
         })
     };
     wait_for_unban_sql_wait(&ctx, "COMMIT%").await;
@@ -12127,16 +12131,12 @@ async fn atomic_unban_cancel_during_commit_keeps_complete_intent_postgres() {
     assert_eq!(replay.target_ids.len(), 2);
     let pending = ctx.repo.pending_withdrawals(None).await.unwrap();
     assert_eq!(pending.len(), 2);
-    for (operation, mitigation, rule) in expected {
+    for rule in &targets {
         let stored = pending
             .iter()
-            .find(|p| p.mitigation_id == mitigation)
+            .find(|p| p.mitigation_id == rule.mitigation_id)
             .unwrap();
-        assert_eq!(stored.operation_id, operation);
-        assert_eq!(stored.rule_json, rule);
-        assert_eq!(stored.actor, "token:original");
-        assert_eq!(stored.reason, "original episode resolution");
-        assert_eq!(stored.detector_source.as_deref(), Some("alertmanager"));
+        assert_atomic_intent(stored, rule);
     }
 }
 
@@ -12443,71 +12443,18 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
 }
 
 #[tokio::test]
-async fn atomic_unban_rechecks_the_complete_snapshot_under_the_row_lock() {
-    let ctx = TestContext::new().await;
-    let targets = atomic_unban_targets(&ctx).await;
-    let original = targets[0].expected.clone();
-    for field in [
-        "injection_owner",
-        "action",
-        "expiry",
-        "last_event",
-        "origin_mode",
-    ] {
-        let mut changed = original.clone();
-        match field {
-            "injection_owner" => changed.action_params.injection_owner = "other-owner".into(),
-            "action" => {
-                changed.action_type = prefixd::domain::ActionType::Police;
-                changed.action_params.rate_bps = Some(1_000_000);
-            }
-            "expiry" => changed.expires_at += jiff::SignedDuration::from_secs(60),
-            "last_event" => changed.last_event_id = uuid::Uuid::new_v4(),
-            "origin_mode" => (),
-            _ => unreachable!(),
-        }
-        // Keep updated_at identical: the full snapshot, not the clock, is authoritative.
-        ctx.repo.update_mitigation(&changed).await.unwrap();
-        if field == "origin_mode" {
-            sqlx::query("UPDATE mitigations SET origin_mode = 'enforced' WHERE mitigation_id = $1")
-                .bind(changed.mitigation_id)
-                .execute(&ctx.pool)
-                .await
-                .unwrap();
-        }
-        let error = ctx
-            .repo
-            .begin_unban(
-                &atomic_unban_event("stale-snapshot"),
-                "atomic-pop",
-                &targets,
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.status_code(), StatusCode::CONFLICT, "{field}");
-        assert!(
-            ctx.repo.pending_withdrawals(None).await.unwrap().is_empty(),
-            "{field}"
-        );
-        assert!(
-            ctx.repo
-                .find_unban_replay("atomic-pop", "alertmanager", "stale-snapshot")
-                .await
-                .unwrap()
-                .is_none(),
-            "{field}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn generic_withdrawal_holds_the_mitigation_lock_until_commit() {
     let ctx = TestContext::new().await;
-    let mut targets = atomic_unban_targets(&ctx).await;
-    let mut request = targets.remove(0).request;
-    request.actor_type = "operator".into();
-    request.actor = "operator-original".into();
-    request.detector_source = None;
+    let targets = atomic_unban_targets(&ctx).await;
+    let request = prefixd::domain::WithdrawalRequest::new(
+        &targets[0],
+        false,
+        "operator",
+        "operator-original",
+        "operator review".into(),
+        false,
+    )
+    .unwrap();
     let id = request.mitigation_id;
     let operation = request.operation_id;
     let mut blocker = ctx.pool.acquire().await.unwrap();

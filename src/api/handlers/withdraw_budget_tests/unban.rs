@@ -6,6 +6,15 @@ use serde_json::json;
 use std::sync::atomic::Ordering::SeqCst;
 use tokio::time::timeout;
 
+/// Every rule was withdrawn, none held or kept.
+fn at_once(ids: &[Uuid]) -> UnbanSets {
+    UnbanSets {
+        ids: ids.to_vec(),
+        deferred: false,
+        kept: Vec::new(),
+    }
+}
+
 const SOURCE: &str = "detector";
 const VICTIM: &str = "203.0.113.50";
 
@@ -441,16 +450,14 @@ async fn queued_target_cannot_spend_the_end_reserve() {
     let event_id = stored_unban_event(&f, "end").await;
     let turn = f.state.fence.begin_turn().unwrap();
     let guard = f.state.mitigation_lock.lock().await;
-    let (_, failure) = with_frozen_client(async {
+    let sets = at_once(&ids);
+    let failure = with_frozen_client(async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(13);
         let mut call = std::pin::pin!(complete_unban_targets(
             &f.state,
             event_id,
-            UnbanTargets {
-                ids,
-                requests: vec![request.clone()],
-                deferred: false,
-            },
+            &sets,
+            vec![request.clone()],
             None,
             &turn,
             deadline,
@@ -482,17 +489,15 @@ async fn last_delete_finishing_after_deadline_is_success_with_outcome() {
     let request = saved_withdrawal(&f, ids[0]).await;
     let event_id = stored_unban_event(&f, "end").await;
     f.speaker.block_deletes.store(true, SeqCst);
-    let (completed, failure) = with_frozen_client(async {
+    let sets = at_once(&ids);
+    let failure = with_frozen_client(async {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         let turn = f.state.fence.begin_turn().unwrap();
         let mut call = std::pin::pin!(complete_unban_targets(
             &f.state,
             event_id,
-            UnbanTargets {
-                ids: ids.clone(),
-                requests: vec![request],
-                deferred: false,
-            },
+            &sets,
+            vec![request],
             None,
             &turn,
             deadline,
@@ -510,7 +515,6 @@ async fn last_delete_finishing_after_deadline_is_success_with_outcome() {
         call.await.unwrap()
     })
     .await;
-    assert_eq!(completed, ids);
     assert!(failure.is_none(), "{failure:?}");
     assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
     let row = f.repo.get_mitigation(ids[0]).await.unwrap().unwrap();
@@ -590,21 +594,13 @@ async fn second_target_starts_under_five_seconds_and_finishes_after_deadline() {
         requests.push(saved_withdrawal(&f, *id).await);
     }
     let event_id = stored_unban_event(&f, "end").await;
+    let sets = at_once(&ids);
     let result = with_frozen_client(async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         let turn = f.state.fence.begin_turn().unwrap();
         f.speaker.block_deletes.store(true, SeqCst);
         let mut call = std::pin::pin!(complete_unban_targets(
-            &f.state,
-            event_id,
-            UnbanTargets {
-                ids: ids.clone(),
-                requests,
-                deferred: false,
-            },
-            None,
-            &turn,
-            deadline,
+            &f.state, event_id, &sets, requests, None, &turn, deadline,
         ));
         tokio::select! {
             done = &mut call => panic!("no first delete: {done:?}"),
@@ -647,7 +643,7 @@ async fn second_target_starts_under_five_seconds_and_finishes_after_deadline() {
     })
     .await;
     assert!(result.is_ok(), "{result:?}");
-    let (_, failure) = result.unwrap();
+    let failure = result.unwrap();
     assert!(failure.is_none(), "{failure:?}");
     assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
     assert_eq!(f.speaker.all_deletes(), 2);
@@ -672,17 +668,15 @@ async fn refusal_stays_answer_when_last_delete_finishes_after_deadline() {
         "another live mitigation owns the rule",
     );
     f.speaker.block_deletes.store(true, SeqCst);
-    let (completed, failure) = with_frozen_client(async {
+    let sets = at_once(&ids);
+    let failure = with_frozen_client(async {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         let turn = f.state.fence.begin_turn().unwrap();
         let mut call = std::pin::pin!(complete_unban_targets(
             &f.state,
             event_id,
-            UnbanTargets {
-                ids: ids.clone(),
-                requests: vec![request],
-                deferred: false,
-            },
+            &sets,
+            vec![request],
             Some(refusal),
             &turn,
             deadline,
@@ -700,7 +694,6 @@ async fn refusal_stays_answer_when_last_delete_finishes_after_deadline() {
         call.await.unwrap()
     })
     .await;
-    assert_eq!(completed, ids);
     assert!(
         matches!(failure, Some(PrefixdError::Conflict { .. })),
         "{failure:?}"

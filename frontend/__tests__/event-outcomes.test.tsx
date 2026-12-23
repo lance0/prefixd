@@ -193,7 +193,7 @@ describe("event outcomes", () => {
 
   it("has words for every outcome, offers each in the filter, and reads an unknown one as not recorded", async () => {
     expect(EVENT_OUTCOMES.map((outcome) => outcomeOf({ outcome }).tone)).toEqual([
-      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "warn", "muted",
+      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "muted", "warn", "muted",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     expect(outcomeOf({ outcome: "unban_deferred" })).toMatchObject({ label: "Withdrawal held back", tone: "muted" })
@@ -205,6 +205,32 @@ describe("event outcomes", () => {
     renderEvents()
     const options = within(await screen.findByRole("combobox", { name: "Result" })).getAllByRole<HTMLOptionElement>("option").map(({ value }) => value)
     expect(options).toEqual(expect.arrayContaining([...EVENT_OUTCOMES]))
+  })
+
+  it("shows which rules an end kept for another attack, beside those that it withdrew", async () => {
+    const ids = ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"]
+    const end = { ...base, victim_ip: "203.0.113.60", action: "unban" as const, outcome_reason: null }
+
+    const events: Event[] = [
+      { ...end, event_id: "kept", outcome: "rule_kept", outcome_mitigation_ids: [], kept_mitigation_ids: [ids[0]] },
+      { ...end, event_id: "mixed", outcome: "withdrawn", outcome_mitigation_ids: [ids[0]], kept_mitigation_ids: ids.slice(1) },
+      { ...end, event_id: "none", outcome: "withdrawn", outcome_mitigation_ids: [ids[0]] },
+    ]
+
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
+    renderEvents()
+    let panel = await openReport("kept")
+    expect(rowOf("kept")).toHaveTextContent("Rule kept")
+    expect(panel.getByText("The detector ended the attack. Its rule stays, mostly because another attack still needs it.")).toBeVisible()
+    expect(panel.getByText("Kept rule")).toBeVisible()
+    expect(panel.getByRole("link", { name: ids[0] })).toHaveAttribute("href", `/mitigations/${ids[0]}`)
+    expect(panel.queryByText("Rule")).not.toBeInTheDocument()
+    panel = await openReport("mixed")
+    expect(panel.getByText("Rule")).toBeVisible()
+    expect(panel.getByText("Kept rules")).toBeVisible()
+    expect(ids.map((id) => panel.getByRole("link", { name: id }))).toHaveLength(3)
+    panel = await openReport("none")
+    expect(panel.queryByText(/^Kept rule/)).not.toBeInTheDocument()
   })
 
   it("shows a late report of an ended attack in the history, details and export", async () => {

@@ -143,17 +143,20 @@ export function EventDetailPanel({ event, isOld = false, Title, onClose }: Panel
   const ports = parsePorts(event.top_dst_ports_json)
   // null: the detector sent no source ports; "[]": it sent an empty list.
   const sourcePorts = event.top_src_ports_json == null ? null : parsePorts(event.top_src_ports_json)
-  const rules = event.outcome_mitigation_ids ?? []
+  const linked = [
+    { name: "Rule", ids: event.outcome_mitigation_ids ?? [] },
+    { name: "Kept rule", ids: event.kept_mitigation_ids ?? [] },
+  ].filter(({ ids }) => ids.length > 0)
 
   return (
     <PanelFrame Title={Title} onClose={onClose} title={event.victim_ip} note={<>{event.action === "unban" ? "End of" : "Report of"} {/^[A-Z]{2}/.test(vectorName(event.vector)) ? vectorName(event.vector) : vectorName(event.vector).toLowerCase()} by <bdi>{event.source}</bdi></>}>
       <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={sentence} rest={event.outcome_reason} />
       <dl>
-        {rules.length > 0 ? (
-          <Fact icon={Zap} label={rules.length === 1 ? "Rule" : "Rules"}>
-            {rules.map((id) => <Link key={id} href={`/mitigations/${id}`} className="block rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{id}</Link>)}
+        {linked.map(({ name, ids }) => (
+          <Fact key={name} icon={Zap} label={ids.length === 1 ? name : `${name}s`}>
+            {ids.map((id) => <Link key={id} href={`/mitigations/${id}`} className="block rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{id}</Link>)}
           </Fact>
-        ) : null}
+        ))}
         {event.attack ? <AttackFact attack={event.attack} isOld={isOld} /> : null}
         <PortGaps event={event} />
         <Fact icon={Crosshair} label="Attack">{vectorName(event.vector)}</Fact>

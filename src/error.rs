@@ -736,7 +736,7 @@ pub enum PrefixdError {
     DuplicateEvent {
         detector_source: String,
         external_id: String,
-        outcome: crate::domain::EventOutcomeRecord,
+        outcome: Box<crate::domain::EventOutcomeRecord>,
     },
 
     #[error("JSON serialization error: {0}")]

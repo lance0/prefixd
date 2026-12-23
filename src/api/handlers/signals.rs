@@ -281,7 +281,7 @@ pub struct AlertmanagerAlertResult {
     pub announcement_outcome: Option<AnnouncementOutcome>,
     /// Index in the alerts array
     pub index: usize,
-    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred` or `no_active_mitigation`, or `error`
+    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`, or `error`
     pub status: String,
     /// Event ID created for this alert (if any)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -289,6 +289,9 @@ pub struct AlertmanagerAlertResult {
     /// Mitigation ID affected (if any)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
+    /// Mitigations an unban left as they were; see `EventResponse`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_mitigation_ids: Vec<Uuid>,
     /// Error message (if processing failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -468,6 +471,7 @@ async fn ingest_alertmanager_inner(
                     status: "error".into(),
                     event_id: None,
                     mitigation_id: None,
+                    kept_mitigation_ids: Vec::new(),
                     error: Some(message),
                     code: Some(code),
                     details,
@@ -619,13 +623,14 @@ async fn process_alertmanager_alert(
                 .await
             };
             match unban.await {
-                // `withdrawn`, `unban_deferred` or `no_active_mitigation`, as the unban answered.
+                // `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`, as the unban answered.
                 Ok((_status, Json(resp))) => Ok(AlertmanagerAlertResult {
                     announcement_outcome: resp.announcement_outcome,
                     index,
                     status: resp.status,
                     event_id: Some(resp.event_id),
                     mitigation_id: resp.mitigation_id,
+                    kept_mitigation_ids: resp.kept_mitigation_ids,
                     error: None,
                     code: None,
                     details: None,
@@ -653,6 +658,7 @@ async fn process_alertmanager_alert(
                 status: resp.status,
                 event_id: Some(resp.event_id),
                 mitigation_id: resp.mitigation_id,
+                kept_mitigation_ids: resp.kept_mitigation_ids,
                 error: None,
                 code: None,
                 details: None,
@@ -665,6 +671,7 @@ async fn process_alertmanager_alert(
                 status: "duplicate".to_string(),
                 event_id: None,
                 mitigation_id: None,
+                kept_mitigation_ids: Vec::new(),
                 error: None,
                 code: None,
                 details: None,
@@ -1269,12 +1276,15 @@ pub struct WebhookEventResult {
     pub announcement_outcome: Option<AnnouncementOutcome>,
     /// Position in the payload (0 for single-event adapters, 0..N for root_path).
     pub index: usize,
-    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred` or `no_active_mitigation`, or `error`.
+    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`, or `error`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
+    /// Mitigations an unban left as they were; see `EventResponse`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_mitigation_ids: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Stable machine-readable error code when this event failed; omitted otherwise.
@@ -1487,6 +1497,7 @@ async fn ingest_webhook_inner(
                     status: "error".into(),
                     event_id: None,
                     mitigation_id: None,
+                    kept_mitigation_ids: Vec::new(),
                     error: Some(message),
                     code: Some(code),
                     details: None,
@@ -1503,6 +1514,7 @@ async fn ingest_webhook_inner(
                     status: "error".into(),
                     event_id: None,
                     mitigation_id: None,
+                    kept_mitigation_ids: Vec::new(),
                     error: Some(format!(
                         "adapter '{}': an unban from an HMAC adapter needs \
                          fields.source_id to resolve to an ID",
@@ -1525,6 +1537,7 @@ async fn ingest_webhook_inner(
                             status: resp.status,
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
+                            kept_mitigation_ids: resp.kept_mitigation_ids,
                             error: None,
                             code: None,
                             details: None,
@@ -1544,6 +1557,7 @@ async fn ingest_webhook_inner(
                             status: "error".into(),
                             event_id: None,
                             mitigation_id: None,
+                            kept_mitigation_ids: Vec::new(),
                             error: Some(e.public_message()),
                             code: Some(code),
                             details: None,
@@ -1570,6 +1584,7 @@ async fn ingest_webhook_inner(
                             status: resp.status,
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
+                            kept_mitigation_ids: resp.kept_mitigation_ids,
                             error: None,
                             code: None,
                             details: None,
@@ -1586,6 +1601,7 @@ async fn ingest_webhook_inner(
                             status: "duplicate".into(),
                             event_id: None,
                             mitigation_id: None,
+                            kept_mitigation_ids: Vec::new(),
                             error: None,
                             code: None,
                             details: None,
@@ -1605,6 +1621,7 @@ async fn ingest_webhook_inner(
                             status: "error".into(),
                             event_id: None,
                             mitigation_id: None,
+                            kept_mitigation_ids: Vec::new(),
                             error: Some(e.public_message()),
                             code: Some(code),
                             details: ErrorResponse::from_error(&e).details,

@@ -860,6 +860,8 @@ export interface Event {
   outcome?: EventOutcome
   outcome_reason?: string | null
   outcome_mitigation_ids?: string[]
+  /** Rules that an unban left as they were. Absent for none. */
+  kept_mitigation_ids?: string[]
   /** Destination admission gaps. Null or absent means not recorded. */
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
@@ -900,7 +902,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "attack_already_ended", "unban_deferred", "paused", "not_recorded",
+  "no_active_mitigation", "attack_already_ended", "unban_deferred", "rule_kept", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]

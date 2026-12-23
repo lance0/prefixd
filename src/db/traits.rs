@@ -86,7 +86,7 @@ pub enum LiveRules {
 
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, sqlx::FromRow)]
 pub struct UnbanReplay {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
@@ -96,6 +96,13 @@ pub struct UnbanReplay {
     /// The targets it deferred or found already deferred (ADR 036); empty for
     /// unbans stored before that migration.
     pub deferred_ids: Vec<Uuid>,
+    /// The rules it left untouched for another attack (ADR 045). This is also
+    /// the marker that selects the replay, whatever the settings are now:
+    /// `None` was decided the ADR 036 way, `Some`, even empty, the ADR 045 way.
+    pub kept_ids: Option<Vec<Uuid>>,
+    /// The deferral of each `deferred_ids` entry, in the same order. Empty
+    /// without `kept_ids`.
+    pub deferred_operation_ids: Vec<Uuid>,
 }
 
 /// Return value for `delete_expired_corroborating_signals`.
@@ -492,39 +499,21 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
         targets: &[Uuid],
     ) -> Result<()>;
-    /// Commit the unban and every accepted immutable intent atomically, before
-    /// any speaker call. Cancellation or failure cannot leave a partial set.
-    async fn begin_unban(
-        &self,
-        event: &AttackEvent,
-        pop: &str,
-        targets: &[crate::domain::PreparedDetectorWithdrawal],
-    ) -> Result<Vec<WithdrawalRequest>>;
-    /// Commit the unban's event, its immediate withdrawal intents and its
-    /// in-hold deferrals in one transaction at the injected clock (ADR 036).
-    /// `target_ids` is every committed target in selection order, so a replay
-    /// reads only this event's stored decision. A deferral target that already
-    /// has an immutable pending request is not deferred: the existing request
-    /// is returned in `requests` instead. The replay key is checked again under
-    /// the transaction's advisory lock and before any write: a plan whose event
-    /// committed in between returns `AlreadyRecorded`. `guard`, when the ingest
-    /// path passes it, is entered after the writes and immediately before
-    /// COMMIT; a controller that lost the fence since preparation commits nothing.
-    /// The same transaction ends the open attacks that `ends` selects (ADR 045).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Commit one prepared unban plan under the injected clock and fence epoch"
-    )]
+    /// Decide one unban and commit its event, its immediate withdrawal intents,
+    /// its in-hold deferrals (ADR 036) and the ends of its attacks (ADR 045) in one
+    /// transaction, before any speaker call. The replay key is locked first: an
+    /// event that committed since the caller's lookup returns `AlreadyRecorded`.
+    /// Then the selected rules are locked in one order and the selection is read
+    /// again. A rule that joined it during the wait starts the attempt over, until
+    /// `terms.deadline`. A target with an immutable pending request is not
+    /// deferred: that request is returned in `requests` instead. `guard`, when the
+    /// ingest path passes it, is entered after the writes and immediately before
+    /// COMMIT; a controller that lost the fence since then commits nothing.
     async fn begin_unban_plan(
         &self,
         _event: &AttackEvent,
-        _pop: &str,
-        _targets: &[crate::domain::PreparedDetectorWithdrawal],
-        _deferrals: &[crate::domain::PreparedDetectorDeferral],
-        _target_ids: &[Uuid],
-        _now: Timestamp,
+        _terms: &crate::domain::UnbanTerms<'_>,
         _guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
-        _ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
         Err(crate::error::PrefixdError::Internal(
             "deferred detector unbans are unsupported by this repository".into(),

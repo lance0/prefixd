@@ -771,7 +771,11 @@ can receive the script's events is upgraded.
    `fastnetmon` created, comparing the address in canonical form, and answers
    `withdrawn` with their IDs. With none left it answers
    `no_active_mitigation`, which the script logs as `NO_MITIGATION` and treats
-   as done. If a delete fails or its outcome is unknown, prefixd answers
+   as done. While any source has
+   [`reports_end`](../../reference/configuration.md#open-attacks) on, a rule that
+   an open attack of another source still lists stays, and an unban that withdrew
+   nothing else answers `rule_kept`; the script logs that as `NO_MITIGATION
+   (202, status=rule_kept)` and is done too. If a delete fails or its outcome is unknown, prefixd answers
    `503` with the withdrawal intent recorded; the script resends the same
    event, and prefixd reuses the pending intent. If a gateway loses a
    successful withdrawal response, resending the same ID returns `202
@@ -780,7 +784,8 @@ can receive the script's events is upgraded.
    explicitly `incoming`; if another source extended the rule, the triggering
    event decides. Rows from before the upgrade or without a direction
    withdraw as usual, and an unban that selects an exact episode by event UUID
-   bypasses this check. See
+   bypasses this check. So does an unban with the ban's own `event_id` while
+   `reports_end` is on for the source; the bundled script never reuses an ID. See
    [outgoing reports](../../reference/api.md#outgoing-reports). An incoming
    or absent unban direction withdraws as before.
 
