@@ -141,8 +141,8 @@ function modeOf({ status, mode }: HealthResponse): [string, string] {
 
 const SIGN_IN = new Map([
   ["credentials", ["Accounts and tokens", "Everybody signs in, and each program has a token."]],
-  ["mtls", ["Client certificates", "There are no accounts and no tokens."]],
-  ["none", ["Off", "Everybody who reaches it can do everything."]],
+  ["mtls", ["Client certificates", "Accounts and tokens are not used."]],
+  ["none", ["Off", "Everybody who reaches it can change rules and settings."]],
 ])
 
 /** Which one it is, and what it is allowed to do. */
@@ -184,7 +184,7 @@ function leaseOf(speaker: HealthResponse["speaker"]): [string, string] {
 
   switch (speaker.lease?.state) {
     case undefined:
-      return ["None", "Rules stay on the speaker when the controller stops, also after their end."]
+      return ["None", "Rules can stay on the speaker when the controller stops, also after their end."]
     case "none":
       return ["None yet", "The controller has not taken one."]
     case "live":

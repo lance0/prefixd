@@ -209,7 +209,7 @@ function Access() {
         {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
         {!people.data ? (people.error ? <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
           : sorted.length === 0 ? <EmptyState title="No operators configured" description="Create an operator account to give someone access to this dashboard." />
-            : shownPeople.length === 0 ? <EmptyState title={show === "idle" && q === "" ? "Everybody signed in within 30 days" : "No person matches"} />
+            : shownPeople.length === 0 ? <EmptyState title={show === "idle" && q === "" ? "No account was unused for 30 days" : "No person matches"} />
               : (
                 <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>
                   {(limit) => (
@@ -385,7 +385,7 @@ function TokenRows({ rows: all, isSearch, isIdleList, tokens: { now, isOld }, se
 
   return (
     <>
-      {all.length === 0 ? <EmptyState title={isIdleList ? "Every working token was used within 30 days" : "No token matches"} /> : rows.length === 0 ? <EmptyState title="No token works any more" description="All of them are revoked." /> : (
+      {all.length === 0 ? <EmptyState title={isIdleList ? "No working token was unused for 30 days" : "No token matches"} /> : rows.length === 0 ? <EmptyState title="No token works any more" description="All of them are revoked." /> : (
         <Paged what="tokens" ids={rows.map(({ token }) => token.token_id)}>
           {(limit) => (
             <>

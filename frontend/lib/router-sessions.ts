@@ -109,7 +109,7 @@ export function routersVerdict({ verdict, enabled, up, disabled }: RouterSession
     case "unsupported":
       return { tone: "muted", lead: "This speaker can't tell which routers are connected", rest: "Look at the routers themselves." }
     case "unknown":
-      return { tone: "warn", lead: "Whether the routers are connected is not known", rest: "The speaker was not asked, or did not answer in time." }
+      return { tone: "warn", lead: "Whether the routers are connected is not known", rest: "The controller did not say why. Look at the routers themselves." }
     case "error":
       return { tone: "bad", lead: "The routers could not be read", rest: "The page tries again by itself." }
   }
