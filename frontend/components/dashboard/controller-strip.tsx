@@ -291,7 +291,7 @@ export function WarningText({ serious, lead, rest }: Warning) {
   return <><strong className={cn("font-medium", serious ? "text-destructive" : "text-warning")}>{lead}</strong>{rest ? <> {rest}</> : null}</>
 }
 
-/** One line under the top bar on every page: the most serious warning, and how many more there are. */
+/** Never hide unrestricted access behind the list of other warnings. */
 export function ControllerStrip() {
   const [first, ...others] = useWarnings()
 
@@ -300,22 +300,24 @@ export function ControllerStrip() {
   // Said, but not shown: a line that comes and goes would move the page with every load.
   if (first.id === "checking") return <p role="status" aria-label="Controller warning" className="sr-only">{first.lead}</p>
 
+  const auth = others.find(({ id }) => id === "auth")
+  const more = auth ? others.filter((warning) => warning !== auth) : others
   const Icon = first.serious ? TriangleAlert : CircleAlert
 
   return (
     <div className={cn("flex items-start justify-between gap-x-4 border-t px-4 py-2 max-md:flex-wrap lg:px-6", first.serious ? "bg-destructive/10" : "bg-warning/10")}>
       <p role="status" aria-label="Controller warning" className="flex min-w-0 gap-2.5 text-pretty wrap-anywhere">
         <Icon aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0", first.serious ? "text-destructive" : "text-warning")} />
-        <span><WarningText key={first.id} {...first} /></span>
+        <span><WarningText key={first.id} {...first} />{auth ? <span className="block"><WarningText {...auth} /></span> : null}</span>
       </p>
-      {others.length > 0 ? (
+      {more.length > 0 ? (
         <Popover>
           <PopoverTrigger className="shrink-0 rounded-sm underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground max-md:min-h-9 max-md:pl-6.5">
-            {others.length} more {others.length === 1 ? "warning" : "warnings"}
+            {more.length} more {more.length === 1 ? "warning" : "warnings"}
           </PopoverTrigger>
           <PopoverContent aria-label="More warnings">
             <ul className="grid gap-3">
-              {others.map((warning) => <li key={warning.id} className="wrap-anywhere"><WarningText {...warning} /></li>)}
+              {more.map((warning) => <li key={warning.id} className="wrap-anywhere"><WarningText {...warning} /></li>)}
             </ul>
           </PopoverContent>
         </Popover>

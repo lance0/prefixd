@@ -24,6 +24,7 @@ const back = { href: "/mitigations", label: "Rules" }
 function Rule({ mitigation, isOld, onRetry }: { mitigation: Mitigation; isOld: boolean; onRetry: (() => void) | null }) {
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
   const row = useRuleRow(mitigation, isOld)
+  const history = mitigationTargetHref(mitigation)
   const refresh = useRefreshRule(mitigation.mitigation_id)
   const attack = useAttackRates(HOUR).attacks.find(({ key }) => key === attackKey(mitigation)) ?? null
 
@@ -31,7 +32,7 @@ function Rule({ mitigation, isOld, onRetry }: { mitigation: Mitigation; isOld: b
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <PageHeader
         back={back}
-        title={<Link href={mitigationTargetHref(mitigation)} className="rounded-sm font-mono break-all hover:underline">{mitigation.victim_ip}</Link>}
+        title={history ? <Link href={history} className="rounded-sm font-mono break-all hover:underline">{row.address}</Link> : <span className="font-mono break-all">{row.address}</span>}
         meta={
           <>
             <span className="flex items-center gap-2"><StatusDot tone={row.tone} /><StatusWord row={row} /></span>

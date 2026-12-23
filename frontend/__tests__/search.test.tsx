@@ -213,4 +213,97 @@ describe("search", () => {
     fireEvent.change(field(), { target: { value: event.victim_ip } })
     expect(await screen.findByText(words, { exact: false })).toBeInTheDocument()
   })
+
+  it("shows a source-only rule with the target that the lists use, without an address history link", async () => {
+    const sourceOnly: Mitigation = { ...mitigation, victim_ip: "any", dst_prefix: "", src_prefix: "198.51.100.0/24" }
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [sourceOnly], count: 1, next_cursor: null, has_more: false }))
+    controller.route("GET", "/v1/events", () => json({ events: [], count: 0, next_cursor: null, has_more: false }))
+    const { router } = renderApp(<Search open onOpenChange={vi.fn()} />)
+
+    fireEvent.change(field(), { target: { value: "cust-acme" } })
+    const option = await screen.findByRole("option", { name: /198\.51\.100\.0\/24 → any/ })
+    expect(screen.queryByText(/Everything about/)).not.toBeInTheDocument()
+    fireEvent.click(option)
+    expect(router.push).toHaveBeenCalledWith(`/mitigations/${sourceOnly.mitigation_id}`)
+  })
+
+  it("offers all rules and reports with the encoded search text when more may match", async () => {
+    const rules = Array.from({ length: 5 }, (_, index) => ({
+      ...mitigation,
+      mitigation_id: `00000000-0000-4000-8000-00000000000${index}`,
+    }))
+    const reports = Array.from({ length: 5 }, (_, index) => ({
+      ...event,
+      event_id: `00000000-0000-4000-8000-00000000010${index}`,
+    }))
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: rules, count: 5, next_cursor: "next", has_more: true }))
+    controller.route("GET", "/v1/events", () => json({ events: reports, count: 5, next_cursor: "next", has_more: true }))
+    const { router } = renderApp(<Search open onOpenChange={vi.fn()} />)
+    const query = "cust & co"
+
+    fireEvent.change(field(), { target: { value: query } })
+    const allRules = await screen.findByRole("option", { name: `All rules for ${query}` })
+    const allReports = await screen.findByRole("option", { name: `All reports for ${query}` })
+    fireEvent.click(allRules)
+    expect(router.push).toHaveBeenCalledWith("/mitigations?status=all&q=cust%20%26%20co")
+    fireEvent.click(allReports)
+    expect(router.push).toHaveBeenCalledWith("/events?q=cust%20%26%20co")
+  })
+
+  it("does not offer all matches when the search failed", async () => {
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: "next", has_more: true }))
+    controller.route("GET", "/v1/events", () => json({ events: [event], count: 1, next_cursor: "next", has_more: true }))
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+
+    fireEvent.change(field(), { target: { value: "cust-acme" } })
+    expect(await screen.findByRole("option", { name: "All rules for cust-acme" })).toBeInTheDocument()
+    expect(await screen.findByRole("option", { name: "All reports for cust-acme" })).toBeInTheDocument()
+    controller.route("GET", "/v1/mitigations", () => failure(503))
+    controller.route("GET", "/v1/events", () => failure(503))
+    fireEvent.focus(window)
+    expect(await screen.findByText("Rules and Reports could not be searched. There may be matches.")).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /^All (rules|reports) for / })).not.toBeInTheDocument()
+  })
+
+  it("does not offer all matches when there are no more", async () => {
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }))
+    controller.route("GET", "/v1/events", () => json({ events: [event], count: 1, next_cursor: null, has_more: false }))
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+
+    fireEvent.change(field(), { target: { value: "cust-acme" } })
+    expect(await screen.findByText("active")).toBeInTheDocument()
+    expect(await screen.findByText(event.victim_ip)).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /^All (rules|reports) for / })).not.toBeInTheDocument()
+  })
+
+  it("offers all matches when the count is unknown", async () => {
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: null }))
+    controller.route("GET", "/v1/events", () => json({ events: [event], count: 1, next_cursor: null }))
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+
+    fireEvent.change(field(), { target: { value: "cust-acme" } })
+    expect(await screen.findByRole("option", { name: "All rules for cust-acme" })).toBeInTheDocument()
+    expect(await screen.findByRole("option", { name: "All reports for cust-acme" })).toBeInTheDocument()
+  })
+
+  it("keeps the marked reports line when rules arrive after reports", async () => {
+    const rules = deferred<Response>()
+    const reports = deferred<Response>()
+    controller.route("GET", "/v1/mitigations", () => rules.promise)
+    controller.route("GET", "/v1/events", () => reports.promise)
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+
+    fireEvent.change(field(), { target: { value: event.event_id } })
+    await waitFor(() => expect(controller.calls("GET", "/v1/events")).toHaveLength(1))
+    reports.resolve(json({ events: [event], count: 1, next_cursor: null, has_more: false }))
+    await settle()
+    const report = await screen.findByRole("option", { name: /198\.51\.100\.7/ })
+    await waitFor(() => expect(report).toHaveAttribute("data-highlighted"))
+
+    rules.resolve(json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }))
+    await settle()
+    expect(await screen.findByRole("option", { name: /203\.0\.113\.10/ })).toBeInTheDocument()
+    expect(screen.getAllByRole("option")[0]).toBe(report)
+    expect(report).toHaveAttribute("data-highlighted")
+  })
 })

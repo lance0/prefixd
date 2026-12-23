@@ -118,7 +118,7 @@ function AddByHand({ canBlackhole }: { canBlackhole: boolean }) {
 function Rules() {
   const { values, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
   const router = useRouter()
-  const { canWithdraw, isAdmin } = usePermissions()
+  const { canWithdraw, isAdmin, role } = usePermissions()
   const { context } = useNowView()
   const names = useNames()
   const { attacks } = useAttackRates(HOUR)
@@ -158,7 +158,7 @@ function Rules() {
     >
       <PageHeader
         title="Rules"
-        note="What prefixd limits, drops or marks, the newest first. Routers do not report whether they apply a rule."
+        note={<>What prefixd limits, drops or marks, the newest first. Routers do not report whether they apply a rule.{role === "viewer" ? " Only an operator or admin can add or change rules." : null}</>}
         actions={<>{canWithdraw ? <AddByHand canBlackhole={isAdmin} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
       />
       <Filters onClear={isFiltered ? clear : null}>

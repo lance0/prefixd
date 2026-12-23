@@ -63,6 +63,10 @@ export const ENDED: RuleState = { id: "ended", group: "ended", line: "none", pro
 
 const built = new WeakMap<Mitigation, { state: RuleState; names: Names; row: RuleRow }>()
 
+export function ruleAddress({ victim_ip, src_prefix }: Pick<Mitigation, "victim_ip" | "src_prefix">): string {
+  return victim_ip === "any" ? `${src_prefix} → any` : victim_ip
+}
+
 /** The same object as long as nothing about the rule changed, so that its row is not drawn again. */
 export function ruleRow(mitigation: Mitigation, state: RuleState, names: Names): RuleRow {
   const last = built.get(mitigation)
@@ -71,7 +75,7 @@ export function ruleRow(mitigation: Mitigation, state: RuleState, names: Names):
   const own = names.byAddress.get(mitigation.victim_ip)
 
   const row: RuleRow = {
-    id: mitigation.mitigation_id, address: mitigation.victim_ip === "any" ? `${mitigation.src_prefix} → any` : mitigation.victim_ip, mitigation, state, tone: toneOf(state), label: LABELS[state.id],
+    id: mitigation.mitigation_id, address: ruleAddress(mitigation), mitigation, state, tone: toneOf(state), label: LABELS[state.id],
     customer: names.byId.get(mitigation.customer_id ?? "") ?? own?.customer ?? null,
     service: names.byId.get(`${mitigation.customer_id} ${mitigation.service_id}`) ?? own?.service ?? null,
     start: Date.parse(mitigation.created_at),
