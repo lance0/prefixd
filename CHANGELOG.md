@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
+  Accept `attack_already_ended` as a successful response and event outcome.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that
@@ -1014,6 +1016,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A late ban no longer creates or extends a rule after its matching unban
+  arrived first, including when the ban was waiting for a withdrawal.
 - Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
 - Detector unbans release the rule lock between saved withdrawals and before
   refusal audits. Each withdrawal limits database reads and write preparation

@@ -4,6 +4,8 @@
 //! and is answered as such.
 
 use super::*;
+#[cfg(all(test, feature = "test-utils"))]
+mod postgres;
 use crate::bgp::{BlackholeSpeaker, FlowSpecReader};
 use crate::domain::MitigationStatus;
 use crate::observability::metrics::METRICS_TEST_LOCK;

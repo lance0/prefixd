@@ -104,6 +104,26 @@ impl AuditEntry {
         }
     }
 
+    pub(crate) fn attack_already_ended(
+        event: &crate::domain::AttackEvent,
+        actor: (ActorType, &str),
+        unban: Option<Uuid>,
+    ) -> Self {
+        Self::new(
+            actor.0,
+            Some(actor.1.into()),
+            event.outcome.outcome.as_str(),
+            Some("event"),
+            Some(event.event_id.to_string()),
+            serde_json::json!({
+                "source": event.source,
+                "victim_ip": event.victim_ip,
+                "unban_event_id": unban,
+                "reason": event.outcome.outcome_reason,
+            }),
+        )
+    }
+
     /// Create entry for event ingestion
     pub fn event_ingested(source: &str, event_id: Uuid, victim_ip: &str, vector: &str) -> Self {
         Self::new(

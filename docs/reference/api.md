@@ -363,7 +363,7 @@ Content-Type: application/json
 | `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. `0` reports fragments or unknown ports, never a rule port. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
-| `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
+| `event_id` | string | no | Use one ID per attack: if only the end was stored, reusing its ID for the same source, POP and destination within 24 hours suppresses the new ban. A ban's ID deduplicates retries per source. A repeated unban ID on the same POP reuses its original targets |
 | `raw_details` | JSON | no | Detector payload for forensics; `_prefixd` is reserved |
 
 #### Outgoing reports
@@ -504,8 +504,20 @@ the same ID cannot add them. If all rules are still pending, retry
 
 Ban deduplication is per source and external `event_id`. An `outgoing_only`
 resend on the original POP returns the original `202` without another alert.
-Otherwise a final outcome or
-any durably admitted mitigation returns `409` on resend. That response adds
+A ban whose matching unban was already stored returns `202` with status
+`attack_already_ended`, `reason: "matching unban already received"` and no
+mitigation IDs. A resend gets the same answer. This includes retries of
+unfinished bans with no admitted rule. The match uses a nonempty ID, source,
+POP and canonical destination. The unban can precede the original ban receipt
+by at most 24 hours. A retry also stops if an unban already closed that
+stored attack, even with a different ID or no ID. Paused and outgoing-only
+reports keep their own answers.
+This applies on every ingest route, even in dry-run and with `reports_end`
+off. The report creates or extends no rule and contributes to no signal group.
+Alertmanager and webhook envelopes count it as processed, not failed.
+
+Otherwise a final outcome or any durably admitted mitigation returns `409`
+on resend. That response adds
 `event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
@@ -1156,8 +1168,9 @@ sequentially through validation, deduplication, policy evaluation, event
 storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
 `status` is the event response status: `accepted`, `extended`,
-`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration` or
-`rejected`. A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
+`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration`,
+`attack_already_ended`, `paused`, `outgoing_only`, an unban status or `rejected`.
+A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
 
 **Response (all accepted — 202):**
 
@@ -1372,6 +1385,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `no_playbook` | No playbook matched the event, or the matching playbook has no usable step |
 | `not_owned` | The destination is not in the inventory |
 | `outgoing_only` | [Outgoing report](#outgoing-reports) stored without a destination rule |
+| `attack_already_ended` | A detector end was already stored. No rule was created or extended. The audit names the ban and, for a matching ID, the unban |
 | `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its effective source count or confidence threshold at ingestion, with the reason in `outcome_reason` and no mitigation. Final for this event ID; a later event that meets the thresholds has its own outcome |
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
@@ -3089,6 +3103,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
 | `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation created or extended, and `reason` names the failed comparisons |
+| `attack_already_ended` | The resolve for this fingerprint, `startsAt` and destination was already stored. A new start time identifies a new firing |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
@@ -6236,6 +6251,9 @@ This endpoint is unauthenticated on the API listener, for trusted-network
 scrapes. Default Compose does not publish that listener; nginx and the dashboard
 proxy do not forward metrics. Prometheus scrapes `prefixd:8080` internally.
 See [monitoring access](../how-to/deployment.md#monitoring).
+
+`prefixd_attack_already_ended_total` counts confirmed `attack_already_ended`
+decisions without labels. A resend does not increment it.
 
 `prefixd_outgoing_only_total` counts newly stored [outgoing-only bans](#outgoing-reports)
 without labels. A resend does not increment it. A lost database reply at

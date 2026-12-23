@@ -1054,16 +1054,17 @@ sources:
 - Turn it on only for a source that sends an unban or a resolve. Otherwise each
   attack stays open until its [maximum age](#timers). Alertmanager needs
   `send_resolved: true`, which prefixd cannot see.
-- A ban opens an attack only if it has an event ID and is neither recorded
-  during a pause nor outgoing only. Bans stored before the setting was on open
-  none.
+- A ban needs an event ID to open an attack. Paused, outgoing-only and
+  `attack_already_ended` reports open none. Neither do bans stored before
+  the setting was on.
 - An attack ends with the detector's unban or resolve, when a person withdraws
   its last live rule, when a safelist entry covers the address, when the setting
   is turned off, at the maximum age, or when the controller restarts in the
   other operation mode. An ended attack never opens again.
-- An end covers every stored ban it applies to, also one whose answer is still
-  missing. An end with the same event ID and address as a ban that arrives up to 24
-  hours later closes that attack from the start.
+- An unban covers every stored attack it selects, including one whose answer
+  is still missing. Even with this setting off, a matching unban received up
+  to 24 hours before the ban prevents it from creating or extending a rule.
+  See [late detector reports](../how-to/upgrading.md#late-detector-reports).
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at

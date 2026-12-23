@@ -193,10 +193,11 @@ describe("event outcomes", () => {
 
   it("has words for every outcome, offers each in the filter, and reads an unknown one as not recorded", async () => {
     expect(EVENT_OUTCOMES.map((outcome) => outcomeOf({ outcome }).tone)).toEqual([
-      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "warn", "muted",
+      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "warn", "muted",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     expect(outcomeOf({ outcome: "unban_deferred" })).toMatchObject({ label: "Withdrawal held back", tone: "muted" })
+    expect(outcomeOf({ outcome: "attack_already_ended" })).toMatchObject({ label: "Attack already ended", tone: "muted", sentence: "The attack had already ended, so this report added no rule." })
     expect(outcomeOf({ outcome: "something_new" as "failed" })).toBe(OUTCOMES.not_recorded)
     // A rule that was added is no proof of enforcement, so nothing here may look good.
     expect(Object.values(OUTCOMES).map(({ tone }) => tone)).not.toContain("ok")
@@ -204,6 +205,23 @@ describe("event outcomes", () => {
     renderEvents()
     const options = within(await screen.findByRole("combobox", { name: "Result" })).getAllByRole<HTMLOptionElement>("option").map(({ value }) => value)
     expect(options).toEqual(expect.arrayContaining([...EVENT_OUTCOMES]))
+  })
+
+  it("shows a late report of an ended attack in the history, details and export", async () => {
+    const late: Event = {
+      ...base, event_id: "late", victim_ip: "203.0.113.50", outcome: "attack_already_ended",
+      outcome_reason: "matching unban already received", outcome_mitigation_ids: [],
+    }
+
+    controller.route("GET", "/v1/events", () => json({ events: [late], count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport("late")
+    expect(rowOf("late")).toHaveTextContent("Attack already ended")
+    expect(panel.getByText("The attack had already ended, so this report added no rule.")).toBeInTheDocument()
+    expect(panel.getByText("matching unban already received")).toBeInTheDocument()
+
+    const row = Object.fromEntries(reportCsvRow(late).map((value, index) => [REPORT_CSV[index], value]))
+    expect(row).toMatchObject({ outcome: "attack_already_ended", outcome_reason: "matching unban already received" })
   })
 
   it("shows what an address sends for an outgoing attack, and that it has no rule on purpose", async () => {

@@ -224,9 +224,9 @@ pub struct EventResponse {
     pub event_id: Uuid,
     /// External event ID from the detector
     pub external_event_id: Option<String>,
-    /// Processing status
+    /// Processing status, including `attack_already_ended` for a late ban.
     pub status: String,
-    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// Why an attack already ended, unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
     /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -2397,7 +2397,10 @@ async fn handle_ban_with_adapter(
         Ok((_, Json(response))) => {
             response.mitigation_ids.is_empty()
                 && !trace.paused
-                && response.status != "outgoing_only"
+                && !matches!(
+                    response.status.as_str(),
+                    "outgoing_only" | "attack_already_ended"
+                )
         }
         Err(AppError(error)) => {
             trace.retired.is_none()
@@ -2676,11 +2679,11 @@ async fn finish_paused_ban(
     ))
 }
 
-fn outgoing_answer(event: AttackEvent) -> (StatusCode, Json<EventResponse>) {
+fn recorded_ban_answer(event: AttackEvent) -> (StatusCode, Json<EventResponse>) {
     let mut response = EventResponse::new(
         event.event_id,
         event.external_event_id,
-        "outgoing_only",
+        event.outcome.outcome.as_str(),
         None,
     );
     response.reason = event.outcome.outcome_reason;
@@ -2716,12 +2719,16 @@ async fn admit_ban(
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
-    let (automation, previous) = repo
-        .begin_ban_admission(
-            &state.settings.pop,
-            &input.source,
-            input.external_event_id.as_deref(),
-        )
+    let mut input = input;
+    input.ingested_at = Utc::now();
+    input.ban_admission_pop = Some(state.settings.pop.clone());
+    let crate::db::BanAdmission {
+        control: automation,
+        previous,
+        end,
+        outgoing,
+    } = repo
+        .begin_ban_admission(&state.settings.pop, &input)
         .await
         .map_err(AppError)?;
     let retry = previous.is_some();
@@ -2736,14 +2743,13 @@ async fn admit_ban(
                 "ban event belongs to another POP; retry on its original POP or use a new event ID for a separate admission",
             )));
         }
-        if event.outcome.outcome == EventOutcome::OutgoingOnly {
-            return Ok(outgoing_answer(event));
-        }
-        if !matches!(
+        if matches!(
             event.outcome.outcome,
-            EventOutcome::NotRecorded | EventOutcome::Failed
-        ) || !event.outcome.outcome_mitigation_ids.is_empty()
-        {
+            EventOutcome::OutgoingOnly | EventOutcome::AttackAlreadyEnded
+        ) {
+            return Ok(recorded_ban_answer(event));
+        }
+        if !event.recoverable() {
             crate::observability::metrics::EVENTS_REJECTED
                 .with_label_values(&[input.source.as_str(), "duplicate"])
                 .inc();
@@ -2764,9 +2770,6 @@ async fn admit_ban(
         event
     } else {
         let mut event = input;
-        // Open-attack age and ordering start on the pass that stores the ban.
-        event.ingested_at = Utc::now();
-        event.ban_admission_pop = Some(state.settings.pop.clone());
         event.attack_mode = None;
         // ADR 045: without an ID, a replay could open the same attack forever.
         // An outgoing-only report and a paused ban below open none.
@@ -2819,11 +2822,38 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
+    if let Some(end) = end {
+        if state.is_shutting_down() {
+            return Err(AppError(PrefixdError::ShuttingDown));
+        }
+        event.already_ended();
+        let unban = match end {
+            crate::db::DetectorEnd::Paired(id) => Some(id),
+            crate::db::DetectorEnd::Recorded => None,
+        };
+        let audit = crate::observability::AuditEntry::attack_already_ended(
+            &event,
+            (grant.actor_type(), grant.actor_id()),
+            unban,
+        );
+        // Only this transaction may finalize the original row, including on error.
+        trace.stored = false;
+        repo.store_ended_ban(&event, retry, &audit, Some(turn.held()))
+            .await
+            .map_err(AppError)?;
+        crate::observability::metrics::ATTACK_ALREADY_ENDED.inc();
+        if !retry {
+            crate::observability::metrics::EVENTS_INGESTED
+                .with_label_values(&[&event.source, &event.vector])
+                .inc();
+        }
+        return Ok(recorded_ban_answer(event));
+    }
     trace.observing = observers.filter(|_| is_owned).and_then(|reserved| {
         let now = state.clock.now();
         Observing::begin(reserved, &event, context.as_ref(), correlation_config, now)
     });
-    if !retry && let Some(reason) = event.outgoing_only() {
+    if let Some(reason) = outgoing {
         if state.is_shutting_down() {
             return Err(AppError(PrefixdError::ShuttingDown));
         }
@@ -2850,7 +2880,7 @@ async fn admit_ban(
             None,
             vec![],
         ));
-        return Ok(outgoing_answer(event));
+        return Ok(recorded_ban_answer(event));
     }
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
@@ -4468,7 +4498,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
