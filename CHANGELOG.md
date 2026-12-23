@@ -779,6 +779,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     page someone. The answer stands at each destination. The controller keeps no
     record of deliveries, so the page does not say that an alert arrived.
   - A refused save shows each reason at its field.
+- **Customers, Protected addresses and Scrubbers have the new look.**
+  - **Customers** answers whose an address or a prefix is: the customer, the
+    service, or that nobody owns it and what that means. The list shows for each
+    customer its prefixes, its active rules and its last report. A customer
+    without prefixes and reports about addresses that nobody owns stand out.
+    Inventories with thousands of customers stay fast.
+  - **Protected addresses** is no longer a tab of **System**. It answers whether
+    an address is protected, and by which entry. The form names the live rules
+    that a new entry withdraws and those that stay, or says that this is not
+    known. Removing an entry says what is possible after it.
+  - **Scrubbers** shows what is diverted first, with the customer, who started
+    it and why, and what happens next. Each state has its own words, and an
+    unknown one is shown as unknown. **Divert traffic** opens the form. Its
+    checks and its confirmation are the same as before.
+  - The rules that the speaker holds moved from the inventory page to
+    **System**, below the running settings.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.

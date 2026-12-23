@@ -1,19 +1,20 @@
 "use client"
 
-import { useState, useId } from "react"
-import Link from "next/link"
+import { useState, useId, type ReactNode } from "react"
+import { useSearchParams } from "next/navigation"
 import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { Badge } from "@/components/ui/badge"
 import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
 import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-session-list"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
+import { LocalFlowSpecInventory } from "@/components/dashboard/local-flowspec-inventory"
+import { ProtectedView } from "@/components/dashboard/protected-view"
 import { ProtectionLossSamples, RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
-import { useConfigSettings, useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
-import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
+import { useConfigSettings, useHealthDetail, useStats, usePops, useOperators } from "@/hooks/use-api"
+import { reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
 import { useTabParam } from "@/hooks/use-tab-param"
@@ -92,26 +93,27 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 }
 
 
-/** The configuration that the controller runs, without its secrets. Loaded when somebody opens it. */
-function RunningSettings() {
-  const { formatTime } = useTimeFormat()
+/** Something that is only loaded when somebody opens it. */
+function OnDemand({ title, what, children }: { title: string; what: string; children: ReactNode }) {
   const contentId = useId()
   const [open, setOpen] = useState(false)
 
   return (
     <section aria-labelledby={`${contentId}-title`} className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 id={`${contentId}-title`} className="text-sm font-semibold">Running settings</h2>
+        <h2 id={`${contentId}-title`} className="text-sm font-semibold">{title}</h2>
         <Button variant="outline" size="sm" aria-expanded={open} aria-controls={contentId} onClick={() => setOpen(!open)}>
-          {open ? "Hide" : "Show"} running settings
+          {open ? "Hide" : "Show"} {what}
         </Button>
       </div>
-      <div id={contentId}>{open ? <SettingsText formatTime={formatTime} /> : null}</div>
+      <div id={contentId}>{open ? children : null}</div>
     </section>
   )
 }
 
-function SettingsText({ formatTime }: { formatTime: (value: string) => string }) {
+/** The configuration that the controller runs, without its secrets. */
+function SettingsText() {
+  const { formatTime } = useTimeFormat()
   const { data, error, mutate } = useConfigSettings()
 
   if (error) {
@@ -144,13 +146,18 @@ function SettingsText({ formatTime }: { formatTime: (value: string) => string })
 }
 
 const USER_HEADINGS = ["Username", "Role", "Created", "Created by", "Last login"] as const
-const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
-const TABS_WITH_USERS = ["status", "safelist", "users"] as const
-const TABS_BASE = ["status", "safelist"] as const
+const TABS_ALL = ["status", "users", "tokens"] as const
+const TABS_WITH_USERS = ["status", "users"] as const
+const TABS_BASE = ["status"] as const
 
+/** The protected addresses are a page of their own, at the address that they always had. */
 export default function AdminPage() {
+  return useSearchParams().get("tab") === "safelist" ? <ProtectedView /> : <Administration />
+}
+
+function Administration() {
   const id = useId()
-  const { formatTime, timeZone } = useTimeFormat()
+  const { formatTime } = useTimeFormat()
   const { mutate } = useSWRConfig()
   const { operator } = useAuth()
   const permissions = usePermissions()
@@ -158,25 +165,12 @@ export default function AdminPage() {
   const [activeTab, setActiveTab] = useTabParam(permissions.canManageIdentity ? TABS_ALL : permissions.canListOperators ? TABS_WITH_USERS : TABS_BASE)
   const { data: health, error: healthError, isLoading: healthLoading, isStale: healthStale, mutate: mutateHealth } = useHealthDetail()
   const { data: stats, error: statsError, isLoading: statsLoading, mutate: mutateStats } = useStats()
-  const { data: safelist, error: safelistError, isLoading: safelistLoading, mutate: mutateSafelist } = useSafelist()
   const { data: pops, error: popsError, isLoading: popsLoading, mutate: mutatePops } = usePops()
   const { data: operators, error: operatorsError, isLoading: operatorsLoading, mutate: mutateOperators } = useOperators(permissions.canListOperators)
   const peerRows = health ? peerSessionRows(health) : []
 
-  const [newPrefix, setNewPrefix] = useState("")
-  const [newReason, setNewReason] = useState("")
-  const [isAddingSafelist, setIsAddingSafelist] = useState(false)
-  const [safelistError2, setSafelistError2] = useState<string | null>(null)
-
-  const [safelistNotice, setSafelistNotice] = useState<{
-    prefix: string
-    withdrawn: string[]
-    warning?: string
-  } | null>(null)
-
   const [isReloading, setIsReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
-  const safelistProtection = useProtectionLossConfirmation()
   const reloadProtection = useProtectionLossConfirmation()
 
   // User management state
@@ -193,52 +187,6 @@ export default function AdminPage() {
   const [newUserPassword, setNewUserPassword] = useState("")
   const [currentPassword, setCurrentPassword] = useState("")
   const [isChangingPassword, setIsChangingPassword] = useState(false)
-
-  const handleAddSafelist = async () => {
-    if (!newPrefix.trim()) return
-
-    const prefix = newPrefix.trim()
-    const reason = newReason.trim()
-    setIsAddingSafelist(true)
-    setSafelistError2(null)
-    setSafelistNotice(null)
-
-    try {
-      await safelistProtection.run({
-        action: (confirmProtectionLoss) => addSafelist(
-          prefix,
-          reason,
-          confirmProtectionLoss !== undefined ? { confirmProtectionLoss } : undefined,
-        ),
-        confirmLabel: "Confirm add",
-        onResult: async (result) => {
-          // Show the answer before the list refresh, which can stall.
-          setNewPrefix("")
-          setNewReason("")
-          setSafelistNotice({
-            prefix,
-            withdrawn: result.withdrawn_mitigation_ids,
-            warning: result.withdrawal_error,
-          })
-          await mutateSafelist()
-        },
-        onError: (error) => {
-          setSafelistError2(apiErrorMessage(error))
-        },
-      })
-    } finally {
-      setIsAddingSafelist(false)
-    }
-  }
-
-  const handleRemoveSafelist = async (prefix: string) => {
-    try {
-      await removeSafelist(prefix)
-      await mutateSafelist()
-    } catch (error) {
-      setSafelistError2(error instanceof Error ? apiErrorMessage(error) : "Failed to remove prefix")
-    }
-  }
 
   const handleReloadConfig = async () => {
     setIsReloading(true)
@@ -329,7 +277,7 @@ export default function AdminPage() {
     <div className="space-y-6">
       <PageHeader
         title="Administration"
-        description="Controller health, the safelist, operator accounts and API tokens."
+        description="Controller health, operator accounts and API tokens."
         actions={
           <>
             {reloadResult && (
@@ -349,18 +297,11 @@ export default function AdminPage() {
           </>
         }
       />
-      {safelistProtection.dialog}
       {reloadProtection.dialog}
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
           <TabsTrigger value="status">Status</TabsTrigger>
-          <TabsTrigger value="safelist">
-            Safelist
-            {safelist && safelist.length > 0 && (
-              <Badge variant="secondary">{safelist.length}</Badge>
-            )}
-          </TabsTrigger>
           {permissions.canListOperators && (
             <TabsTrigger value="users">Users</TabsTrigger>
           )}
@@ -530,144 +471,8 @@ export default function AdminPage() {
             )}
           </section>
 
-          <RunningSettings />
-        </TabsContent>
-
-        {/* Safelist Tab */}
-        <TabsContent value="safelist" className="mt-4">
-          <Card>
-            <CardHeader>
-              <CardDescription className="text-pretty">
-                Protected prefixes that will never be mitigated. Add infrastructure IPs, router loopbacks, and critical services.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {/* Add new entry */}
-              <div className="flex gap-2 max-sm:flex-wrap">
-                <Input
-                  aria-label="Safelist prefix"
-                  placeholder="Prefix (e.g., 10.0.0.1/32)"
-                  value={newPrefix}
-                  onChange={(e) => setNewPrefix(e.target.value)}
-                  className="font-mono flex-1"
-                />
-                <Input
-                  aria-label="Safelist reason (optional)"
-                  placeholder="Reason (optional)"
-                  value={newReason}
-                  onChange={(e) => setNewReason(e.target.value)}
-                  className="flex-1"
-                />
-                <Button
-                  onClick={handleAddSafelist}
-                  disabled={!newPrefix.trim() || isAddingSafelist || safelistProtection.busy}
-                  size="sm"
-                >
-                  {isAddingSafelist ? (
-                    <RefreshCw className="size-4 animate-spin" />
-                  ) : (
-                    <>
-                      <Plus className="size-4 mr-1" />
-                      Add
-                    </>
-                  )}
-                </Button>
-              </div>
-
-              {safelistError2 && (
-                <div className="flex items-center gap-2 text-destructive text-sm">
-                  <AlertCircle className="size-4" />
-                  {safelistError2}
-                </div>
-              )}
-
-              {safelistNotice && (
-                safelistNotice.warning ? (
-                  <div role="alert" className="space-y-1.5 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm text-warning">
-                    <p className="font-medium">Safelist entry saved, but some covered rules may still be in place.</p>
-                    <p className="break-words">{safelistNotice.warning}</p>
-                    {safelistNotice.withdrawn.length > 0 && (
-                      <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
-                    )}
-                    <p>Covered host FlowSpec rules are not withdrawn.</p>
-                    {/* No ip filter: it is a substring match on victim_ip and hides covering rules.
-                        All statuses: withdrawal also covers legacy escalated rows, which the active filter hides. */}
-                    <Link href="/mitigations?status=all" className="inline-flex font-medium underline underline-offset-2">
-                      Review all mitigations
-                    </Link>
-                  </div>
-                ) : (
-                  <div role="status" className="space-y-1 rounded-md border border-success/50 bg-success/10 p-3 text-sm text-success">
-                    <p>Added {safelistNotice.prefix} to safelist.</p>
-                    {safelistNotice.withdrawn.length > 0 && (
-                      <p className="break-words">Withdrawn mitigations: <span className="font-mono">{safelistNotice.withdrawn.join(", ")}</span></p>
-                    )}
-                    <p className="text-muted-foreground">Covered host FlowSpec rules are not withdrawn.</p>
-                  </div>
-                )
-              )}
-
-              {/* Safelist table */}
-              {safelistLoading && !safelistError ? (
-                <LoadingRows label="Loading safelist" rows={3} />
-              ) : safelistError ? (
-                <ErrorState title="Unable to load the safelist" detail="Safelist entries still apply; this view could not be refreshed. Retry before adding or removing prefixes." onRetry={() => { void mutateSafelist() }} />
-              ) : safelist && safelist.length > 0 ? (
-                <div className="relative overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-border">
-                        <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Prefix</th>
-                        <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Reason</th>
-                        <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added by</th>
-                        <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added ({timeZone})</th>
-                        <th className="w-10"><span className="sr-only">Actions</span></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {safelist.map((entry) => (
-                        <tr key={entry.prefix} className="border-b border-border/50 hover:bg-secondary/50">
-                          <td className="py-2 px-2 font-mono text-foreground">{entry.prefix}</td>
-                          <td className="py-2 px-2 text-muted-foreground truncate max-w-48">{entry.reason || MISSING}</td>
-                          <td className="py-2 px-2 text-muted-foreground">{entry.added_by}</td>
-                          <td className="py-2 px-2 text-muted-foreground text-xs tabular-nums">
-                            <time dateTime={entry.added_at}>{formatTime(entry.added_at)}</time>
-                          </td>
-                          <td className="py-2 px-2">
-                            <ConfirmRemoval
-                              trigger={
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  className="size-8 p-0 text-muted-foreground hover:text-destructive"
-                                  aria-label={`Remove ${entry.prefix} from safelist`}
-                                >
-                                  <Trash2 className="size-4" />
-                                </Button>
-                              }
-                              title="Remove from safelist?"
-                              action="Remove"
-                              onConfirm={() => handleRemoveSafelist(entry.prefix)}
-                            >
-                              This will allow <span className="font-mono">{entry.prefix}</span> to be mitigated
-                              if an attack is detected. This action cannot be undone.
-                            </ConfirmRemoval>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="rounded-md border border-dashed">
-                  <EmptyState
-                    title="No safelist entries"
-                    description="Every prefix can be mitigated. Add a prefix above to protect it from automated mitigation."
-                  />
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <OnDemand title="Running settings" what="running settings"><SettingsText /></OnDemand>
+          <OnDemand title="Rules on the speaker" what="speaker rules"><LocalFlowSpecInventory /></OnDemand>
         </TabsContent>
 
         {/* Users Tab (admin only) */}

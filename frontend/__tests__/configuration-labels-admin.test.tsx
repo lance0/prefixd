@@ -28,12 +28,13 @@ describe("operator configuration accessible names", () => {
   })
 
   it("keeps safelist inputs named after typing replaces their placeholders", async () => {
-    controller.route("GET", "/v1/safelist", () => json({ entries: [] }))
+    controller.route("GET", "/v1/safelist", () => json([]))
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
-    const prefix = await screen.findByRole("textbox", { name: "Safelist prefix" })
+    fireEvent.click(await screen.findByRole("button", { name: "Protect an address" }))
+    const prefix = await screen.findByRole("textbox", { name: "Address or prefix" })
     fireEvent.change(prefix, { target: { value: "192.0.2.0/24" } })
-    expect(screen.getByRole("textbox", { name: "Safelist prefix" })).toHaveValue("192.0.2.0/24")
-    expect(screen.getByRole("textbox", { name: "Safelist reason (optional)" })).toBeVisible()
+    expect(screen.getByRole("textbox", { name: "Address or prefix" })).toHaveValue("192.0.2.0/24")
+    expect(screen.getByRole("textbox", { name: "Reason (optional)" })).toBeVisible()
   })
 
   it("keeps quiet-hour purposes named with Off and selected times", async () => {
