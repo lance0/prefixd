@@ -665,7 +665,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
 
   // Editable mode
   const destinations = isEditing ? draft : readOnlyDestinations
-  const events = isEditing ? draftEvents! : data.events
+  const events = isEditing && draftEvents ? draftEvents : data.events
 
   return (
     <fieldset disabled={busy} className="min-w-0 space-y-3 disabled:pointer-events-none">

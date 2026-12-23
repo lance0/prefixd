@@ -195,7 +195,7 @@ export async function checkForUpdates(currentVersion: string, signal?: AbortSign
 
   signal?.throwIfAborted()
 
-  let guide: string | null = null
+  let guide: string | null
 
   try {
     guide = await fetchBoundedText(UPGRADE_GUIDE_RAW_URL, signal)
@@ -214,10 +214,11 @@ export async function checkForUpdates(currentVersion: string, signal?: AbortSign
 }
 
 function decodeLatestRelease(text: string): Version | null {
-  let value: JsonValue = null
+  let value: JsonValue
 
   try {
-    value = JSON.parse(text)
+    // SAFETY: JSON.parse returns a JSON value; each field is checked below.
+    value = JSON.parse(text) as JsonValue
   } catch {
     return null
   }

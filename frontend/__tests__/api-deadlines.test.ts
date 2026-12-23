@@ -65,7 +65,7 @@ describe("API request deadlines", () => {
 
       const outcome = testAlerting().then(
         () => "done",
-        (error) => error,
+        (error: unknown) => error,
       )
 
       void outcome.then(() => {

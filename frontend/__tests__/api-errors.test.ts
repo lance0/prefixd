@@ -236,7 +236,7 @@ describe("doFetch error contract", () => {
       echo: "submitted value 203.0.113.10",
     }), { status: 422, headers: { "Content-Type": "application/json" } })))
 
-    const failure = await getHealth().catch((error: Error) => error)
+    const failure = await getHealth().catch((error: unknown) => error)
 
     assert(failure instanceof ApiError)
     expect(failure).toMatchObject({ status: 422, code: null, error: "invalid request" })

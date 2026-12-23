@@ -991,10 +991,9 @@ export interface AddSafelistResponse {
   withdrawal_error?: string
 }
 
-async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
+async function fetchApi<T>(endpoint: string, options?: Omit<RequestInit, "headers">): Promise<T> {
   const headers: HeadersInit = {
     "Content-Type": "application/json",
-    ...options?.headers,
   }
 
   const url = `${API_BASE}${endpoint}`
@@ -1469,10 +1468,9 @@ function parseWithdrawalErrorBody(
 }
 
 /** Read a withdrawal response without collapsing status and body into a bare error. */
-async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Promise<RawWithdrawalResponse> {
+async function fetchWithdrawalResponse(endpoint: string, init: Omit<RequestInit, "headers">): Promise<RawWithdrawalResponse> {
   const headers: HeadersInit = {
     "Content-Type": "application/json",
-    ...init.headers,
   }
 
   let res: Response
@@ -1498,7 +1496,8 @@ async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Pro
   if (!text.trim()) return { kind: "response", status: res.status, body: undefined }
 
   try {
-    const body: JsonValue = JSON.parse(text)
+    // SAFETY: JSON.parse returns a JSON value; readers check each field.
+    const body = JSON.parse(text) as JsonValue
 
     if (isRecord(body)) checkSession(res.status, body.code)
 
@@ -1815,7 +1814,8 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
   let result: FlowSpecAdmissionPreview | null = null
 
   try {
-    const value: JsonValue = JSON.parse(body)
+    // SAFETY: JSON.parse returns a JSON value; the parser checks each field.
+    const value = JSON.parse(body) as JsonValue
     result = parseFlowSpecAdmissionPreview(value, response.status)
   } catch {
     // A proxy, authentication boundary or old controller may return plain text.

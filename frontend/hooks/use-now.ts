@@ -1,7 +1,8 @@
 "use client"
 
 import { useMemo } from "react"
-import useSWR, { useSWRConfig } from "swr"
+import { useSWRConfig } from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
@@ -32,7 +33,8 @@ interface LiveRules {
  * keep SWR from reading the rules again after a failure.
  */
 export function useRulesReadAt(): number | null {
-  const rules: LiveRules | undefined = useSWRConfig().cache.get("live-rules")?.data
+  // SAFETY: only `useNow` writes under this key.
+  const rules = useSWRConfig().cache.get("live-rules")?.data as LiveRules | undefined
 
   return rules?.receivedAt ?? null
 }

@@ -68,7 +68,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
   async function refresh() {
     await Promise.allSettled([
       onUpdated(),
-      mutate((key) => (key === "audit" || key === "mitigations") || (Array.isArray(key) && ["audit", "mitigations"].includes(key[0]))),
+      mutate((key) => (key === "audit" || key === "mitigations") || (Array.isArray(key) && (key[0] === "audit" || key[0] === "mitigations"))),
     ])
   }
 

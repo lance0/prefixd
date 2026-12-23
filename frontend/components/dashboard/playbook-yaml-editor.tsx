@@ -100,7 +100,7 @@ function parseYaml(text: string): ParsedPlaybooks {
   // Each entry was checked above for the fields the form validation reads. A JSON copy
   // passes the rest through unchanged (CORE_SCHEMA values are all JSON values), and the
   // controller validates it on save.
-  const playbooks: ConfigPlaybook[] = JSON.parse(JSON.stringify(entries))
+  const playbooks = JSON.parse(JSON.stringify(entries)) as ConfigPlaybook[]
 
   return { playbooks, fitsForm: entries.every(fitsForm) }
 }

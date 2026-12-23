@@ -151,7 +151,8 @@ export async function getCurrentUser(): Promise<Operator | null> {
   let data: OperatorResponse
 
   try {
-    data = await res.json()
+    // SAFETY: the controller answers with the operator; a body without one is refused below.
+    data = await res.json() as OperatorResponse
   } catch (error) {
     if (error instanceof SyntaxError) return null
 

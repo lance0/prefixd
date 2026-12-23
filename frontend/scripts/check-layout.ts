@@ -102,7 +102,7 @@ async function measurePopups(page: Page): Promise<string[]> {
       // Let the 120 ms fade finish, so a transform does not move the box.
       await page.waitForTimeout(200)
       const box = await popup.last().boundingBox()
-      const { width, height } = page.viewportSize()!
+      const { width, height } = page.viewportSize() ?? { width: 0, height: 0 }
       const wide = await popup.last().evaluate((element) => element.scrollWidth > element.clientWidth)
 
       if (wide) defects.push(`popup of "${label}" scrolls sideways`)
