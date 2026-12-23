@@ -2085,7 +2085,7 @@ async fn the_ends_of_a_source_are_stored_in_batches(pool: &PgPool) {
     .await;
     let sources = [FNM.to_string()].into();
     let refused = end_attacks_of_sources(&w.state, &w.turn(), &sources).await;
-    assert!(refused.is_err());
+    assert!(refused.is_err(), "{refused:?}");
     assert_eq!(stored_ends(pool).await, batch);
     Db::sql(pool, "DROP TRIGGER later ON attack_ends").await;
     end_attacks_of_sources(&w.state, &w.turn(), &sources)
