@@ -13,7 +13,15 @@ default:
 check-rule-ownership:
     bash formal/rule-ownership/check.sh
 
-check-formal: check-rule-ownership
+# Check how long an attack keeps its rule; JOBS controls run at once.
+check-open-attacks:
+    bash formal/open-attacks/check.sh
+
+# The same model with larger bounds. Takes about 20 minutes and 1 GB in TMPDIR.
+check-open-attacks-deep:
+    bash formal/open-attacks/check.sh deep
+
+check-formal: check-rule-ownership check-open-attacks
 
 # Run substantive code pre-PR checks sequentially; Docker is required.
 gate:
