@@ -273,7 +273,7 @@ impl ReconciliationLoop {
         // in flight invalidates this snapshot and publishes its lower bound.
         let generation = lease.intent_generation();
         let rows = self
-            .repo
+            .pass_repo()?
             .active_mitigation_inventory(self.owning_pop())
             .await?;
         // Publish only a complete, current read, including zero. An unreadable
@@ -630,7 +630,10 @@ impl ReconciliationLoop {
         run_stage!("leased intent", self.observe_leased_intent());
         run_stage!("withdrawals", self.expire_mitigations_in_pass(pass_expiry));
         run_stage!("signal groups", async {
-            self.repo.expire_signal_groups().await.map_err(Into::into)
+            self.pass_repo()?
+                .expire_signal_groups()
+                .await
+                .map_err(Into::into)
         });
         run_stage!("corroborator cache", self.sweep_corroborator_cache());
         run_stage!("confidence", self.refresh_decayed_confidence());
@@ -700,6 +703,14 @@ impl ReconciliationLoop {
                 None => Ok(()),
             },
         }
+    }
+
+    /// One budget per inventory read or maintenance transaction. Never wrap
+    /// a stage: it can also send speaker requests and commit durable changes.
+    fn pass_repo(&self) -> crate::error::Result<Arc<dyn RepositoryTrait>> {
+        self.repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(None, Duration::ZERO))
     }
 
     /// One allowance per acquired lifecycle guard, not per stage or query.
@@ -797,14 +808,18 @@ impl ReconciliationLoop {
         let binding = self.verified_speaker_binding()?;
         let now = self.clock().now();
         let pop = self.owning_pop();
-        let pending = self.repo.pending_withdrawals(pop).await?;
+        let pending = self.pass_repo()?.pending_withdrawals(pop).await?;
         turn.ensure()?;
         let mut candidates: Vec<_> = pending
             .into_iter()
             .map(|request| (request.mitigation_id, Some(request)))
             .collect();
         let mut failure = None;
-        match self.repo.expired_mitigation_inventory(pop, now).await {
+        match self
+            .pass_repo()?
+            .expired_mitigation_inventory(pop, now)
+            .await
+        {
             Ok(expired) => {
                 for mitigation in expired {
                     if pop.is_none_or(|pop| mitigation.pop == pop)
@@ -1125,25 +1140,31 @@ impl ReconciliationLoop {
         // After the sweep we also refresh `CORROBORATOR_CACHE_SIZE{source}`
         // so operators can alert on caches growing without bound.
         let now = chrono::Utc::now();
-        let stats = self.repo.delete_expired_corroborating_signals(now).await?;
+        let stats = self
+            .pass_repo()?
+            .delete_expired_corroborating_signals(now)
+            .await?;
         let unattached_total = stats.unattached_total();
         let total = unattached_total + stats.attached_expired;
-        if total > 0 {
+        if total == crate::db::EXPIRY_BATCH as u64 {
             tracing::info!(
                 unattached_expired = unattached_total,
                 attached_expired = stats.attached_expired,
-                "swept expired corroborating signals from cache"
+                "swept full batch of expired corroborating signals from cache"
             );
-            for (source, count) in &stats.unattached_expired {
-                crate::observability::metrics::CORROBORATOR_EXPIRED_TOTAL
-                    .with_label_values(&[source.as_str()])
-                    .inc_by(*count as f64);
-            }
+        }
+        for (source, count) in &stats.unattached_expired {
+            crate::observability::metrics::CORROBORATOR_EXPIRED_TOTAL
+                .with_label_values(&[source.as_str()])
+                .inc_by(*count as f64);
         }
 
         // Refresh the cache_size gauge: zero out previous values for
         // sources that no longer have rows, then set per-source counts.
-        let by_source = self.repo.count_cached_corroborators_by_source(now).await?;
+        let by_source = self
+            .pass_repo()?
+            .count_cached_corroborators_by_source(now)
+            .await?;
         let live_sources: std::collections::HashSet<String> =
             by_source.iter().map(|(s, _)| s.clone()).collect();
         let mut last = self.last_cache_sources.lock().await;
@@ -1180,7 +1201,7 @@ impl ReconciliationLoop {
             return Ok(());
         }
 
-        let groups = self.repo.list_open_signal_groups().await?;
+        let groups = self.pass_repo()?.list_open_signal_groups().await?;
         if groups.is_empty() {
             crate::observability::metrics::SIGNAL_GROUP_DECAY_REFRESHES_TOTAL.inc();
             return Ok(());
@@ -1190,7 +1211,10 @@ impl ReconciliationLoop {
         let now = chrono::Utc::now();
 
         for group in groups {
-            let events = self.repo.list_signal_group_events(group.group_id).await?;
+            let events = self
+                .pass_repo()?
+                .list_signal_group_events(group.group_id)
+                .await?;
             if events.is_empty() {
                 continue;
             }
@@ -1255,10 +1279,10 @@ impl ReconciliationLoop {
             .map(late_add::Snapshot::new);
         // An unreadable withdrawal ledger cannot safely authorize a repair.
         let pop = self.owning_pop();
-        let pending = self.repo.pending_withdrawals(pop).await?;
+        let pending = self.pass_repo()?.pending_withdrawals(pop).await?;
         turn.ensure()?;
         let pending_keys = pending_ownership_keys(&pending)?;
-        let mut active = self.repo.active_mitigation_inventory(pop).await?;
+        let mut active = self.pass_repo()?.active_mitigation_inventory(pop).await?;
         turn.ensure()?;
         active.retain(|mitigation| {
             mitigation.is_active() && pop.is_none_or(|pop| mitigation.pop == pop)
@@ -1821,7 +1845,7 @@ impl ReconciliationLoop {
 
         self.verified_speaker_binding()?;
         let pop = self.owning_pop();
-        let pending = self.repo.pending_withdrawals(pop).await?;
+        let pending = self.pass_repo()?.pending_withdrawals(pop).await?;
         turn.ensure()?;
         let pending_keys = pending_ownership_keys(&pending)?;
         // The ledger: every enforced-origin row of this POP and pending blackhole deletions.
@@ -1833,7 +1857,7 @@ impl ReconciliationLoop {
         let mut owner_counts = HashMap::<String, usize>::new();
         let mut desired = Vec::new();
         let now = self.clock().now();
-        let active_inventory = self.repo.active_mitigation_inventory(pop).await?;
+        let active_inventory = self.pass_repo()?.active_mitigation_inventory(pop).await?;
         turn.ensure()?;
         for mitigation in active_inventory {
             if mitigation.action_type != ActionType::Blackhole
@@ -2008,7 +2032,7 @@ impl ReconciliationLoop {
             let present = !forced && inventory.routes.contains(&wanted);
             if present {
                 match self
-                    .repo
+                    .pass_repo()?
                     .is_safelisted(&rule.prefix.addr().to_string())
                     .await
                 {
@@ -2299,7 +2323,7 @@ impl ReconciliationLoop {
             return Ok(vec![]);
         }
         let pop = self.owning_pop();
-        self.repo
+        self.pass_repo()?
             .active_mitigation_inventory(pop)
             .await?
             .into_iter()
@@ -11547,6 +11571,8 @@ mod tests {
 
     #[cfg(feature = "test-utils")]
     mod candidate_budget_tests;
+    #[cfg(feature = "test-utils")]
+    mod pass_budget_tests;
     #[cfg(feature = "test-utils")]
     mod replay_budget_tests;
 
