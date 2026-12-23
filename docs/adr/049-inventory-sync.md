@@ -4,42 +4,32 @@
 
 ## Decision
 
-Start with `prefixdctl inventory import netbox` on the operator's timer.
-Show a diff against the deployed inventory. On request, write a candidate
-`inventory.yaml` in a staging directory outside the controller's config tree.
-Keep deployment and `prefixdctl reload` separate. Do not schedule installation.
-
-This replaces a second list of customer networks without giving the controller
-an IPAM credential, a polling job or another way to change ownership. A poller
-would also have to coordinate retries, leadership changes and local edits.
-An admin PUT would help remote operators, but first needs a durable write
-contract. Neither approach makes a paginated NetBox read a snapshot.
+Run `prefixdctl inventory import netbox --output inventory.yaml` outside the controller.
+Write additions and changes, hold removals for review. `--dry-run` shows the same diff
+without writing. The controller needs no NetBox credential, poller or new write API.
 
 ## Which records count
 
-Target NetBox REST 4.7. Check `API-Version: 4.7` on every page and record the
-server patch version from `/api/status/`. Reject version changes and unknown
-schemas for required fields. Use the [REST contract](https://github.com/netbox-community/netbox/blob/v4.7.8/docs/integrations/rest-api.md)
+Require `API-Version: 4.7` on each page, a stable patch version from `/api/status/`
+and known field schemas. Use the [REST contract](https://github.com/netbox-community/netbox/blob/v4.7.8/docs/integrations/rest-api.md)
 and the 4.7.8 serializers for [tenants](https://github.com/netbox-community/netbox/blob/v4.7.8/netbox/tenancy/api/serializers_/tenants.py),
 [prefixes and addresses](https://github.com/netbox-community/netbox/blob/v4.7.8/netbox/ipam/api/serializers_/ip.py)
 and [services](https://github.com/netbox-community/netbox/blob/v4.7.8/netbox/ipam/api/serializers_/services.py).
 
-Require the exact tag slug `prefixd-protect` on each participating object.
-Check returned tags locally. No inheritance from a tenant, device or parent
-prefix. Ignore custom fields, roles and other tags. Never infer a playbook tier.
-Reject the entire import on a broken selected relationship.
+Check the exact tag slug `prefixd-protect` locally on each object. No inherited tags, custom fields,
+roles or inferred tiers. Reject broken selected relationships.
 
 * `/api/tenancy/tenants/`: one customer per tagged tenant with selected prefixes.
-  Use `nb-<source>-t<id>` and copy `name` for display. Pin a unique source key
-  to one NetBox installation. Preserve IDs on rename. Review a restore, ID
-  reuse or change of installation as a new baseline, never match by name.
+  Use `nb-<source>-t<id>` and `name` for display. Pin each source to one installation.
+  Review restores, ID reuse or installation changes as a new baseline.
 * `/api/ipam/prefixes/`: require active, canonical IPv4 or IPv6 CIDR, a selected
   tenant and `vrf: null`. There is no VRF in a prefixd lookup. Reject selected
   VRFs, missing tenants, duplicates and intersecting selected networks, even
   within one tenant. A selected child can stand alone. Selecting a parent
   covers every address beneath it, including untagged children. Inspect the
-  full global prefix list and reject a parent with any child of unknown or
-  different ownership. Untagging a child cannot carve a hole.
+  global lists of child prefixes, addresses and ranges (`/api/ipam/ip-ranges/`),
+  including untagged rows. Reject any child or intersecting address or range
+  with missing or different tenant. Untagging a child cannot carve a hole.
 * `/api/ipam/services/`: use `nb-<source>-s<id>` and `name`. Require explicit
   `ipaddresses`, never all addresses on the parent. Resolve each ID through
   `/api/ipam/ip-addresses/`. Require a tagged active global address inside a
@@ -52,9 +42,8 @@ Reject the entire import on a broken selected relationship.
   filter reported mitigation candidates. An absent protocol list imposes no
   restriction. Show that effect in the diff.
 
-For source `lab`, tenant 1 (Example) owns two active global prefixes and
-`192.0.2.53/24`. Service 1 (DNS) binds that address on `tcp/53` and `udp/53`.
-All five records carry `prefixd-protect`. With no manual entries:
+Source `lab`, tenant 1 (Example), two active global prefixes, `192.0.2.53/24`
+and service 1 (DNS, TCP/UDP 53), all tagged, produce:
 
 ```yaml
 customers:
@@ -73,13 +62,11 @@ customers:
 
 ## What a read proves
 
-Use HTTPS with certificate and hostname checks, an optional private CA and
-no redirects. GET only. Read a write-disabled v2 bearer token from a private
-file or environment, never argv. Grant view access across the required tables.
-Reject URL credentials. Keep headers, response bodies and tokens out of output,
-errors, traces and audit records. Bound time, bytes, pages and rows.
+Use verified HTTPS GET only, no redirects or URL credentials. Grant full view access.
+Read a write-disabled v2 bearer token from a private file or environment, never argv.
+Never emit headers, response bodies or tokens. Bound time, bytes, pages and rows.
 
-Read each collection in ID order with a positive `limit` and `offset`.
+Read each collection in ID order from `offset=0` with a positive `limit`.
 Require a constant count, strictly increasing IDs, contiguous offsets and a
 final null `next` at exactly that count. Validate origin, path and query before
 requesting the next page. Reject a loop, premature empty page, malformed row,
@@ -87,86 +74,77 @@ failed request or missing reference. Cursor `start` has no count in 4.7.
 Repeat the entire read and compare canonical inputs, including IDs, tags,
 relationships, timestamps and fields used for validation. Abort on any change.
 
-On 2026-12-23, NetBox 4.7.7 (API 4.7) returned the example above with a
-write-disabled token. At `limit=1`, three prefix pages included an untagged
-`198.51.100.0/24` that the reader excluded. Two scans agreed. Changing the
-first `/24` to `/25` after page one left the count at three and the first
-scan showing `/24`. The repeat saw `/25` and rejected the pair.
+On 2026-12-23, two NetBox 4.7.7 (API 4.7) scans with a write-disabled token
+matched the example, excluding untagged `198.51.100.0/24`. At `limit=1`, changing
+the `/24` to `/25` after page one left the count at three and the first scan
+stale. The repeat saw `/25` and rejected the pair.
 
-Two matching reads cannot prove completeness. Both can miss the same hidden
-rows or span concurrent edits. Treat live REST output as preview only. To
-produce a deployable file require an independent manifest from a consistent
-source export: source key, generation and digest of the complete ordered input
-projection under full visibility. Verify the generation before and after the
-read and match the digest. The source must advance the generation on every
-relevant commit. This is an exporter requirement, not a NetBox REST feature.
-Without it, accept only a complete, immutable export from one database snapshot
-with a separately supplied checksum and row counts for each table. Never
-infer deletion from absence in a live scan, even below the reload threshold.
+Both reads can miss rows. A wrong tag or hidden foreign child can make a foreign
+prefix eligible for bans. ADR 046 cannot catch this. Check each tag, review the
+first dry run and log each diff.
 
-## From preview to deployment
+## Compare before replacing
 
-Keep hand-written customers in a separate required base file. Start by copying
-the whole deployed inventory there. Moving a customer to NetBox needs
-explicit review of IDs and playbook references. Never claim entries by ID
-prefix. Rebuild from the base and one complete export. Reject unknown keys,
-ID collisions, overlapping ownership and asset conflicts across both inputs.
-Refuse unexplained differences between the last approved build and deployment,
-including hand edits to generated rows. Reject empty imports.
+Merge `--base manual.yaml` customers, refusing ID, prefix or asset collisions.
+Reserve `nb-<source>-` for generated IDs so manual losses remain distinguishable.
+Sort by ID and address. Validate both last output and candidate with the controller
+parser. Only an operator may create a missing file with `--init` after preview.
 
-Sort generated rows by ID, networks and assets by address. Validate with the
-controller's inventory parser. Show additions, removals, ownership transfers,
-service bindings and port changes. Bind review to source generation, base,
-deployed revision and candidate digest. On any mismatch start over. Write a
-private temporary file, sync, rename in the staging directory and sync the
-directory. Record actor, source, generation, digests, counts and outcome in
-the deployment log. On failure leave the last good inventory alone, exit
-nonzero and alert through the timer's failure hook.
+Compare old and new address unions per customer and family. List old minus
+new as CIDRs: replacing a `/24` with its lower `/25` loses the upper `/25`.
+Also compare customer IDs, service IDs within customers and asset IPs within
+services. Show renames and port changes. Count lost eligible ports as removals
+(absent list means all ports). Include manual rows so dropping the base cannot erase them.
 
-Use one deployment writer per target. The default Compose setup reads a named
-volume. Install by atomic rename inside that volume or a writable host directory
-mounted read-only as a directory. The [single-file overlay](../tutorials/quickstart.md#host-managed-inventory)
-can retain the old inode. Do not automate replacement there or edit in place.
-Distribute one reviewed artifact to each intended controller and verify each
-running inventory. A database fence does not distribute files to a standby.
+List missing generated entries under **no longer in NetBox** (possibly hidden).
+Show manual losses separately. On any loss, print the full diff and its digest,
+leave the whole file intact and exit **13**, even for a mixed batch. Only an
+operator may rerun with `--accept-removals <digest>`. Bind the digest to the
+source, previous file, base, candidate and ordered losses. Repeat both reads
+and refuse a mismatch. Replace the entire file in one rename, so a transfer
+never produces two claims. Never pass approval or initialization from a timer.
 
-For manual installation, exclude other writers and restarts, save the old
-file, verify the controller sees the staged bytes and reload. On
-[ADR 046](046-protection-loss.md) refusal, report impact and propagate exit
-**12**. Never supply confirmation from a timer. Restore the old file before
-allowing restart. Restore on any definitive rejection. Only an operator may
-reinstall and resubmit the exact reviewed change with
-the controller's digest. On timeout stop and reconcile disk and running state
-before proceeding. Reload covers other files too. Startup only warns, so a
-crash between rename and reload rules out unattended file deployment.
+| Case | Result before approval |
+|---|---|
+| Token sees fewer rows | Hold missing entries (13). Broken references fail validation. |
+| Page lost | Gap or count mismatch aborts. A consistent omission still cannot remove rows. |
+| Tenant renamed | Same ID, update display name. |
+| `/24` split into two `/25`s for one tenant | Equal coverage, replace together without approval. |
+| Prefix moves from A to B | Hold A's loss (13). Keep A alone until approval. |
+| Untagged parent | Import only tagged children. Hold any uncovered part of a previous parent. |
+| Last output deleted by hand | Stop. Restore from backup or review a fresh initialization. |
+
+## Publish and reload
+
+Use one writer per target. On a timer use `--additions-only`: hold losses as
+above and skip batches with edits to existing rows. Log actor, source, diff
+and outcome. Alert on failure or held changes. For a permitted change, save
+the old file, sync a private temporary file beside the target, rename it over
+the target and sync the directory. Use a writable view of the Compose volume
+or a directory mounted read-only by the controller. A [single-file bind](../tutorials/quickstart.md#host-managed-inventory)
+can retain the old inode. A database fence does not copy files to a standby.
+
+Only after a write, verify controller visibility and run `prefixdctl reload`. Exclude other edits and restarts:
+reload covers other files and startup only warns. Restore on definitive rejection.
+Propagate [ADR 046](046-protection-loss.md) refusal with impact and exit **12**.
+Never confirm from a timer. After a crash or ambiguous reply reconcile disk and running state.
 
 ## Delivery and pass criteria
 
-1. **Preview only.** Read tenants and prefixes. Compare only managed prefix
-   ownership against a supplied baseline. Report missing or reassigned networks
-   as unresolved, exit nonzero and never emit a smaller file. Leave services
-   and manual rows out of this comparison. A rename keeps the ID.
-   A changed page, hidden baseline row, selected VRF, foreign
-   child, timeout or bad certificate fails without a usable replacement.
-   Seed a token in an error response and require no disclosure.
-2. **Staged inventory.** Add services, manual composition and verified exports.
-   Reproduce the example byte-for-byte on repeat runs. Reject a stale manifest,
-   duplicate asset or manual collision. Interrupt staging and prove the live
-   file is unchanged. Exercise reload refusal, exit 12 and restart recovery.
-   Document the same [YAML](../reference/configuration.md#inventoryyaml) for
-   phpIPAM, Nautobot, CSV converters and scripts. No plugin interface.
-3. **Remote apply only if operators need deployment without filesystem access.**
-   Add `prefixdctl inventory apply -f` and admin `PUT /v1/config/inventory`
-   together. Require writable durable storage, controller fencing, serialized
-   revision checks against disk and memory, server validation and ADR 046
-   before publication. Audit the actor and old/new revisions. Prove stale
-   writes, standby, read-only storage and refused loss change nothing. Crash
-   recovery must select the entire old or approved new revision, never a mix.
-4. **Safelist separately.** Exemptions affect every POP sharing the database.
-   Require distinct opt-in tags and explicit role mapping, durable source
-   ownership and manual pins, including coincident entries. Preview first.
-   Apply in one revision-checked transaction after review. Refuse an empty result
-   or loss above a configured fraction of previously exempt addresses per
-   family, comparing sets before additions, both per source and overall.
-   Prove replacement space cannot mask shrinkage, pins survive source removal,
-   failed reads change nothing and broad additions still require ADR 046.
+1. **Usable import.** Ship tenants, prefixes, services, assets, base, preview,
+   held removals and atomic output together. Reproduce the example on repeat
+   runs and exercise the table. Reject stale approval, selected VRFs, foreign
+   addresses or ranges, duplicate assets, manual collisions, changed pages,
+   timeouts and bad TLS without writing. Seed a token and prove no disclosure.
+   Interrupt publication: only complete files survive. Prove additions reload,
+   timers never confirm, and refusal restores the file and returns 12.
+2. **Other sources.** Fill gaps in the [YAML reference](../reference/configuration.md#inventoryyaml)
+   if a phpIPAM, Nautobot or CSV script cannot reproduce the example from it alone.
+3. **Remote apply** if operators lack filesystem access. Pair admin
+   `PUT /v1/config/inventory` with `prefixdctl inventory apply -f`. Require
+   durable storage, validation, fencing, serialized disk and memory revision
+   checks, audit and ADR 046. Stale, standby or refused writes change nothing.
+4. **Safelist separately.** Exemptions span POPs. Require distinct tags, role
+   mapping and reviewed, revision-checked transactions. Preserve manual pins
+   even on shared entries. Reject empty results or excessive fractional loss
+   per source and overall by family before counting additions. Keep ADR 046.
