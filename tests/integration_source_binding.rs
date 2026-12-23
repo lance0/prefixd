@@ -3356,6 +3356,87 @@ async fn unban_storage_read_failures_are_retryable() {
     assert_eq!(live_for(&f.repo, victim).await.len(), 1);
 }
 
+async fn shared_withdrawal_wait(path: &str) {
+    let (f, _) = failing_fixture(if path == "/v1/events/batch" {
+        "batch-wait"
+    } else {
+        "alerts-wait"
+    })
+    .await;
+    let token = bearer(&f.repo.mint_token_for_test(
+        "wait",
+        TokenScope::Ingest,
+        Some("alertmanager"),
+    ));
+    let auth = Some(("authorization", token.as_str()));
+    let stuck = "203.0.113.81";
+    let free = "203.0.113.82";
+    let report =
+        |victim: &str, id: &str| with_vector(event("alertmanager", victim, id), "syn_flood");
+    let (status, _) = send(&f.app, "/v1/events", auth, &report(stuck, "seed")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let remove = with_vector(unban("alertmanager", stuck, "remove"), "syn_flood");
+    let (status, _) = send(&f.app, "/v1/events", auth, &remove).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let reports = [(stuck, "a"), (stuck, "b"), (stuck, "c"), (free, "d")];
+    let payload = if path == "/v1/events/batch" {
+        json!({"events": reports.map(|(victim, id)| report(victim, id))})
+    } else {
+        let mut notification = alertmanager(stuck, "a");
+        notification["alerts"] = json!(reports.map(|(victim, id)| {
+            let mut alert = alertmanager(victim, id);
+            alert["alerts"][0]["labels"]["vector"] = "syn_flood".into();
+            alert["alerts"][0].take()
+        }));
+        notification
+    };
+    let start = tokio::time::Instant::now();
+    let (status, body) = send(&f.app, path, auth, &payload).await;
+    let elapsed = start.elapsed().as_millis();
+    assert!((3000..=3200).contains(&elapsed), "{elapsed} ms: {body}");
+    assert_eq!(
+        status,
+        if path == "/v1/events/batch" {
+            StatusCode::MULTI_STATUS
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    );
+    for i in 0..3 {
+        assert_eq!(
+            body["results"][i]["code"], "ban_admission_changed",
+            "{body}"
+        );
+    }
+    let admitted = f
+        .repo
+        .list_live_by_victim_and_source(
+            free,
+            &f.state.settings.pop,
+            "alertmanager",
+            prefixd::db::LiveRules::All,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.len(), 1, "{body}");
+    assert_eq!(
+        body["results"][3]["mitigation_id"],
+        json!(admitted[0].mitigation_id),
+        "{body}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_shares_one_withdrawal_wait() {
+    shared_withdrawal_wait("/v1/events/batch").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn alertmanager_shares_one_withdrawal_wait() {
+    shared_withdrawal_wait("/v1/signals/alertmanager").await;
+}
+
 // A failed withdrawal keeps the next episode retryable across every ban adapter.
 async fn pending_ban_route_recovers(route: &str) {
     use std::sync::atomic::Ordering::SeqCst;

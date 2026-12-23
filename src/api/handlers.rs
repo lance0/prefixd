@@ -2189,7 +2189,7 @@ pub(crate) async fn handle_ban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    handle_ban_with_adapter(state, grant, input, BanMapping::Direct).await
+    handle_ban_with_adapter(state, grant, input, BanMapping::Direct, &mut None).await
 }
 
 /// Scoring inputs captured before waiting for the lifecycle lock.
@@ -2231,6 +2231,7 @@ async fn handle_ban_with_adapter(
     grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     adapter: BanMapping<'_>,
+    wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
@@ -2238,7 +2239,6 @@ async fn handle_ban_with_adapter(
     let mut mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(AppError)?;
     let mut input = AttackEvent::from_input(input.validated().map_err(AppError)?);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut delay = std::time::Duration::from_millis(25);
     let (repo, mut trace, result) = loop {
         let repo = state
@@ -2250,7 +2250,7 @@ async fn handle_ban_with_adapter(
             ))
             .map_err(AppError)?;
         let mut trace = BanTrace {
-            wait_until: Some(deadline),
+            wait_until: *wait_until,
             ..Default::default()
         };
         let result = admit_ban(
@@ -2272,7 +2272,10 @@ async fn handle_ban_with_adapter(
         input = trace.event.take().expect("pending owner has an event");
         drop(trace);
         drop(mitigation_guard);
-        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + delay)).await;
+        // Only the first pending owner starts the request's shared wait.
+        let now = tokio::time::Instant::now();
+        let deadline = *wait_until.get_or_insert_with(|| now + std::time::Duration::from_secs(3));
+        tokio::time::sleep_until(deadline.min(now + delay)).await;
         delay = (delay * 2).min(std::time::Duration::from_millis(250));
         mitigation_guard = state.mitigation_lock.lock().await;
         turn.ensure().map_err(AppError)?;
@@ -2929,7 +2932,7 @@ async fn admit_ban(
             if matches!(owner, Err(PrefixdError::BanAdmissionChanged))
                 && trace
                     .wait_until
-                    .is_some_and(|end| tokio::time::Instant::now() < end)
+                    .is_none_or(|end| tokio::time::Instant::now() < end)
             {
                 turn.ensure().map_err(AppError)?;
                 trace.waiting_for_withdrawal = true;
@@ -5638,6 +5641,7 @@ pub async fn ingest_events_batch(
     let mut accepted = 0u32;
     let mut rejected = 0u32;
 
+    let mut wait_until = None;
     for (index, (item, grant)) in items.into_iter().zip(grants).enumerate() {
         let input = match item {
             Ok(input) => input.0,
@@ -5681,7 +5685,16 @@ pub async fn ingest_events_batch(
         let action = input.action.clone();
         let result = match action.as_str() {
             "unban" => handle_unban(state.clone(), &grant, input).await,
-            "ban" => handle_ban(state.clone(), &grant, input).await,
+            "ban" => {
+                handle_ban_with_adapter(
+                    state.clone(),
+                    &grant,
+                    input,
+                    BanMapping::Direct,
+                    &mut wait_until,
+                )
+                .await
+            }
             _ => Err(AppError(PrefixdError::InvalidRequest(
                 "unknown action; expected 'ban' or 'unban'".into(),
             ))),

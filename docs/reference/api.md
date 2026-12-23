@@ -495,8 +495,9 @@ renew the rule again.
 
 ### Interrupted ban retries
 
-A detector ban waits up to three seconds for pending withdrawals before
-admitting available rules. A partial `202` names the missing rules. Resending
+Detector bans share one wait of up to three seconds per request, starting
+at the first pending withdrawal. Reports with no pending rule proceed
+without waiting. A partial `202` names the missing rules. Resending
 the same ID cannot add them. If all rules are still pending, retry
 `503 ban_admission_changed` with the same ID (the rejected item in a batch
 `207`). Manual creation still returns `409` for a pending withdrawal.

@@ -1014,7 +1014,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Detector bans wait up to three seconds for pending withdrawals before admitting available rules.
+- Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
 - Detector unbans release the rule lock between saved withdrawals and before
   refusal audits. Each withdrawal limits database reads and write preparation
   to five seconds total. The [13-second unban deadline](docs/reference/api.md)

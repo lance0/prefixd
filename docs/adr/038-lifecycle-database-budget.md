@@ -261,10 +261,11 @@ Stop on the first unconfirmed operation. The HTTP waiter can leave without
 canceling a running delete or completion commit. Reconciliation retries
 pending operations with its own budget.
 
-A detector ban can acquire the mutex between withdrawal turns. For up to
-three seconds after first acquiring it, a ban that finds a pending owner
-releases the mutex before storage or correlation, backs off and repeats
-from deduplication. Each acquisition gets the normal five-second database
+A detector ban can acquire the mutex between withdrawal turns. The first
+pending owner starts one three-second window for the entire HTTP request.
+During that window a ban that finds a pending owner releases the mutex
+before storage or correlation, backs off and repeats from deduplication.
+Each acquisition gets the normal five-second database
 budget. The wait limits retries, not mutex acquisition or the response.
 After the wait, admit available siblings and report missing rules as above.
 A stuck withdrawal must not prevent protection on other ports.

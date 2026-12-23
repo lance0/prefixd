@@ -27,7 +27,7 @@ use crate::error::{ApiErrorCode, PrefixdError};
 
 use super::{
     AnnouncementOutcome, AppError, ErrorResponse, EventResponse, EventRuleOutcome, UnbanSelection,
-    clamp_limit, decode_list_cursor, default_limit, encode_list_cursor, handle_ban, handle_unban,
+    clamp_limit, decode_list_cursor, default_limit, encode_list_cursor, handle_unban,
     handle_unban_with_selection, parse_date_range,
 };
 
@@ -450,8 +450,9 @@ async fn ingest_alertmanager_inner(
     // retry and unbans reuse their pending withdrawal intent.
     let mut retry = false;
 
+    let mut wait_until = None;
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index).await {
+        match process_alertmanager_alert(&state, &grant, &alert, index, &mut wait_until).await {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
@@ -531,6 +532,7 @@ async fn process_alertmanager_alert(
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
+    wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
     let vector_str = extract_vector(&alert.labels).ok_or_else(|| {
         AlertError::validation("missing vector: neither labels.vector nor labels.alertname present")
@@ -642,7 +644,15 @@ async fn process_alertmanager_alert(
                 }
             }
         }
-        _ => match handle_ban(state.clone(), grant, input).await {
+        _ => match super::handle_ban_with_adapter(
+            state.clone(),
+            grant,
+            input,
+            super::BanMapping::Direct,
+            wait_until,
+        )
+        .await
+        {
             Ok((_status, Json(resp))) => Ok(AlertmanagerAlertResult {
                 announcement_outcome: resp.announcement_outcome,
                 index,
@@ -1062,6 +1072,7 @@ async fn ingest_fastnetmon_inner(
                 &grant,
                 input,
                 super::BanMapping::FastNetMon(&payload.action),
+                &mut None,
             )
             .await
         }
@@ -1194,6 +1205,7 @@ async fn ingest_fastnetmon_hostgroup(
                 grant,
                 input,
                 super::BanMapping::FastNetMon(&payload.action),
+                &mut None,
             )
             .await
         }
@@ -1468,6 +1480,7 @@ async fn ingest_webhook_inner(
     // Server failures need a resend; see the Alertmanager adapter.
     let mut retry = false;
 
+    let mut wait_until = None;
     for (index, mapped_event) in mapped.into_iter().enumerate() {
         match mapped_event {
             Err(e) => {
@@ -1549,6 +1562,7 @@ async fn ingest_webhook_inner(
                     &grant,
                     input,
                     super::BanMapping::Webhook(&adapter, &compiled),
+                    &mut wait_until,
                 )
                 .await
                 {
@@ -2485,7 +2499,7 @@ mod tests {
             input.confidence = Some(confidence);
             let grant = crate::api::auth::SourceGrant::for_test("typed-primary");
             for result in [
-                super::handle_ban(state.clone(), &grant, input.clone()).await,
+                super::super::handle_ban(state.clone(), &grant, input.clone()).await,
                 super::handle_unban(state.clone(), &grant, input).await,
             ] {
                 let error = match result {
