@@ -106,7 +106,7 @@ function ChangePanel({ entry, Title, onClose }: PanelProps & { entry: AuditEntry
         <div className="mb-2 flex items-center justify-between"><h3 className="font-medium">Recorded details</h3><CopyButton text={json} label="Copy the recorded details" /></div>
         <pre className="rounded-lg bg-muted/50 p-3 font-mono text-xs leading-5 whitespace-pre-wrap wrap-anywhere">{json}</pre>
       </section>
-      <nav aria-label="Other changes" className="space-y-2.5">
+      <nav aria-label="Other changes" className="space-y-1.5">
         {actor ? <MoreLink icon={UserRound} href={`/audit-log?actor_id=${encodeURIComponent(actor)}`}>All changes by {actor}</MoreLink> : null}
         {details.operation_id ? <MoreLink icon={Undo2} href={`/audit-log?operation_id=${encodeURIComponent(details.operation_id)}`}>All changes of this operation</MoreLink> : null}
         {entry.victim_ip ? <MoreLink icon={ScrollText} href={`/audit-log?victim_ip=${encodeURIComponent(entry.victim_ip)}`}>All changes about this address</MoreLink> : null}

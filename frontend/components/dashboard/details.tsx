@@ -216,7 +216,7 @@ export function Heading({ children, aside, level: Level = "h3" }: { children: Re
 
 /** A quiet link at the end of the details, to what belongs to the item. */
 export function MoreLink({ icon: Icon, href, children }: { icon: LucideIcon; href: string; children: ReactNode }) {
-  return <Link href={href} className="flex w-fit items-center gap-2 rounded-sm text-muted-foreground hover:text-foreground"><Icon aria-hidden="true" className="size-3.5" />{children}</Link>
+  return <Link href={href} className="flex w-fit items-center gap-2 rounded-sm py-0.5 text-muted-foreground hover:text-foreground"><Icon aria-hidden="true" className="size-3.5" />{children}</Link>
 }
 
 /** Copies `text` and says so in its place. */

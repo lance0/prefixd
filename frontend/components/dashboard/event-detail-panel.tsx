@@ -122,7 +122,7 @@ export function AddressLinks({ address, own }: { address: string; own?: "history
   const query = encodeURIComponent(address)
 
   return (
-    <nav aria-label="More about this address" className="space-y-2.5">
+    <nav aria-label="More about this address" className="space-y-1.5">
       {history && own !== "history" ? <MoreLink icon={History} href={history}>History of this address</MoreLink> : null}
       <MoreLink icon={Shield} href={`/mitigations?ip=${query}`}>Rules for this address</MoreLink>
       {isOperator && own !== "changes" ? <MoreLink icon={ScrollText} href={`/audit-log?q=${query}`}>Changes about this address</MoreLink> : null}

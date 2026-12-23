@@ -197,7 +197,7 @@ function History() {
         note={address ? about || (data ? "This address belongs to no customer." : null) : "Every report and rule of one address."}
         meta={address ? (
           <>
-            {live > 0 && show !== "rules" ? <button type="button" onClick={() => change({ show: "rules" })} className="rounded-sm underline underline-offset-4">{live === 1 ? "1 rule is active" : `${live} rules are active`}</button> : null}
+            {live > 0 && show !== "rules" ? <button type="button" onClick={() => change({ show: "rules" })} className="rounded-sm py-0.5 underline underline-offset-4">{live === 1 ? "1 rule is active" : `${live} rules are active`}</button> : null}
             <DivertedIndicator host={address} showUnknown />
           </>
         ) : null}
