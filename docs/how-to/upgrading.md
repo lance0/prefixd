@@ -1,5 +1,15 @@
 # Upgrade Guide
 
+## Uncovered address warnings
+
+Unfiltered alert destinations now receive `event.not_owned` for bans outside
+customer inventory. Add it to each explicit destination `events` list that
+should receive it, or to the top-level list for destinations that inherit it.
+Keep the existing entries. Before downgrading, remove `event.not_owned` from
+both levels of configuration and from saved `muted_events`. Review any list
+that would become empty: it can widen delivery. See
+[alert filters and repeat limits](alerting.md#choose-events-per-destination).
+
 ## FastNetMon outgoing reports
 
 Upgrade every controller before replacing `scripts/prefixd-fastnetmon.sh`.

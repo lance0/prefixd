@@ -1,5 +1,6 @@
 mod discord;
 mod generic;
+mod not_owned;
 mod opsgenie;
 mod pagerduty;
 mod slack;
@@ -82,6 +83,9 @@ pub enum AlertEventType {
     /// A ban skipped because the detector reported it as outgoing only.
     #[serde(rename = "event.outgoing_only")]
     OutgoingOnly,
+    /// A stored ban for an address outside the customer inventory.
+    #[serde(rename = "event.not_owned")]
+    NotOwned,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -112,6 +116,7 @@ impl AlertEventType {
         Self::MitigationWithdrawn,
         Self::MitigationExpired,
         Self::OutgoingOnly,
+        Self::NotOwned,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -122,6 +127,7 @@ impl AlertEventType {
         "mitigation.withdrawn",
         "mitigation.expired",
         "event.outgoing_only",
+        "event.not_owned",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -134,6 +140,7 @@ impl std::fmt::Display for AlertEventType {
             Self::MitigationWithdrawn => write!(f, "mitigation.withdrawn"),
             Self::MitigationExpired => write!(f, "mitigation.expired"),
             Self::OutgoingOnly => write!(f, "event.outgoing_only"),
+            Self::NotOwned => write!(f, "event.not_owned"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
@@ -203,8 +210,8 @@ pub struct Alert {
     /// announced, so every consumer can tell simulation from enforcement.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dry_run: bool,
-    /// The operational incident's ID, which pairs its degraded and recovered
-    /// alerts. Absent on lifecycle alerts.
+    /// Provider incident key for operations and detector warnings.
+    /// Lifecycle alerts use the mitigation ID instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incident_id: Option<String>,
     /// Operational cause codes, such as `withdrawal_pending`.
@@ -422,8 +429,7 @@ impl Alert {
         }
     }
 
-    /// The identity PagerDuty and Opsgenie use to pair a trigger with its
-    /// resolve: the operational incident ID, else the mitigation ID.
+    /// PagerDuty deduplication key and Opsgenie alias.
     fn incident_key(&self) -> Option<&str> {
         self.incident_id
             .as_deref()
@@ -1715,6 +1721,7 @@ pub struct AlertingService {
     targets: Vec<Option<Arc<OrderTarget>>>,
     /// Per-destination incident ordering for PagerDuty and Opsgenie.
     orders: Arc<Mutex<Orders>>,
+    not_owned: Arc<Mutex<not_owned::WarningWindow>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
     /// Every alert passed to `notify`, in call order.
@@ -1724,13 +1731,17 @@ pub struct AlertingService {
 
 impl AlertingService {
     pub fn new(config: AlertingConfig) -> Arc<Self> {
-        Self::build(config, Arc::default())
+        Self::build(config, Arc::default(), Arc::default())
     }
 
-    /// Publish under the config write lock. Only ordering crosses generations:
-    /// a delivery always uses the client, filters and credentials it started with.
+    /// Ordering and warning windows survive reload. Each delivery keeps
+    /// the client, filters and credentials it started with.
     pub(crate) fn reconfigured(&self, config: AlertingConfig) -> Arc<Self> {
-        let next = Self::build(config, Arc::clone(&self.orders));
+        let next = Self::build(
+            config,
+            Arc::clone(&self.orders),
+            Arc::clone(&self.not_owned),
+        );
         for ((target, _), entry) in self.lock_orders().iter() {
             if !next
                 .targets
@@ -1744,7 +1755,11 @@ impl AlertingService {
         next
     }
 
-    fn build(config: AlertingConfig, orders: Arc<Mutex<Orders>>) -> Arc<Self> {
+    fn build(
+        config: AlertingConfig,
+        orders: Arc<Mutex<Orders>>,
+        not_owned: Arc<Mutex<not_owned::WarningWindow>>,
+    ) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1767,6 +1782,7 @@ impl AlertingService {
             http_client,
             destination_in_flight,
             orders,
+            not_owned,
             #[cfg(test)]
             opsgenie_base: None,
             #[cfg(test)]
@@ -2134,6 +2150,7 @@ impl Default for AlertingService {
             destination_in_flight: destination_limits(0),
             targets: Vec::new(),
             orders: Arc::default(),
+            not_owned: Arc::default(),
             #[cfg(test)]
             opsgenie_base: None,
             #[cfg(test)]
@@ -2497,6 +2514,161 @@ mod tests {
         let mut event = AttackEvent::from_input(input);
         event.event_id = uuid::Uuid::parse_str("6f1c2a7e-0d4b-4d8e-9a51-3c2b7f0e8d11").unwrap();
         event
+    }
+
+    fn warning_service() -> Arc<AlertingService> {
+        let mut service = AlertingService::new(AlertingConfig {
+            destinations: vec![test_dest()],
+            events: vec![],
+        });
+        Arc::get_mut(&mut service).unwrap().http_client = None;
+        service
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn not_owned_groups_networks_and_exact_sources_until_the_hour() {
+        let service = warning_service();
+        let mut event = outgoing_event();
+        for host in 0..=255 {
+            event.victim_ip = format!("192.0.2.{host}");
+            service.notify_not_owned(&event);
+        }
+        event.victim_ip = "::ffff:192.0.2.7".into();
+        service.notify_not_owned(&event);
+        assert_eq!(service.lock_notified().len(), 1);
+        let adjacent = u32::from(std::net::Ipv4Addr::new(192, 0, 2, 1)) + 256;
+        event.victim_ip = std::net::Ipv4Addr::from(adjacent).to_string();
+        service.notify_not_owned(&event);
+        event.source = "FastNetMon".into();
+        service.notify_not_owned(&event);
+        assert_eq!(service.lock_notified().len(), 3);
+        for host in 0..=255 {
+            event.victim_ip = format!("2001:db8:1:{host:x}::1");
+            service.notify_not_owned(&event);
+        }
+        assert_eq!(service.lock_notified().len(), 4);
+        event.victim_ip = "2001:db8:2::1".into();
+        service.notify_not_owned(&event);
+        event.source = "fastnetmon".into();
+        service.notify_not_owned(&event);
+        let first = service.lock_notified().clone();
+        assert_eq!(first.len(), 6);
+        assert_eq!(
+            first
+                .iter()
+                .map(Alert::incident_key)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            6
+        );
+        assert!(first[3].message.contains("2001:db8:1::/48"));
+
+        let mut next = service.reconfigured(service.config.clone());
+        Arc::get_mut(&mut next).unwrap().http_client = None;
+        tokio::time::advance(Duration::from_secs(3599)).await;
+        event.victim_ip = "2001:db8:2:ffff::2".into();
+        event.event_id = uuid::Uuid::new_v4();
+        next.notify_not_owned(&event);
+        assert!(next.lock_notified().is_empty());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        next.notify_not_owned(&event);
+        let sent = next.lock_notified();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].incident_key(), first[5].incident_key());
+    }
+
+    #[tokio::test]
+    async fn not_owned_filters_do_not_consume_a_warning() {
+        let (config, _) = AlertingConfig::from_yaml(
+            "events: [event.outgoing_only]\ndestinations:\n  - type: generic\n    url: https://hooks.example.com/x\n",
+        ).unwrap();
+        let service = AlertingService::new(config);
+        let event = outgoing_event();
+        service.notify_not_owned(&event);
+        assert!(service.lock_notified().is_empty());
+        let (config, _) = AlertingConfig::from_yaml(
+            "events: [event.outgoing_only]\ndestinations:\n  - type: generic\n    url: https://hooks.example.com/x\n    events: [event.not_owned]\n",
+        ).unwrap();
+        let mut next = service.reconfigured(config);
+        Arc::get_mut(&mut next).unwrap().http_client = None;
+        next.notify_not_owned(&event);
+        assert_eq!(next.lock_notified().len(), 1);
+        assert!(!next.should_send(&next.config.destinations[0], &AlertEventType::OutgoingOnly));
+        assert!(!next.should_send(
+            &generic_dest(String::new(), vec![AlertEventType::OutgoingOnly]),
+            &AlertEventType::NotOwned
+        ));
+    }
+
+    #[tokio::test]
+    async fn not_owned_chat_and_pagers_report_the_gap_and_share_a_stable_incident() {
+        let mut event = outgoing_event();
+        event.pps = Some(0);
+        event.bps = Some(12345);
+        event.raw_details =
+            Some(serde_json::json!({"_prefixd":{"outgoing_pps":78},"private":"never-render"}));
+        let service = warning_service();
+        service.notify_not_owned(&event);
+        let alert = service.lock_notified().pop().unwrap();
+        let generic = serde_json::to_value(&alert).unwrap();
+        assert_eq!(generic["event_type"], "event.not_owned");
+        assert_eq!(generic["severity"], "warning");
+        assert!(alert.mitigation_id.is_none());
+        let pd = pagerduty::build_requests(&alert, "routing");
+        let ops = opsgenie::build_requests(&alert, "us");
+        assert_eq!(pd.len(), 1);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(pd[0]["event_action"], "trigger");
+        assert_eq!(ops[0].action, opsgenie::Action::Create);
+        assert!(ops[0].payload["message"].as_str().unwrap().chars().count() <= 130);
+        assert_eq!(pd[0]["dedup_key"], ops[0].payload["alias"]);
+        for payload in [
+            slack::build_payload(&alert, None).to_string(),
+            discord::build_payload(&alert).to_string(),
+            teams::build_payload(&alert).to_string(),
+            telegram::build_message(&alert),
+            pd[0].to_string(),
+            ops[0].payload.to_string(),
+            generic.to_string(),
+        ] {
+            for needle in [
+                "fastnetmon",
+                "203.0.113.10",
+                "203.0.113.0/24",
+                "0 pps",
+                "12345 bps",
+                "78 outgoing pps",
+                "Add the address",
+                "mute it at the detector",
+                "one hour",
+            ] {
+                assert!(payload.contains(needle), "{needle}: {payload}");
+            }
+            assert!(!payload.contains("never-render"));
+        }
+        event.event_id = uuid::Uuid::new_v4();
+        event.victim_ip = "203.0.113.99".into();
+        event.pps = None;
+        event.bps = None;
+        event.raw_details = None;
+        let restarted = warning_service();
+        restarted.notify_not_owned(&event);
+        let repeat = restarted.lock_notified().pop().unwrap();
+        assert!(repeat.message.contains("rates not reported"));
+        assert_eq!(
+            pagerduty::build_payload(&repeat, "routing")["dedup_key"],
+            pd[0]["dedup_key"]
+        );
+        assert_eq!(
+            opsgenie::build_payload(&repeat)["alias"],
+            ops[0].payload["alias"]
+        );
+        event.source = "é".repeat(crate::domain::MAX_STRING_LEN / 2);
+        restarted.notify_not_owned(&event);
+        let long = restarted.lock_notified().pop().unwrap();
+        let page = pagerduty::build_payload(&long, "routing");
+        assert!(page["payload"]["summary"].as_str().unwrap().len() <= 1024);
+        assert_eq!(page["payload"]["custom_details"]["report"], long.message);
     }
 
     #[test]

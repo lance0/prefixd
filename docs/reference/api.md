@@ -6091,6 +6091,11 @@ The controller exports zero at startup for `fastnetmon`,
 share `other`; filter `GET /v1/events?outcome=not_owned` to see the original
 source and destination. The counter resets on restart.
 
+After the outcome write succeeds, `event.not_owned` warns matching
+destinations at most once an hour per source and /24 or /48 while the
+pair stays in memory. The [warning limit](../how-to/alerting.md#choose-events-per-destination)
+does not suppress stored outcomes or counter increments.
+
 Returns Prometheus text format:
 
 ```
