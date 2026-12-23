@@ -109,11 +109,18 @@ async fn postgres_marks_the_rows_the_rule_selects() {
         change(&mut row);
         rows.push(row);
     }
-    for (vector, episode, expected) in [
-        (AttackVector::UdpFlood, None, 4),
-        (AttackVector::Unknown, None, 6),
-        (AttackVector::UdpFlood, Some("e9"), 1),
-        (AttackVector::UdpFlood, Some("e2"), 0),
+    let mut input = sized_event("incoming", "a", Some(5));
+    input.direction = Some(crate::domain::Direction::Incoming);
+    let event = crate::domain::AttackEvent::from_input(input);
+    repo.insert_event(&event).await.unwrap();
+    f.repo.insert_event(&event).await.unwrap();
+    rows[0].event_id = event.event_id;
+    for (vector, episode, outgoing, expected) in [
+        (AttackVector::UdpFlood, None, false, 4),
+        (AttackVector::UdpFlood, None, true, 3),
+        (AttackVector::Unknown, None, false, 6),
+        (AttackVector::UdpFlood, Some("e9"), false, 1),
+        (AttackVector::UdpFlood, Some("e2"), false, 0),
     ] {
         let unban = crate::domain::ObservedUnban {
             pop: base.pop.clone(),
@@ -121,6 +128,7 @@ async fn postgres_marks_the_rows_the_rule_selects() {
             victim_ip: base.victim_ip.clone(),
             vector,
             episode: episode.map(Into::into),
+            outgoing,
             at: now,
         };
         sqlx::query("TRUNCATE observed_rules")
@@ -202,6 +210,7 @@ async fn a_mark_and_a_retry_wait_for_an_insert_whose_reply_is_lost() {
         victim_ip: row.victim_ip.clone(),
         vector: row.vector,
         episode: None,
+        outgoing: false,
         at: row.observed_at,
     };
     let mark = writer.mark_observed_unban(&unban, None);

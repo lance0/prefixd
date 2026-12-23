@@ -33,6 +33,8 @@ export interface OverviewData {
   status: NowView["status"]
   /** One sentence about now. It never says more than is known. */
   title: string
+  /** Known for certain: no attack is reported and no rule is active. */
+  isQuiet: boolean
   needs: Need[]
   /** An attack without a rule can be missing in `needs`, because the groups, the reports or the rules could not be read. */
   needsUnknown: boolean
@@ -204,13 +206,13 @@ export function useOverview(): OverviewData {
     ...refused.map(({ victim_ip }): NowRow => ({ address: victim_ip, origin: "detector", group: "needs_you" })),
   ]
 
+  const reportsKnown = view.attacks === "known" && rates.status === "current" && page !== undefined && reportsCover(page, end - RECENT_REPORT_MS)
+  const isQuiet = status === "current" && reportsKnown && lines.length === 0 && reported.size === 0
+
   const title = nowTitle(status === "stale"
     ? { state: "stale", at: formatClock(controllerNow() - (view.context.freshness.rowsAgeMs ?? 0)), rows: lines }
     : status === "current"
-      ? {
-          state: "current", rows: lines, reported,
-          reportsKnown: view.attacks === "known" && rates.status === "current" && page !== undefined && reportsCover(page, end - RECENT_REPORT_MS),
-        }
+      ? { state: "current", rows: lines, reported, reportsKnown }
       : { state: status })
 
   const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
@@ -220,6 +222,6 @@ export function useOverview(): OverviewData {
   const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && endedIs !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
 
   return useMemo(() => ({
-    isSettled, status, title, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
-  }), [isSettled, status, title, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
+    isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
+  }), [isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
 }

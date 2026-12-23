@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef, createContext, useContext, type ReactNode } from "react"
 import { useRouter } from "next/navigation"
 import { apiErrorStatus } from "@/lib/api"
+import { isWall } from "@/lib/navigation"
 import { type Operator, type LoginRequest, login as apiLogin, logout as apiLogout, getCurrentUser } from "@/lib/auth"
 
 /** Bounded exponential backoff for a session check the controller could not answer. */
@@ -138,7 +139,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearRetry()
       setIsRetrying(false)
       setOperator(null)
-      router.push("/login")
+
+      // The wall says it in letters that can be read from across the room, and stays.
+      if (!isWall(window.location.pathname, new URLSearchParams(window.location.search))) router.push("/login")
     }
 
     window.addEventListener("prefixd:auth-expired", handleAuthExpired)

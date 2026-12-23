@@ -6,10 +6,14 @@
 # Args from FastNetMon:
 #   $1 = victim IP address (IPv6 may be zero-padded; prefixd stores it canonical)
 #   $2 = direction (incoming/outgoing)
-#   $3 = packets per second
+#   $3 = packets per second for the chosen side (outgoing pps on an outgoing ban)
 #   $4 = action (ban/unban)
 # A ban's attack details come on stdin. The victim always comes from $1: a
-# manual ban's stdin says "IP: 0.0.0.0" for an IPv6 victim.
+# manual ban's stdin says "IP: 0.0.0.0" for an IPv6 victim. A ban maps the
+# Total incoming/outgoing lines to pps/bps and outgoing_pps/outgoing_bps;
+# Type $3 is never sent as incoming pps on an outgoing ban. FastNetMon prints
+# Mbit/s truncated, so incoming bits use the upper bound and outgoing bits the
+# lower bound. Zero incoming pps and zero incoming traffic send bps 0.
 #
 # Both actions post an event to /v1/events under source "fastnetmon" with an
 # ingest token bound to that source. An unban names the victim; prefixd
@@ -147,6 +151,42 @@ TIMESTAMP=$(date -u +%FT%TZ)
 VECTOR="unknown"
 SRC_PORTS=""
 RAW_DETAILS=""
+DIRECTION_FIELD=""
+case "$DIRECTION" in
+    incoming|outgoing) DIRECTION_FIELD="\"direction\":\"$DIRECTION\"," ;;
+esac
+
+# Read only the header. Append decimal digits instead of multiplying in
+# awk's floating point: truncated Mbit/s needs opposite bounds on each side.
+total_rates() {
+    awk -v direction="$DIRECTION" -v chosen="$PPS" '
+        /^Attack traffic dump|^Flow dump/ { exit }
+        function emit(key, n, suffix) {
+            if (n !~ /^[0-9]+$/) return
+            n = n suffix
+            sub(/^0+/, "", n)
+            if (!length(n)) n = "0"
+            if (length(n) > 19 || (length(n) == 19 && "x" n > "x9223372036854775807")) return
+            printf "\"%s\":%s,", key, n
+        }
+        function is_zero(n) {
+            return (n ~ /^[0-9]+$/) && (n !~ /[1-9]/)
+        }
+        /^Total (incoming|outgoing) (pps|traffic): / {
+            key = $2 $3
+            if (++count[key] == 1) rate[key] = $4
+            else rate[key] = ""
+        }
+        END {
+            if (direction == "incoming" && !count["incomingpps:"]) rate["incomingpps:"] = chosen
+            suffix = "999999"
+            if (is_zero(rate["incomingpps:"]) && is_zero(rate["incomingtraffic:"])) suffix = ""
+            emit("pps", rate["incomingpps:"], "")
+            emit("outgoing_pps", rate["outgoingpps:"], "")
+            emit("bps", rate["incomingtraffic:"], suffix)
+            emit("outgoing_bps", rate["outgoingtraffic:"], "000000")
+        }' <<< "$RAW_DETAILS"
+}
 
 if [[ "$API_ACTION" == "ban" ]]; then
     # Attack details come on stdin for a ban only; an unban gets none.
@@ -244,13 +284,17 @@ fi
 if [[ "$API_ACTION" == "ban" ]]; then
     SRC_PORTS_FIELD=""
     [[ -n "$SRC_PORTS" ]] && SRC_PORTS_FIELD="\"top_src_ports\":[$SRC_PORTS],"
+    RATE_FIELDS=$(total_rates)
     PAYLOAD="{\"event_id\":\"$EVENT_ID\",\"timestamp\":\"$TIMESTAMP\",\"source\":\"fastnetmon\",\
-\"victim_ip\":\"$IP\",\"vector\":\"$VECTOR\",$SRC_PORTS_FIELD\"action\":\"ban\",\"pps\":$PPS,\
-\"confidence\":0.9,\"raw_details\":{\"raw\":\"$(json_escape "$RAW_DETAILS")\",\
+\"victim_ip\":\"$IP\",$DIRECTION_FIELD\"vector\":\"$VECTOR\",$SRC_PORTS_FIELD\"action\":\"ban\",\
+$RATE_FIELDS\"confidence\":0.9,\
+\"raw_details\":{\"raw\":\"$(json_escape "$RAW_DETAILS")\",\
 \"direction\":\"$(json_escape "$DIRECTION")\"}}"
 else
+    UNBAN_PPS_FIELD=""
+    [[ "$DIRECTION" != "outgoing" ]] && UNBAN_PPS_FIELD="\"pps\":$PPS,"
     PAYLOAD="{\"event_id\":\"$EVENT_ID\",\"timestamp\":\"$TIMESTAMP\",\"source\":\"fastnetmon\",\
-\"victim_ip\":\"$IP\",\"vector\":\"unknown\",\"action\":\"unban\",\"pps\":$PPS,\
+\"victim_ip\":\"$IP\",$DIRECTION_FIELD\"vector\":\"unknown\",\"action\":\"unban\",$UNBAN_PPS_FIELD\
 \"raw_details\":{\"direction\":\"$(json_escape "$DIRECTION")\"}}"
 fi
 

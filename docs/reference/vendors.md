@@ -75,6 +75,34 @@ The Nokia column is SR OS, which is untested. SR Linux does not support FlowSpec
 
 prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)), and no router in this matrix has been tested with them. A GoBGP software peer has received both from prefixd ([VPN action receipt](qualification/vpn-flowspec-actions-2026-11-08.md)).
 
+## Before you open a FlowSpec session
+
+A FlowSpec session lets another system change what your router filters, and flaws in
+how routers read these routes are found from time to time.
+
+- **Check your vendor's advisories** for your exact release, and upgrade first.
+- **Peer only with your own speaker.** Do not turn on FlowSpec toward customers,
+  transit or other networks.
+- **Use an import policy** that accepts only rules for your own addresses.
+- **Do not re-advertise FlowSpec** to other routers unless you need it.
+
+**The import policy has a cost on some Junos releases.** Juniper's CVE-2026-101948
+applies only when a FlowSpec import policy is used. Keep the policy anyway: it is
+what limits the speaker to rules for your own addresses, and Juniper does not list
+removing it as a workaround. The policy does not protect against that flaw. Only a
+fixed release does.
+
+Recent FlowSpec advisories found in one search on 2026-12-22. This list is not
+complete and is not kept current, so check the vendor's page:
+
+| Router | Found | Vendor's page |
+|---|---|---|
+| Juniper Junos | [JSA112187](https://supportportal.juniper.net/JSA112187), 2026-10-14: crash, and code execution on Junos OS. See the [fixed releases](../how-to/juniper.md#junos-flowspec-flaws-october-2026) | [Support portal](https://supportportal.juniper.net/) |
+| Arista EOS | [Advisory 0142](https://www.arista.com/en/support/advisories-notices/security-advisory/24111-security-advisory-0142) (2026-06-23) and [advisory 0108](https://www.arista.com/en/support/advisories-notices/security-advisory/20689-security-advisory-0108) (2024-11-26): some packets can bypass a FlowSpec **redirect** | [Security advisories](https://www.arista.com/en/support/advisories-notices) |
+| FRR | [CVE-2026-37457](https://nvd.nist.gov/vuln/detail/CVE-2026-37457): crash. FRR 10.7.1, the release tested here, has the [fix](https://github.com/FRRouting/frr/commit/0e6882bc72c0278988a47b2f0f73b7a91099a25c) | [Security advisories](https://github.com/FRRouting/frr/security/advisories) |
+| Cisco IOS XR | None found, which does not mean there are none | [Security advisories](https://sec.cloudapps.cisco.com/security/center/publicationListing.x) |
+| Nokia SR OS | None found, which does not mean there are none | [Product security advisories](https://www.nokia.com/we-are-nokia/security/product-security-advisory/) |
+
 ## Router Import Recipes
 
 We publish configuration to paste only for a router we have tested:
@@ -160,7 +188,7 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 |---|---|
 | Status | Tested with rustbgpd 0.88.0 on one virtual router, vJunos-router 25.4R1.12. cJunosEvolved 25.2R1.8-EVO accepts the same lines and gave the same import, discard and blackhole results, but **did not enforce the rate limit** and showed no FlowSpec counters |
 | Evidence | [Recipe receipt](qualification/junos-import-recipe-2026-12-20.md) and [end-to-end receipt with prefixd](qualification/junos-end-to-end-2026-12-20.md), both 2026-12-20. Virtual router only: no hardware PFE, scale or performance result |
-| Minimum release | `drop-excess` needs [Junos 21.2 or Junos Evolved 21.3R1](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html). See [check your router first](../how-to/juniper.md#1-check-your-router-first) |
+| Minimum release | One with the [October 2026 FlowSpec fixes](../how-to/juniper.md#junos-flowspec-flaws-october-2026). Both tested releases are affected. `drop-excess` needs [Junos 21.2 or Junos Evolved 21.3R1](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html). See [check your router first](../how-to/juniper.md#1-check-your-router-first) |
 | Speaker side | [Juniper guide](../how-to/juniper.md#3-prepare-prefixd) |
 | Reference docs | [`prefix-limit`](https://apps.juniper.net/cli-explorer/info/prefix-limit-edit-protocols-bgp/), [`accepted-prefix-limit`](https://apps.juniper.net/cli-explorer/info/accepted-prefix-limit-edit-protocols-bgp/), [FlowSpec `interface-group` exclude](https://apps.juniper.net/feature-explorer/feature/6090) |
 

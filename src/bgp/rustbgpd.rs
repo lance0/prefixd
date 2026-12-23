@@ -1687,6 +1687,55 @@ fn acknowledge_local_intent(response: &pb::ListFlowSpecResponse) -> Result<()> {
     Ok(())
 }
 
+/// Classify discarded attempts only when the walk ends. A deadline or
+/// cancellation during a restart leaves the walk failed, not recovered.
+struct ReadAborts {
+    read: &'static str,
+    count: u32,
+    recovered: bool,
+}
+
+impl ReadAborts {
+    fn new(read: &'static str) -> Self {
+        Self {
+            read,
+            count: 0,
+            recovered: false,
+        }
+    }
+
+    fn changed(&mut self) -> PrefixdError {
+        self.count += 1;
+        invalid(&format!(
+            "{}: Aborted: speaker's view changed during the read",
+            self.read
+        ))
+    }
+
+    fn rpc_error(&mut self, status: &tonic::Status) -> PrefixdError {
+        if status.code() == Code::Aborted {
+            self.changed()
+        } else {
+            failed(self.read, status)
+        }
+    }
+}
+
+impl Drop for ReadAborts {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            let outcome = if self.recovered {
+                "recovered"
+            } else {
+                "failed"
+            };
+            crate::observability::RUSTBGPD_READ_ABORTS
+                .with_label_values(&[self.read, outcome])
+                .inc_by(self.count.into());
+        }
+    }
+}
+
 /// Explicit, so a daemon default change cannot alter the walk.
 const ROUTE_PAGE_SIZE: u32 = 100;
 
@@ -1709,6 +1758,7 @@ impl RustBgpdAnnouncer {
     /// maps a final RPC failure into the caller's read-failure path. A walk
     /// never returns a partial set.
     async fn local_intent_rows<F, Fut>(
+        read: &'static str,
         family: i32,
         budget: Duration,
         error: impl Fn(&tonic::Status) -> PrefixdError,
@@ -1718,6 +1768,7 @@ impl RustBgpdAnnouncer {
         F: FnMut(pb::ListFlowSpecRequest) -> Fut,
         Fut: Future<Output = std::result::Result<pb::ListFlowSpecResponse, tonic::Status>>,
     {
+        let mut aborts = ReadAborts::new(read);
         let walk = async {
             for attempt in 1..=FLOWSPEC_WALK_ATTEMPTS {
                 let mut rows = Vec::new();
@@ -1734,11 +1785,16 @@ impl RustBgpdAnnouncer {
                     };
                     let response = match page(request).await {
                         Ok(response) => response,
-                        Err(status)
-                            if status.code() == Code::Aborted
-                                && attempt < FLOWSPEC_WALK_ATTEMPTS =>
-                        {
-                            tracing::debug!(family, attempt, "restarting aborted FlowSpec walk");
+                        Err(status) if status.code() == Code::Aborted => {
+                            if attempt == FLOWSPEC_WALK_ATTEMPTS {
+                                return Err(aborts.changed());
+                            }
+                            aborts.count += 1;
+                            tracing::debug!(
+                                family,
+                                attempt,
+                                "speaker's view changed during the read; restarting FlowSpec walk"
+                            );
                             tokio::time::sleep(flowspec_walk_backoff(attempt)).await;
                             break;
                         }
@@ -1752,7 +1808,7 @@ impl RustBgpdAnnouncer {
                         .ok_or_else(|| invalid("local intent read carried no page version"))?;
                     let reply_snapshot = (page_version, response.total_count);
                     if *snapshot.get_or_insert(reply_snapshot) != reply_snapshot {
-                        return Err(invalid("local intent changed during the read"));
+                        return Err(aborts.changed());
                     }
                     // Peer restart retention cannot describe a local injection.
                     // Reject the walk before either reader classifies ownership.
@@ -1769,6 +1825,7 @@ impl RustBgpdAnnouncer {
                         if rows.len() as u64 != response.total_count {
                             return Err(invalid("local intent read count mismatch"));
                         }
+                        aborts.recovered = true;
                         return Ok(rows);
                     }
                     if !tokens.insert(response.next_page_token.clone()) {
@@ -2018,6 +2075,7 @@ impl FlowSpecReader for RustBgpdAnnouncer {
         let budget = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
         for family in self.inventory_families() {
             let rows = Self::local_intent_rows(
+                "ListFlowSpecRoutes",
                 family,
                 budget,
                 |status| failed("ListFlowSpecRoutes", status),
@@ -2576,23 +2634,27 @@ impl RustBgpdAnnouncer {
         let mut peers: Vec<PeerExport> = Vec::new();
         let mut page_token = String::new();
         let mut tokens = std::collections::HashSet::new();
-        let mut restarted = false;
+        let mut aborts = ReadAborts::new(operation);
         loop {
             let response = match self.call(operation, || page(page_token.clone())).await {
                 Ok(response) => response,
                 // Absence after any page is an incomplete read, never an empty route.
                 Err(status) if status.code() == Code::NotFound && page_token.is_empty() => {
+                    aborts.recovered = true;
                     return Ok(None);
                 }
-                Err(status) if status.code() == Code::Aborted && !restarted => {
-                    tracing::debug!(operation, "restarting aborted export disposition walk");
-                    restarted = true;
+                Err(status) if status.code() == Code::Aborted && aborts.count == 0 => {
+                    tracing::debug!(
+                        operation,
+                        "speaker's view changed during the read; restarting export disposition walk"
+                    );
+                    aborts.count += 1;
                     peers.clear();
                     tokens.clear();
                     page_token.clear();
                     continue;
                 }
-                Err(status) => return Err(failed(operation, &status)),
+                Err(status) => return Err(aborts.rpc_error(&status)),
             };
             for entry in response.peers {
                 let peer = decode_export(entry)?;
@@ -2605,6 +2667,7 @@ impl RustBgpdAnnouncer {
                 peers.push(peer);
             }
             if response.next_page_token.is_empty() {
+                aborts.recovered = true;
                 return Ok(Some(peers));
             }
             if !tokens.insert(response.next_page_token.clone()) {
@@ -2703,10 +2766,10 @@ impl RustBgpdAnnouncer {
             ),
             None => (String::new(), 0, false),
         };
-        // A mutation mid-walk returns ABORTED, which fails the whole read.
+        let mut aborts = ReadAborts::new("ListReceivedRoutes");
         loop {
             let response = self
-                .rpc("ListReceivedRoutes", || async {
+                .call("ListReceivedRoutes", || async {
                     pb::rib_service_client::RibServiceClient::new(self.channel.clone())
                         .list_received_routes(self.request(pb::ListRoutesRequest {
                             neighbor_address: "0.0.0.0".into(),
@@ -2727,13 +2790,14 @@ impl RustBgpdAnnouncer {
                         }))
                         .await
                 })
-                .await?;
+                .await
+                .map_err(|status| aborts.rpc_error(&status))?;
             let version = response
                 .page_version
                 .ok_or_else(|| invalid("local intent read carried no page version"))?;
             let page = (version, response.total_count);
             if *snapshot.get_or_insert(page) != page {
-                return Err(invalid("local intent changed during the read"));
+                return Err(aborts.changed());
             }
             // Count wire rows, including expired and unrecognized routes.
             received += response.routes.len() as u64;
@@ -3902,6 +3966,15 @@ mod tests {
         ];
         assert!(decode_doctor_peers(duplicate).is_err());
     }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+fn abort_counts(read: &str) -> [f64; 2] {
+    ["failed", "recovered"].map(|outcome| {
+        crate::observability::RUSTBGPD_READ_ABORTS
+            .with_label_values(&[read, outcome])
+            .get()
+    })
 }
 
 #[cfg(all(test, feature = "test-utils"))]

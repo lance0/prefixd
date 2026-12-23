@@ -15,7 +15,7 @@ use prefixd::config::{Inventory, OperationMode, Playbooks};
 use prefixd::correlation::CorrelationConfig;
 use prefixd::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
 use prefixd::domain::{ActionType, AttackVector, EventOutcome, MitigationStatus};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -376,6 +376,80 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     assert_eq!(mitigations.len(), 1, "the outgoing refresh stores no rule");
     assert_eq!(mitigations[0].expires_at, refreshed_expiry);
     assert_eq!(speaker.announced_count().await, 0);
+    assert!(speaker.list_active().await.unwrap().is_empty());
+
+    // A forged `_prefixd` key in the selected anomaly is discarded, and the
+    // undirected ban still creates its dry-run rule.
+    let mut forged: Value = serde_json::from_str(FIXTURE).unwrap();
+    forged["anomaly"]["anomaly_id"] = json!(4712);
+    forged["anomaly"]["prefix"] = json!("203.0.113.11");
+    forged["anomaly"]["_prefixd"] = json!({
+        "direction": "outgoing",
+        "outgoing_pps": 20_000_000_000_i64,
+        "outgoing_bps": 100_000_000_000_000_i64,
+    });
+    let forged_body = serde_json::to_vec(&forged).unwrap();
+    let (status, body) = post_signed(&app, &forged_body, &signature(SECRET, &forged_body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    let events = repo.list_events(&list_events()).await.unwrap();
+    assert_eq!(events.len(), 3, "the forged-key ban is stored once");
+    let forged_event = events
+        .iter()
+        .find(|event| event.external_event_id.as_deref() == Some("wanguard-4712"))
+        .expect("the forged-key event");
+    let raw = forged_event.raw_details.as_ref().unwrap();
+    assert!(raw.get("_prefixd").is_none(), "{raw}");
+    assert_eq!(raw["anomaly_id"], 4712);
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 2, "the forged key did not skip the ban");
+    let checked = mitigations
+        .iter()
+        .find(|row| row.victim_ip == "203.0.113.11")
+        .expect("a rule for the forged-key ban");
+    assert_eq!(checked.status, MitigationStatus::Active);
+
+    // The ban is undirected, so an outgoing unban from the same source takes
+    // the ordinary legacy withdrawal path.
+    let unban = json!({
+        "event_id": "wanguard-4712-outgoing-unban",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "source": "wanguard",
+        "victim_ip": "203.0.113.11",
+        "vector": "unknown",
+        "action": "unban",
+        "direction": "outgoing",
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/events")
+                .header("content-type", "application/json")
+                .body(Body::from(unban.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "withdrawn", "{body}");
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    let checked = mitigations
+        .into_iter()
+        .find(|row| row.victim_ip == "203.0.113.11")
+        .unwrap();
+    assert_eq!(checked.status, MitigationStatus::Withdrawn);
     assert!(speaker.list_active().await.unwrap().is_empty());
 
     println!("\n{COMPLETION}");

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
+  Check `min_bps` and `min_pps` against the new Community rates.
+  Add `event.outgoing_only` to explicit alert filters. Before downgrading,
+  remove it from filters and saved mutes and stop retries of skipped reports.
 - **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
   18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
   the base file. The first full `up` recreates the database container. The move
@@ -299,6 +303,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incorrect low-surrogate pairing (GHSA-wp8c-jm64-5g84, high). parse5 is used
   only by jsdom for dashboard tests; the dashboard image is not affected.
   `bun audit` reports no vulnerabilities.
+- **[Check the Junos release before opening a FlowSpec session](docs/how-to/juniper.md#junos-flowspec-flaws-october-2026).**
+  On 2026-10-14 Juniper published FlowSpec flaws that let a BGP neighbor crash
+  the routing process, or run code on Junos OS (JSA112187, CVE-2026-101990,
+  CVE-2026-102178, CVE-2026-101948, CVE-2026-101949). The Juniper guide now
+  names the first fixed release in each branch instead of asking only for 21.2R1
+  or later. The tested vJunos-router 25.4R1.12 is affected. The
+  [vendor page](docs/reference/vendors.md#before-you-open-a-flowspec-session)
+  lists what to check for other routers. prefixd itself is unchanged.
 
 ### Added
 
@@ -624,9 +636,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     automation was paused. If that could not be read, the page says so.
   - **Overview** has the reported traffic, the attacks, the active rules and
     the connected routers as numbers, a chart by attack, and a table of rules.
-    **Live** is for a screen on a wall: the traffic across the whole page with a
+    **Live** has the traffic across the whole page with a
     marker for each added rule, a card for each attack, and the rules on a time
     line.
+  - **Wall mode**, a button on **Live** or `/?view=live&wall=1`, shows Live on a
+    whole screen in letters that can be read from across a room, and can stay
+    open for weeks. It has no menu and nothing on it changes anything. When the
+    connection is lost, data is old or the session has ended, it says so across
+    the screen, and it loads itself again after an upgrade.
   - A click, or `J` and `K`, opens the details of a rule beside the list with
     everything that its own page shows. `Enter` opens that page and `W`
     withdraws the rule.
@@ -865,8 +882,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
+  the sender** when incoming traffic is below a tenth of outgoing traffic in
+  both packets and bits. Check the warning: FastNetMon Community may not
+  report another attack on the host until its ban ends.
 - **The blackhole dialog asks for the address again after Cancel.** It kept both
   entries, so the next blackhole could be sent without typing the address twice.
+- **Aborted rustbgpd reads report a changed speaker view** instead of blaming
+  local intent. `prefixd_rustbgpd_read_aborts_total` separates aborts that
+  a restart recovered from those that ended in a failed read.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially

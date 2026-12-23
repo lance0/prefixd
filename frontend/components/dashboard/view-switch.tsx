@@ -2,9 +2,11 @@
 
 import { useEffect } from "react"
 import Link from "next/link"
-import { useSearchParams } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
+import { Expand } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import { useStored } from "@/hooks/use-stored"
-import { LIVE, OVERVIEW } from "@/lib/navigation"
+import { LIVE, OVERVIEW, WALL } from "@/lib/navigation"
 
 export type View = "overview" | "live"
 
@@ -37,4 +39,19 @@ export function ViewSwitch() {
       ))}
     </nav>
   )
+}
+
+/** Opens the wall over the whole screen. The browser allows that only for a click. */
+export function WallButton() {
+  const router = useRouter()
+
+  if (useView() !== "live") return null
+
+  function open() {
+    // Refused or not known to the browser: the wall then fills the window.
+    void document.documentElement.requestFullscreen?.().catch(() => {})
+    router.push(WALL.href)
+  }
+
+  return <Button variant="ghost" size="icon" aria-label="Wall mode" title="Wall mode" onClick={open} className="text-muted-foreground"><Expand /></Button>
 }

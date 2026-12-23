@@ -2929,6 +2929,7 @@ async fn seed_blackholes(speaker: &RustBgpdAnnouncer) -> Vec<BlackholeRoute> {
 
 #[tokio::test]
 async fn blackhole_read_back_pages_to_completion_in_both_families() {
+    let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
     let (speaker, fake, server) = unicast_speaker().await;
     assert!(speaker.blackhole().is_some());
     let mut expected = seed_blackholes(&speaker).await;
@@ -3052,6 +3053,7 @@ async fn blackhole_key_read_classifies_changed_foreign_expired_unrecognized_and_
 }
 #[tokio::test]
 async fn blackhole_key_read_rejects_partial_or_malformed_reads() {
+    let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
     let (speaker, fake, server) = unicast_speaker().await;
     let route = blackhole("192.0.2.1/32", "192.0.2.66", 1);
     speaker
@@ -3147,6 +3149,7 @@ async fn blackhole_read_is_served_while_a_release_holds_unopted_reads() {
 
 #[tokio::test]
 async fn blackhole_read_requires_exact_counts_even_on_an_empty_table() {
+    let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
     let (speaker, fake, server) = unicast_speaker().await;
     fake.mode.store(WRONG_TOTAL, SeqCst);
     assert!(speaker.list_blackholes().await.is_err());
@@ -3180,13 +3183,21 @@ async fn blackhole_read_requires_versions_even_on_an_empty_table() {
 
 #[tokio::test]
 async fn blackhole_read_back_aborted_mid_walk_is_an_error() {
-    let (speaker, fake, server) = unicast_speaker().await;
-    seed_blackholes(&speaker).await;
-    fake.mode.store(ABORT_SECOND_PAGE, SeqCst);
-    assert!(speaker.list_blackholes().await.is_err());
-    // The first page succeeded; ABORTED is not retried and nothing partial is returned.
-    assert_eq!(fake.pages.load(SeqCst), 2);
-    server.abort();
+    let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
+    for mode in [ABORT_SECOND_PAGE, VERSION_CHANGES] {
+        let (speaker, fake, server) = unicast_speaker().await;
+        seed_blackholes(&speaker).await;
+        fake.mode.store(mode, SeqCst);
+        let [failed, recovered] = abort_counts("ListReceivedRoutes");
+        let error = speaker.list_blackholes().await.unwrap_err().to_string();
+        assert!(error.contains("speaker's view changed during the read"));
+        assert_eq!(fake.pages.load(SeqCst), 2);
+        assert_eq!(
+            abort_counts("ListReceivedRoutes"),
+            [failed + 1.0, recovered]
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -4391,6 +4402,8 @@ async fn selection_deferred_rows_decode_as_pending_and_are_never_committed() {
 /// page; a second ABORTED is an error, never a partial or empty list.
 #[tokio::test]
 async fn export_walk_restarts_once_after_aborted() {
+    let read_kind = "ListPathExportDispositions";
+    let [failed, recovered] = abort_counts(read_kind);
     let (speaker, fake, server) = export_speaker().await;
     *fake.rows.lock().unwrap() = export_rows();
     let prefix: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
@@ -4405,6 +4418,7 @@ async fn export_walk_restarts_once_after_aborted() {
         .map(|row| row.peer_address)
         .collect();
     assert_eq!(addresses, expected, "one complete walk, no repeated rows");
+    assert_eq!(abort_counts(read_kind), [failed, recovered + 1.0]);
     let tokens: Vec<_> = fake
         .requests
         .lock()
@@ -4417,7 +4431,9 @@ async fn export_walk_restarts_once_after_aborted() {
     fake.requests.lock().unwrap().clear();
     fake.aborts.store(2, SeqCst);
     let read = speaker.blackhole_exports(&prefix).await;
-    assert!(read.is_err(), "repeated ABORTED: {read:?}");
+    let error = read.unwrap_err().to_string();
+    assert!(error.contains("speaker's view changed during the read"));
+    assert_eq!(abort_counts(read_kind), [failed + 2.0, recovered + 1.0]);
     assert_eq!(fake.requests.lock().unwrap().len(), 4, "one restart only");
     server.abort();
 }
@@ -4566,11 +4582,16 @@ async fn flowspec_export_walk_restarts_once_even_when_first_page_is_aborted() {
             *fake.rows.lock().unwrap() = export_rows();
             fake.mode.store(mode, SeqCst);
             fake.aborts.store(aborts, SeqCst);
+            let kind = "ListFlowSpecExportDispositions";
+            let [failed, recovered] = abort_counts(kind);
             let read = speaker.flowspec_exports(&nlri).await;
             if aborts == 1 {
                 assert_eq!(read.unwrap().unwrap().len(), export_rows().len());
+                assert_eq!(abort_counts(kind), [failed, recovered + 1.0]);
             } else {
-                assert!(read.is_err());
+                let error = read.unwrap_err().to_string();
+                assert!(error.contains("speaker's view changed during the read"));
+                assert_eq!(abort_counts(kind), [failed + 2.0, recovered]);
             }
             let requests = fake.flowspec_requests.lock().unwrap();
             assert_eq!(
@@ -6044,8 +6065,14 @@ async fn batch_export_aborted_restarts_once_then_fails_for_both_rpcs() {
             if first_page {
                 fake.mode.store(BATCH_ABORT_FIRST, SeqCst);
             }
+            let operation = match kind {
+                BatchRpc::Path => "BatchListPathExportDispositions",
+                BatchRpc::FlowSpec => "BatchListFlowSpecExportDispositions",
+            };
+            let [failed, recovered] = abort_counts(operation);
             fake.aborts.store(1, SeqCst);
             let reads = call_batch(&speaker, kind, 2).await.unwrap();
+            assert_eq!(abort_counts(operation), [failed, recovered + 1.0]);
             assert_eq!(reads.len(), 2, "{kind:?} first_page={first_page}");
             for read in &reads {
                 assert_eq!(
@@ -6079,8 +6106,9 @@ async fn batch_export_aborted_restarts_once_then_fails_for_both_rpcs() {
 
             fake.clear_requests(kind);
             fake.aborts.store(2, SeqCst);
-            let read = call_batch(&speaker, kind, 2).await;
-            assert!(read.is_err(), "{kind:?} first_page={first_page}");
+            let error = call_batch(&speaker, kind, 2).await.unwrap_err().to_string();
+            assert!(error.contains("speaker's view changed during the read"));
+            assert_eq!(abort_counts(operation), [failed + 2.0, recovered + 1.0]);
             let tokens = fake.tokens(kind);
             assert_eq!(
                 tokens.iter().filter(|token| token.is_empty()).count(),

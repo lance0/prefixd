@@ -1412,8 +1412,14 @@ mod deadlines {
         }
     }
 
+    fn inventory_counts() -> [[f64; 2]; 2] {
+        ["ListFlowSpecRoutes", "GuardedListFlowSpecRoutes"].map(abort_counts)
+    }
+
     #[tokio::test]
     async fn readers_restart_an_aborted_walk_from_the_first_page() {
+        let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
+        let before = inventory_counts();
         for (guarded, result, sent) in walk_both(|| {
             vec![
                 page(&[1], "a", 2),
@@ -1427,10 +1433,13 @@ mod deadlines {
             assert_eq!(result.unwrap(), hosts(&[1, 2]), "guarded {guarded}");
             assert_eq!(sent, walked(&["", "a", "", "a"]), "guarded {guarded}");
         }
+        assert_eq!(inventory_counts(), before.map(|[f, r]| [f, r + 1.0]));
     }
 
     #[tokio::test]
     async fn readers_fail_after_three_aborted_walks_instead_of_returning_empty() {
+        let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
+        let before = inventory_counts();
         for (guarded, result, sent) in walk_both(|| {
             [page(&[1], "a", 2), aborted()]
                 .into_iter()
@@ -1440,13 +1449,14 @@ mod deadlines {
         })
         .await
         {
-            assert!(message(&result).contains("Aborted"), "guarded {guarded}");
+            assert!(message(&result).contains("Aborted: speaker's view changed during the read"));
             assert_eq!(
                 sent,
                 walked(&["", "a", "", "a", "", "a"]),
                 "guarded {guarded}"
             );
         }
+        assert_eq!(inventory_counts(), before.map(|[f, r]| [f + 3.0, r]));
     }
 
     #[tokio::test]
@@ -1468,6 +1478,7 @@ mod deadlines {
     /// fails the walk instead of returning the partial rows.
     #[tokio::test]
     async fn readers_fail_when_the_total_changes_with_the_same_page_version() {
+        let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
         for (guarded, result, sent) in
             walk_both(|| vec![page(&[1], "a", 2), page(&[], "", 1)]).await
         {
@@ -1481,6 +1492,8 @@ mod deadlines {
 
     #[tokio::test]
     async fn readers_fail_when_the_page_version_changes() {
+        let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
+        let before = inventory_counts();
         for (guarded, result, _) in walk_both(|| {
             let mut moved = page(&[2], "", 2);
             if let Some(Ok(reply)) = &mut moved {
@@ -1494,10 +1507,11 @@ mod deadlines {
         .await
         {
             assert!(
-                message(&result).contains("changed during the read"),
+                message(&result).contains("speaker's view changed during the read"),
                 "guarded {guarded}"
             );
         }
+        assert_eq!(inventory_counts(), before.map(|[f, r]| [f + 1.0, r]));
     }
 
     /// Every reply must carry a page version, so a walk without one fails even
@@ -1644,6 +1658,8 @@ mod deadlines {
     /// without it the restarted walk would complete at about 120 s.
     #[tokio::test(start_paused = true)]
     async fn walk_deadline_spans_pages_attempts_and_backoff() {
+        let _lock = crate::observability::METRICS_TEST_LOCK.lock().await;
+        let [failed_before, recovered] = abort_counts("ListFlowSpecRoutes");
         let budget = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
         let mut script: VecDeque<Scripted> = vec![
             page(&[1], "a", 3),
@@ -1657,6 +1673,7 @@ mod deadlines {
         let mut tokens = vec![];
         let started = tokio::time::Instant::now();
         let result = RustBgpdAnnouncer::local_intent_rows(
+            "ListFlowSpecRoutes",
             3,
             budget,
             |status| failed("ListFlowSpecRoutes", status),
@@ -1681,6 +1698,10 @@ mod deadlines {
         );
         assert_eq!(elapsed, budget);
         assert_eq!(tokens, ["", "a", "b", "", "a"]);
+        assert_eq!(
+            abort_counts("ListFlowSpecRoutes"),
+            [failed_before + 1.0, recovered]
+        );
     }
 }
 
