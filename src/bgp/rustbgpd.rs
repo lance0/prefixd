@@ -158,7 +158,7 @@ impl RustBgpdAnnouncer {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-utils"))]
     async fn connect_with_token(config: &RustBgpdConfig, token: &str) -> anyhow::Result<Self> {
         Self::dial(config, token, None).await
     }
@@ -540,7 +540,7 @@ mod cause {
     pub(super) const UNCLASSIFIED: &str = "unclassified error";
 
     /// Every cause above, for the test that holds the reference to them.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-utils"))]
     pub(super) const ALL: &[&str] = &[
         UNKNOWN_CA,
         NAME_MISMATCH,
@@ -4033,7 +4033,7 @@ mod rpc_tests;
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) use rpc_tests::leased_repair_speaker;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 #[path = "rustbgpd_turn_tests.rs"]
 mod turn_tests;
 

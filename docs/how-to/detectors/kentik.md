@@ -202,6 +202,28 @@ direction, so prefixd can't tell an outgoing alarm from an incoming one. An alar
 without `IP_dst` stores nothing, but an outgoing alarm whose `IP_dst` is in your
 inventory can create a rule for that address.
 
+## Detector liveness
+
+This recipe is a ban-only alarm receiver, not a periodic sender. Kentik documents
+notification channels as settings that "determine 'how' and 'to whom' notifications will
+be sent, but not 'when' or 'why'", with alert policies triggering notifications when a
+threshold activates; the channel Preview tab has a manual **Test** button. The KB does
+not document a scheduled Custom Webhook or a heartbeat notification. See [Notification
+Channels](https://kb.kentik.com/docs/notification-channel), [Alert
+Policies](https://kb.kentik.com/docs/alert-policies), and [Flow Policy
+Settings](https://kb.kentik.com/docs/flow-policy-settings). An alarm or test delivery is
+not proof that Kentik is running or receiving flow data, and does not refresh a watch:
+[attack reports never refresh a heartbeat watch](../../reference/api.md#detector-heartbeat).
+
+To watch Kentik liveness, a separate scheduler must check actual Kentik service or flow
+evidence and send `POST /v1/detectors/heartbeat` with an ingest token bound to the
+watched source, using the body in [Detector heartbeat](../../reference/api.md#detector-heartbeat)
+and the watch settings in [Detector
+heartbeats](../../reference/configuration.md#detector-heartbeats). A cron POST on its
+own proves only that cron runs. Kentik alarm payloads carry no counter age, so leave
+`heartbeat_traffic` off. When no independent check of Kentik exists, leave the heartbeat
+watch off and use Kentik's own alerting and monitoring.
+
 ## 4. Preview and send the sample
 
 Use an Operator or Admin token for preview. Preview takes a normalized event and does

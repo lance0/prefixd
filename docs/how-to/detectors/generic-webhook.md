@@ -4,6 +4,13 @@ The generic webhook adapter lets you integrate any detector or telemetry system 
 
 > For integrations that prefixd ships natively — Alertmanager, FastNetMon — use the dedicated endpoints (`/v1/signals/alertmanager`, `/v1/signals/fastnetmon`). For worked generic-adapter recipes, see [Kentik](kentik.md) (bearer) and [Wanguard 9](wanguard.md) (signed).
 
+Attack events never refresh a [heartbeat watch](../../reference/api.md#detector-heartbeat).
+See [Alertmanager Watchdog](alertmanager.md) for a separate notification path.
+Neither the [Kentik](kentik.md#detector-liveness) nor the
+[Wanguard](wanguard.md#detector-liveness) recipe sends periodic checks on a quiet link.
+Leave the watch off without an independent service or feed check. An adapter
+signature cannot replace the source-bound ingest token.
+
 ## When to use it
 
 - Commercial DDoS appliances (Radware DefensePro, NETSCOUT Arbor, A10 Thunder)
