@@ -951,6 +951,7 @@ function EventReadout() {
   useSWR("scrubber-profiles", getScrubbers, { refreshInterval: 0 })
   useSWR("scrubber-diversions", getDiversions, { refreshInterval: 0 })
   useSWR("health-detail", getHealthDetail, { refreshInterval: 0 })
+  useSWR("stats", getStats, { refreshInterval: 0 })
 
   return null
 }
@@ -1174,6 +1175,46 @@ describe("WebSocketProvider coalesces live refreshes", () => {
     for (const list of [starts.scrubber, starts.diversion, starts.health]) {
       expect(list).toEqual([0, 800])
     }
+  })
+
+  it("reads every feed again after 5 seconds instead of waiting for the read that hangs", async () => {
+    let armed = false
+    const calls = { stats: 0, scrubber: 0, diversion: 0, health: 0 }
+    const hangFirst = (feed: keyof typeof calls, body: Response) => {
+      if (!armed) return body
+      calls[feed]++
+
+      return calls[feed] === 1 ? new Promise<Response>(() => {}) : body
+    }
+
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }))
+    controller.route("GET", "/v1/stats", () => hangFirst("stats", json({ total_active: 1, total_mitigations: 1, total_events: 0, pops: [] })))
+    controller.route("GET", "/v1/scrubbers", () => hangFirst("scrubber", json({ profiles: {}, configuration: [], enabled: false })))
+    controller.route("GET", "/v1/diversions", () => hangFirst("diversion", json([])))
+    controller.route("GET", "/v1/health/detail", () => hangFirst("health", json({ status: "ok" })))
+
+    const socket = await mountEventReadout()
+    vi.useFakeTimers()
+    armed = true
+    const news = () => act(() => {
+      socket.receive({ type: "mitigation_created", mitigation })
+      socket.receive({ type: "scrubber_updated" })
+      socket.receive({
+        type: "operations_incident",
+        incident: {
+          incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", pop: "test", status: "open", causes: ["speaker_observation"],
+          opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:00:00Z", resolved_at: null,
+        },
+      })
+    })
+
+    news()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    news()
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999) })
+    expect(calls).toEqual({ stats: 1, scrubber: 1, diversion: 1, health: 1 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(calls).toEqual({ stats: 2, scrubber: 2, diversion: 2, health: 2 })
   })
 
   it("waits for the tab to become visible before starting a queued refresh", async () => {

@@ -9,7 +9,7 @@ import { useTimeZone } from "@/components/time-zone-provider"
 import { displayHour } from "@/lib/format"
 import { STALE_AFTER_MS } from "@/lib/freshness"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
-import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
+import { forgetPendingReads, getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
 import type { LiveRules } from "@/hooks/use-now"
 import { actionName } from "@/lib/change"
@@ -238,18 +238,24 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const { mutate, cache } = useSWRConfig()
+  // A refresh must not take the answer of a read that began before it: that one can hang, or be older than the news.
   const refreshes = useMemo(() => ({
     rules: refreshCoalescer(async () => {
-      // The refresh that starts after the last message must begin after it; an older
-      // request's answer would otherwise be installed through the API cache.
       invalidateMitigationRequestCache()
       await mutate(refreshKey)
     }),
-    stats: refreshCoalescer(async () => { await mutate("stats") }),
+    stats: refreshCoalescer(async () => {
+      forgetPendingReads("/v1/stats")
+      await mutate("stats")
+    }),
     scrubbers: refreshCoalescer(async () => {
+      forgetPendingReads("/v1/scrubbers", "/v1/diversions")
       await mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
     }),
-    health: refreshCoalescer(async () => { await mutate("health-detail") }),
+    health: refreshCoalescer(async () => {
+      forgetPendingReads("/v1/health/detail")
+      await mutate("health-detail")
+    }),
   }), [mutate])
 
   // Preferences belong to a signed-in session: `none` mode and mTLS clients get 403, so they
