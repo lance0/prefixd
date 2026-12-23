@@ -167,3 +167,6 @@ pub async fn run_open_attacks(state: Arc<AppState>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
