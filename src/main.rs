@@ -182,21 +182,19 @@ async fn main() -> anyhow::Result<()> {
     // Fence before any speaker connection: without the lock, run in standby (ADR 042).
     let owner = binding.owner();
     let fence_key = fence::fence_lock_key(&owner);
-    let held = fence::try_acquire(&fence_options, fence_key).await?;
-    if held.is_none() {
+    let (controller_fence, _fence_task) = fence::start_controller(
+        fence_options,
+        fence_key,
+        &config.settings.safelist.prefixes,
+        fence::POLL_INTERVAL,
+        fence::CHECK_INTERVAL,
+    )
+    .await?;
+    if !controller_fence.is_active() {
         tracing::warn!(owner = %owner, "another controller holds this POP's fence; starting in standby");
     } else {
         tracing::info!(owner = %owner, "controller fence acquired");
     }
-    let controller_fence = Arc::new(fence::ControllerFence::new(held.is_some()));
-    tokio::spawn(fence::maintain(
-        controller_fence.clone(),
-        fence_options,
-        fence_key,
-        held,
-        fence::POLL_INTERVAL,
-        fence::CHECK_INTERVAL,
-    ));
     let announcer: Arc<dyn prefixd::bgp::FlowSpecAnnouncer> =
         Arc::new(fence::FencedAnnouncer::new(
             speaker_factory(&config.settings.bgp).await?,
@@ -211,11 +209,6 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    // Init safelist from config
-    for prefix in &config.settings.safelist.prefixes {
-        repo.insert_safelist(prefix, "config", Some("from prefixd.yaml"))
-            .await?;
-    }
     // Rules the guardrails or the selected speaker would refuse fail startup,
     // in dry-run and enforced modes alike (ADR 028), as do blackhole steps the
     // settings or the lease gate refuse (ADR 027).

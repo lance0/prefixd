@@ -293,15 +293,72 @@ pub async fn acquire_for_maintenance(
         })
 }
 
-/// Hold the fence, or poll for it, for the life of the process. Process exit
-/// closes the session and releases the lock, so a graceful drain stays fenced.
-/// On a failed check the controller enters standby at once and later reacquires
-/// on a new session; an RPC already in flight runs to its own deadline.
-pub async fn maintain(
+/// Import on the advisory-lock session itself. A separate pool connection
+/// could keep writing after the fence session disappeared.
+async fn import_safelist(connection: &mut PgConnection, prefixes: &[String]) -> Result<()> {
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let import = async {
+        let mut tx = connection.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '4s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO safelist (prefix, added_at, added_by, reason)
+             SELECT DISTINCT prefix, now(), 'config', 'from prefixd.yaml'
+             FROM unnest($1::text[]) AS configured(prefix)
+             ON CONFLICT (prefix) DO UPDATE SET added_at = EXCLUDED.added_at,
+                 added_by = EXCLUDED.added_by, reason = EXCLUDED.reason",
+        )
+        .bind(prefixes)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    };
+    tokio::time::timeout(POLL_INTERVAL, import)
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+        .map_err(|_| PrefixdError::Config("configured safelist import failed".into()))
+}
+
+/// Publish the first active tenure only after the configured exemptions
+/// commit. Only a standby needs to retain a copy for its first promotion.
+pub async fn start_controller(
+    options: PgConnectOptions,
+    key: i64,
+    prefixes: &[String],
+    poll: Duration,
+    check: Duration,
+) -> Result<(Arc<ControllerFence>, tokio::task::JoinHandle<()>)> {
+    let mut held = try_acquire(&options, key).await?;
+    let pending = if let Some(connection) = &mut held {
+        import_safelist(connection, prefixes).await?;
+        Vec::new()
+    } else {
+        prefixes.to_vec()
+    };
+    let fence = Arc::new(ControllerFence::new(held.is_some()));
+    let task = tokio::spawn(maintain(
+        fence.clone(),
+        options,
+        key,
+        held,
+        pending,
+        poll,
+        check,
+    ));
+    Ok((fence, task))
+}
+
+// Process exit closes the session and releases the lock, so a graceful
+// drain stays fenced. An RPC already in flight runs to its own deadline.
+async fn maintain(
     fence: Arc<ControllerFence>,
     options: PgConnectOptions,
     key: i64,
     mut held: Option<PgConnection>,
+    mut pending: Vec<String>,
     poll: Duration,
     check: Duration,
 ) {
@@ -319,7 +376,15 @@ pub async fn maintain(
             None => {
                 tokio::time::sleep(poll).await;
                 held = match tokio::time::timeout(poll, try_acquire(&options, key)).await {
-                    Ok(Ok(connection)) => connection,
+                    Ok(Ok(Some(mut connection))) => {
+                        if let Err(error) = import_safelist(&mut connection, &pending).await {
+                            tracing::warn!(%error, "safelist import failed; remaining in standby");
+                            continue;
+                        }
+                        pending = Vec::new();
+                        Some(connection)
+                    }
+                    Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, "controller fence acquisition failed");
                         None

@@ -1,5 +1,14 @@
 # Upgrade Guide
 
+## Safelist on takeover
+
+Keep `safelist.prefixes` consistent across controllers. A standby now adds
+its startup entries only on first takeover. If the import fails, the standby
+stays unready and retries. An initial lock holder still fails startup on
+import error. Check the stored safelist for entries added by older standbys:
+upgrading never removes them. With blackholes enabled, the stored safelist
+must already be nonempty for a standby to start.
+
 ## FastNetMon restart retries
 
 On each Community host, replace the script at `notify_script_path` after

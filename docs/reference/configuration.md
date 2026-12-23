@@ -2635,9 +2635,10 @@ read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
 the next startup would refuse.
 
-- Startup adds `safelist.prefixes` entries but never deletes them, so removing
-  one from the file does not remove it on restart; use
-  `DELETE /v1/safelist/{prefix}`.
+- Each process adds `safelist.prefixes` the first time it holds the controller
+  fence, before accepting bans or reconciling. A standby waits until takeover.
+  Reconnecting does not repeat the import. Removing a prefix from the file
+  does not delete the stored entry; use `DELETE /v1/safelist/{prefix}`.
 - Before changing `pop`, the BGP speaker target or `mode`, follow the
   [upgrade guide](../how-to/upgrading.md#speaker-ownership-upgrade).
 - `restart_required` compares file contents only; it does not detect changed
