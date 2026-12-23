@@ -6496,10 +6496,11 @@ destination target and return `400`. For a CIDR mitigation, the report selects
 only rows with that exact canonical destination. It does not substitute the
 network address, include host events, or aggregate hosts and overlapping
 prefixes. Customer context follows the mitigation's saved owner when recorded;
-a saved service is named only when the inventory confirms it under that
-customer, and no service is inferred from the first address. For a host report
-by IP, customer context comes from a listed asset or a customer prefix and
-service context comes only from a listed asset.
+a saved service ID is always reported, with its name only when the inventory
+lists that ID under that customer, and no service is inferred from the first
+address. A removed customer prints its saved ID in place of a name. For a host
+report by IP, customer context comes from a listed asset or a customer prefix
+and service context comes only from a listed asset.
 
 The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit

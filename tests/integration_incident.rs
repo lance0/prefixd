@@ -276,11 +276,13 @@ async fn incident_report_by_mitigation_id_uses_saved_customer_and_known_service(
     let reassigned_host = owned_mitigation("203.0.113.10", Some("prefix-owner"), None);
     let foreign_service = owned_mitigation("203.0.113.10", Some("prefix-owner"), Some("web-api"));
     let asset_host = owned_mitigation("203.0.113.10", Some("asset-owner"), Some("web-api"));
+    let removed_customer = owned_mitigation("203.0.113.10", Some("departed-customer"), None);
     for mitigation in [
         &prefix_host,
         &reassigned_host,
         &foreign_service,
         &asset_host,
+        &removed_customer,
     ] {
         repo.insert_mitigation(mitigation).await.unwrap();
     }
@@ -300,7 +302,7 @@ async fn incident_report_by_mitigation_id_uses_saved_customer_and_known_service(
         (
             &foreign_service,
             "- **Customer**: Prefix Owner (`prefix-owner`)",
-            None,
+            Some("- **Service**: web-api (`web-api`)"),
             Some("Web API"),
         ),
         (
@@ -308,6 +310,12 @@ async fn incident_report_by_mitigation_id_uses_saved_customer_and_known_service(
             "- **Customer**: Asset Owner (`asset-owner`)",
             Some("- **Service**: Web API (`web-api`)"),
             None,
+        ),
+        (
+            &removed_customer,
+            "- **Customer**: departed-customer (`departed-customer`)",
+            None,
+            Some("Asset Owner"),
         ),
     ] {
         let (status, _, text) = get(
@@ -328,6 +336,31 @@ async fn incident_report_by_mitigation_id_uses_saved_customer_and_known_service(
             assert!(!text.contains(absent), "{text}");
         }
     }
+}
+
+#[tokio::test]
+async fn incident_report_by_mitigation_id_keeps_a_removed_service_id() {
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(state_with_inventory(repo.clone(), ownership_inventory()));
+    let mitigation = owned_mitigation("203.0.113.10", Some("asset-owner"), Some("retired-api"));
+    repo.insert_mitigation(&mitigation).await.unwrap();
+    let (status, _, text) = get(
+        &app,
+        &format!(
+            "/v1/reports/incident?mitigation_id={}",
+            mitigation.mitigation_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("- **Customer**: Asset Owner (`asset-owner`)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- **Service**: retired-api (`retired-api`)"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

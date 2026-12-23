@@ -676,39 +676,54 @@ pub async fn generate_incident_report(
         })
         .collect();
 
-    // A rule's saved customer is authoritative. A saved service is named only
-    // when the current inventory confirms it under that customer; an address
-    // lookup never supplies a service for a rule that recorded none.
+    // A rule's saved customer is authoritative, and a saved service ID stays
+    // even when inventory no longer lists it. The service name appears only
+    // when inventory lists that ID under the saved customer; an address lookup
+    // never supplies a service for a rule that recorded none.
     let inventory = state.inventory.read().await;
+    let context = (!is_cidr).then(|| inventory.lookup_ip(&ip)).flatten();
     let (customer_id, customer_name, service_id, service_name) = match saved_owner {
         Some((Some(saved_customer), saved_service)) => {
             let customer = inventory
                 .customers
                 .iter()
                 .find(|c| c.customer_id == saved_customer);
-            let service = saved_service.as_deref().and_then(|sid| {
+            let service_name = saved_service.as_deref().and_then(|sid| {
                 customer?
                     .services
                     .iter()
                     .find(|service| service.service_id == sid)
+                    .map(|service| service.name.clone())
             });
             (
                 Some(saved_customer),
                 customer.map(|c| c.name.clone()),
-                service.map(|service| service.service_id.clone()),
-                service.map(|service| service.name.clone()),
+                saved_service,
+                service_name,
             )
         }
-        Some((None, _)) if is_cidr => (None, None, None, None),
-        _ => {
-            let context = inventory.lookup_ip(&ip);
+        Some((None, saved_service)) => {
+            let (service_id, service_name) = if saved_service.is_some() {
+                (saved_service, None)
+            } else {
+                (
+                    context.as_ref().and_then(|c| c.service_id.clone()),
+                    context.as_ref().and_then(|c| c.service_name.clone()),
+                )
+            };
             (
                 context.as_ref().map(|c| c.customer_id.clone()),
                 context.as_ref().map(|c| c.customer_name.clone()),
-                context.as_ref().and_then(|c| c.service_id.clone()),
-                context.as_ref().and_then(|c| c.service_name.clone()),
+                service_id,
+                service_name,
             )
         }
+        None => (
+            context.as_ref().map(|c| c.customer_id.clone()),
+            context.as_ref().map(|c| c.customer_name.clone()),
+            context.as_ref().and_then(|c| c.service_id.clone()),
+            context.as_ref().and_then(|c| c.service_name.clone()),
+        ),
     };
     drop(inventory);
 
