@@ -371,6 +371,7 @@ async function run() {
   assert.equal(extended.status, "active")
   assert(Date.parse(extended.expires_at) > Date.parse(beforeExtend.expires_at), "extension did not move the end later")
   assert.equal(Date.parse(extended.expires_at), Date.parse(extendResult.mitigation.expires_at))
+  assert.equal(Date.parse(extended.expires_at) - Date.parse(extended.updated_at), 1200_000, "saved rule expiry is not 1200 s after its update")
   const afterExtendAudit = await read<AuditResponse>("/audit?limit=200")
   const extendEntries = afterExtendAudit.entries.filter((item) => item.action === "extend" && item.target_type === "mitigation" && item.target_id === keyboardMitigationId)
   assert.equal(extendEntries.length, 1, "expected one persisted extension audit row")

@@ -20,7 +20,23 @@ import type { MitigationsResponse, SignalGroupsResponse } from "../lib/api"
 const WIDTHS = [320, 390, 768, 1024, 1180, 1440, 1920]
 const timeout = 15_000
 const AXE = resolve(import.meta.dirname, "../node_modules/axe-core/axe.min.js")
-const A11Y_PAGES = ["/login", "/", "/?view=live", "/mitigations", "/mitigations/[id]", "/events", "/scrubbers", "/audit-log"]
+interface A11yPage {
+  path: string
+  heading?: string
+  view?: "Overview" | "Live"
+  rule?: boolean
+}
+
+const A11Y_PAGES: A11yPage[] = [
+  { path: "/login", heading: "Sign in" },
+  { path: "/?view=overview", view: "Overview" },
+  { path: "/?view=live", view: "Live" },
+  { path: "/mitigations", heading: "Rules" },
+  { path: "/mitigations/[id]", rule: true },
+  { path: "/events", heading: "Reports" },
+  { path: "/scrubbers", heading: "Scrubbers" },
+  { path: "/audit-log", heading: "Changes" },
+]
 const A11Y_WIDTHS = [1440, 390]
 const THEMES = ["light", "dark"] as const
 
@@ -128,18 +144,29 @@ async function measurePopups(page: Page): Promise<string[]> {
   return defects
 }
 
-async function open(page: Page, path: string) {
+async function open(page: Page, path: string, requireLoaded = false) {
   await page.goto(`${origin}${path}`)
   await page.locator("h1").first().waitFor({ timeout }).catch(() => {})
 
   if (path === "/login") await page.locator("main form").waitFor({ timeout }).catch(() => {})
 
   // Live pages poll forever, so there is no idle network to wait for. Wait for the loaded state instead.
-  await page.waitForFunction(
+  const loaded = page.waitForFunction(
     () => !document.querySelector('[data-slot="skeleton"], [role="status"][aria-label^="Loading"]'),
     null,
     { timeout },
-  ).catch(() => {})
+  )
+  if (requireLoaded) await loaded
+  // The plain layout run may still measure boxes while a page has not settled; accessibility must not scan a skeleton.
+  else await loaded.catch(() => {})
+}
+
+async function assertPage(page: Page, spec: A11yPage, rule?: { victim_ip: string }) {
+  await page.locator("h1").first().waitFor({ timeout })
+
+  if (spec.heading) await page.getByRole("heading", { level: 1, name: spec.heading, exact: true }).waitFor({ timeout })
+  if (spec.view) await page.locator('nav[aria-label="View"] a[aria-current="page"]').filter({ hasText: spec.view }).waitFor({ timeout })
+  if (spec.rule) await page.locator("main h1").filter({ hasText: rule?.victim_ip ?? "" }).waitFor({ timeout })
 }
 
 interface AxeViolation {
@@ -257,6 +284,7 @@ async function activeInfo(page: Page): Promise<ActiveInfo | null> {
     const label = (element.getAttribute("aria-label") ?? element.textContent ?? "").replaceAll(/\s+/g, " ").trim().slice(0, 80)
     const desc = [element.tagName, element.getAttribute("aria-label") ?? "", (element.textContent ?? "").replaceAll(/\s+/g, " ").trim(), element.getAttribute("href") ?? "", element.getAttribute("type") ?? ""].join("|")
     const visible = inRegion && element.checkVisibility({ visibilityProperty: true }) && element.closest(".sr-only") === null && element.closest("[inert]") === null && rect.width > 0 && rect.height > 0
+      && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth
     const style = getComputedStyle(element)
     const outlined = element.matches(":focus-visible") && ((style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0) || style.boxShadow !== "none")
     const x = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2))
@@ -304,7 +332,7 @@ async function tabWalk(page: Page, key: "Tab" | "Shift+Tab", expected: string[],
 
 async function checkTabOrder(page: Page, width: number) {
   await page.setViewportSize({ width, height: 900 })
-  await open(page, "/mitigations")
+  await open(page, "/mitigations", true)
   const region = page.locator('[role="region"][aria-label="Active rules"]')
   await region.locator("table").waitFor({ timeout })
   const order = await region.evaluate((root) => {
@@ -358,13 +386,13 @@ async function runAccessibility() {
       await context.addInitScript((wanted) => { window.localStorage.setItem("theme", wanted) }, theme)
 
       for (const width of A11Y_WIDTHS) {
-        for (const pagePath of A11Y_PAGES) {
-          if ((pagePath === "/login") !== anonymousPages) continue
+        for (const pageSpec of A11Y_PAGES) {
+          if ((pageSpec.path === "/login") !== anonymousPages) continue
           const page = await context.newPage()
           await page.setViewportSize({ width, height: 900 })
-          const path = pagePath === "/mitigations/[id]" ? `/mitigations/${ruleId}` : pagePath
-          await open(page, path)
-          if (pagePath === "/mitigations/[id]") await page.locator("main h1").filter({ hasText: rule.victim_ip }).waitFor({ timeout })
+          const path = pageSpec.path === "/mitigations/[id]" ? `/mitigations/${ruleId}` : pageSpec.path
+          await open(page, path, true)
+          await assertPage(page, pageSpec, rule)
           await page.waitForFunction((wanted) => document.documentElement.classList.contains(wanted), theme)
           report(path, width, await axeDefects(page), ` (${theme}, reduced motion)`)
           await page.close()
