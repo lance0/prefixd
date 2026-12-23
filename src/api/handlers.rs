@@ -2414,69 +2414,10 @@ fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
     }
 }
 
-/// Only suppress resends for known terminal item errors. A new code must
-/// not silently drop a report. Transient database failures have their own
-/// codes; replaying `internal_error` cannot repair a stored row.
+/// A resend cannot repair an unreadable row. Other server errors,
+/// including new codes, request a retry.
 fn retry_ingest(code: ApiErrorCode) -> bool {
-    use ApiErrorCode::*;
-    !matches!(
-        code,
-        InternalError
-            | InvalidReason
-            | MitigationNotActive
-            | NotFound
-            | Forbidden
-            | ValidationFailed
-            | InvalidBody
-            | ConfigInvalid
-            | SourceNotBound
-            | DuplicateEvent
-            | AutomationPaused
-            | RetiredAtAdmission
-            | Conflict
-            | ConflictActiveMitigation
-            | ConflictPendingWithdrawal
-            | ConflictUntrackedRoute
-            | ConflictDryRunOwner
-            | ConflictManualMarking
-            | ConflictWrongPop
-            | ConflictBanAdmissionUnknown
-            | ConflictOwnershipChanged
-            | ConflictSpeakerTarget
-            | ConflictUnbanState
-            | ConflictWithdrawalState
-            | ConflictLifetimeState
-            | ConflictSourceScope
-            | ConflictPairOverlap
-            | ConflictScrubberState
-            | InvalidAction
-            | TtlRequired
-            | TtlOutOfBounds
-            | LifetimeCapExceeded
-            | PrefixLengthViolation
-            | Safelisted
-            | NotOwned
-            | TooManyPorts
-            | TooManySourcePorts
-            | InvalidMatch
-            | FragmentMatchNotAllowed
-            | PacketLengthMatchNotAllowed
-            | TcpFlagsMatchNotAllowed
-            | QuotaExceeded
-            | NewMitigationRateExceeded
-            | SrcPrefixNotAllowed
-            | DetectorPrefixNotAllowed
-            | DetectorPrefixSourceNotAllowed
-            | PrefixMatchRequiresPorts
-            | PrefixBlackholeNotAllowed
-            | NoAllowedPorts
-            | DestinationPortsRequired
-            | BlackholeDisabled
-            | InvalidBlackhole
-            | BlackholeSourceNotAllowed
-            | UnsupportedFlowspecScope
-            | NoPlaybookFound
-    )
+    code.status().is_server_error() && code != ApiErrorCode::InternalError
 }
 
 /// The error a ban without an admitted rule answers: the first one that a resend
@@ -7767,6 +7708,41 @@ mod tests {
             // Isolate blackhole admission and lifecycle behavior from correlation.
             state.correlation_config.write().await.enabled = false;
             state
+        }
+
+        #[tokio::test]
+        async fn detector_retries_unavailable_blackhole_inventory_before_admission() {
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let mut state =
+                detector_state(OperationMode::Enforced, repo.clone(), speaker.clone()).await;
+            Arc::get_mut(&mut state)
+                .unwrap()
+                .settings
+                .blackhole
+                .detector_sources = vec!["alertmanager".into()];
+            let app = crate::api::create_test_router(state);
+            let payload = json!({
+                "version":"4", "status":"firing", "groupLabels":{}, "commonLabels":{},
+                "commonAnnotations":{}, "externalURL":"https://alertmanager.example.com",
+                "alerts":[{"status":"firing", "fingerprint":"pre-read", "startsAt":"2026-11-16T00:00:00Z",
+                    "labels":{"victim_ip":"203.0.113.10","vector":"udp_flood","severity":"critical"},
+                    "annotations":{}}]
+            });
+            let path = "/v1/signals/alertmanager";
+            speaker.fail_reads.store(true, SeqCst);
+            let (status, body) = send(&app, path, None, payload.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["results"][0]["code"], "storage_unavailable");
+            assert_eq!(repo.count_active_global().await.unwrap(), 0);
+            assert_eq!(speaker.adds.load(SeqCst), 0);
+
+            speaker.fail_reads.store(false, SeqCst);
+            let (status, body) = send(&app, path, None, payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["processed"], 1);
+            assert_eq!(speaker.adds.load(SeqCst), 1);
         }
 
         /// The payload `scripts/prefixd-fastnetmon.sh` posts for a ban.

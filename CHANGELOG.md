@@ -1058,6 +1058,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Alertmanager and generic webhooks report `internal_error` in the failed
   item and return `200` unless another item needs a retry. Check `failed`
   even on success. Native batches still return `207` for rejected items.
+  If the speaker cannot list local routes before an unleased detector
+  blackhole, the item now requests a retry with `storage_unavailable`.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard

@@ -885,6 +885,8 @@ Check the active mitigations. `POST /v1/events/batch` answers `207` instead and
 marks the item `rejected`; send that item again. A controller that loses its
 fence also returns `503`. A stored row that cannot be decoded returns `500` from
 `POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
+A failed local route read before an unleased detector blackhole returns
+`503 storage_unavailable`: no rule was added, so resend the same event ID.
 The native batch still returns `207`. Alertmanager and generic webhooks count
 `internal_error` in `failed` but return `200` unless another item needs a retry.
 Inspect failed items even on `200`; repair unreadable data before resending.
@@ -6728,7 +6730,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
-| `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `storage_unavailable` | 503 | Database work failed, or the speaker's local blackhole inventory was unavailable before detector admission. Retry with the same event ID |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
 | `standby` | 503 | This controller does not hold the POP fence; another controller may be active |
