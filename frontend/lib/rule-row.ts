@@ -119,7 +119,9 @@ export function matchWords(rule: Mitigation): string {
   return `${name}${ports ? ` ${ports}` : ""}${more ? ", more conditions" : ""}`
 }
 
-export function actionWords(rule: Mitigation): string {
+export type RuleActionFields = Pick<Mitigation, "action_type" | "rate_bps" | "dscp">
+
+export function actionWords(rule: RuleActionFields): string {
   switch (rule.action_type) {
     case "police":
       return rule.rate_bps === null ? "Limit" : `Limit ${formatBps(rule.rate_bps)}`

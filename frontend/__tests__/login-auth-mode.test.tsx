@@ -27,7 +27,7 @@ function session({ mode, health = "ok", auth = "ok", authenticated = false }: {
 describe("login authentication mode", () => {
   it.each([
     { label: "health is loading", health: "pending", auth: "ok", status: "Checking authentication…" },
-    { label: "health failed", health: "failed", auth: "ok", status: "Unable to determine authentication mode" },
+    { label: "health failed", health: "failed", auth: "ok", status: "How to sign in could not be read" },
     { label: "auth is loading in credentials mode", health: "ok", auth: "pending", status: "Checking authentication…" },
   ] as const)("has no actionable form while $label", async ({ health, auth, status }) => {
     session({ mode: health === "ok" ? "credentials" : undefined, health, auth })
@@ -220,7 +220,7 @@ describe("login authentication mode", () => {
   it("keeps the form hidden until a known mode resolves, even with a retained operator", async () => {
     session({ health: "failed", authenticated: true })
     const { router } = renderApp(<LoginPage />)
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Unable to determine authentication mode"))
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("How to sign in could not be read"))
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument()
     expect(router.push).not.toHaveBeenCalled()
   })

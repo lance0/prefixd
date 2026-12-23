@@ -406,7 +406,7 @@ describe("the page of the scrubbers", () => {
     controller.route("GET", "/v1/scrubbers", off)
     controller.route("GET", "/v1/diversions", () => failure(500))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    expect(await screen.findByText("Unable to load diversions")).toBeVisible()
+    expect(await screen.findByText("The diversions could not be loaded")).toBeVisible()
   })
 
   it("names the customer, who started it and why", async () => {
@@ -444,6 +444,9 @@ describe("the page of the scrubbers", () => {
     await waitFor(() => expect(screen.getByText("Diverted now")).toHaveFocus())
   })
 })
+
+/** The dot beside the state of the one router in a list. */
+const peerTone = (list: HTMLElement) => within(list).getByText("Committed to peer (Adj-RIB-Out)").querySelector("[data-tone]")?.getAttribute("data-tone")
 
 describe("scrubber re-arm and access", () => {
   it("re-arms a ready, unarmed profile with its configured revision", async () => {
@@ -498,7 +501,7 @@ describe("scrubber re-arm and access", () => {
     await render({ scrubbers: () => failure(500) })
     const alert = await screen.findByRole("alert")
 
-    expect(alert).toHaveTextContent("Unable to load the scrubbers")
+    expect(alert).toHaveTextContent("The scrubbers could not be loaded")
     expect(alert).toHaveTextContent("Whether they are ready or armed is not known.")
     expect(screen.queryByRole("button", { name: /Re-arm/ })).not.toBeInTheDocument()
   })
@@ -508,7 +511,7 @@ describe("scrubber re-arm and access", () => {
     controller.route("GET", "/v1/scrubbers", () => json(profiles(true, true)))
     controller.route("GET", "/v1/diversions", () => failure(500))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load diversions")
+    expect(await screen.findByRole("alert")).toHaveTextContent("The diversions could not be loaded")
     expect(screen.queryByText("Nothing is diverted")).not.toBeInTheDocument()
   })
 
@@ -555,13 +558,13 @@ describe("scrubber re-arm and access", () => {
     const view = renderApp(<ScrubbersContent />, { url: "/scrubbers" })
     const table = await screen.findByRole("list", { name: "What was sent to the routers" })
 
-    expect(within(table).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "success")
+    expect(peerTone(table)).toBe("ok")
     controller.route("GET", "/v1/diversions", () => failure(500))
     await act(async () => { await view.mutate()("scrubber-diversions").catch(() => {}) })
     expect(await screen.findByText("The scrubbers could not be read again, so their state now is not known.")).toBeInTheDocument()
     const stale = screen.getByRole("list", { name: "What was sent to the routers, when last read" })
 
-    expect(within(stale).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
+    expect(peerTone(stale)).toBe("muted")
     expect(screen.getByText(/This is what was seen at/)).toHaveTextContent("Now it is not known: the diversions could not be read again")
     expect(screen.getByText("Active when last read")).toHaveAttribute("data-tone", "muted")
     expect(screen.getByText(/At the last read: The speaker has the rule/)).toBeInTheDocument()
@@ -572,7 +575,7 @@ describe("scrubber re-arm and access", () => {
     await render({ rows: [{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers: [], error: "export inventory unsupported" } }] })
     expect(await screen.findByText("No router from an earlier, complete read is kept.")).toBeInTheDocument()
     expect(screen.queryByText("The last complete read listed no router.")).not.toBeInTheDocument()
-    expect(screen.getByText("Not known now")).toHaveAttribute("data-tone", "warning")
+    expect(screen.getByText("Not known now")).toHaveClass("text-warning")
   })
 
   it("labels export evidence from a failed read as historical in a per-peer table", async () => {
@@ -583,7 +586,7 @@ describe("scrubber re-arm and access", () => {
     const table = screen.getByRole("list", { name: "What was sent to the routers, when last read" })
 
     expect(within(table).getByText("192.0.2.2")).toBeInTheDocument()
-    expect(within(table).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
+    expect(peerTone(table)).toBe("muted")
   })
 
   it("shows both legs, the return leg as destination any, and separate export evidence", async () => {
@@ -598,10 +601,10 @@ describe("scrubber re-arm and access", () => {
     const returnTable = screen.getByRole("list", { name: "Way back, the answers of the address, when last read" })
 
     expect(within(inboundTable).getByText("192.0.2.2")).toBeInTheDocument()
-    expect(within(inboundTable).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "success")
+    expect(peerTone(inboundTable)).toBe("ok")
     expect(within(inboundTable).queryByText("192.0.2.3")).not.toBeInTheDocument()
     expect(within(returnTable).getByText("192.0.2.3")).toBeInTheDocument()
-    expect(within(returnTable).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
+    expect(peerTone(returnTable)).toBe("muted")
     expect(screen.getByText(/This is what was seen at/)).toHaveTextContent("This is what was seen at 01 Jan 2030 00:00:05 UTC. Now it is not known: scrubber export observation timed out")
     const dialog = await openWithdraw()
 

@@ -6,7 +6,7 @@ import { WithDetails } from "@/components/dashboard/details"
 import { EventDetailPanel, EventPanelById } from "@/components/dashboard/event-detail-panel"
 import { ExportButton, Filters, List, Name, SelectFilter, SINCE_OPTIONS, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
-import { AttackNow, Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
+import { AttackNow, Confidence, ReportRate, ReportResult, ReportState } from "@/components/dashboard/report-parts"
 import { Address } from "@/components/dashboard/rule-parts"
 import { useCorrelationConfig } from "@/hooks/use-api"
 import { useList, type ListSource } from "@/hooks/use-list"
@@ -53,7 +53,7 @@ const columnsOf = (names: Names): Column<Event>[] => [
   {
     label: "Address", isMain: true, cell: (event) => <Address>{event.victim_ip}</Address>, says: (event) => `${vectorName(event.vector)}, ${event.source}`,
     after: (event) => <span className="truncate text-muted-foreground @max-2xl:hidden">{names.byAddress.get(event.victim_ip)?.service}</span>,
-    below: (event) => <>{event.attack && event.attack.state !== "ended" ? <AttackNow event={event} /> : <ReportResult event={event} />}<span className="shrink-0"><ReportRate event={event} /></span></>,
+    below: (event) => <><ReportState event={event} /><span className="shrink-0"><ReportRate event={event} /></span></>,
   },
   { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: (event) => <Name>{vectorName(event.vector)}</Name> },
   { label: "Detector", className: "w-36 max-w-36 @max-4xl:hidden", cell: (event) => <Name>{event.source}</Name> },
@@ -74,7 +74,7 @@ export function EventsContentLive() {
   const detectors = [...new Set([...detectorSources(correlation?.config).matchSources, ...(list.rows ?? []).map(({ source }) => source)])].toSorted()
 
   return (
-    <WithDetails id={selected} onSelect={select} panel={selected === null ? null : (props) => (shown ? <EventDetailPanel event={shown} {...props} /> : <EventPanelById id={selected} {...props} />)}>
+    <WithDetails id={selected} onSelect={select} panel={selected === null ? null : (props) => (shown ? <EventDetailPanel event={shown} isOld={list.error !== undefined} {...props} /> : <EventPanelById id={selected} {...props} />)}>
       <PageHeader
         title="Reports"
         note="What the detectors sent, and what came of it."

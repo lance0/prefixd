@@ -2,9 +2,8 @@
 
 import type { ReactNode } from "react"
 import { ChevronRight } from "lucide-react"
-import { DISPOSITION_LABEL } from "@/components/dashboard/export-evidence"
+import { DISPOSITION } from "@/components/dashboard/export-evidence"
 import { Ago, StatusDot } from "@/components/dashboard/rule-parts"
-import { StatusPill } from "@/components/dashboard/status-pill"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { useNames } from "@/hooks/use-overview"
@@ -38,7 +37,7 @@ function ExportEvidence({ label, observation, now, isOld }: { label: string; obs
 
   return (
     <div>
-      <p className="flex flex-wrap items-center gap-2 font-medium">{label}{isPast ? <StatusPill tone="warning">Not known now</StatusPill> : null}</p>
+      <p className="flex flex-wrap items-center gap-2 font-medium">{label}{isPast ? <span className="text-warning">Not known now</span> : null}</p>
       {isPast
         ? <p role="status" className="text-pretty text-muted-foreground">This is what was seen at {observed}. Now it is not known: {observation.error || "the diversions could not be read again"}</p>
         : <p className="text-muted-foreground">The same since {observed}</p>}
@@ -47,12 +46,12 @@ function ExportEvidence({ label, observation, now, isOld }: { label: string; obs
         : (
           <ul aria-label={isPast ? `${label}, when last read` : label} className="mt-1 divide-y rounded-lg border">
             {observation.peers.map((peer) => {
-              const disposition = DISPOSITION_LABEL[peer.disposition] ?? { label: peer.disposition, tone: "neutral" as const }
+              const disposition = DISPOSITION[peer.disposition] ?? { label: peer.disposition, tone: "muted" as const }
 
               return (
                 <li key={peer.peer_address} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2">
                   <span className="font-mono text-[13px] whitespace-nowrap">{peer.peer_address}</span>
-                  <span className="flex flex-wrap items-center gap-2">{peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusPill tone={isPast ? "neutral" : disposition.tone}>{disposition.label}</StatusPill></span>
+                  <span className="flex flex-wrap items-center gap-2">{peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
                 </li>
               )
             })}

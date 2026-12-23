@@ -65,7 +65,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
 
       if (mitigation.announcement_outcome === "unconfirmed") {
         toast.warning("Blackhole intent saved; announcement unconfirmed", {
-          description: "Intent is saved for reconciliation. Check speaker state and mitigation details.",
+          description: "It is saved, and the controller keeps trying to send it. The page of the rule shows whether the speaker holds it.",
         })
       } else {
         toast.success("Blackhole created", { description: victimIp })

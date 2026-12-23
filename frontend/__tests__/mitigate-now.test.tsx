@@ -79,7 +79,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     expect(dialog.getByText(/audited under your account/)).toBeInTheDocument()
 
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
 
@@ -121,7 +121,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     fireEvent.click(screen.getByRole("button", { name: "Add rule" }))
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
     fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
@@ -136,7 +136,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
   it("follows the destination and ports entered below the picker, keeping the operator's own edits", async () => {
     const { router } = await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
 
     const pick = async (name: string) => {
@@ -177,7 +177,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
     fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "NOC ticket 4411" } })
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "ICMP flood")
     expect(dialog.getByLabelText(/^Reason/)).toHaveValue("NOC ticket 4411")
@@ -186,7 +186,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
   it("keeps an edited reason that still starts like the picker's across vector changes", async () => {
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
     const reason = "Mitigate now: udp_flood (playbook udp_flood_police_first) INC-4411"
@@ -223,7 +223,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
 
@@ -244,7 +244,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [observing], total_playbooks: 1, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
 
@@ -269,7 +269,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
     expect(within(dialog.getByRole("combobox", { name: "Action" })).getByRole("option", { selected: true })).toHaveTextContent("discard")
@@ -313,7 +313,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
     fireEvent.change(dialog.getByLabelText(/^TTL/), { target: { value: "650" } })
@@ -338,7 +338,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: now }))
     await openAs("operator", "/mitigations?mitigate=true")
     const dialog = within(await screen.findByRole("dialog", { name: "Add rule" }))
-    const vector = dialog.getByRole("combobox", { name: "Attack vector" })
+    const vector = dialog.getByRole("combobox", { name: "Attack" })
     await waitFor(() => expect(vector).toBeEnabled())
     await choose(vector, "UDP flood")
     expect(dialog.getByText(/from playbook udp_flood_police_first/)).toBeInTheDocument()

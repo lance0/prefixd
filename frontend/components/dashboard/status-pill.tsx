@@ -1,6 +1,5 @@
 import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
-import type { Mitigation, SignalGroup } from "@/lib/api"
 
 /**
  * Status colour is reserved for state. Every pill pairs a dot (or icon) and a
@@ -15,55 +14,6 @@ const TONE_CLASSES: Record<StatusTone, string> = {
   danger: "border-destructive/30 bg-destructive/10 text-destructive",
   info: "border-info/30 bg-info/10 text-info",
   neutral: "border-border bg-muted/50 text-muted-foreground",
-}
-
-export function mitigationTone(status: Mitigation["status"] | string): StatusTone {
-  switch (status) {
-    case "active":
-      return "success"
-    case "pending":
-      return "warning"
-    case "escalated":
-    case "rejected":
-      return "danger"
-    default:
-      return "neutral"
-  }
-}
-
-/** Service, connection and BGP session states. */
-export function healthTone(state: string): StatusTone {
-  switch (state.toLowerCase()) {
-    case "ok":
-    case "up":
-    case "healthy":
-    case "connected":
-    case "established":
-    case "observed":
-      return "success"
-    case "degraded":
-    case "connecting":
-    case "stale":
-      return "warning"
-    case "error":
-    case "failed":
-    case "down":
-    case "disconnected":
-    case "idle": // From here on, BGP FSM states short of established: the session is not carrying routes.
-    case "connect":
-    case "active":
-    case "opensent":
-    case "openconfirm":
-      return "danger"
-    default:
-      return "neutral"
-  }
-}
-
-export function signalGroupTone(status: SignalGroup["status"] | string, corroborated = false): StatusTone {
-  if (status !== "open") return "neutral"
-
-  return corroborated ? "success" : "info"
 }
 
 const OPERATIONS_CAUSE_LABELS = new Map([

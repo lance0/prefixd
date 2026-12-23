@@ -46,7 +46,7 @@ const mitigation = {
   customer_id: null,
   victim_ip: "203.0.113.10",
   vector: "udp_flood",
-  action_type: "police",
+  action_type: "police" as const,
   rate_bps: 8000000,
   created_at: "2026-10-18T00:00:00Z",
   expires_at: "2026-10-18T00:05:00Z",
@@ -74,6 +74,8 @@ const probedKeys = cacheKeys.filter((key) => key !== "notification-preferences")
 
 let preferences: NotificationPreferences
 const fetches = new Map<string, number>()
+/** What the read of the live rules answers. */
+let liveRules: object
 
 function CacheProbe({ swrKey }: { swrKey: Key }) {
   const name = JSON.stringify(swrKey)
@@ -81,7 +83,7 @@ function CacheProbe({ swrKey }: { swrKey: Key }) {
   useSWR(swrKey, () => {
     fetches.set(name, (fetches.get(name) ?? 0) + 1)
 
-    return name
+    return swrKey === "live-rules" ? liveRules : name
   })
 
   return null
@@ -94,7 +96,8 @@ function invalidatedKeys(preferenceReads: number) {
     : (fetches.get(JSON.stringify(key)) ?? 0) > 0)
 }
 
-async function mountProvider() {
+async function mountProvider(rules: object = { mitigations: [] }) {
+  liveRules = rules
   const app = appWrapper({ withoutAuth: true })
 
   const hook = renderHook(() => useWebSocketContext(), {
@@ -403,11 +406,12 @@ describe("WebSocketProvider server frames", () => {
   })
 
   it.each([
-    ["mitigation_created", { mitigation }, "error", "Mitigation Created: 203.0.113.10"],
-    ["mitigation_updated", { mitigation }, "warning", "Mitigation Updated: 203.0.113.10"],
-    ["mitigation_expired", { mitigation_id: mitigation.mitigation_id }, "info", "Mitigation Expired"],
-    ["mitigation_withdrawn", { mitigation_id: mitigation.mitigation_id }, "success", "Mitigation Withdrawn"],
-  ] as const)("refreshes mitigation caches for %s", async (type, payload, toastKind, title) => {
+    ["mitigation_created", { mitigation }, "Rule added: 203.0.113.10UDP flood, Limit 8 Mbps"],
+    // Each further report of an attack extends its rule, so that is no news.
+    ["mitigation_updated", { mitigation }, null],
+    ["mitigation_expired", { mitigation_id: mitigation.mitigation_id }, "Rule expired"],
+    ["mitigation_withdrawn", { mitigation_id: mitigation.mitigation_id }, "Rule withdrawn"],
+  ] as const)("refreshes mitigation caches for %s", async (type, payload, text) => {
     const { socket, result, preferenceReads } = await mountProvider()
     const frame = { type, ...payload }
     act(() => socket.receive(frame))
@@ -415,8 +419,15 @@ describe("WebSocketProvider server frames", () => {
 
     expect(result.current.lastMessage).toEqual(frame)
     expect(invalidatedKeys(preferenceReads)).toEqual([cacheKeys[0], cacheKeys[1], "stats", "live-rules"])
-    const toast = await screen.findByText(title)
-    expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", toastKind)
+    expect(toasts().map((item) => [item.getAttribute("data-type"), item.textContent?.replaceAll("\u00a0", " ")])).toEqual(text ? [["info", text]] : [])
+  })
+
+  it("has one line for the news about all rules, with the address of a rule that ended", async () => {
+    const { socket } = await mountProvider({ mitigations: [mitigation] })
+    act(() => socket.receive({ type: "mitigation_created", mitigation: { ...mitigation, victim_ip: "203.0.113.11" } }))
+    act(() => socket.receive({ type: "mitigation_withdrawn", mitigation_id: mitigation.mitigation_id }))
+    await settle()
+    expect(toasts().map((item) => item.textContent)).toEqual(["Rule withdrawn: 203.0.113.10"])
   })
 
   it("does not take an answer from before a change for the news of it", async () => {
@@ -502,7 +513,7 @@ describe("WebSocketProvider server frames", () => {
     await settle()
 
     expect(invalidatedKeys(preferenceReads)).toEqual(cacheKeys.slice(0, 10))
-    const toast = await screen.findByText("Refreshing live data after missed updates")
+    const toast = await screen.findByText("Some live updates were missed, so all is read again")
     expect(toast.closest("[data-slot='toast']")).toHaveAttribute("data-type", "info")
   })
 
@@ -524,7 +535,7 @@ describe("WebSocketProvider server frames", () => {
     act(() => socket.receive({ type: "operations_incident", incident }))
     await settle()
     expect(invalidatedKeys(preferenceReads)).toEqual(["health-detail"])
-    const opened = await screen.findByText("Operations incident opened or changed")
+    const opened = await screen.findByText("Incident open")
     expect(opened.closest("[data-slot='toast']")).toHaveAttribute("data-type", "warning")
 
     fetches.clear()
@@ -537,10 +548,10 @@ describe("WebSocketProvider server frames", () => {
     act(() => socket.receive({ type: "operations_incident", incident: { ...incident, status: "resolved", causes: ["speaker_observation"], resolved_at: "2026-12-21T02:10:00Z" } }))
     await settle()
     expect(healthReads()).toBeGreaterThan(0)
-    const resolved = await screen.findByText("Operations incident resolved")
+    const resolved = await screen.findByText("Incident resolved")
     expect(resolved.closest("[data-slot='toast']")).toHaveAttribute("data-type", "success")
     // One message about the incident at a time: "resolved" takes the place of "opened".
-    expect(screen.queryByText("Operations incident opened or changed")).not.toBeInTheDocument()
+    expect(screen.queryByText("Incident open")).not.toBeInTheDocument()
     expect(toasts()).toHaveLength(1)
   })
 
