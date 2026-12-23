@@ -37,9 +37,10 @@ run() {
     fi
     if [[ -z $rule ]]; then
         grep -E 'states generated, .*distinct states found|Finished in' run.log | tail -2
-        awk '/^<.* line .* of module Ownership>:/ && $NF !~ /:0$/ {print substr($1,2)}' run.log >> covered
+        awk '/^<.* line .* of module Ownership>:/ && $NF ~ /:[1-9][0-9]*$/ {print substr($1,2)}' run.log >> covered
     else
         echo "  caught: $rule"
+        if [[ ${SHOW_TRACES:-0} == 1 ]]; then cat run.log; fi
     fi
 }
 

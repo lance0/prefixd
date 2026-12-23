@@ -22,7 +22,7 @@ Init == s = [holder |-> 1, saved |-> NoTurn, job |-> "idle", quiet |-> FALSE,
              cause |-> "none", rib |-> 0, walk |-> "none", add |-> 0, del |-> 0,
              late |-> 0, removed |-> "none", expiredSend |-> FALSE,
              foreignDelete |-> FALSE, blind |-> FALSE, duplicate |-> FALSE,
-             refused |-> 0, repaired |-> FALSE]
+             refused |-> 0, installed |-> FALSE, repaired |-> FALSE]
 
 \* One interrupted turn can be kept across a takeover. Its owner cannot start
 \* another local operation until it has unwound. A restart forgets local work,
@@ -61,7 +61,8 @@ Create ==
     /\ \E result \in {"ok", "unknown committed", "unknown aborted"} :
         s' = IF result = "unknown aborted" THEN s ELSE
             [s EXCEPT !.gen = @ + 1, !.phase = "live", !.ttl = 1,
-             !.repaired = FALSE, !.job = IF result = "ok" THEN "create" ELSE "idle"]
+             !.installed = FALSE, !.repaired = FALSE,
+             !.job = IF result = "ok" THEN "create" ELSE "idle"]
 Extend ==
     /\ ~s.quiet /\ Idle /\ Active /\ s.ttl = 1
     /\ s' = [s EXCEPT !.ttl = 2]
@@ -109,16 +110,18 @@ Add ==
     /\ Adding /\ s.ttl > 0 /\ s.rib # Foreign
     /\ Guard = "owner" \/ s.rib \in {0, s.gen}
     /\ s' = [s EXCEPT !.rib = s.gen, !.late = 0, !.job = "idle",
-             !.repaired = s.job = "repair"]
+             !.installed = TRUE, !.repaired = s.job = "repair" /\ s.installed /\ s.rib = 0,
+             !.expiredSend = s.ttl = 0]
 DelayAdd ==
     /\ ~s.quiet /\ Adding /\ s.ttl > 0 /\ s.add = 0
     /\ Guard # "delete only"
-    /\ s' = [s EXCEPT !.add = s.gen, !.job = "idle"]
+    /\ s' = [s EXCEPT !.add = s.gen, !.job = "idle", !.expiredSend = s.ttl = 0]
 LandAdd ==
     /\ s.add # 0
     /\ LET accept == s.rib # Foreign /\ (Guard = "owner" \/ s.rib \in {0, s.add})
        IN s' = [s EXCEPT !.add = 0, !.rib = IF accept THEN s.add ELSE @,
-                !.late = IF accept THEN s.add ELSE @, !.repaired = ~accept /\ @]
+                !.late = IF accept THEN s.add ELSE @, !.repaired = ~accept /\ @,
+                !.installed = @ \/ (accept /\ s.add = s.gen)]
 WindowEnds ==
     /\ Guard \in {"barrier", "window"} /\ s.add # 0
     /\ s' = [s EXCEPT !.add = 0]
@@ -193,6 +196,8 @@ Spec == Init /\ [][Next]_s /\ WF_s(StopInputs) /\ WF_s(Work)
 \* Neither exception excuses an old turn starting a new call.
 LateAdd == AllowLateAdd /\ s.late = s.rib /\ s.rib \in Mine
 LateDelete == AllowLateDelete /\ s.removed \in {"in flight", "after repair"}
+\* Negative control: this requires a prior installation, not a repair that
+\* first installed a rule after an uncertain admission commit.
 AfterRepair == s.removed # "after repair"
 NoReturn == (s.rib \in Mine /\ (Closed \/ s.rib < s.gen)) => LateAdd
 KeepsReplacement == s.removed = "none" \/ LateDelete
