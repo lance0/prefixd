@@ -144,7 +144,7 @@ function PlaybookRows({ playbooks, keys, ids, selected, onSelect, editing, below
               <span aria-hidden="true" className="text-right text-muted-foreground tabular-nums max-@2xl:self-start max-@2xl:pt-0.5">{index + 1}</span>
               <span className="min-w-0">
                 {isEdited ? <span className="block truncate py-0.5 font-medium">{when}</span> : (
-                  <button type="button" data-item={id} aria-current={selected === id || undefined} className="block max-w-full truncate rounded-sm py-0.5 text-left font-medium">
+                  <button type="button" data-item={id} aria-current={selected === id || undefined} className="relative block max-w-full truncate rounded-sm py-0.5 text-left font-medium">
                     {when}<span className="sr-only">. {then}. {name}, {isObserving ? "observes" : "enforced"}</span>
                   </button>
                 )}

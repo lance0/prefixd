@@ -32,9 +32,15 @@ beforeEach(() => {
 afterEach(cleanup)
 
 async function addSafelist(prefix: string) {
-  fireEvent.change(await screen.findByRole("textbox", { name: "Safelist prefix" }), { target: { value: prefix } })
-  fireEvent.click(screen.getByRole("button", { name: "Add" }))
+  fireEvent.click(await screen.findByRole("button", { name: "Protect an address" }))
+  fireEvent.change(await screen.findByRole("textbox", { name: "Address or prefix" }), { target: { value: prefix } })
+  fireEvent.click(screen.getByRole("button", { name: "Protect it" }))
   await waitFor(() => expect(controller.calls("POST", "/v1/safelist")).toHaveLength(1))
+}
+
+/** The answer above the list. The page has other status lines, for the search. */
+async function notice() {
+  return (await screen.findByText(/is protected now\./)).closest<HTMLElement>("[role=status]")
 }
 
 describe("safelist additions", () => {
@@ -43,11 +49,11 @@ describe("safelist additions", () => {
     controller.route("POST", "/v1/safelist", () => json({ withdrawn_mitigation_ids: [id] }, 201))
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
     await addSafelist("203.0.113.10/32")
-    const status = await screen.findByRole("status")
-    expect(status).toHaveTextContent("Added 203.0.113.10/32 to safelist.")
-    expect(status).toHaveTextContent(`Withdrawn mitigations: ${id}`)
-    expect(status).toHaveTextContent("Covered host FlowSpec rules are not withdrawn.")
-    expect(screen.queryByText("Safelist entry saved, but some covered rules may still be in place.")).not.toBeInTheDocument()
+    const status = await notice()
+    expect(status).toHaveTextContent("203.0.113.10/32 is protected now.")
+    expect(status).toHaveTextContent(`This rule was withdrawn: ${id}`)
+    expect(status).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 
   it("warns instead of reporting success when withdrawal_error is present", async () => {
@@ -57,16 +63,16 @@ describe("safelist additions", () => {
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
     await addSafelist("203.0.113.10/32")
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("Safelist entry saved, but some covered rules may still be in place.")
+    expect(alert).toHaveTextContent("203.0.113.10/32 is protected now, but some rules for it can still be there.")
     expect(alert).toHaveTextContent(error)
-    expect(alert).toHaveTextContent(`Withdrawn mitigations: ${id}`)
-    expect(alert).toHaveTextContent("Covered host FlowSpec rules are not withdrawn.")
+    expect(alert).toHaveTextContent(`This rule was withdrawn: ${id}`)
+    expect(alert).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
     // An ip filter would hide covering rules such as 203.0.113.0/24.
     // All statuses: withdrawal also covers legacy escalated rows, which the active filter hides.
-    const review = within(alert).getByRole("link", { name: "Review all mitigations" })
+    const review = within(alert).getByRole("link", { name: "Look at all rules" })
     expect(review).toHaveAttribute("href", "/mitigations?status=all")
     expect(review.getAttribute("href")).not.toMatch(/[?&](ip|q)=/)
-    expect(screen.queryByText("Added 203.0.113.10/32 to safelist.")).not.toBeInTheDocument()
+    expect(screen.queryByText("is protected now.")).not.toBeInTheDocument()
   })
 
   it("shows the warning while the list refresh never answers", async () => {
@@ -85,10 +91,10 @@ describe("safelist additions", () => {
     controller.route("POST", "/v1/safelist", () => json({}, 201))
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
     await addSafelist("203.0.113.30/32")
-    const status = await screen.findByRole("status")
-    expect(status).toHaveTextContent("Added 203.0.113.30/32 to safelist.")
-    expect(status).toHaveTextContent("Covered host FlowSpec rules are not withdrawn.")
-    expect(status).not.toHaveTextContent("Withdrawn mitigations:")
-    expect(screen.queryByText("Safelist entry saved, but some covered rules may still be in place.")).not.toBeInTheDocument()
+    const status = await notice()
+    expect(status).toHaveTextContent("203.0.113.30/32 is protected now.")
+    expect(status).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
+    expect(status).not.toHaveTextContent("withdrawn:")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 })
