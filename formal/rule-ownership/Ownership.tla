@@ -4,7 +4,9 @@ CONSTANTS Kind, Controllers, Guard, AllowLateAdd, AllowLateDelete, Fault
 VARIABLE s
 
 \* One leased key. The numbers on local routes identify the admission that
-\* wrote them, not the shared owner lease. Only revision checks can see them.
+\* wrote them, not the shared owner lease. In the numbered projection all
+\* adds for admission i precede its delete, which precedes every add for
+\* admission i+1. Numbers.tla checks the comparisons behind that projection.
 Mine == {1, 2}
 Foreign == 3
 Stale == 4
@@ -29,7 +31,7 @@ Empty == [holder |-> 1, saved |-> NoTurn, job |-> "idle", quiet |-> FALSE,
 
 \* Cutover starts just after activation blocks legacy writers. A matching
 \* retained rule can be adopted in place; a conflict needs outside resolution.
-Init == s = Empty \/ (Guard = "epoch" /\
+Init == s = Empty \/ (Guard = "number" /\
           \E row \in {Legacy, WrongPayload} :
               s = [Empty EXCEPT !.gen = 1, !.phase = "live", !.ttl = 1,
                    !.rib = row, !.installed = row = Legacy])
@@ -142,10 +144,10 @@ WindowEnds ==
 
 \* A timed-out caller cannot recall a sent delete. Losing its reply or the
 \* final database commit leaves the original request available to retry.
-\* ADR 048: one key, one outstanding add. A rotation marks its token stale
-\* even on NOT_PRESENT. The request can still arrive, including after Restart.
-Rotate ==
-    IF Guard = "epoch" /\ s.add \in Mine /\ ~(Fault = "skip absent" /\ s.rib = 0)
+\* Project the floor onto the one outstanding add. An older delete cannot
+\* invalidate a replacement's add, even if the key is currently absent.
+FenceAdd(g) ==
+    IF Guard = "number" /\ s.add \in Mine /\ s.add <= g
     THEN Stale ELSE s.add
 SelectDelete ==
     /\ Idle /\ Pending /\ (Guard # "barrier" \/ s.add = 0)
@@ -157,9 +159,9 @@ DelayDelete ==
 LandDelete ==
     /\ s.del # 0
     /\ LET hit == s.rib = Legacy \/
-                  (s.rib \in Mine /\ (Guard = "owner" \/ Fault = "skip revision" \/ s.rib = s.del))
+                  (s.rib \in Mine /\ (Guard = "owner" \/ s.rib = s.del))
        IN s' = [s EXCEPT !.del = 0, !.rib = IF hit THEN 0 ELSE @,
-                !.add = IF hit \/ s.rib = 0 THEN Rotate ELSE @,
+                !.add = IF hit \/ s.rib = 0 THEN FenceAdd(s.del) ELSE @,
                 !.late = IF hit THEN 0 ELSE @,
                 !.removed = IF hit /\ s.rib \in Mine /\ s.rib > s.del THEN
                               IF s.repaired THEN "after repair" ELSE "in flight"
@@ -169,7 +171,7 @@ Delete ==
     /\ LET allowed == s.rib \in {0, s.gen, Legacy} \/ (Guard = "owner" /\ s.rib \in Mine)
                       \/ Fault = "ignore owner"
        IN s' = [s EXCEPT !.job = IF allowed THEN "ack" ELSE "idle",
-                !.add = IF allowed THEN Rotate ELSE @,
+                !.add = IF allowed THEN FenceAdd(s.gen) ELSE @,
                 !.rib = IF allowed THEN 0 ELSE @, !.late = 0,
                 !.foreignDelete = allowed /\ s.rib = Foreign]
 LostReply ==

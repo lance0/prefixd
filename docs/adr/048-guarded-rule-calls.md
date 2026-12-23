@@ -4,185 +4,156 @@
 
 ## Decision
 
-Ask rustbgpd for one add epoch per injection owner, advanced by a
-revision-checked delete, **even when the key is absent**. Use it for leased
-FlowSpec and leased unicast blackholes together. Until both families have that
-contract, keep the warning and manual checks. Do not automate FlowSpec cleanup.
+Use one increasing number per change across leased FlowSpec and unicast
+blackholes for each injection owner. Bind each call to the rustbgpd process
+that prefixd checked. **Take the number from the database clock**, so that a
+restored database cannot hand out numbers below calls that are still on their way.
 
-An interactive call has three seconds. A timeout says nothing about the order
-of commits. A slow reply alone causes neither failure. A request has to stall
-*before* commit and another request has to overtake it, for example before RIB
-queue admission. There are no incidence measurements. Expect both orders to be
-rare on a healthy local speaker, more plausible during backlog or failover.
+A [timeout](../../src/bgp/rustbgpd.rs) ends the wait, not the mutation.
+An add can arrive after a successful unban. Shared renewal can keep the
+block alive indefinitely. A delete can arrive after a retry succeeded and
+remove a new ban on the same key until repair. Neither outcome says what a
+router enforced. The frequency of either ordering is unknown.
 
-- An immediate unban after a timed-out add can finish before the add lands.
-  A shared renewal can then keep dropping legitimate traffic indefinitely.
-  [FlowSpec reports it](../../src/scheduler/reconcile/late_add.rs#L79);
-  [blackhole cleanup](../../src/scheduler/reconcile.rs#L2235) needs a fresh
-  exact match against limited history.
-- A late delete also needs a successful retry and reuse of the same key before
-  delivery. Expect fewer opportunities, except during rapid re-bans. Protection
-  disappears until successful repair, normally within one 30-second cycle,
-  longer if reads or writes fail. Neither local outcome proves enforcement.
+[Current leased calls][wire] check the owner. [Lease generation][lease]
+fences renewal, not these calls. Until both families support ordering, keep
+[late-add reporting](../../src/scheduler/reconcile/late_add.rs) and manual
+FlowSpec checks. Never delete unknown rules. Unleased calls and [GoBGP][go]
+remain exposed: a lost add reply can hide the UUID needed for a precise delete.
 
-A persistent false block warrants the new RPCs and database migration.
+## Request to rustbgpd
 
-## What exists
+Use new numbered methods for both families so an older daemon cannot ignore
+fields. Require owner, canonical key (including scope or path ID), daemon
+incarnation and nonzero `uint64` number. Expose the current incarnation,
+owner floor and maximum retained number across both families on a consistent
+read and on stale refusal. Include row numbers in keyed and inventory reads.
 
-See rustbgpd [0.88.0][old] and [0.89.1][new], [ADR 0141][lease] and
-[ADR 0144][guard]. Both versions have the same guards. Prefixd at `4bb00f34`
-[sends a gRPC timeout](../../src/bgp/rustbgpd.rs#L273), not a commit deadline.
-[FlowSpec](../../src/bgp/rustbgpd.rs#L1921) and [blackholes](../../src/bgp/rustbgpd.rs#L2146)
-send `AddLeasedFlowSpec` or `AddLeasedPath` with owner and duration. The
-returned `LeaseGeneration` (process incarnation and sequence) fences renewal,
-not add or delete. An add can start another generation. Deletes check owner,
-not admission. No operation ledger, cancellation acknowledgment or per-key
-tombstone exists. `MarkReplayComplete` releases an End-of-RIB hold; it cannot
-order a request that has not reached the queue.
+Check incarnation, ownership, lease and ordering in the RIB commit step.
+Refuse foreign or conflicting content without effect. Keep shared lease
+renewal and generation semantics. Bound owner state and refuse overflow;
+never evict a floor while the same process can accept calls.
 
-`IssueMutationWindow` returns an owner-bound incarnation and sequence valid for
-1 to 120 seconds on the speaker clock. `AddGuardedFlowSpec` and
-`RenewGuardedLease` check it at commit and cap lease extensions at expiry.
-`DeleteGuardedFlowSpec` needs no window. It compares owner and the nonzero
-`admission_revision` visible on retained rules and leased keys. A matching
-re-add must have identical content. An empty key accepts a still-authorized add.
+- **Add(n):** reject below the floor or below the row number. Equal row
+  number and identical content is a repeat without effect. Refuse different
+  content. Install a missing rule or stamp an exact match without route churn.
+- **Delete(n):** set `floor = max(floor, n)` even on absence. Delete only a
+  matching row numbered below n. Return deleted, absent or protected newer
+  or equal row. Only deleted and absent complete withdrawal. A delete below
+  the floor still has to handle its key: another key may have raised it.
+- **Restart:** clear local injections and floors, choose a fresh incarnation.
+  Reject calls naming any previous process. Otherwise Add(5) can wait in a
+  reconnecting client until Delete(6) succeeds and the daemon restarts, then
+  reach the new process for the first time. Never retarget an authorized call.
 
-[Scrubbers](../../src/scrubber/controller.rs#L1335) repeat exact deletes, then
-require a final delete and inventory after 30 seconds, 120 for another
-controller incarnation. A prefixd restart loses the local timer, not sent
-calls or speaker windows. A rustbgpd restart loses local injections, leases
-and windows; old windows fail. Rebuild desired state, not withdrawn intent.
-Ordinary FlowSpec could use the wire methods, but the [adapter](../../src/bgp/guarded.rs#L124)
-validates diversion legs, the `guarded:` namespace excludes ordinary writes,
-and no guarded unicast RPC exists.
+## Controller ordering
 
-## Alternatives
+Serialize allocation in PostgreSQL across all writers for the owner. Commit
+before use. The number is `max(last + 1, microseconds of the database clock)`.
+Gaps are safe. No cached ranges, wrap or reuse across takeover.
+Bind the incarnation and number to a specific committed admission or pending
+withdrawal before the final authority check under the lifecycle lock.
 
-Extra speaker RPCs beyond ordinary calls, excluding transport retries:
+1. **Add:** allocate before checking the current turn, registered target,
+   POP, exact live admission, TTL and absence of withdrawal. Otherwise an old
+   holder can pass the check, pause through a completed delete, then take a
+   higher number. Check repairs and lease replay the same way. Require a
+   complete successful observation for inventory-driven repair.
+2. **Delete:** first commit withdrawal with immutable rule, target, actor,
+   reason and operation ID. Then allocate, then recheck turn and that exact
+   pending request. Reserving early lets a repair outrank the delete.
+   Allocating after the last check lets a superseded holder outrank a re-ban.
+   A lost reply or failed completion stays pending. Retry the same numbered
+   call in the same incarnation, or allocate anew under the same rules.
+   Never reopen the key before durable completion. No add while pending.
 
-| Choice | Remaining gap | Extra per rule | Extra per pass |
-|---|---|---|---|
-| A. Scrubber drain, extend guards to unicast | Neither after finalization. Reappearance possible during drain. | One final delete after early removal; one repeat per intervening drain pass | One shared window issue on cache miss, one complete guarded walk when finalizing (paged) |
-| B. Add revision metadata to both families, compare on delete, clean up | Late add until discovery, possibly forever if proof is missing | Zero normally; one keyed read and one conditional delete per proven leftover | Zero with revision in inventory |
-| C. Rotate add epoch on delete | Neither after success | Zero warm; one add per live rule at upgrade, stale adds wait for repair | Zero steady state; one activation per cold owner across both families |
+Thus every authorized repair precedes withdrawal's number. A duplicate
+Delete(6) cannot remove a replacement Add(7) or its repair Add(8).
+[TTL extension](045-open-attacks.md) changes only database eligibility under
+lock. It neither restamps a route nor reopens a withdrawal. Preserve expiry,
+[unban holds](036-unban-hold.md), replay selection and outage renewal bounds.
 
-A also changes renewal behavior: a 120-second window cannot preserve the
-[5 to 3,600 second lease range](../../src/config/settings.rs#L924).
-B needs new methods too. Under the lifecycle lock, recheck the turn, registered
-target, POP, enforced terminal row, exact frozen key, attributes, owner and
-revision, and absence of any live or pending claimant. Require complete reads
-and a fresh keyed match. Otherwise report only. A matching payload without a
-revision cannot distinguish reuse. Apply the same proof to blackhole cleanup.
-Never infer absence from an error, partial walk or unsupported observation.
+Delete A(10) can fence an unfinished Add B(9), but leaves installed B alone.
+On stale refusal refresh the allocator, then repair still-live B with a new
+number next pass. Coalesce by admission, at most once per pass. No inline
+retry or progress guarantee under continuous overtaking.
 
-## Request to rustbgpd for C
+## Restore and failover
 
-Add new `InjectionService` methods, not optional guards an old server can ignore.
-Keep the owner, shared lease duration, generation and renewal rules.
+A restored backup or a lagging replica can forget numbers. A plain counter then
+goes wrong in ways that reading the speaker cannot show, because a call in a
+client queue is invisible there:
 
-1. `ActivateEpoch(owner, incarnation) -> AddEpoch { fixed64 incarnation; uint64 sequence; }`.
-   First call switches both families atomically. Return the current owner
-   token on repeat. Reject wrong daemon incarnations on all three operations.
-   At commit refuse legacy leased adds and deletes for that owner, including
-   queued calls. No override through prefixd. Keep this mode until daemon exit,
-   even with zero keys. Bound owners, refuse overflow and never reuse tokens.
-2. `AddEpochFlowSpec` and `AddEpochPath`: wrap the corresponding leased request
-   plus required `AddEpoch epoch` and nonzero `uint64 admission_revision`.
-   Compare the epoch in the RIB commit step, before any lease or route change.
-   Stale: `FAILED_PRECONDITION/STALE_EPOCH`, no effect. Refuse other owners,
-   other revisions and changed payloads. With `adopt_legacy=true` stamp an
-   unrevised same-owner exact key and payload in place, without changing
-   lease or advertising again. Identical retries are unchanged as in ADR 0144.
-   Return generation and expose revision on retained FlowSpec,
-   local unicast, keyed and `ListLeasedKeys` reads.
-3. `DeleteEpochFlowSpec` and `DeleteEpochPath`: canonical key (including scope
-   or path ID), owner, incarnation and nonzero revision. Optional frozen
-   `legacy_payload` also permits an unrevised same-owner exact match, never a
-   different revision. Refuse mismatches and unowned entries without effect.
-   In one RIB step advance the epoch and remove the matching
-   row or confirm absence. Return `DELETED` or `NOT_PRESENT` and the new epoch.
-   Neither result changes other routes, lease generation or deadline. Never
-   acknowledge absence without invalidating earlier adds. Repeating can rotate
-   again. A lost response is unknown, not evidence of absence.
+- Add(9) waits outside the daemon. The counter restarts at zero, with no rows
+  or floor. Delete(1) confirms absence. Add(9) then installs a withdrawn rule.
+- Delete(4) waits while Delete(2) completes. The counter restarts above floor 2
+  and installs replacement 3. Delete(4) then removes it.
 
-**Unrelated ban.** Prefixd sends add B with epoch 8. A timed-out delete of A
-commits first, advancing to 9. The speaker refuses B with `STALE_EPOCH`.
-Discard the cached token. At the next repair, obtain 9, then under the
-lifecycle lock recheck the turn, target, admission, TTL and pending withdrawal.
-If B ended, send nothing. Otherwise send B with its original revision and 9.
+With the clock, every number issued after the restore is above every earlier
+one, so both calls are stale or harmless, and the daemon need not restart. Two
+cases remain:
 
-**Key reuse.** Prefixd saves revision 41 before sending the add. The speaker
-installs it. Repair, lease replay and TTL extension keep 41. Before deleting,
-freeze 41, rule, target, actor, reason and operation ID. The reply is lost.
-After takeover retry that delete, never an add. Only after durable success
-(including `NOT_PRESENT` with rotation) admit 42. A delayed delete of 41
-now gets `REVISION_MISMATCH`. Never reuse revisions, including after restore.
+- **The clock went back,** together with the lost numbers. Before writes, and
+  after a stale refusal, prefixd reads the owner state and moves the allocator
+  above the floor and the highest row. It fails closed on an incomplete read.
+  This covers what the daemon has seen. A call that is still waiting is covered
+  only once the clock has passed its number.
+- **The clock ran far ahead,** then was corrected. `last + 1` keeps the order. If
+  a restore also loses `last`, the read above restores it for visible state.
 
-**50 bans and 50 unbans, one rule each.** [Serialize dispatch](../../src/api/handlers.rs#L2141)
-and take the latest returned token per target and owner inside the lock, not
-when queuing. With timely replies, zero repeats. With delays all 50 adds can
-need repair, not 50 retries per delete. No inline retry. Coalesce by admission,
-one add per key per repair pass (at most 50 here). Drop cached tokens on
-ambiguous deletes. After the last rotation a stale cache can cost one more pass.
-Continued delays have no lifetime bound. Keep one epoch: ordinary serialized
-churn cannot starve adds; buckets still collide and tombstones need retention.
+If neither the clock nor the last number can be trusted, stop all old writers
+and restart the daemon for a new incarnation. Expect a protection gap.
 
-[ADR 045](045-open-attacks.md) renews eligible TTLs in PostgreSQL only. Keep
-its locked eligibility check and expiry ordering. No blackhole TTL renewal.
-An unban records its selection and replay result atomically: kept or
-[held](036-unban-hold.md) rules retain their revision, deferred rules cannot
-renew, and only withdrawal or expiry starts deletion. Replay never selects a
-replacement. Preserve outage renewal limits.
+Numbers cannot recover lost decisions. A rule whose admission was lost in the
+restore is an unknown route and is only reported, as today. Compare restored
+withdrawals with independent records before replay.
 
 ## Upgrade and rollback
 
-A and B require draining unrevised rows before switching either way. A also
-changes namespace and must wait out old windows. For C, raise the minimum and
-preinstall a qualified speaker. Stop old writers, not the speaker. Budget the
-[handoff](../how-to/upgrading.md) within the remaining lease. Resume
-bounded renewal before the walk. Lease expiry or upgrading the daemon itself
-can still interrupt protection. Activate before writes and again after daemon
-restart. An old call that commits before activation still has today's risk.
+Raise the minimum and install a qualified daemon. Stop old writers. Require
+numbered-only mode for the owner across both families before reconciliation,
+including queued calls at commit and after restart. A zero floor alone cannot
+block legacy calls. Budget [handoff](../how-to/upgrading.md) within the lease
+and resume bounded renewal. A daemon upgrade itself can interrupt protection.
 
-Migrate live and pending rows with durable revisions. On the first complete
-pass send an epoch add for each still eligible live rule, even a matching one.
-Only migrated admissions may adopt. Retry interrupted walks as repair.
-A pending withdrawal uses its frozen legacy payload instead, never an add.
-Report unmatched legacy rows only. No mixed writers or fallback.
+Existing rows count as zero. On a complete pass stamp exact, still-live
+matches in place. Delete pending exact matches with their frozen payload,
+without adding first. Report conflicts and unmatched rows only. No per-rule
+revision backfill, adoption flag or epoch exchange. Migrate the allocator.
+No mixed writers or fallback. To downgrade, finish pending work, stop writers,
+restart the speaker in legacy mode and use a compatible database. Preserve
+audit history and revalidate intent before replay. Expect a gap.
 
-To downgrade, operators finish pending work, stop prefixd and restart the
-speaker to clear mode and routes. This permits `AddLeasedFlowSpec`,
-`AddLeasedPath`, `DeleteFlowSpec` and `DeletePath` again. Expect a gap.
-Use a compatible backup or fresh database, preserve audit history and
-revalidate intent before replay. Never run an old binary on a newer schema.
+## Alternatives
 
-[GoBGP 4.10.0][go] assigns a UUID after add and can delete by UUID. A lost
-reply can hide that ID. [Prefixd deletes by path](../../src/bgp/gobgp.rs#L648).
-Neither an owner lease nor an add barrier exists. Both races remain. Leave
-unknown paths alone. Unleased rustbgpd also gains no protection here.
+| Alternative | Cost or remaining risk |
+|---|---|
+| Owner add epoch plus admission revision | Activation RPC, token refresh and per-admission migration. |
+| [Scrubber windows][guard] and drain | Needs unicast support and delayed completion. The 120-second window cannot cover ordinary leases up to 3,600 seconds. |
+| Conditional cleanup | A late add persists until discovery, possibly forever without attribution. |
 
 ## Build and acceptance
 
-1. [Model](../../formal/rule-ownership/README.md): both families converge with
-   neither exception. Skip rotation on absence to break `NoReturn`; skip the
-   revision check to break `KeepsReplacement`. Adopting changed content
-   must break `ExactAdoption`.
-2. Qualify the RPCs on an isolated real speaker for both families. Gate a
-   forwarded add before commit, let the client time out, complete absent
-   deletion, restart prefixd, release the add. Require stale refusal and no
-   retained row. Gate a delete, complete its retry, install and repair a new
-   revision, release the first delete. Require refusal and unchanged replacement.
-   Use proxy handshakes, no sleeps. Repeat with speaker restart and old tokens;
-   check foreign rows and unrelated lease deadlines. Unguarded controls must
-   reproduce both failures without restart.
-3. Migrate storage and all writers together. Reject older daemons. Force lost
-   replies, failed commits, takeover, cross-key rotation, partial reads and
-   unban replay. Fail on a changed request, unauthorized mutation, missed
-   repair or added steady-state calls. Require uninterrupted exact takeover,
-   queued legacy refusal, untouched conflicts and a rehearsed rollback.
+1. Keep the [bounded checks and negative controls](../../formal/rule-ownership/README.md)
+   green. Exercise both families on an isolated real RIB queue with explicit
+   hold/release handshakes. Reproduce both races without ordering. Require
+   stale refusal after absent deletion and restart, and unchanged replacement
+   after late delete, retry and repair. Verify ties, unrelated keys and leases.
+2. With two controllers pause allocation and final checks separately. Prove
+   add allocation precedes authority, delete allocation follows committed
+   withdrawal and both reject a lost turn. Force commit failures, TTL extension,
+   partial inventory and unban replay. No mutation from stale decisions.
+3. Restore an older database while an add and a delete wait outside the daemon,
+   complete a withdrawal and a replacement, then release both: neither may take
+   effect, without a daemon restart. Repeat
+   with the clock set back: refuse writes until the allocator is above the floor
+   and the highest row. Repair and withdrawal then succeed. Test a lossy
+   failover too.
+4. Qualify queued legacy refusal, exact takeover without churn, untouched
+   conflicts, old-daemon refusal and rollback. No extra steady-state speaker
+   round trip per change.
 
-[old]: https://github.com/lance0/rustbgpd/blob/v0.88.0/proto/rustbgpd.proto#L4120-L4259
-[new]: https://github.com/lance0/rustbgpd/blob/v0.89.1/proto/rustbgpd.proto#L4138-L4277
+[wire]: https://github.com/lance0/rustbgpd/blob/v0.89.1/proto/rustbgpd.proto#L4138-L4277
 [lease]: https://github.com/lance0/rustbgpd/blob/v0.89.1/docs/adr/0141-injection-owner-lease.md#L386-L394
 [guard]: https://github.com/lance0/rustbgpd/blob/v0.89.1/docs/adr/0144-guarded-flowspec-mutations.md#L16-L110
 [go]: https://github.com/osrg/gobgp/blob/v4.10.0/pkg/server/server.go#L2624-L2695

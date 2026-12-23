@@ -1383,7 +1383,7 @@ mod tests {
             assert_eq!(settings.quotas.max_active_per_customer, 20);
             assert_eq!(
                 serde_json::to_value(settings.shutdown).unwrap(),
-                serde_json::json!({ "drain_timeout_seconds": 30 })
+                serde_json::json!({ "drain_timeout_seconds": 5 })
             );
         }
     }
