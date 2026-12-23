@@ -6,6 +6,7 @@ import { Autocomplete } from "@base-ui/react/autocomplete"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Address } from "@/components/dashboard/rule-parts"
 import { useEvents, useMitigations } from "@/hooks/use-api"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { usePermissions } from "@/hooks/use-permissions"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { openAddRule } from "@/lib/add-rule"
@@ -66,6 +67,7 @@ const plain = (value: string) => value.replaceAll("_", " ")
 function SearchBody({ close }: { close: () => void }) {
   const router = useRouter()
   const permissions = usePermissions()
+  const [singleKeys] = useSingleKeyShortcuts()
   const [typed, setTyped] = useState("")
   const text = typed.trim()
   const asked = usePaused(text)
@@ -93,7 +95,7 @@ function SearchBody({ close }: { close: () => void }) {
 
   const actions = [
     ...(permissions.canWithdraw ? [{
-      id: "add-rule", label: "Add rule", also: "mitigate now create", content: <Line main="Add rule" end="n" />,
+      id: "add-rule", label: "Add rule", also: "mitigate now create", content: <Line main="Add rule" end={singleKeys ? "n" : null} />,
       open: () => {
         close()
         openAddRule()
@@ -162,7 +164,7 @@ function SearchBody({ close }: { close: () => void }) {
   const groups: ResultGroup[] = [
     {
       value: "Pages",
-      items: pages.map(({ href, label, key }) => ({ id: href, label, content: <Line main={label} end={key ? `g ${key}` : null} />, open: () => goTo(href) })),
+      items: pages.map(({ href, label, key }) => ({ id: href, label, content: <Line main={label} end={singleKeys && key ? `g ${key}` : null} />, open: () => goTo(href) })),
     },
     { value: "Actions", items: actions },
     {

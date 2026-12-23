@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { SWRConfig } from "swr"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
+import { TimeZoneProvider } from "@/components/time-zone-provider"
+import { TimeReadout, installTimeZoneSetup } from "./support/time-zone-preferences"
+
+installTimeZoneSetup()
 
 afterEach(() => {
-  cleanup()
   vi.unstubAllGlobals()
 })
 
@@ -21,7 +24,13 @@ describe("notification preferences with a legacy escalated mute", { timeout: 10_
       new Response(init?.method === "PUT" ? "" : JSON.stringify(stored), { status: 200 }))
 
     vi.stubGlobal("fetch", fetch)
-    render(<SWRConfig value={{ provider: () => new Map() }}><NotificationPreferencesPanel /></SWRConfig>)
+    render(<SWRConfig value={{ provider: () => new Map() }}><TimeZoneProvider><TimeReadout /><NotificationPreferencesPanel /></TimeZoneProvider></SWRConfig>)
+
+    expect(await screen.findByLabelText("Quiet hours start (UTC)")).toHaveValue("22")
+    fireEvent.click(screen.getByRole("button", { name: "Choose New York" }))
+    expect(screen.getByText("Quiet hours (America/New_York)")).toBeVisible()
+    expect(screen.getByLabelText("Quiet hours start (America/New_York)")).toHaveValue("22")
+    expect(screen.getByLabelText("Quiet hours end (America/New_York)")).toHaveValue("6")
 
     fireEvent.click(await screen.findByLabelText(/Rule expired/))
     expect(screen.queryByText(/escalated/i)).toBeNull()

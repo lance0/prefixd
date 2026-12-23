@@ -87,6 +87,11 @@ function dateParts(date: Date, timeZone: string) {
   return Object.fromEntries(formatter.formatToParts(date).map(p => [p.type, p.value]))
 }
 
+/** Wall-clock hour, including both occurrences of a repeated hour. */
+export function displayHour(date: Date, timeZone: string): number {
+  return timeZone === "UTC" ? date.getUTCHours() : Number(dateParts(date, timeZone).hour)
+}
+
 function offsetLabel(parts: Record<string, string>): string {
   const offset = parts.timeZoneName.replace("GMT", "UTC")
 

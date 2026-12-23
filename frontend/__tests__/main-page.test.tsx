@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { NowProvider } from "@/components/dashboard/now-provider"
 import { MainPage } from "@/components/dashboard/overview/main-page"
 import { WebSocketProvider } from "@/components/websocket-provider"
+import { SINGLE_KEY_SHORTCUTS_KEY } from "@/hooks/use-keyboard-shortcuts"
 import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
 import type { Operator } from "@/lib/auth"
 import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
@@ -143,6 +144,29 @@ describe.each(views)("the %s", (view) => {
     press("Escape")
     expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument()
     expect(document.activeElement).toBe(await item("203.0.113.1"))
+  })
+
+  it("leaves panel single keys off when the preference is off, while Tab, Enter and Escape still work", async () => {
+    localStorage.setItem(SINGLE_KEY_SHORTCUTS_KEY, "off")
+    const { router } = await open(view)
+    await item("203.0.113.1")
+    press("j")
+    press("k")
+    expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument()
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = await details()
+    expect(within(panel).queryByText("W")).not.toBeInTheDocument()
+    press("j")
+    expect(within(panel).getByRole("heading", { level: 2, name: "203.0.113.1" })).toBeInTheDocument()
+    press("k")
+    expect(within(panel).getByRole("heading", { level: 2, name: "203.0.113.1" })).toBeInTheDocument()
+    press("w")
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+    expect(fireEvent.keyDown(document.body, { key: "Tab" })).toBe(true)
+    fireEvent.keyDown(document.body, { key: "Enter" })
+    expect(router.push).toHaveBeenCalledWith("/mitigations/one")
+    press("Escape")
+    expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument()
   })
 
   it("does not take keys that are typed into a field or a dialog", async () => {

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-l
 import type { ReactNode } from "react"
 import useSWR, { SWRConfig, type Key } from "swr"
 import { WebSocketProvider, useWebSocketContext } from "@/components/websocket-provider"
+import { TimeZoneProvider, useTimeZone } from "@/components/time-zone-provider"
 import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroups, useStats } from "@/hooks/use-api"
@@ -505,6 +506,30 @@ describe("WebSocketProvider server frames", () => {
     act(() => socket.receive({ type: "mitigation_updated", mitigation }))
     await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(2))
     expect(result.current.data?.mitigations[0].withdrawal_pending).toEqual(pendingWithdrawal)
+  })
+
+  it("applies a changed display zone to the next frame without reconnecting", async () => {
+    preferences = { muted_events: [], quiet_hours_start: 22, quiet_hours_end: 2 }
+    const app = appWrapper({ withoutAuth: true })
+    const { result } = renderHook(useTimeZone, {
+      wrapper: ({ children }) => <app.wrapper><TimeZoneProvider><WebSocketProvider>{children}</WebSocketProvider></TimeZoneProvider></app.wrapper>,
+    })
+    const socket = FakeWebSocket.instances[0]
+    act(() => socket.open())
+    await waitFor(() => expect(controller.calls("GET", "/v1/preferences")).toHaveLength(1))
+    await settle()
+    vi.useFakeTimers({ now: Date.parse("2026-01-02T03:30:00Z") })
+    try {
+      act(() => result.current.setTimeZone("America/New_York"))
+      act(() => socket.receive({ type: "mitigation_expired", mitigation_id: mitigation.mitigation_id }))
+      expect(toasts()).toHaveLength(0)
+      act(() => result.current.setTimeZone("UTC"))
+      act(() => socket.receive({ type: "mitigation_expired", mitigation_id: mitigation.mitigation_id }))
+      expect(toasts()[0]).toHaveTextContent("Rule expired")
+      expect(openSockets()).toEqual([socket])
+    } finally {
+      localStorage.clear()
+    }
   })
 
   it("refreshes live caches after a payload-free resync frame", async () => {
