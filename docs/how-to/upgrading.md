@@ -19,17 +19,14 @@ exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager
 
 Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
 directory. Run one block at a time in the same shell. **Stop on any error.**
-Keep the old controller running through preflight. Stage `docker-compose.yml`,
-`docker-compose.postgres.yml` and `scripts/postgres-guard.sh` together in
-the deployment directory without replacing your configuration. The changed
-service recreates the database container once on the next full `up`. With no
-`PREFIXD_POSTGRES_MAJOR` it keeps 16 and the same data. [Moving to 18](#postgresql-16-to-18)
-is a separate maintenance window, not part of the controller upgrade.
-
-For a release, [verify the upgrade](#verify-before-upgrading) and
-[verify the signed release](#verify-a-signed-release). Set `manifest` to the
-verified target manifest you kept. Select both images by digest. Compose
-defaults to the release pinned in the checkout, which could still be 0.30.0.
+Keep the old controller running through preflight. For a release,
+[verify the upgrade](#verify-before-upgrading) and
+[verify the signed release](#verify-a-signed-release) against the installed
+Compose files before staging replacements: `update verify` compares the
+running containers with the rendered Compose files, so staged PostgreSQL
+mounts would appear as drift. Set `manifest` to the verified target manifest
+you kept. Select both images by digest. Compose defaults to the release pinned
+in the checkout, which could still be 0.30.0.
 
 ```bash
 export PREFIXD_IMAGE PREFIXD_DASHBOARD_IMAGE
@@ -47,6 +44,13 @@ export PREFIXD_IMAGE=prefixd:upgrade PREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:u
 docker build -t "$PREFIXD_IMAGE" "$source_dir" &&
 docker build -t "$PREFIXD_DASHBOARD_IMAGE" "$source_dir/frontend"
 ```
+
+Then stage `docker-compose.yml`, `docker-compose.postgres.yml` and
+`scripts/postgres-guard.sh` together in the deployment directory without
+replacing your configuration. The changed service recreates the database
+container once on the next full `up`. With no `PREFIXD_POSTGRES_MAJOR` it keeps
+16 and the same data. [Moving to 18](#postgresql-16-to-18) is a separate
+maintenance window, not part of the controller upgrade.
 
 Keep these image settings for subsequent commands, including future restarts.
 `PREFIXD_IMAGE` also selects the initializer. Run the **new** binary against
@@ -238,7 +242,7 @@ extras() {
 SELECT line FROM (
   SELECT 'database ' || datname AS line
   FROM pg_database
-  WHERE datname NOT IN ('prefixd', 'postgres') AND NOT datistemplate
+  WHERE datname NOT IN ('prefixd', 'postgres', 'template0', 'template1')
   UNION ALL
   SELECT 'role ' || rolname
   FROM pg_roles
@@ -288,67 +292,28 @@ SELECT line FROM (
   SELECT 'database privilege ' || datname || ' = ' || datacl::text
   FROM pg_database
   WHERE datname IN ('prefixd', 'postgres') AND datacl IS NOT NULL
-  UNION ALL
-  SELECT 'database locale ' || datname || ' = ' || datcollate || '/' || datctype
-  FROM pg_database
-  WHERE datname = 'prefixd'
-    AND (datcollate IS DISTINCT FROM (
-           SELECT datcollate FROM pg_database WHERE datname = 'postgres')
-         OR datctype IS DISTINCT FROM (
-           SELECT datctype FROM pg_database WHERE datname = 'postgres'))
 ) found
 ORDER BY line;
 SQL
+  dump=$(docker compose exec -T postgres pg_dump -U prefixd --schema-only postgres) ||
+    return 1
+  printf '%s\n' "$dump" |
+    awk '!/^(--|\\restrict|\\unrestrict|SET |SELECT pg_catalog\.set_config\()/ && NF {
+           print "database postgres: " $0
+         }'
   docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd -d postgres <<'SQL'
-SELECT 'database postgres: ' || line FROM (
-  SELECT CASE c.relkind
-           WHEN 'r' THEN 'table'
-           WHEN 'p' THEN 'table'
-           WHEN 'v' THEN 'view'
-           WHEN 'm' THEN 'materialized view'
-           WHEN 'S' THEN 'sequence'
-           WHEN 'f' THEN 'foreign table'
-         END || ' ' || n.nspname || '.' || c.relname AS line
-  FROM pg_class c
-  JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
-    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_depend d
-      WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
-  UNION ALL
-  SELECT 'function ' || n.nspname || '.' || p.proname || '(' ||
-         pg_get_function_identity_arguments(p.oid) || ')'
-  FROM pg_proc p
-  JOIN pg_namespace n ON n.oid = p.pronamespace
-  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_depend d
-      WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
-  UNION ALL
-  SELECT 'extension ' || extname
-  FROM pg_extension
-  WHERE extname <> 'plpgsql'
-  UNION ALL
-  SELECT 'schema ' || n.nspname
-  FROM pg_namespace n
-  WHERE n.nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast')
-    AND n.nspname NOT LIKE 'pg\_%' ESCAPE '\'
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_depend d
-      WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid AND d.deptype = 'e')
-  UNION ALL
-  SELECT 'large object ' || oid
-  FROM pg_largeobject_metadata
-) found
-ORDER BY line;
+SELECT 'database postgres: large object ' || oid
+FROM pg_largeobject_metadata
+ORDER BY oid;
 SQL
 }
 rows() {
   docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
 SELECT max(version) FROM schema_migrations;
+SELECT concat_ws('|', 'locale', pg_encoding_to_char(encoding), datcollate, datctype,
+                 datlocprovider)
+FROM pg_database
+WHERE datname = 'prefixd';
 SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM %I.%I t ORDER BY 2',
               schemaname || '.' || tablename, schemaname, tablename)
 FROM pg_tables
@@ -391,10 +356,13 @@ are not carried automatically: move other databases by hand, verify a listed
 schema's data after the restore, and confirm an extension exists in the 18
 image, or stay on 16. Lines naming the `postgres` database report what an
 operator put there; that database is not carried. Move those objects by hand
-or stay on 16. Tablespaces, replication slots, database-level owner, privilege,
-comment and locale differences, and edits in `postgresql.conf`, `pg_hba.conf`
-or `conf.d` inside the old volume are not carried either; apply them in the 18
-cluster or stay on 16. After handling every listed line, export
+or stay on 16. Tablespaces, replication slots, database-level owner, privilege
+and comment differences, and edits in `postgresql.conf`, `pg_hba.conf` or
+`conf.d` inside the old volume are not carried either; apply them in the 18
+cluster or stay on 16. The `rows()` comparison records the `prefixd` database
+encoding, collation, ctype and locale provider, so a different destination
+locale fails `cmp`; recreate the cluster with the matching locale or stay on
+16. After handling every listed line, export
 `PREFIXD_CARRY_EXTRAS=1` and run the Move block again; it creates a fresh
 backup directory, so write `$backup/pre-restore.sql` in that directory before
 the restore block.
@@ -436,7 +404,8 @@ docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
   fi'
 ```
 
-**Check.** Require a silent `cmp` (schema version and per-table row hashes).
+**Check.** Require a silent `cmp` (schema version, the `prefixd` database
+encoding, collation, ctype and locale provider, and per-table row hashes).
 A restart [re-adds unchanged leased rules](#lease-re-adds-and-repairs);
 that is not a repair. A pending withdrawal must never be re-announced.
 **Starting any controller on 18 ends the way back**, even with inputs frozen:
@@ -1745,7 +1714,8 @@ architecture, checked as described in [Verify a signed release](#verify-a-signed
 Install cosign 3.1.6 separately.
 
 From your Compose checkout, run the check before editing `.env`, pulling
-images or stopping services. For example, to check the first signed release:
+images, staging replacement Compose files or stopping services. For example,
+to check the first signed release:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \

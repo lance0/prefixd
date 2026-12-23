@@ -568,20 +568,24 @@ class PostgresCompose(unittest.TestCase):
         self.sql("alter database prefixd set work_mem = '5555kB'")
         self.sql("alter system set maintenance_work_mem = '7777kB'")
         self.sql("create database extra")
+        self.sql("create database custom_template is_template true")
         self.sql("create schema hidden")
         self.sql("create extension pgcrypto")
+        self.sql("create type public.status as enum ('ready')", database="postgres")
         result = self.run_before()
         self.assertNotEqual(result.returncode, 0)
         text = result.stderr
         self.assertIn("This PostgreSQL cluster has more than the prefixd database:", text)
         for line in (
             "database extra",
+            "database custom_template",
             "role app_reader",
             "ALTER SYSTEM maintenance_work_mem = '7777kB'",
             "setting role app_reader = statement_timeout=30s",
             "setting database prefixd = work_mem=5555kB",
             "extension pgcrypto",
             "schema hidden",
+            "database postgres: CREATE TYPE public.status",
         ):
             self.assertIn(line, text)
         self.assertEqual(list(self.root.glob("prefixd-pg16.*/final.dump")), [])
@@ -597,7 +601,7 @@ class PostgresCompose(unittest.TestCase):
         self.sql("create table notes(value text)", database="postgres")
         result = self.run_before()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("database postgres: table public.notes", result.stderr)
+        self.assertIn("database postgres: CREATE TABLE public.notes", result.stderr)
         self.assertEqual(list(self.root.glob("prefixd-pg16.*/final.dump")), [])
         self.assertEqual(self.sql("select value from proof"), "orig")
 
@@ -680,6 +684,60 @@ class PostgresCompose(unittest.TestCase):
             "work_mem=5555kB",
         )
         self.assertEqual(self.sql("show maintenance_work_mem"), "7777kB")
+
+    def test_move_fails_cmp_when_destination_locale_differs(self):
+        self.project()
+        self.compose("up", "-d", "--wait", "postgres")
+        self.sql("create table schema_migrations(version int primary key)")
+        self.sql("insert into schema_migrations values (34)")
+        self.sql("create table proof(value text)")
+        self.sql("insert into proof values ('orig')")
+        before = self.run_before()
+        self.assertEqual(before.returncode, 0, before.stderr)
+        backup_lines = [
+            line for line in before.stdout.splitlines() if line.startswith(str(self.root))
+        ]
+        self.assertTrue(backup_lines, before.stdout)
+        backup = Path(backup_lines[-1])
+        self.postgres_override(
+            'environment:\n      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"'
+        )
+        with self.dotenv.open("a") as file:
+            file.write("PREFIXD_POSTGRES_MAJOR=18\n")
+        script = (
+            BEFORE[BEFORE.index("extras()") : BEFORE.index("backup=")]
+            + f"\nbackup={shlex.quote(str(backup))}\n"
+            + SELECT
+            + "\n"
+            + RESTORE
+        )
+        result = subprocess.run(
+            ["bash", "-ec", script],
+            cwd=self.root,
+            env={**self.env, "HOME": str(self.root)},
+            text=True,
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        before_lines = (backup / "before").read_text().splitlines()
+        after_lines = (backup / "after").read_text().splitlines()
+        self.assertIn("locale|UTF8|en_US.utf8|en_US.utf8|c", before_lines)
+        self.assertIn("locale|UTF8|C|C|c", after_lines)
+        self.assertNotEqual(before_lines, after_lines)
+        self.assertEqual(self.sql("select value from proof"), "orig")
+
+    def test_guide_verifies_before_staging_compose_files(self):
+        guide = (ROOT / "docs/how-to/upgrading.md").read_text()
+        stage = guide.split("### Stage the images\n", 1)[1].split("### Controller restart", 1)[0]
+        verify = stage.index("[verify the upgrade](#verify-before-upgrading)")
+        staging = stage.lower().index("stage `docker-compose.yml`")
+        self.assertLess(verify, staging)
+        verify_section = guide.split("## Verify before upgrading\n", 1)[1].split(
+            "## Verify a signed release", 1
+        )[0]
+        self.assertIn("staging replacement Compose files", verify_section)
 
     def test_fresh_bootstrap_with_init_script_gets_18_and_runs_it(self):
         self.project()
