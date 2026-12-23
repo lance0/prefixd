@@ -53,7 +53,7 @@ function useHeight() {
     if (!element) return
 
     const measure = () => {
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
+      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize)
 
       if (element.offsetHeight > 0 && rem > 0) setHeight(Math.round((element.offsetHeight / rem) * 10) / 10)
     }

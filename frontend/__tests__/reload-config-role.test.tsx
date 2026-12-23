@@ -86,7 +86,7 @@ describe("administration page reload configuration", () => {
     const app = await renderAs("admin")
     expect(screen.getByRole("button", reloadButton)).toBeEnabled()
 
-    act(() => window.dispatchEvent(new Event("prefixd:auth-expired")))
+    act(() => { window.dispatchEvent(new Event("prefixd:auth-expired")) })
 
     expect(screen.queryByRole("button", reloadButton)).not.toBeInTheDocument()
     expect(app.router.push).toHaveBeenCalledWith("/login")

@@ -19,7 +19,7 @@ describe("messages", () => {
       toast.error("Copy failed")
     })
     await advance(60_000)
-    expect(shown().map((item) => item.dataset.type).toSorted()).toEqual(["error", "warning"])
+    expect(shown().map((item) => item.dataset.type ?? "").toSorted()).toEqual(["error", "warning"])
     expect(screen.getAllByRole("alert").map((alert) => alert.textContent).toSorted()).toEqual(["Copy failed", "The controller did not answer"])
 
     fireEvent.click(within(shown().find((item) => item.dataset.type === "error")!).getByRole("button", { name: "Dismiss" }))

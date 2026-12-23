@@ -124,8 +124,8 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
           return { saved: true }
         },
       })
-    } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
+    } catch (error_) {
+      toast.error(error_ instanceof Error ? serverErrors(error_).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
     }
   }
 
@@ -183,7 +183,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
               id="corr-window"
               type="number"
               value={form.window_seconds}
-              onChange={(e) => handleFieldChange("window_seconds", parseInt(e.target.value) || 0)}
+              onChange={(e) => handleFieldChange("window_seconds", Number.parseInt(e.target.value) || 0)}
               {...errorProps("window_seconds")}
               disabled={readOnly || doc.busy}
               className="h-8 text-xs"
@@ -196,7 +196,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
               id="corr-min-sources"
               type="number"
               value={form.min_sources}
-              onChange={(e) => handleFieldChange("min_sources", parseInt(e.target.value) || 0)}
+              onChange={(e) => handleFieldChange("min_sources", Number.parseInt(e.target.value) || 0)}
               {...errorProps("min_sources")}
               disabled={readOnly || doc.busy}
               className="h-8 text-xs"
@@ -209,7 +209,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
               id="corr-threshold"
               type="number"
               value={form.confidence_threshold}
-              onChange={(e) => handleFieldChange("confidence_threshold", parseFloat(e.target.value) || 0)}
+              onChange={(e) => handleFieldChange("confidence_threshold", Number.parseFloat(e.target.value) || 0)}
               {...errorProps("confidence_threshold")}
               disabled={readOnly || doc.busy}
               className="h-8 text-xs"
@@ -387,8 +387,8 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
       )
 
       if (!saved) report()
-    } catch (e) {
-      report(e instanceof Error ? e : new Error("Failed to update correlation configuration"))
+    } catch (error) {
+      report(error instanceof Error ? error : new Error("Failed to update correlation configuration"))
     }
   }
 
@@ -577,7 +577,7 @@ function SourceDialog({
   const [formError, setFormError] = useState<string | null>(null)
 
   const source: SourceConfig = {
-    weight: parseFloat(weight) || 1.0,
+    weight: Number.parseFloat(weight) || 1.0,
     type,
     confidence_mapping: initialConfig?.confidence_mapping ?? {},
     mode,
@@ -618,8 +618,8 @@ function SourceDialog({
 
     try {
       await onSave(name.trim(), source)
-    } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
+    } catch (error) {
+      toast.error(error instanceof Error ? serverErrors(error).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
     }
   }
 
@@ -803,7 +803,7 @@ function PlaybookOverrides() {
                     <Badge variant="outline" className="ml-2 border-warning/50 text-warning">Observe</Badge>
                   ) : null}
                   <span className="text-xs text-muted-foreground ml-2">
-                    {playbook.match.vector.replace(/_/g, " ")}
+                    {playbook.match.vector.replaceAll("_", " ")}
                   </span>
                 </div>
                 <span className="text-xs text-muted-foreground">{describeOverride(playbook.correlation)}</span>
@@ -873,8 +873,9 @@ function validateConfig(config: CorrelationConfig): ConfigError[] {
 
   if (config.min_sources < 1) errors.push(["min_sources", "Min sources must be at least 1"])
 
-  if (config.confidence_threshold < 0 || config.confidence_threshold > 1)
+  if (config.confidence_threshold < 0 || config.confidence_threshold > 1) {
     errors.push(["confidence_threshold", "Confidence threshold must be between 0 and 1"])
+  }
 
   if (config.default_weight < 0) errors.push(["default_weight", "Default weight must be non-negative"])
 

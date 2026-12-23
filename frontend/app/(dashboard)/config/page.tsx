@@ -45,8 +45,8 @@ export default function ConfigPage() {
 
       // Keys waiting on a restart stay visible until the next reload.
       if (result.tone === "ok") setTimeout(() => setReloadResult(null), 5000)
-    } catch (e) {
-      setReloadResult(reloadStatus(e instanceof Error ? e : new Error(String(e))))
+    } catch (error) {
+      setReloadResult(reloadStatus(error instanceof Error ? error : new Error(String(error))))
     } finally {
       setReloading(false)
     }

@@ -8,7 +8,7 @@ export function TimeReadout() {
   const { timeZone, formatTime } = useTimeFormat()
   const { setTimeZone } = useTimeZone()
 
-  return <><output aria-label="Display time">{timeZone}: {formatTime(stamp)}</output><button onClick={() => setTimeZone("America/New_York")}>Choose New York</button></>
+  return <><output aria-label="Display time">{timeZone}: {formatTime(stamp)}</output><button type="button" onClick={() => setTimeZone("America/New_York")}>Choose New York</button></>
 }
 
 export function installTimeZoneSetup() {

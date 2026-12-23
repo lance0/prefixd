@@ -675,8 +675,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
 
       // The form can be open over a page with unsaved changes.
       if (confirmLeave(href)) router.push(href)
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to create rule")
+    } catch (error_) {
+      const error = error_ instanceof Error ? error_ : new Error("Failed to create rule")
       // The controller's reason, verbatim: it names the guardrail that refused the rule.
       setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
     } finally {
@@ -698,7 +698,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     setPendingPreview(undefined)
     const generation = ++admissionGeneration.current
     const vpn = form.sourceOnly || scopeName !== "global"
-    let preview: FlowSpecAdmissionPreview | null = null
+    let preview: FlowSpecAdmissionPreview | null
 
     try {
       preview = await requestPreview()
@@ -710,14 +710,14 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       }
 
       setAdmission(preview)
-    } catch (e) {
+    } catch (error_) {
       if (generation !== admissionGeneration.current) {
         setIsSubmitting(false)
 
         return
       }
 
-      const message = e instanceof Error ? apiErrorMessage(e) : "Admission check unavailable. Retry the check."
+      const message = error_ instanceof Error ? apiErrorMessage(error_) : "Admission check unavailable. Retry the check."
       setAdmissionError(message)
 
       if (vpn) {

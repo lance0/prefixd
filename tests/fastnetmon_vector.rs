@@ -27,17 +27,13 @@ const TOKEN: &str = "prefixd_SEEDEDsecretSEEDEDsecretSEEDEDsecret12345";
 struct Call {
     args: Vec<String>,
     config: String,
+    body: String,
 }
 
 impl Call {
     /// The JSON body passed with `--data-binary`.
     fn payload(&self) -> serde_json::Value {
-        let at = self
-            .args
-            .iter()
-            .position(|arg| arg == "--data-binary")
-            .expect("--data-binary");
-        serde_json::from_str(&self.args[at + 1]).expect("payload is valid JSON")
+        serde_json::from_str(&self.body).expect("payload is valid JSON")
     }
 
     fn flag(&self, name: &str) -> Option<&str> {
@@ -72,8 +68,26 @@ fn link_command(bin_dir: &Path, command: &str) {
 /// Link real commands, and make any unexpected Python dependency observable.
 fn link_commands(bin_dir: &Path, forbidden: &Path, without_jq: bool) {
     for command in [
-        "bash", "cat", "cut", "date", "tr", "grep", "awk", "sort", "head", "tail", "sed", "wc",
-        "od", "ls", "mkdir", "jq",
+        "bash",
+        "cat",
+        "cut",
+        "date",
+        "tr",
+        "grep",
+        "awk",
+        "sort",
+        "head",
+        "tail",
+        "sed",
+        "wc",
+        "od",
+        "ls",
+        "mkdir",
+        "jq",
+        "stat",
+        "rm",
+        "flock",
+        "sha256sum",
     ] {
         if command == "jq" && without_jq {
             continue;
@@ -112,6 +126,7 @@ fn run_script_args(
     envs: &[(&str, &str)],
 ) -> Run {
     let dir = tempfile::tempdir().expect("tempdir");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let bin_dir = dir.path().join("bin");
     fs::create_dir(&bin_dir).expect("mkdir bin");
     let calls = dir.path().join("calls");
@@ -125,6 +140,9 @@ n=$(ls '{calls}' | wc -l)
 mkdir '{calls}'/"$n"
 printf '%s\0' "$@" > '{calls}'/"$n"/args
 cat > '{calls}'/"$n"/config
+while [[ $# -gt 0 && $1 != --data-binary ]]; do shift; done
+[[ $1 == --data-binary ]] || exit 2
+cat "${{2#@}}" > '{calls}'/"$n"/body || exit 2
 total=$(wc -l < '{outcomes}')
 line=$((n + 1))
 if [[ "$line" -gt "$total" ]]; then line=$total; fi
@@ -136,7 +154,7 @@ if [[ "$code" == *:* ]]; then curl_status=${{code#*:}}; code=${{code%%:*}}; fi
 body=${{outcome#*|}}
 if [[ "$body" == "$outcome" ]]; then body='{{"status":"x"}}'; fi
 # EVENTID in a scripted body stands for the event_id this call sent.
-eid=$(printf '%s\n' "$@" | grep -o '"event_id":"[^"]*"' | head -n 1 | cut -d'"' -f4)
+eid=$(jq -r .event_id '{calls}'/"$n"/body)
 body=${{body//EVENTID/$eid}}
 printf '%s\n%s' "$body" "$code"
 exit "$curl_status"
@@ -158,6 +176,23 @@ exit "$curl_status"
         envs.contains(&("TEST_WITHOUT_JQ", "1")),
     );
 
+    let logger = bin_dir.join("logger");
+    fs::write(
+        &logger,
+        "#!/bin/bash\n[[ $1 == --version ]] || echo \"$*\" >> \"$XDG_RUNTIME_DIR/errors\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&logger, fs::Permissions::from_mode(0o755)).unwrap();
+    for &(key, tool) in envs {
+        if key == "TEST_MISSING" {
+            fs::remove_file(bin_dir.join(tool)).unwrap();
+        }
+        if key == "TEST_BROKEN" {
+            let path = bin_dir.join(tool);
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink("/bin/false", path).unwrap();
+        }
+    }
     let sleeps_path = dir.path().join("sleeps");
     let sleep_stub = format!(
         "#!/bin/bash\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
@@ -174,6 +209,8 @@ exit "$curl_status"
         .env_clear()
         .env("PATH", &bin_dir)
         .env("PREFIXD_API", "http://127.0.0.1:1")
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("EVENT_POST_ATTEMPTS", "3")
         .env("PREFIXD_TOKEN", TOKEN)
         .env("PREFIXD_LOG", &log_path)
         .env("EVENT_POST_DELAY_SECONDS", "0")
@@ -216,6 +253,7 @@ exit "$curl_status"
                 .map(String::from)
                 .collect(),
             config: fs::read_to_string(path.join("config")).unwrap(),
+            body: fs::read_to_string(path.join("body")).unwrap(),
         })
         .collect();
     Run {
@@ -384,7 +422,7 @@ async fn ban_that_fails_on_the_database_is_retried_by_the_script() {
     assert!(run.ok, "{}", run.log);
     assert!(
         run.log
-            .contains("http=503, code=storage_unavailable), attempt 1/3; retrying"),
+            .contains("http=503, code=storage_unavailable), attempt 1; retrying"),
         "{}",
         run.log
     );
@@ -497,6 +535,57 @@ fn amplification(details: &str, envs: &[(&str, &str)]) -> (String, Option<Vec<u6
             .collect()
     });
     (payload["vector"].as_str().unwrap().to_string(), ports)
+}
+
+#[test]
+fn large_dumps_send_bounded_details_and_classify_all_samples() {
+    for count in [1_000, 10_000] {
+        let mut details = String::from("Attack protocol: udp\nAttack traffic dump\n");
+        for port in [123, 11211] {
+            let sample = format!(
+                "2026-10-19 12:00:00.000000 192.0.2.1:{port} > 198.51.100.7:40000 protocol: udp frag: 0  packets: 1 size: 468 bytes ttl: 54 sample ratio: 1\n"
+            );
+            details.push_str(&sample.repeat(count / 2));
+        }
+        assert!(details.len() > 128 * 1024);
+        let run = run_script("ban", "198.51.100.7", &details, &["502", "202"], &[]);
+        assert!(run.ok, "{}", run.log);
+        assert_eq!(run.calls.len(), 2);
+        assert_eq!(run.calls[0].body, run.calls[1].body);
+        for call in &run.calls {
+            assert!(
+                call.args
+                    .iter()
+                    .all(|arg| !arg.contains("Attack traffic dump"))
+            );
+            assert!(call.body.len() < 1024 * 1024);
+            let payload = call.payload();
+            assert_eq!(payload["top_src_ports"], serde_json::json!([123, 11211]));
+            let raw = payload["raw_details"]["raw"].as_str().unwrap();
+            assert!(!raw.contains(":11211 "));
+            assert!(raw.ends_with("[truncated by prefixd-fastnetmon]"));
+        }
+    }
+}
+
+#[test]
+fn local_curl_launch_failures_are_not_network_retries() {
+    for status in [126, 127] {
+        let run = run_script(
+            "ban",
+            "198.51.100.7",
+            "",
+            &[&format!("000:{status}"), "202"],
+            &[],
+        );
+        assert!(
+            !run.ok && run.log.contains("cannot execute curl"),
+            "{}",
+            run.log
+        );
+        assert_eq!(run.calls.len(), 1);
+        assert!(run.sleeps.is_empty());
+    }
 }
 
 #[test]
@@ -681,8 +770,7 @@ fn ban_attempts(outcomes: &[String]) -> (bool, Vec<String>) {
     (run.ok, ids)
 }
 
-/// Every code the script treats as a safe resend of the same event. A 503 or
-/// 408 with another or no code is covered by the give-up test below.
+/// Stable codes that authorize resending the same event.
 const RETRYABLE: &[(u16, &str)] = &[
     (408, "request_body_timeout"),
     (429, "rate_limited"),
@@ -725,7 +813,7 @@ fn ban_retries_transport_and_retryable_codes_with_the_same_event_id() {
             run.log
         );
         assert!(
-            run.log.contains("attempt 1/3; retrying in 0s"),
+            run.log.contains("attempt 1; retrying in 0s"),
             "{code}: {}",
             run.log
         );
@@ -804,17 +892,125 @@ fn ban_does_not_retry_final_codes() {
     }
 }
 
-/// Negative control: status alone (408, 429 or 503) does not retry. The code
-/// must be present, well formed and in the retryable set; removing or changing
-/// it changes the outcome to a final error.
+#[test]
+fn overlapping_calls_and_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let status = Command::new("timeout")
+        .args(["30", "bash", "tests/fastnetmon_retry.sh", SCRIPT])
+        .arg(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn gateway_retries_outlast_three_attempts_and_keep_one_payload() {
+    for action in ["ban", "unban"] {
+        let run = run_script(
+            action,
+            "203.0.113.10",
+            "",
+            &[
+                "502|<html>bad gateway</html>",
+                "504|",
+                "503|{}",
+                "503|unavailable",
+                &created("accepted"),
+            ],
+            &[
+                ("EVENT_POST_ATTEMPTS", ""),
+                ("EVENT_POST_DELAY_SECONDS", "1"),
+            ],
+        );
+        assert!(run.ok, "{}", run.log);
+        assert_eq!(run.calls.len(), 5);
+        assert!(
+            run.calls
+                .iter()
+                .all(|call| call.payload() == run.calls[0].payload())
+        );
+        for (delay, base) in run.sleeps.iter().zip([1, 2, 4, 8]) {
+            assert!((base..=base + 2).contains(&delay.parse::<u32>().unwrap()));
+        }
+        assert_eq!(run.sleeps.len(), 4);
+    }
+}
+
+#[test]
+fn bookkeeping_failures_still_send_with_short_retries() {
+    for fault in [
+        ("TEST_MISSING", "flock"),
+        ("TEST_BROKEN", "flock"),
+        ("TEST_MISSING", "sha256sum"),
+        ("XDG_RUNTIME_DIR", "/nonexistent/prefixd-test-runtime"),
+        ("TEST_BROKEN", "stat"),
+    ] {
+        let run = run_script(
+            "ban",
+            "203.0.113.10",
+            "",
+            &["refused", "refused", "refused", "202"],
+            &[fault, ("EVENT_POST_ATTEMPTS", "")],
+        );
+        assert!(
+            !run.ok && run.log.contains("short delivery"),
+            "{fault:?}: {}",
+            run.log
+        );
+        assert_eq!(run.calls.len(), 3);
+    }
+}
+
+#[test]
+fn logging_does_not_limit_delivery() {
+    for fault in [("TEST_MISSING", "logger"), ("TEST_BROKEN", "logger")] {
+        let run = run_script(
+            "ban",
+            "203.0.113.10",
+            "",
+            &["refused", "refused", "refused", "202"],
+            &[fault, ("EVENT_POST_ATTEMPTS", "")],
+        );
+        assert!(run.ok && run.calls.len() == 4, "{}", run.log);
+    }
+}
+
+#[test]
+fn refusal_detail_is_bounded_sanitized_and_redacted_before_truncation() {
+    for field in ["error", "message"] {
+        let body = serde_json::json!({field: format!("quota\n\u{1b}refused{}{}tail", "x".repeat(280), TOKEN)});
+        let run = run_script(
+            "ban",
+            "203.0.113.10",
+            "",
+            &[&http_response(422, &body.to_string())],
+            &[],
+        );
+        assert!(!run.ok);
+        assert!(run.log.contains("quotarefused"), "{}", run.log);
+        assert!(!run.log.contains("prefixd_SEEDED") && !run.log.contains("tail"));
+        assert_eq!(run.log.lines().count(), 2);
+    }
+}
+
+#[test]
+fn an_echoed_token_is_not_logged() {
+    for status in [202, 401] {
+        let response = format!("{status}|{{\"status\":\"accepted\",\"reason\":\"{TOKEN}\"}}");
+        let run = run_script("ban", "203.0.113.10", "", &[&response], &[]);
+        assert_eq!(run.ok, status == 202);
+        assert!(!run.log.contains(TOKEN));
+    }
+}
+
+/// A missing 408/429 code or an invalid or inconsistent 503 code is final.
 #[test]
 fn retry_requires_a_retryable_code_not_just_the_status() {
     for (name, status, body) in [
-        (
-            "503 missing code",
-            503,
-            r#"{"error":"seeded old status-only failure"}"#,
-        ),
+        ("503 null code", 503, r#"{"code":null}"#),
         (
             "408 missing code",
             408,
@@ -911,23 +1107,22 @@ fn rate_limited_waits_bounded_retry_after_seconds() {
     assert_eq!(run.sleeps, vec!["5"], "{}", run.log);
     assert!(run.log.contains("retrying in 5s"), "{}", run.log);
 
-    // A zero bound clamps every requested wait to zero.
-    let outcomes = vec![
-        http_response(
+    // Neither a zero cap nor a zero hint may spin for the whole budget.
+    for (cap, hint) in [("0", 7), ("15", 0)] {
+        let limited = http_response(
             429,
-            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":7}"#,
-        ),
-        created("accepted"),
-    ];
-    let run = run_typed(
-        "ban",
-        "198.51.100.7",
-        "",
-        &outcomes,
-        &[("EVENT_RETRY_AFTER_MAX_SECONDS", "0")],
-    );
-    assert!(run.ok, "{}", run.log);
-    assert_eq!(run.sleeps, vec!["0"], "{}", run.log);
+            &format!(r#"{{"code":"rate_limited","retry_after_seconds":{hint}}}"#),
+        );
+        let run = run_typed(
+            "ban",
+            "198.51.100.7",
+            "",
+            &[limited.clone(), limited, created("accepted")],
+            &[("EVENT_RETRY_AFTER_MAX_SECONDS", cap)],
+        );
+        assert!(run.ok, "{}", run.log);
+        assert_eq!(run.sleeps, vec!["1", "1"], "{}", run.log);
+    }
 
     // Without a configured bound the wait stops at 15 seconds.
     let outcomes = vec![
@@ -1927,10 +2122,52 @@ async fn script_ban_and_unban_pair_on_the_controller() {
     let (status, banned) = post(ban.calls[0].payload()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{banned}");
     assert!(banned["mitigation_id"].is_string(), "{banned}");
-    let unban = run_script("unban", victim, "", &["202"], &[]);
-    let (status, withdrawn) = post(unban.calls[0].payload()).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{withdrawn}");
-    assert_eq!(withdrawn["status"], "withdrawn", "{withdrawn}");
+    // Lose the first answer *after* withdrawal. A resend should get the
+    // stored targets back, not a duplicate ban or an empty victim lookup.
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = attempts.clone();
+    let app = app.layer(axum::middleware::map_response(
+        move |mut response: axum::response::Response| {
+            let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                if first {
+                    *response.status_mut() = StatusCode::GATEWAY_TIMEOUT;
+                    *response.body_mut() = Body::empty();
+                    response.headers_mut().remove("content-length");
+                }
+                response
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let run = tokio::task::spawn_blocking(move || {
+        run_script(
+            "unban",
+            victim,
+            "",
+            &[],
+            &[
+                ("TEST_REAL_CURL", "1"),
+                ("PREFIXD_API", &api),
+                ("PREFIXD_TOKEN", &token),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(run.ok && run.log.contains("http=504"), "{}", run.log);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        run.log.contains("SUCCESS (202, status=withdrawn)"),
+        "{}",
+        run.log
+    );
+    let (_, body) = run.log.lines().last().unwrap().split_once("): ").unwrap();
+    let withdrawn: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         withdrawn["mitigation_ids"],
         serde_json::json!([banned["mitigation_id"]])

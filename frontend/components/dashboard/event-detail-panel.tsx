@@ -38,7 +38,8 @@ function protocolName(proto: number | null): string {
 
 function parsePorts(portsJson: string): number[] {
   try {
-    return JSON.parse(portsJson) || []
+    // SAFETY: the controller writes a list of port numbers, or null.
+    return (JSON.parse(portsJson) as number[] | null) || []
   } catch {
     return []
   }
@@ -63,6 +64,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
     setTimeout(() => setCopied(null), 2000)
   }
 
+  const externalId = event.external_event_id
   const ports = parsePorts(event.top_dst_ports_json)
   // null: the detector sent no source ports; "[]": it sent an empty list.
   const srcPorts = event.top_src_ports_json == null ? null : parsePorts(event.top_src_ports_json)
@@ -99,7 +101,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
               >
                 {event.victim_ip}
               </Link>
-              <Tag>{event.vector.replace(/_/g, " ")}</Tag>
+              <Tag>{event.vector.replaceAll("_", " ")}</Tag>
               <Tag>{event.source}</Tag>
             </div>
             <DialogClose render={
@@ -119,18 +121,18 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
                 copied={copied === "id"}
                 onCopy={() => copyToClipboard(event.event_id, "id")}
               />
-              {event.external_event_id && (
+              {externalId && (
                 <InfoItem
                   label="External ID"
-                  value={event.external_event_id}
+                  value={externalId}
                   mono
                   copyable
                   copied={copied === "ext"}
-                  onCopy={() => copyToClipboard(event.external_event_id!, "ext")}
+                  onCopy={() => copyToClipboard(externalId, "ext")}
                 />
               )}
               <Field label="Source">{event.source}</Field>
-              <Field label="Vector">{event.vector.replace(/_/g, " ")}</Field>
+              <Field label="Vector">{event.vector.replaceAll("_", " ")}</Field>
               <Field label="Outcome" className="sm:col-span-2">
                 <EventOutcomePill outcome={event.outcome} />
                 <EventPortCoverage event={event} detail />

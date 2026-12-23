@@ -72,10 +72,10 @@ function SignedOut() {
 
     // One after the other: a new question makes the answer to the last one void.
     const wait = () => {
-      timer = setTimeout(async () => {
-        await refresh()
-
-        if (!isOver) wait()
+      timer = setTimeout(() => {
+        void refresh().then(() => {
+          if (!isOver) wait()
+        })
       }, ASK_AGAIN_MS)
     }
 

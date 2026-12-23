@@ -142,7 +142,7 @@ describe("the review dialog shows the request body", () => {
 
     if (!(yamlBox instanceof HTMLTextAreaElement)) throw new Error("expected YAML")
     // SAFETY: the YAML editor renders the playbook this route serves; this test adds one nullable match field.
-    const parsed = yaml.load(yamlBox.value) as { playbooks: Array<{ match: { min_pps?: number | null } }> }
+    const parsed = yaml.load(yamlBox.value) as { playbooks: { match: { min_pps?: number | null } }[] }
     parsed.playbooks[0].match.min_pps = null
     fireEvent.change(yamlBox, { target: { value: yaml.dump(parsed) } })
     fireEvent.click(screen.getByRole("button", { name: "Apply" }))
@@ -317,7 +317,7 @@ describe("stable destination and adapter pairing", () => {
     controller.route("GET", CORRELATION, () => json({ config, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
     renderApp(<WebhookAdaptersEditor />)
     const removeButtons = await screen.findAllByRole("button", { name: "Remove adapter" })
-    fireEvent.click(removeButtons[0]!)
+    fireEvent.click(removeButtons[0])
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
 
     expect(within(dialog).getByRole("region", { name: "Summary of changes" })).toHaveTextContent('Webhook adapter "first" removed.')
@@ -416,7 +416,7 @@ describe("list entry pairing with null options", () => {
     const second = nullablePlaybook("b")
     const review = playbookReview([first, second], [second])
     // SAFETY: the review YAML has the test configuration shape.
-    const before = yaml.load(review.before) as { playbooks: Array<{ name: string; correlation?: unknown }> }
+    const before = yaml.load(review.before) as { playbooks: { name: string; correlation?: unknown }[] }
 
     expect(before.playbooks.find((entry) => entry.name === "b")).not.toHaveProperty("correlation")
   })
@@ -426,7 +426,7 @@ describe("list entry pairing with null options", () => {
     const second = nullablePlaybook("b")
     const review = playbookReview([second], [first, second])
     // SAFETY: the review YAML has the test configuration shape.
-    const after = yaml.load(review.after) as { playbooks: Array<{ name: string; correlation?: unknown }> }
+    const after = yaml.load(review.after) as { playbooks: { name: string; correlation?: unknown }[] }
 
     expect(after.playbooks.find((entry) => entry.name === "b")).not.toHaveProperty("correlation")
   })
@@ -438,7 +438,7 @@ describe("list entry pairing with null options", () => {
     const afterConfig = { ...beforeConfig, webhook_adapters: [second] }
     const review = correlationReview(beforeConfig, afterConfig)
     // SAFETY: the review YAML has the test configuration shape.
-    const before = yaml.load(review.before) as { webhook_adapters: Array<{ name: string; root_path?: unknown }> }
+    const before = yaml.load(review.before) as { webhook_adapters: { name: string; root_path?: unknown }[] }
 
     expect(before.webhook_adapters.find((entry) => entry.name === "second")).not.toHaveProperty("root_path")
   })
@@ -450,7 +450,7 @@ describe("list entry pairing with null options", () => {
     const afterConfig = { ...beforeConfig, webhook_adapters: [first, second] }
     const review = correlationReview(beforeConfig, afterConfig)
     // SAFETY: the review YAML has the test configuration shape.
-    const after = yaml.load(review.after) as { webhook_adapters: Array<{ name: string; root_path?: unknown }> }
+    const after = yaml.load(review.after) as { webhook_adapters: { name: string; root_path?: unknown }[] }
 
     expect(after.webhook_adapters.find((entry) => entry.name === "second")).not.toHaveProperty("root_path")
   })
@@ -466,7 +466,7 @@ describe("list entry pairing with null options", () => {
     )
 
     // SAFETY: the review YAML has the test configuration shape.
-    const before = yaml.load(review.before) as { destinations: Array<{ channel: string; events?: unknown }> }
+    const before = yaml.load(review.before) as { destinations: { channel: string; events?: unknown }[] }
 
     expect(before.destinations.find((entry) => entry.channel === "#second")).not.toHaveProperty("events")
   })
@@ -482,7 +482,7 @@ describe("list entry pairing with null options", () => {
     )
 
     // SAFETY: the review YAML has the test configuration shape.
-    const after = yaml.load(review.after) as { destinations: Array<{ channel: string; events?: unknown }> }
+    const after = yaml.load(review.after) as { destinations: { channel: string; events?: unknown }[] }
 
     expect(after.destinations.find((entry) => entry.channel === "#second")).not.toHaveProperty("events")
   })
@@ -494,14 +494,14 @@ describe("secrets in the review", () => {
   const otherSecret = "seeded-unchanged-secret-value"
   const headerSecret = "seeded-header-secret-value"
 
-  const cases: Array<{
+  const cases: {
     name: string
     type: string
     destination: AlertingDestination
     field: string
     key: "webhook_url" | "bot_token" | "routing_key" | "api_key" | "url" | "secret"
     value?: string
-  }> = [
+  }[] = [
     { name: "Slack webhook", type: "Slack", destination: { type: "slack", webhook_url: oldSecret, channel: "#alerts" }, field: "Webhook URL", key: "webhook_url" },
     { name: "Discord webhook", type: "Discord", destination: { type: "discord", webhook_url: oldSecret }, field: "Webhook URL", key: "webhook_url" },
     { name: "Teams webhook", type: "Microsoft Teams", destination: { type: "teams", webhook_url: oldSecret }, field: "Webhook URL", key: "webhook_url" },

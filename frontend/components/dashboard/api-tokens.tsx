@@ -285,8 +285,8 @@ export function ApiTokensPanel() {
       revoked.current = true
       setRevokeTarget(null)
       await mutate()
-    } catch (e) {
-      setRevokeError(e instanceof Error ? apiErrorMessage(e) : "Failed to revoke the token")
+    } catch (error) {
+      setRevokeError(error instanceof Error ? apiErrorMessage(error) : "Failed to revoke the token")
     } finally {
       setIsRevoking(false)
     }
@@ -639,9 +639,9 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
       setCreated({ name, scope: response.scope, source: response.source, token: response.token })
       setUncertain(null)
       refresh()
-    } catch (e) {
+    } catch (error_) {
       if (!form.current) return
-      const failure = e instanceof Error ? e : new Error("Failed to update the token")
+      const failure = error_ instanceof Error ? error_ : new Error("Failed to update the token")
 
       if (!original) {
         setError(apiErrorMessage(failure))
@@ -695,7 +695,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
           {attempt.conflict ? (
             <>
               The earlier request for <strong>{attempt.name}</strong> probably succeeded: its name is already used and its secret is lost.
-              Confirm the token's creator and rotation audit, then revoke it if it is yours before issuing under a new name.
+              Confirm the token&apos;s creator and rotation audit, then revoke it if it is yours before issuing under a new name.
             </>
           ) : (
             <>

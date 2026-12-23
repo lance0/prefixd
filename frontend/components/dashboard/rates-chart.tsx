@@ -163,9 +163,9 @@ function Plot({ times, layers, gaps, every, isWall = false, isStill = false, isF
   const { formatTick } = useTimeFormat()
   const id = useId().replaceAll(":", "")
   const start = times[0]
-  const whole = Math.max(1, times[times.length - 1] - start)
+  const whole = Math.max(1, (times.at(-1) ?? start) - start)
   const scale = rateTicks(Math.max(0, ...layers.flatMap(({ high }) => high)))
-  const top = scale[scale.length - 1]
+  const top = scale.at(-1) ?? 1
 
   const paths = useMemo(() => layers.map(({ key, color, low, high }) => {
     const band = area<number>().curve(curveMonotoneX).digits(1)

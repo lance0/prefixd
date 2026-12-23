@@ -259,11 +259,11 @@ export function useConfigSaveReview<P>({ staleKey, draftKey, currentRevision }: 
       activeRef.current = null
       setActive(null)
       current.resolve(outcome.saved)
-    } catch (cause) {
+    } catch (error) {
       if (activeRef.current?.key !== current.key) return
       activeRef.current = null
       setActive(null)
-      current.reject(cause)
+      current.reject(error)
     }
   }, [])
 

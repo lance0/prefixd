@@ -208,10 +208,12 @@ describe("optional controller admission check", () => {
     controller.route("POST", "/v1/mitigations/preview", () => {
       previews += 1
 
-      if (previews === 1) return json({
-        ...result, warning,
-        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
-      })
+      if (previews === 1) {
+        return json({
+          ...result, warning,
+          candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+        })
+      }
 
       return new Response("inventory unavailable", { status: 500 })
     })
@@ -237,10 +239,12 @@ describe("optional controller admission check", () => {
     controller.route("POST", "/v1/mitigations/preview", () => {
       previews += 1
 
-      if (previews === 1) return json({
-        ...result, warning,
-        candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
-      })
+      if (previews === 1) {
+        return json({
+          ...result, warning,
+          candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+        })
+      }
 
       return new Promise<Response>(resolve => { releaseRecheck = resolve })
     })

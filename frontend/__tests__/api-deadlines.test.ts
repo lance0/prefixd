@@ -29,7 +29,7 @@ describe("API request deadlines", () => {
         "incident resolved",
       )
 
-      outcome.then(() => {
+      void outcome.then(() => {
         settled = true
       })
       await act(async () => {})
@@ -65,10 +65,10 @@ describe("API request deadlines", () => {
 
       const outcome = testAlerting().then(
         () => "done",
-        (error) => error,
+        (error: unknown) => error,
       )
 
-      outcome.then(() => {
+      void outcome.then(() => {
         settled = true
       })
       await act(async () => {})

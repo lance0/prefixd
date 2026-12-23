@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import useSWR from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -224,7 +224,7 @@ export function ScrubbersContent() {
           return
         }
 
-        action(async () => {
+        void action(async () => {
           const next = toRequest(form)
           const expectedScope = selectedProfile?.scope ?? "global"
           const version = editVersion.current

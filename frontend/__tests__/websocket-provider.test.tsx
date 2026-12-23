@@ -432,7 +432,8 @@ describe("WebSocketProvider server frames", () => {
 
   it("shows no toast for a rule while the page itself shows the rules", async () => {
     const { socket, result } = await mountProvider()
-    const page = document.body.appendChild(document.createElement("div"))
+    const page = document.createElement("div")
+    document.body.append(page)
     page.dataset.showsRules = ""
     act(() => socket.receive({ type: "mitigation_created", mitigation }))
     await settle()
