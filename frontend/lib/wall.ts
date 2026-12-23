@@ -43,11 +43,11 @@ export const MORE = 1.75
 export function howManyFit(count: number, height: number, { size, gap = 0, columns = 1 }: { size: number; gap?: number; columns?: number }): number {
   const lines = (room: number) => Math.max(1, Math.floor((room + gap) / (size + gap))) * columns
 
-  return count <= lines(height) ? count : Math.min(count, lines(height - MORE - gap))
+  return count <= lines(height) ? count : Math.min(count, lines(height - MORE))
 }
 
 export interface Lost {
-  title: "Connection lost" | "Rules out of date" | "Reports out of date"
+  title: "Connection lost" | "Rules out of date" | "Reports out of date" | "Rules not loaded" | "Reports not loaded"
   why: string
   /** Controller time of the last good data, or null when there never was any. */
   at: number | null
@@ -62,9 +62,9 @@ export function lostOf({ page, rules, rulesAt, rates }: {
 }): Lost | null {
   if (page === "stale" || page === "offline") return { title: "Connection lost", why: "The controller does not answer.", at: rulesAt }
 
-  if (rules === "stale" || rules === "failed") return { title: "Rules out of date", why: "The rules cannot be read.", at: rulesAt }
+  if (rules === "stale" || rules === "failed") return { title: rulesAt === null ? "Rules not loaded" : "Rules out of date", why: "The rules cannot be read.", at: rulesAt }
 
   if (rates.status === "stale") return { title: "Reports out of date", why: "The reports of the detectors cannot be read.", at: rates.span[1] }
 
-  return rates.status === "failed" ? { title: "Reports out of date", why: "The reports of the detectors cannot be read.", at: null } : null
+  return rates.status === "failed" ? { title: "Reports not loaded", why: "The reports of the detectors cannot be read.", at: null } : null
 }

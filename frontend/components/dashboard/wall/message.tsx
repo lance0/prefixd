@@ -32,8 +32,8 @@ interface MessageProps {
 export function Message({ title, children, action, isCalm = false, isBand = false }: MessageProps) {
   const Title = isBand ? "h2" : "h1"
 
-  return (
-    <div className={cn("flex flex-col items-center justify-center gap-5 p-8 text-center text-balance", isBand ? "absolute inset-x-0 top-1/2 z-10 -translate-y-1/2" : "size-full", !isCalm && "bg-destructive text-destructive-foreground")}>
+  const band = (
+    <div className={cn("flex w-full flex-col items-center gap-5 px-6 py-8 text-center text-balance", isBand && "absolute inset-x-0 top-1/2 z-10 -translate-y-1/2", !isCalm && "bg-destructive text-destructive-foreground")}>
       <div role={isCalm ? "status" : "alert"} className="grid gap-4 text-[1.75rem] leading-tight">
         <Title className="text-7xl leading-none font-semibold tracking-tight portrait:text-6xl">{title}</Title>
         {children}
@@ -41,4 +41,6 @@ export function Message({ title, children, action, isCalm = false, isBand = fals
       {action}
     </div>
   )
+
+  return isBand ? band : <main className="flex size-full items-center">{band}</main>
 }

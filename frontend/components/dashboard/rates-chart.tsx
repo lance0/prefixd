@@ -29,7 +29,7 @@ const MarkerLine = memo(function MarkerLine({ left, rows, onSelect }: { left: st
 
   return (
     <div className="pointer-events-none absolute top-[0.5em] bottom-[2.333em] flex w-[2em] -translate-x-1/2 flex-col items-center gap-0.5" style={{ left }}>
-      {onSelect === null ? <span className={MARKER}><MarkerFace rows={rows} /></span> : <Tooltip>
+      {onSelect === null ? <span className={cn(MARKER, "[&>span]:text-[1em]")}><MarkerFace rows={rows} /></span> : <Tooltip>
         <TooltipTrigger
           aria-label={rows.length === 1 ? `Rule added for ${first.address}` : `${rows.length} rules added about ${formatClock(first.start)}`}
           onClick={() => onSelect(first.id)}
@@ -137,6 +137,8 @@ interface PlotProps {
   isWall?: boolean
   /** Only to look at: nothing in it takes a pointer or a key. */
   isStill?: boolean
+  /** With little height, so that only the top of the scale has its word. */
+  isFlat?: boolean
   words: (index: number) => string
   tip: (index: number) => ReactNode
   /** Drawn over the areas of the wall chart. */
@@ -148,7 +150,7 @@ interface PlotProps {
 const WALL_RIGHT = "right-[6em]"
 
 /** Areas over time with their scales. */
-function Plot({ times, layers, gaps, every, isWall = false, isStill = false, words, tip, children, className }: PlotProps) {
+function Plot({ times, layers, gaps, every, isWall = false, isStill = false, isFlat = false, words, tip, children, className }: PlotProps) {
   const { formatTick } = useTimeFormat()
   const id = useId().replaceAll(":", "")
   const start = times[0]
@@ -187,7 +189,7 @@ function Plot({ times, layers, gaps, every, isWall = false, isStill = false, wor
           ))}
         </svg>
         {scale.map((value) => (isWall
-          ? value > 0 ? <span key={value} aria-hidden="true" className="absolute left-full ml-[0.667em] translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{formatBps(value)}</span> : null
+          ? value > 0 && (!isFlat || value === top) ? <span key={value} aria-hidden="true" className="absolute left-full ml-[0.667em] translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{formatBps(value)}</span> : null
           : <span key={value} aria-hidden="true" className="absolute right-full mr-2 translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{value === 0 ? "0" : formatBps(value)}</span>))}
         {clockTicks([start, start + whole], every).map((t) => <span key={t} aria-hidden="true" className="absolute top-full mt-[0.667em] -translate-x-1/2" style={{ left: percent((t - start) / whole) }}>{isStill ? formatTick(t).split(" ")[0] : formatTick(t)}</span>)}
         {isStill ? null : <Reader times={times} words={words}>{tip}</Reader>}
@@ -207,6 +209,8 @@ interface RatesChartProps {
   onSelect?: ((id: string) => void) | null
   /** Minutes between the words of the time scale. */
   every?: number
+  /** With little height, so that only the top of the scale has its word. */
+  isFlat?: boolean
   className?: string
 }
 
@@ -215,10 +219,11 @@ const NONE: RuleRow[] = []
 const ignore = () => {}
 
 /** The reported traffic of all attacks, stacked. */
-export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind = "card", rules = NONE, onSelect = ignore, every, className }: RatesChartProps) {
-  const isPhone = useMedia("(max-width: 767px)")
+export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind = "card", rules = NONE, onSelect = ignore, every, isFlat, className }: RatesChartProps) {
+  const isNarrow = useMedia(onSelect === null ? "(orientation: portrait)" : "(max-width: 767px)")
   const isWall = kind === "wall"
-  const markers = isWall ? markersOf(rules, span, (isPhone ? 8 : 3) * MINUTE) : []
+  // The letters of a still chart are larger, and so are its markers.
+  const markers = isWall ? markersOf(rules, span, (isNarrow ? 8 : onSelect === null ? 5 : 3) * MINUTE) : []
 
   const { points, series, times, layers } = useMemo(() => {
     const stacked = stack(attacks, slotOf)
@@ -234,6 +239,7 @@ export default memo(function RatesChart({ rates: { attacks, span }, slotOf, kind
       isWall={isWall}
       isStill={onSelect === null}
       every={every}
+      isFlat={isFlat}
       words={(index) => (points[index].total > 0 ? formatBps(points[index].total) : points[index].unrated ? "no rate" : "no reports")}
       tip={(index) => <RateTooltip point={points[index]} series={series} />}
       className={className}
