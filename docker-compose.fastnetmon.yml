@@ -62,7 +62,7 @@ services:
       - ./scripts/prefixd-fastnetmon-heartbeat.py:/heartbeat.py:ro
       - type: bind
         source: ./.prefixd/heartbeat.token
-        target: /etc/prefixd/heartbeat.token
+        target: /etc/prefixd-heartbeat/token
         read_only: true
         bind:
           create_host_path: false

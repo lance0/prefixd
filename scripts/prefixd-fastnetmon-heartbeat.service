@@ -4,7 +4,8 @@ After=network-online.target fastnetmon.service
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/prefixd/heartbeat.env
+# Not /etc/prefixd: the controller account can write there, and this runs as root.
+EnvironmentFile=/etc/prefixd-heartbeat/env
 ExecStart=/usr/bin/python3 -I /usr/local/bin/prefixd-fastnetmon-heartbeat.py
 TimeoutStartSec=10s
 RuntimeDirectory=prefixd-fastnetmon-heartbeat

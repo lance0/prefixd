@@ -81,6 +81,7 @@ class Heartbeats(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
+                    "PATH": os.environ["PATH"],
                     "PREFIXD_TOKEN_FILE": str(self.token),
                     "PREFIXD_API": f"http://127.0.0.1:{self.server.server_port}",
                     "FASTNETMON_COUNTER": "netflow",
@@ -177,6 +178,13 @@ class Heartbeats(unittest.TestCase):
 
     def test_restart_during_read_discards_sample(self):
         self.process.side_effect = ["1", "0"]
+        self.tick(status=1)
+
+        def replaced(*_args, **_kwargs):
+            self.started += 1  # The same PID, another process.
+            return "1"
+
+        self.process.side_effect = replaced
         self.tick(status=1)
         self.assertEqual(self.server.requests, [])
 

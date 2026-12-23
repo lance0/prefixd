@@ -52,8 +52,9 @@ restrict the token file and revoke the token after exposure.
 Install the token as `/etc/alertmanager/prefixd-watchdog.token`, mode `0400`,
 owned by the Alertmanager service account. Add the source to the live
 correlation settings, next to the sources that are already there. In the
-dashboard, use **Settings → Detectors → Add detector** and set **Longest gap
-(seconds)** to `90`. Or edit the `correlation.yaml` the controller reads and run
+dashboard, use **Settings → Detectors → Add detector → One that sends reports
+itself**, enter the token's source name `alertmanager-watchdog` and set
+**Longest gap (seconds)** to `90`. Or edit the `correlation.yaml` the controller reads and run
 `prefixdctl reload` as Admin. In Compose that file is
 `/etc/prefixd/correlation.yaml` in the `prefixd-config` volume, not
 `configs/correlation.yaml` in the checkout:

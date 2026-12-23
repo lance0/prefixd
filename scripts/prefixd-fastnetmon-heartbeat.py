@@ -159,7 +159,7 @@ def main():
             raise ValueError
         api = os.environ["PREFIXD_API"]
         stage = "token file"
-        token = credential(os.environ.get("PREFIXD_TOKEN_FILE", "/etc/prefixd/heartbeat.token"))
+        token = credential(os.environ.get("PREFIXD_TOKEN_FILE", "/etc/prefixd-heartbeat/token"))
         stage = "runtime directory"
         RUNTIME.mkdir(mode=0o700, exist_ok=True)
         info = RUNTIME.lstat()

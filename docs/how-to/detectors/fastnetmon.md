@@ -553,11 +553,11 @@ counter you chose above; otherwise traffic turns stale on a healthy feed. The sy
 is for literal loopback addresses and the isolated starter kit only.
 
 ```bash
-sudo install -d -m 0755 /etc/prefixd
-sudo install -o root -g root -m 0400 heartbeat.token /etc/prefixd/heartbeat.token
+sudo install -d -o root -g root -m 0700 /etc/prefixd-heartbeat
+sudo install -o root -g root -m 0400 heartbeat.token /etc/prefixd-heartbeat/token
 sudo install -m 0755 scripts/prefixd-fastnetmon-heartbeat.py /usr/local/bin/
 sudo install -m 0644 scripts/prefixd-fastnetmon-heartbeat.{service,timer} /etc/systemd/system/
-sudo tee /etc/prefixd/heartbeat.env >/dev/null <<'EOF'
+sudo tee /etc/prefixd-heartbeat/env >/dev/null <<'EOF'
 PREFIXD_API=https://prefixd.example.com
 FASTNETMON_COUNTER=off
 EOF
@@ -566,9 +566,11 @@ sudo systemctl start prefixd-fastnetmon-heartbeat.service
 sudo systemctl enable --now prefixd-fastnetmon-heartbeat.timer
 ```
 
-Remove the transfer copies after installation. The sender reads one token line
+Remove the transfer copies after installation. Keep these files out of
+`/etc/prefixd`: the timer runs as root, and on a host that also runs prefixd the
+controller's account can write there. The sender reads one token line
 from a root-owned regular file with no group or other access. To choose a
-different path, set `PREFIXD_TOKEN_FILE` in `heartbeat.env`. Never put the
+different path, set `PREFIXD_TOKEN_FILE` in `/etc/prefixd-heartbeat/env`. Never put the
 token itself in that file or on a command line.
 
 ### Check results
@@ -603,8 +605,8 @@ or send incident alerts. See [detector heartbeats](../../reference/configuration
 To retire the watch, remove both heartbeat settings and reload. Disable the
 timer with `sudo systemctl disable --now prefixd-fastnetmon-heartbeat.timer`,
 stop the service, revoke `fnm-heartbeat` with `prefixdctl tokens revoke
-fnm-heartbeat`, and remove the dedicated token, environment file, units,
-script and runtime directory. Run `sudo systemctl daemon-reload`. Leave the
+fnm-heartbeat`, and remove `/etc/prefixd-heartbeat`, the units,
+the script and the runtime directory. Run `sudo systemctl daemon-reload`. Leave the
 notify hook and its token in place.
 
 ## How It Works

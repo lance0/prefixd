@@ -401,7 +401,7 @@ class Profiles(unittest.TestCase):
         self.assertTrue(companion["read_only"])
         self.assertTrue(companion["tmpfs"])
         token = next(
-            v for v in companion["volumes"] if v["target"] == "/etc/prefixd/heartbeat.token"
+            v for v in companion["volumes"] if v["target"] == "/etc/prefixd-heartbeat/token"
         )
         self.assertTrue(token["read_only"])
         self.assertFalse(token["bind"].get("create_host_path", False))
