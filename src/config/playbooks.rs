@@ -442,12 +442,17 @@ impl PlaybookLimits {
             .map(running_limit_message)
     }
 
-    /// Whether this set already reports the same issue text. The text holds
-    /// the limit, so equal text means equal limit.
+    /// Whether this set already reports the same issue. Issues compare by
+    /// playbook name and check, without list positions, so moving or deleting
+    /// another playbook, step or rule does not make an existing issue new.
+    /// The check text holds the limit, so equal keys mean the same issue and limit.
     fn reports(&self, issue: &str) -> bool {
-        self.refused.iter().any(|seen| seen == issue)
-            || self.ttl.iter().any(|seen| seen == issue)
-            || self.warnings.iter().any(|seen| seen == issue)
+        let key = issue_key(issue);
+        self.refused
+            .iter()
+            .chain(&self.ttl)
+            .chain(&self.warnings)
+            .any(|seen| issue_key(seen) == key)
     }
 }
 
@@ -471,6 +476,20 @@ fn running_limit_message(error: &str) -> String {
 
 fn next_start_limit_message(error: &str) -> String {
     format!("after the next restart (prefixd.yaml): {error}")
+}
+
+/// An issue's comparison key: its text without list positions such as
+/// `playbook[1]`, `step[0]` or `rule[2]`, which change when a neighbor goes.
+fn issue_key(issue: &str) -> String {
+    let mut parts = issue.split('[');
+    let mut key = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        key.push('[');
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        let is_position = digits > 0 && part[digits..].starts_with(']');
+        key.push_str(if is_position { &part[digits..] } else { part });
+    }
+    key
 }
 
 impl Playbooks {
@@ -556,8 +575,9 @@ impl Playbooks {
 
     /// Checks against the running limits and, when given, the limits in
     /// `prefixd.yaml` for the next start, labelled for callers. A next-start
-    /// issue whose text the running limits already report is not repeated:
-    /// the text holds the limit, so equal text means equal limit.
+    /// issue the running limits already report is not repeated: issues compare
+    /// by playbook name and check rather than list position, and the text
+    /// holds the limit.
     pub fn check_limits_for(
         &self,
         running_books: &Playbooks,
@@ -638,7 +658,8 @@ impl Playbooks {
             {
                 if ttl < min {
                     report(format!("is below timers.min_ttl_seconds {min}"));
-                } else {
+                }
+                if ttl > max {
                     report(format!("exceeds timers.max_ttl_seconds {max}"));
                 }
             }
@@ -736,7 +757,8 @@ impl Playbooks {
                             ));
                         }
                     }
-                    if let Err(error) = support.require(&FlowSpecNlri::from(&rule.samples()[0])) {
+                    let nlri = FlowSpecNlri::from(&rule.samples()[0]);
+                    for error in support.unsupported_match_errors(&nlri) {
                         errors.push(format!("{ctx}: {error}"));
                     }
                 }
@@ -1147,6 +1169,144 @@ impl Playbooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn all_capabilities() -> crate::bgp::SpeakerCapabilities {
+        crate::bgp::SpeakerCapabilities {
+            rule_reader: true,
+            peer_observer: true,
+            daemon_health: true,
+            blackhole: true,
+            blackhole_lease: true,
+            blackhole_export: true,
+            flowspec_export: true,
+            flowspec_match: FlowSpecMatchSupport::ALL,
+        }
+    }
+
+    #[test]
+    fn moving_a_playbook_does_not_make_an_existing_next_start_issue_new() {
+        let first = "  - name: first\n    match: {vector: udp_flood}\n    steps:\n      - {action: discard, ttl_seconds: 120}\n";
+        let amp = "  - name: amp\n    match: {vector: udp_amplification}\n    steps:\n      - ttl_seconds: 300\n        rules:\n          - match: {fragment: non_first}\n            action: police\n            rate_bps: 1000000\n";
+        let running_books = Playbooks::from_yaml(&format!("playbooks:\n{first}{amp}")).unwrap();
+        let moved = Playbooks::from_yaml(&format!("playbooks:\n{amp}")).unwrap();
+        let mut running: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        running.guardrails.allow_fragment_match = true;
+        let mut next = running.clone();
+        next.guardrails.allow_fragment_match = false;
+
+        // `amp` moves from playbook[1] to playbook[0]; the next-start issue is
+        // the one the running playbooks already have under those limits.
+        let checks =
+            moved.check_limits_for(&running_books, &running, Some(&next), all_capabilities());
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("after the next restart (prefixd.yaml):")
+                && checks.warnings[0].contains("(\"amp\")")
+                && checks.warnings[0].contains("fragment needs guardrails.allow_fragment_match"),
+            "{checks:?}"
+        );
+
+        // A playbook with the same issue that the running playbooks do not
+        // have is still refused.
+        let fresh = Playbooks::from_yaml(&format!(
+            "playbooks:\n{}",
+            amp.replace("name: amp", "name: fresh")
+        ))
+        .unwrap();
+        let checks =
+            fresh.check_limits_for(&running_books, &running, Some(&next), all_capabilities());
+        assert_eq!(checks.errors.len(), 1, "{checks:?}");
+        assert!(
+            checks.errors[0].contains("after the next restart (prefixd.yaml):")
+                && checks.errors[0].contains("(\"fresh\")"),
+            "{checks:?}"
+        );
+        assert!(checks.warnings.is_empty(), "{checks:?}");
+    }
+
+    #[test]
+    fn deleting_a_rule_does_not_make_the_issue_of_its_neighbor_new() {
+        let ports = "          - match: {src_ports: [53]}\n            action: police\n            rate_bps: 1000000\n";
+        let fragment = "          - match: {fragment: non_first}\n            action: police\n            rate_bps: 1000000\n";
+        let books = |rules: &str| {
+            Playbooks::from_yaml(&format!(
+                "playbooks:\n  - name: amp\n    match: {{vector: udp_amplification}}\n    steps:\n      - ttl_seconds: 300\n        rules:\n{rules}"
+            ))
+            .unwrap()
+        };
+        let mut running: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        running.guardrails.allow_fragment_match = true;
+        let mut next = running.clone();
+        next.guardrails.allow_fragment_match = false;
+
+        let checks = books(fragment).check_limits_for(
+            &books(&format!("{ports}{fragment}")),
+            &running,
+            Some(&next),
+            all_capabilities(),
+        );
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("rule[0]: fragment needs"),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn repairing_a_blackhole_ttl_leaves_the_lease_issue_a_warning() {
+        let books = |ttl: u32| {
+            Playbooks::from_yaml(&format!(
+                "playbooks:\n  - name: rtbh\n    match: {{vector: udp_flood}}\n    steps:\n      - {{action: blackhole, ttl_seconds: {ttl}}}\n"
+            ))
+            .unwrap()
+        };
+        let mut running: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        running.mode = crate::config::OperationMode::Enforced;
+        running.blackhole.enabled = true;
+        running.blackhole.leased = true;
+        running.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+        running.blackhole.max_ttl_seconds = 600;
+        let mut next = running.clone();
+        next.blackhole.max_ttl_seconds = 300;
+        next.blackhole.leased = false;
+
+        // The running playbook has both the lower TTL limit and the missing
+        // lease against the next start; repairing the TTL must not make the
+        // lease issue look new.
+        let checks =
+            books(250).check_limits_for(&books(450), &running, Some(&next), all_capabilities());
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("after the next restart (prefixd.yaml):")
+                && checks.warnings[0].contains("injection lease"),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn a_rule_reports_each_match_component_the_speaker_cannot_encode() {
+        let yaml = "playbooks:\n  - name: amp\n    match: {vector: udp_amplification}\n    steps:\n      - ttl_seconds: 300\n        rules:\n          - match: {src_ports: [123], packet_length: {min: 1000, max: 65535}}\n            action: discard\n";
+        let playbooks = Playbooks::from_yaml(yaml).unwrap();
+        let guardrails: GuardrailsConfig =
+            crate::config::parse_yaml("allow_packet_length_match: true\n").unwrap();
+        let support = crate::bgp::FlowSpecMatchSupport {
+            source_ports: false,
+            packet_length: false,
+            ..FlowSpecMatchSupport::ALL
+        };
+        let errors = playbooks.check_match_settings(&guardrails, support);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains("source port") && errors[1].contains("packet length"),
+            "{errors:?}"
+        );
+    }
 
     #[test]
     fn same_backend_next_start_keeps_live_capabilities_when_stricter() {
@@ -2242,8 +2402,14 @@ playbooks:
         // A speaker that cannot encode a component refuses every rule using it,
         // including from_event, whose ports are only known per event.
         let errors = playbooks.check_match_settings(&guardrails, FlowSpecMatchSupport::default());
-        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(errors.len(), 4, "{errors:?}");
         assert!(errors.iter().all(|e| e.contains("cannot encode")));
+        assert!(errors[1].contains(
+            "rule[1]: invalid request: the selected speaker cannot encode the source port match"
+        ));
+        assert!(errors[2].contains(
+            "rule[1]: invalid request: the selected speaker cannot encode the packet length match"
+        ));
         let legacy: Playbooks =
             crate::config::parse_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
         assert!(

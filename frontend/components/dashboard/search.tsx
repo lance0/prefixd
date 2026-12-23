@@ -64,7 +64,7 @@ function Line({ main, detail, end }: { main: ReactNode; detail?: ReactNode; end?
 
 const plain = (value: string) => value.replaceAll("_", " ")
 
-function SearchBody({ close }: { close: () => void }) {
+function SearchBody({ close, openResult }: { close: () => void; openResult: () => void }) {
   const router = useRouter()
   const permissions = usePermissions()
   const [singleKeys] = useSingleKeyShortcuts()
@@ -78,9 +78,11 @@ function SearchBody({ close }: { close: () => void }) {
   const answered = valid && asked === text
 
   const goTo = (href: string) => {
-    close()
+    const leaves = confirmLeave(href)
 
-    if (confirmLeave(href)) router.push(href)
+    if (leaves) openResult()
+    close()
+    if (leaves) router.push(href)
   }
 
   const words = text.toLowerCase().split(/\s+/)
@@ -232,11 +234,18 @@ function SearchBody({ close }: { close: () => void }) {
 interface SearchProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** Where focus goes when a result opens a page, since the place it was opened from may be gone. */
+  returnFocus?: () => HTMLElement | null
 }
 
 /** Finds pages, actions, addresses, rules and reports. It loads nothing while closed. */
-export function Search({ open, onOpenChange }: SearchProps) {
+export function Search({ open, onOpenChange, returnFocus }: SearchProps) {
   const popup = useRef<HTMLDivElement>(null)
+  const [resultOpened, setResultOpened] = useState(false)
+
+  useEffect(() => {
+    if (open) setResultOpened(false)
+  }, [open])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -244,10 +253,11 @@ export function Search({ open, onOpenChange }: SearchProps) {
         ref={popup}
         aria-describedby={undefined}
         initialFocus={() => popup.current?.querySelector("input") ?? true}
+        finalFocus={resultOpened ? () => returnFocus?.() ?? true : true}
         className="top-[10dvh] flex max-h-[80dvh] translate-y-0 flex-col gap-0 overflow-hidden p-0 max-md:p-0"
       >
         <DialogTitle className="sr-only">Search</DialogTitle>
-        <SearchBody close={() => onOpenChange(false)} />
+        <SearchBody close={() => onOpenChange(false)} openResult={() => setResultOpened(true)} />
       </DialogContent>
     </Dialog>
   )
