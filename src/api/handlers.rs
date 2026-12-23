@@ -2023,8 +2023,7 @@ type BanPolicy = (
     crate::correlation::CorrelationConfig,
 );
 
-/// Only a ban first received in this request can spend part of its TTL
-/// in admission. A stored retry must still fit the entire step (ADR 045 §4).
+/// A retry must fit the entire selected step once, before any write (ADR 045 §4).
 #[derive(Clone, Copy, Default)]
 enum AdmissionAge {
     #[default]
@@ -2034,6 +2033,39 @@ enum AdmissionAge {
 }
 
 impl AdmissionAge {
+    fn check_step<M: std::borrow::Borrow<Mitigation>>(
+        self,
+        state: &AppState,
+        decision: &crate::policy::PolicyDecision,
+        owners: &[crate::error::Result<Option<M>>],
+        now: Timestamp,
+    ) -> crate::error::Result<()> {
+        if let Self::Retry(_) = self {
+            for (selected, owner) in decision.intents.iter().zip(owners) {
+                let Ok(owner) = owner else { continue };
+                let intent = &selected.intent;
+                let action = owner
+                    .as_ref()
+                    .map_or(intent.action_type, |rule| rule.borrow().action_type);
+                self.deadline(
+                    state,
+                    action,
+                    now + jiff::SignedDuration::from_secs(intent.ttl_seconds.into()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Only writes of the checked step may spend processing time. An optional
+    // renewal under a different playbook must still fit its own full TTL.
+    fn checked_step(self) -> Self {
+        match self {
+            Self::Retry(received) => Self::Fresh(received),
+            other => other,
+        }
+    }
+
     fn deadline(
         self,
         state: &AppState,
@@ -2054,9 +2086,6 @@ impl AdmissionAge {
             .checked_add(jiff::SignedDuration::from_secs(max_seconds.into()))
             .unwrap_or(Timestamp::MAX);
         if proposed > stop && matches!(self, Self::Retry(_)) {
-            crate::observability::metrics::GUARDRAIL_REJECTIONS
-                .with_label_values(&["AttackAgeExceeded"])
-                .inc();
             return Err(PrefixdError::GuardrailViolation(
                 GuardrailError::AttackAgeExceeded {
                     action: action.as_str(),
@@ -2273,6 +2302,7 @@ async fn handle_ban_with_adapter(
         && error.is_none_or(|error| !error.status_code().is_server_error())
     {
         let ban = ObservedBan {
+            age: trace.age,
             event: observe::without_payload(event),
             // A prefix refusal keeps its own label, whatever its error.
             outcome: if trace.refusal.is_some() && record.outcome == EventOutcome::Failed {
@@ -2919,25 +2949,6 @@ async fn admit_ban(
         tracing::warn!(error = %error, "blackhole playbook refused for this source");
         return Err(AppError(error));
     }
-    // Reject a late retry before storing signals or touching any sibling.
-    // Repeat at each write with the clock used for the actual deadline.
-    if is_owned
-        && let AdmissionAge::Retry(_) = trace.age
-        && let Ok(decision) = &decision
-    {
-        let now = state.clock.now();
-        for selected in &decision.intents {
-            let intent = &selected.intent;
-            trace
-                .age
-                .deadline(
-                    &state,
-                    intent.action_type,
-                    now + jiff::SignedDuration::from_secs(intent.ttl_seconds.into()),
-                )
-                .map_err(|error| AppError(turn.refuse(error)))?;
-        }
-    }
     // Owners are checked per rule. When every rule is refused here, nothing is
     // stored, so the same detector event remains retryable.
     let mut owners = Vec::new();
@@ -2968,6 +2979,18 @@ async fn admit_ban(
                 .min_by_key(ban_failure_rank)
             {
                 return Err(AppError(error));
+            }
+        }
+        if is_owned && matches!(trace.age, AdmissionAge::Retry(_)) {
+            let now = state.clock.now();
+            if let Some(observing) = &mut trace.observing {
+                observing.age_check_at = now;
+            }
+            if let Err(error) = trace.age.check_step(&state, decision, &owners, now) {
+                crate::observability::metrics::GUARDRAIL_REJECTIONS
+                    .with_label_values(&["AttackAgeExceeded"])
+                    .inc();
+                return Err(AppError(turn.refuse(error)));
             }
         }
     }
@@ -3512,6 +3535,7 @@ async fn admit_ban(
     let mut errors = Vec::new();
     let mut created_any = false;
     let mut adds = EventAdds::default();
+    let write_age = trace.age.checked_step();
     if let Some(observing) = &mut trace.observing {
         observing.at = state.clock.now();
     }
@@ -3539,7 +3563,7 @@ async fn admit_ban(
                     &intent,
                     event.event_id,
                     state.clock.now(),
-                    trace.age,
+                    write_age,
                 )?;
                 existing.deferred_by = None;
                 if let Some(observing) = &mut trace.observing {
@@ -3623,7 +3647,7 @@ async fn admit_ban(
                     decision.vector,
                     now,
                 );
-                trace.age.apply(&state, &mut mitigation, ttl, now, None)?;
+                write_age.apply(&state, &mut mitigation, ttl, now, None)?;
                 crate::guardrails::validate_total_lifetime(
                     mitigation.expires_at - mitigation.created_at,
                     state.settings.guardrails.max_lifetime_seconds,
@@ -4290,6 +4314,9 @@ async fn renew_earned_rule(
         Some(rule.expires_at),
     ) {
         Err(PrefixdError::GuardrailViolation(GuardrailError::AttackAgeExceeded { .. })) => {
+            crate::observability::metrics::GUARDRAIL_REJECTIONS
+                .with_label_values(&["AttackAgeExceeded"])
+                .inc();
             return Ok(None);
         }
         result => result?,

@@ -680,6 +680,22 @@ impl Playbooks {
             if book.is_observing() || step.ttl_seconds <= ages.police.min(ages.discard) {
                 continue;
             }
+            // A missing intersection sends the entire step to udp_flood,
+            // including its static siblings. None selects the built-in library.
+            if settings
+                .amplification
+                .reflector_ports
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+                && step.rules.iter().any(|rule| {
+                    matches!(
+                        rule.match_criteria.src_ports,
+                        Some(SrcPortsSpec::FromEvent(_))
+                    )
+                })
+            {
+                continue;
+            }
             let matcher = &book.match_criteria;
             // The least event satisfying this matcher for a given source also
             // satisfies every earlier matcher that could hide it completely.
@@ -1368,6 +1384,42 @@ playbooks:
                 .refused
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn attack_limits_skip_a_step_that_needs_an_empty_reflector_library() {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        let sources: CorrelationConfig =
+            crate::config::parse_yaml("sources: {alpha: {reports_end: true}}").unwrap();
+        let books = Playbooks::from_yaml(
+            "
+playbooks:
+  - name: narrowed
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 3601
+        rules:
+          - {match: {src_ports: [123]}, action: discard}
+          - {match: {src_ports: from_event}, action: police, rate_bps: 1000000}
+",
+        )
+        .unwrap();
+        settings.amplification.reflector_ports = Some(vec![]);
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        let mut next = settings.clone();
+        next.amplification =
+            crate::config::parse_yaml("reflector_ports: [{port: 53, name: dns}]").unwrap();
+        let errors = books.attack_limits(&sources, &next).refused;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("discard 3600"));
+        let checks = books.check_attack_ages(
+            &sources,
+            (&books, &CorrelationConfig::default()),
+            &settings,
+            Some(&next),
+        );
+        assert_eq!(checks.errors.len(), 1);
     }
 
     #[test]

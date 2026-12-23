@@ -449,8 +449,9 @@ of `reports_end` and does not change rules already installed.
 
 For sources with `reports_end: true`, handle `422 attack_age_exceeded` as a
 final refusal, including per-item errors in batches and signal adapters.
-A retry of an interrupted ban must fit the full step TTL before the action's
-maximum age, measured from the first controller receipt. Do not send a new
+At the retry check, the full step TTL must fit the maximum age measured
+from first receipt for every eligible rule. Extensions use the installed
+action's age. Processing after the check can shorten the TTL. Do not send a new
 ID to bypass the limit. Check clock synchronization across controllers before
 takeover. See [Interrupted ban retries](../reference/api.md#interrupted-ban-retries).
 

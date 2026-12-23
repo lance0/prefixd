@@ -610,10 +610,14 @@ the current time plus the step TTL and first receipt plus the action's
 `timers.open_attack_max_age_seconds`. This can cost a new rule the processing
 time when the TTL equals the age. An existing later deadline stands.
 
-A recoverable retry while the source still reports ends must fit the **full**
-TTL. Equality fits. One microsecond past the limit gives `422
-attack_age_exceeded` (`guardrail_rejected`), not a shorter rule. Batches and
-signal adapters carry the same code in the affected result. The controller
+For a recoverable retry while the source still reports ends, the controller
+checks the **full** step TTL once, before writing any rule. An extension uses
+the existing rule's action, even when the playbook chose a different one.
+Equality fits. If any eligible rule is even one microsecond over its limit,
+the whole retry gets `422 attack_age_exceeded` (`guardrail_rejected`).
+After the check, each deadline stays within its limit, so processing time
+can shorten the remaining TTL but cannot cause a later age refusal. Batches
+and signal adapters carry the same code in the affected result. The controller
 uses its wall clock, not the detector timestamp or elapsed time since restart.
 PostgreSQL stores first receipt to microseconds. Keep controller clocks in sync:
 a clock ahead can refuse a retry early and one behind can accept it late.

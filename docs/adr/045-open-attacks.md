@@ -249,9 +249,16 @@ that comes first. No renewal passes it. The stop is checked when a deadline is
 written: if the later holder then ends, the stop moves back, and the rule can
 outlive it by less than one TTL. For a tracked ban first received in this request,
 use the earlier of now plus the step TTL and first receipt plus the action's maximum
-age, so processing time alone cannot refuse a new attack. For a retry of a stored
-ban, refuse rather than shorten the step if now plus its TTL exceeds that same
-limit; equality fits. The attack itself closes at the longer of the two ages, so a discard
+age, so processing time alone cannot refuse a new attack. For a stored retry,
+check the full step TTL once after finding the rules to extend and before storing
+anything. Use the existing action for an extension and the selected action for a
+new rule. Skip refused rules. If any eligible deadline exceeds its limit, refuse
+the whole retry; equality fits. Cap each accepted write at that limit, so only
+processing time can shorten the TTL. A refused ban that renews a smaller installed
+rule is not a holder, but its own receipt sets the age limit because it reports
+the attack now; `max_lifetime_seconds` still applies.
+
+The attack itself closes at the longer of the two ages, so a discard
 that stopped after an hour stays visible. A person can still extend the rule by
 hand.
 

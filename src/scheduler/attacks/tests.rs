@@ -1804,6 +1804,9 @@ on_both!(
     a_recoverable_retry_is_accepted_at_the_limit_and_refused_one_microsecond_after,
     every_ingest_route_refuses_an_aged_recoverable_ban,
     the_shorter_discard_age_stops_a_retry_before_either_rule,
+    a_retry_checks_both_rules_once_before_the_first_write,
+    a_retry_extends_police_even_when_discard_would_be_too_old,
+    a_retry_checks_the_discard_owner_before_adding_a_police_sibling,
     off_untracked_and_duplicate_reports_ignore_the_action_age,
 );
 

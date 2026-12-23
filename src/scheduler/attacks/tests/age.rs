@@ -226,6 +226,105 @@ pub(super) async fn the_shorter_discard_age_stops_a_retry_before_either_rule(db:
     assert_eq!(duplicate["event_outcome"]["outcome"], "guardrail_rejected");
 }
 
+async fn interrupt(db: &Db, w: &World, input: &Value) {
+    db.fail_bans(true).await;
+    assert!(w.event(input.clone()).await.0.is_server_error());
+    db.fail_bans(false).await;
+}
+
+pub(super) async fn a_retry_checks_both_rules_once_before_the_first_write(db: Db) {
+    let w = World::new(&db, clock_playbooks);
+    let exact = pair("exact");
+    let mut late = pair("late");
+    late["victim_ip"] = json!("203.0.113.31");
+    let limit = w.clock.now() + SignedDuration::from_secs(3600);
+    interrupt(&db, &w, &exact).await;
+    interrupt(&db, &w, &late).await;
+    w.advance(3300);
+    w.speaker.block_flowspec_adds.store(true, SeqCst);
+    let delay = async {
+        w.speaker.flowspec_add_entered.notified().await;
+        w.clock.advance(SignedDuration::from_micros(1));
+        w.speaker.release_flowspec_add.notify_one();
+    };
+    let (status, answer) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(w.event(exact), delay).0
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let rules = w.rules().await;
+    assert_eq!(rules.len(), 2, "{answer}");
+    assert!(rules.iter().all(|rule| rule.expires_at == limit));
+    let calls = w.speaker.inner.mutation_calls();
+    let (status, answer) = w.event(late).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["code"], "attack_age_exceeded");
+    assert_eq!(w.rules().await, rules);
+    assert_eq!(w.speaker.inner.mutation_calls(), calls);
+    assert_eq!(w.attack("late").await.unwrap().rules_linked, 0);
+}
+
+const OWNERS: &str = "
+playbooks:
+  - name: discard
+    match: {vector: udp_amplification, min_bps: 1000}
+    steps:
+      - ttl_seconds: 300
+        rules:
+          - {match: {src_ports: [53]}, action: discard}
+  - name: police
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 300
+        rules:
+          - {match: {src_ports: [123]}, action: police, rate_bps: 1000000}
+          - {match: {src_ports: [53]}, action: police, rate_bps: 1000000}
+";
+
+fn discard(id: &str) -> Value {
+    let mut body = pair(id);
+    body["bps"] = json!(2000);
+    body
+}
+
+pub(super) async fn a_retry_extends_police_even_when_discard_would_be_too_old(db: Db) {
+    let w = World::with_playbooks(&db, OWNERS, |_| {});
+    let retry = discard("retry");
+    interrupt(&db, &w, &retry).await;
+    w.advance(3601);
+    assert_eq!(w.event(pair("owner")).await.0, StatusCode::ACCEPTED);
+    let calls = w.speaker.inner.mutation_calls();
+    w.advance(1);
+    let (status, answer) = w.event(retry).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "extended");
+    let rules = w.rules().await;
+    let extended = rules
+        .iter()
+        .find(|r| r.expires_at == w.clock.now() + SignedDuration::from_secs(300))
+        .unwrap();
+    assert_eq!(extended.action_type, crate::domain::ActionType::Police);
+    assert_eq!(w.speaker.inner.mutation_calls(), calls);
+}
+
+pub(super) async fn a_retry_checks_the_discard_owner_before_adding_a_police_sibling(db: Db) {
+    let w = World::with_playbooks(&db, OWNERS, |_| {});
+    let retry = pair("retry");
+    interrupt(&db, &w, &retry).await;
+    w.advance(3601);
+    assert_eq!(w.event(discard("owner")).await.0, StatusCode::ACCEPTED);
+    let rules = w.rules().await;
+    let calls = w.speaker.inner.mutation_calls();
+    w.advance(1);
+    let (status, answer) = w.event(retry).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert_eq!(answer["code"], "attack_age_exceeded");
+    assert_eq!(w.rules().await, rules);
+    assert_eq!(w.speaker.inner.mutation_calls(), calls);
+    assert_eq!(w.attack("retry").await.unwrap().rules_linked, 0);
+}
+
 /// Every ingest route refuses an aged recoverable ban with the age guardrail.
 pub(super) async fn every_ingest_route_refuses_an_aged_recoverable_ban(db: Db) {
     let mut host: Value = serde_json::from_str(include_str!(
