@@ -84,7 +84,9 @@ key's add can be the unrelated add. Repairs use the same frozen content.
 keeps validated intent, resets the allocator above visible state and requires
 no outstanding calls. This models a proven drain, not a timeout. The
 `undrained` control permits delivery after rollback, with gaps in the old
-sequence. Neither check reconstructs lost business intent, models PostgreSQL
+sequence. ADR 048 avoids this rollback by taking numbers from the database
+clock; the runs without `Restore` cover that case, because numbers then never
+fall. `Restore` stands for a clock that went back as well. Neither check reconstructs lost business intent, models PostgreSQL
 replication or proves an unbounded protocol. The progress check below does
 not model allocator rollback or repeated cross-key starvation.
 

@@ -6,8 +6,8 @@
 
 Use one increasing number per change across leased FlowSpec and unicast
 blackholes for each injection owner. Bind each call to the rustbgpd process
-that prefixd checked. **Do not resume after counter rollback on the strength
-of a speaker read alone.** A call still in a client queue is invisible there.
+that prefixd checked. **Take the number from the database clock**, so that a
+restored database cannot hand out numbers below calls that are still on their way.
 
 A [timeout](../../src/bgp/rustbgpd.rs) ends the wait, not the mutation.
 An add can arrive after a successful unban. Shared renewal can keep the
@@ -49,7 +49,8 @@ never evict a floor while the same process can accept calls.
 ## Controller ordering
 
 Serialize allocation in PostgreSQL across all writers for the owner. Commit
-before use. Gaps are safe. No cached ranges, wrap or reuse across takeover.
+before use. The number is `max(last + 1, microseconds of the database clock)`.
+Gaps are safe. No cached ranges, wrap or reuse across takeover.
 Bind the incarnation and number to a specific committed admission or pending
 withdrawal before the final authority check under the lifecycle lock.
 
@@ -79,21 +80,33 @@ retry or progress guarantee under continuous overtaking.
 
 ## Restore and failover
 
-Before writes, read the owner state and advance the durable allocator above
-both floor and highest row without moving it backward. Fail closed on an
-incomplete read. This handles visible state only:
+A restored backup or a lagging replica can forget numbers. A plain counter then
+goes wrong in ways that reading the speaker cannot show, because a call in a
+client queue is invisible there:
 
-- Add(9) waits outside the daemon. Restore to zero with no rows or floor.
-  Delete(1) confirms absence. Add(9) now installs a withdrawn rule.
-- Delete(4) waits while Delete(2) completes. Restore with floor 2, install
-  replacement 3, then release 4. The replacement disappears.
+- Add(9) waits outside the daemon. The counter restarts at zero, with no rows
+  or floor. Delete(1) confirms absence. Add(9) then installs a withdrawn rule.
+- Delete(4) waits while Delete(2) completes. The counter restarts above floor 2
+  and installs replacement 3. Delete(4) then removes it.
 
-If failover or restore could lose allocations, stop and fence all old writers,
-including reconnecting clients. Require proof that no old call can still
-commit. Without that proof restart the daemon for a new incarnation before
-resuming. Expect a protection gap. Validate restored intent and reconcile
-lost withdrawals against independent records before replay. Numbers cannot
-recover lost decisions. A normal takeover requires a lossless allocator.
+With the clock, every number issued after the restore is above every earlier
+one, so both calls are stale or harmless, and the daemon need not restart. Two
+cases remain:
+
+- **The clock went back,** together with the lost numbers. Before writes, and
+  after a stale refusal, prefixd reads the owner state and moves the allocator
+  above the floor and the highest row. It fails closed on an incomplete read.
+  This covers what the daemon has seen. A call that is still waiting is covered
+  only once the clock has passed its number.
+- **The clock ran far ahead,** then was corrected. `last + 1` keeps the order. If
+  a restore also loses `last`, the read above restores it for visible state.
+
+If neither the clock nor the last number can be trusted, stop all old writers
+and restart the daemon for a new incarnation. Expect a protection gap.
+
+Numbers cannot recover lost decisions. A rule whose admission was lost in the
+restore is an unknown route and is only reported, as today. Compare restored
+withdrawals with independent records before replay.
 
 ## Upgrade and rollback
 
@@ -130,10 +143,12 @@ audit history and revalidate intent before replay. Expect a gap.
    add allocation precedes authority, delete allocation follows committed
    withdrawal and both reject a lost turn. Force commit failures, TTL extension,
    partial inventory and unban replay. No mutation from stale decisions.
-3. Restore below a retained row and separately below an empty owner's floor.
-   Require successful repair and withdrawal above both. Hold unseen adds and
-   deletes across rollback: refuse startup until fenced, then release both
-   against the new incarnation and require no effect. Test lossy failover too.
+3. Restore an older database while an add and a delete wait outside the daemon,
+   complete a withdrawal and a replacement, then release both: neither may take
+   effect, without a daemon restart. Repeat
+   with the clock set back: refuse writes until the allocator is above the floor
+   and the highest row. Repair and withdrawal then succeed. Test a lossy
+   failover too.
 4. Qualify queued legacy refusal, exact takeover without churn, untouched
    conflicts, old-daemon refusal and rollback. No extra steady-state speaker
    round trip per change.
