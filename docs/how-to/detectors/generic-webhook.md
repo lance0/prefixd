@@ -221,6 +221,15 @@ docker compose logs -f prefixd-rustbgpd | grep webhook
 
 In the dashboard, open **Settings → Detectors → Signals**. Events should appear with `source: radware`. If you've configured correlation weights, the adapter contributes at weight 1.2 per the `sources.radware` entry.
 
+### 5. Show attacks that outlive their rule
+
+If the detector sends an unban, map its attack ID to `fields.source_id` and its
+ban and unban state to `fields.action`, then add the adapter's name under
+`sources` with
+[`reports_end: true`](../../reference/configuration.md#open-attacks). prefixd
+then shows each attack as open until the unban and alerts when it has no rule.
+It keeps no rule alive. Leave the key out if the detector sends no unban.
+
 ## Schema reference
 
 See [configuration.md § Generic Webhook Adapters](../../reference/configuration.md#generic-webhook-adapters) for the complete field reference.

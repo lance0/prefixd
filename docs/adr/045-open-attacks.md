@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted 2026-12-22. Not built yet.
+Accepted 2026-12-22. Slice 1 is built. Slice 2 is not.
 
 ## Context
 

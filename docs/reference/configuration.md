@@ -748,7 +748,17 @@ timers:
 
   # Default detector-unban hold (ADR 036), restart-only; 0 is off
   unban_hold_seconds: 0
+
+  # When an open attack closes without an end (ADR 045), restart-only
+  open_attack_max_age_seconds:
+    police: 21600
+    discard: 3600
 ```
+
+`open_attack_max_age_seconds` limits how long an [open attack](#open-attacks)
+stays open without an end from its detector. Each value is from 3600 to 86400
+seconds. An attack closes at the longer of the two, counted from the time the
+controller received the ban. In this version the age ends no rule.
 
 Expiry is checked once per reconciliation pass, so a rule can stay up to one
 `reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
@@ -978,6 +988,7 @@ sources:
 | `weight` | float | `1.0` | Finite, nonnegative weight in derived confidence computation (higher = more influence) |
 | `type` | string | `""` | Descriptive type (`detector`, `telemetry`, `manual`) |
 | `mode` | string | `primary` | `primary` = can trigger mitigations; `corroborating` = only strengthens other sources (ADR 021) |
+| `reports_end` | boolean | absent (off) | `true` when the source reports the end of each attack. See [open attacks](#open-attacks). |
 | `match_dimensions` | list | `[]` | Required when `mode=corroborating`. Drawn from `customer_id`, `pop`, `service_id`, `interface`. Must be empty when `mode=primary`. |
 
 NaN and infinity are rejected on settings load, standalone correlation load,
@@ -1015,6 +1026,48 @@ are never sufficient. Misconfiguration (`mode=corroborating` with empty
 is rejected both on `PUT /v1/config/correlation` and on daemon boot.
 See [ADR 021](../adr/021-corroborating-signals.md) and
 [docs/how-to/detectors/corroborating-signals.md](../how-to/detectors/corroborating-signals.md).
+
+#### Open attacks
+
+A rule ends at its TTL even if the attack goes on. Many detectors report an
+attack once and stay silent until it is over, so nothing brings the rule back.
+With `reports_end: true` for a source, prefixd keeps each of its attacks open
+until the end arrives, shows which open attacks have no rule and sends
+[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
+
+**This version only shows and alerts. It does not keep a rule alive, extend a
+TTL or create a rule again.** Set a playbook TTL that covers the attack, or
+create a manual mitigation when the alert arrives.
+
+```yaml
+sources:
+  fastnetmon:
+    weight: 1.0
+    type: detector
+    reports_end: true
+```
+
+- It works with `enabled: false` too. A missing key means off. The
+  `correlation.yaml` of a new install sets it for `fastnetmon` and
+  `alertmanager`; an upgrade changes no existing file.
+- Turn it on only for a source that sends an unban or a resolve. Otherwise each
+  attack stays open until its [maximum age](#timers). Alertmanager needs
+  `send_resolved: true`, which prefixd cannot see.
+- A ban opens an attack only if it has an event ID and is neither recorded
+  during a pause nor outgoing only. Bans stored before the setting was on open
+  none.
+- An attack ends with the detector's unban or resolve, when a person withdraws
+  its last live rule, when a safelist entry covers the address, when the setting
+  is turned off, at the maximum age, or when the controller restarts in the
+  other operation mode. An ended attack never opens again.
+- Turning the setting on or off stores these ends first. If they cannot be
+  stored, the save or reload is refused and nothing changes.
+- Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
+  `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
+  and for a webhook adapter without `fields.source_id` and `fields.action`.
+
+`prefixd --check` prints the setting and the ages for each source, and
+`GET /v1/health/detail` returns them as `open_attacks`.
 
 **Derived confidence** is computed as a weighted average:
 
@@ -2735,7 +2788,8 @@ so they are not refused for NUL.
 
 Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and
-exits 0. The playbook warnings startup logs are printed to stderr too: for
+exits 0. It also prints one `open attacks:` line per source with the effective
+[setting and ages](#open-attacks). The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
 executed, `discard` or `blackhole` playbooks without any constraint, and
 customers or services missing from the inventory. They do not change the exit

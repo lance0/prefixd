@@ -109,7 +109,10 @@ continue. A pause holds across restarts and failovers and never ends by itself.
    `paused_events` lists what was held back. Their event IDs stay used up. **An
    attack that is still running under one of them does not come back after
    resume**, also not an Alertmanager alert that keeps its `fingerprint` and
-   `startsAt`. Create a manual mitigation for each real attack, or have the
+   `startsAt`. `unprotected_attacks` lists the rules of open attacks that ended
+   during the pause, with the match and action to copy. It needs
+   [`reports_end`](../reference/configuration.md#open-attacks) for the source.
+   Create a manual mitigation for each real attack, or have the
    detector start a new episode with a new event ID.
    `expiring_soon` lists rules that end soon and that detectors did not extend.
 4. Resume:

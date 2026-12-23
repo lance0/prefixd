@@ -587,6 +587,20 @@ an unban after a lost earlier unban, and a ban sent before an upgrade all pair
 by victim. The withdrawal is audited as the token, `token:<name>`, with the
 reason `Detector unban: fastnetmon`.
 
+### Long attacks
+
+FastNetMon reports an attack once and stays silent until its unban, so a rule
+ends at its TTL while the attack may go on. With
+[`reports_end: true`](../../reference/configuration.md#open-attacks) for
+`fastnetmon`, prefixd shows the attack as open until the unban and sends
+`attack.unprotected` when it has no rule. New installs have the setting. It does
+not keep the rule alive, so a playbook TTL should cover `ban_time`.
+
+A FastNetMon restart loses its bans without sending unbans. Such an attack stays
+open until the next unban for the same victim or its maximum age.
+`fastnetmon-hostgroup` cannot have the setting yet: an unban without a known ban
+is not stored.
+
 ### Idempotency
 
 Each ban uses a unique `event_id`, which prevents permanent duplicate collisions after a ban→withdraw→re-ban cycle and allows ongoing attacks to extend TTL through scope matching.

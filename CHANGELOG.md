@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
+  It adds nullable columns and an index to `events` and blocks writes to that
+  table while the index is built. Upgrade all controllers that share the
+  database together. Add `attack.unprotected` to explicit alert filters, and
+  remove it from filters and mutes before downgrading.
 - **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
   Add `event.not_owned` to explicit alert filters. Unfiltered destinations
   receive it automatically. Remove it from filters and mutes before downgrading.
@@ -43,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–035 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -317,6 +322,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
+  With `reports_end: true` for a source, an attack stays open until its detector
+  ends it. The Events page and `GET /v1/events` show open attacks and whether
+  their rules are live, `prefixd_open_attacks` counts them, and the new
+  `attack.unprotected` alert names those without a rule. New installs have the
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
+  version only shows and alerts. It does not keep a rule alive past its TTL.
 - **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
   `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
   announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`

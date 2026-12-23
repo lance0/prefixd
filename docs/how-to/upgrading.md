@@ -1,5 +1,41 @@
 # Upgrade Guide
 
+## Open attacks and migration 035
+
+prefixd can now keep an attack open until its detector ends it, show the open
+attacks without a rule and alert on them. **This version only shows and alerts.
+It keeps no rule alive past its TTL.** Rules, deadlines and answers do not
+change, with the feature on or off.
+
+**Migration.** Migration 035 adds four nullable columns and one partial index to
+`events`. It rewrites no rows, but it reads the table once to build the index
+and blocks writes to `events` meanwhile. LOCKTIME It is one-way: older binaries
+refuse schema 35. Back up first, and upgrade all controllers that share the
+database together. To go back, restore the backup using the
+[database downgrade procedure](#database-schema-version-and-downgrade).
+
+**Turn it on.** An upgrade leaves it off. `prefixd --check` prints one
+`open attacks:` line per source and names `fastnetmon` and `alertmanager` when
+they have no key.
+
+1. For Alertmanager, set `send_resolved: true` on the prefixd receiver. prefixd
+   cannot see that setting.
+2. Add `reports_end: true` to the source in `correlation.yaml`, only for a
+   source that sends an unban or a resolve. See
+   [open attacks](../reference/configuration.md#open-attacks) for the refused
+   sources.
+3. Run `prefixd --check`, then reload.
+4. Add `attack.unprotected` to each explicit alert `events` list that should
+   receive it. Destinations without a list receive it automatically.
+
+Only bans received after that open an attack. To turn it off, remove the key and
+reload; the open attacks of that source end at once.
+
+**Before downgrading**, remove `attack.unprotected` from both levels of the
+alerting configuration and from saved `muted_events`. Review any list that would
+become empty: it can widen delivery. Older versions ignore `reports_end` and
+`timers.open_attack_max_age_seconds` with a warning.
+
 ## Uncovered address warnings
 
 Unfiltered alert destinations now receive `event.not_owned` for bans outside
@@ -187,7 +223,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–034 once, schema **34/34**, healthy status, no pending
+Expect migrations 029–035 once, schema **35/35**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -198,7 +234,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 34. A restore can
+to a fresh database.** The old binary refuses schema 35. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
