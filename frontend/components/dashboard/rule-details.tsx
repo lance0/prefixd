@@ -5,7 +5,7 @@ import dynamic from "next/dynamic"
 import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { CalendarClock, CalendarPlus, ChevronDown, Crosshair, FileText, History, NotebookText, Radar, RefreshCw, Server, Zap } from "lucide-react"
-import { Fact, Heading, MoreLink, PanelFrame, Statement, type PanelProps } from "@/components/dashboard/details"
+import { elementOf, Fact, Heading, MoreLink, PanelFrame, Statement, type PanelProps } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
@@ -158,6 +158,19 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
       />
     </>
   )
+}
+
+/** The keys of an open `RulePanel`, for the page around it. */
+export function useRuleKeys(row: RuleRow | null | undefined): (key: string) => boolean {
+  const withdraw = useWithdraw()
+  const { canWithdraw } = usePermissions()
+
+  return (key) => {
+    if (key !== "w" || !row || !canWithdraw || !canEnd(row)) return false
+    withdraw(row.mitigation, elementOf(row.id))
+
+    return true
+  }
 }
 
 /** Reads the rule and the lists again after a change. */
