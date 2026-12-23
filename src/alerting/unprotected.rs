@@ -40,12 +40,16 @@ impl UnprotectedWindow {
         customers: HashMap<Option<String>, Vec<AttackRow>>,
         now: DateTime<Utc>,
     ) {
-        // Without a recipient nothing counts as told.
+        // An attack counts as told once a destination took the message into its
+        // queue. Otherwise the next pass tries again.
         if !alerting.has_any_recipient(&AlertEventType::AttackUnprotected) {
             return;
         }
         for (customer, attacks) in self.due(customers, now) {
-            alerting.notify(warning(pop, customer.as_deref(), &attacks).mark_dry_run(dry_run));
+            let alert = warning(pop, customer.as_deref(), &attacks).mark_dry_run(dry_run);
+            if alerting.notify(alert) {
+                self.mark(customer, &attacks);
+            }
         }
     }
 
@@ -74,11 +78,12 @@ impl UnprotectedWindow {
             .collect();
         due.sort_by_key(|(_, attacks)| urgency(&attacks[0]));
         due.truncate(MESSAGES_PER_PASS);
-        for (customer, attacks) in &due {
-            self.told.extend(attacks.iter().map(key));
-            self.sent.insert(customer.clone(), at);
-        }
         due
+    }
+
+    fn mark(&mut self, customer: Option<String>, attacks: &[AttackRow]) {
+        self.told.extend(attacks.iter().map(key));
+        self.sent.insert(customer, Instant::now());
     }
 }
 
@@ -126,7 +131,7 @@ fn warning(pop: &str, customer: Option<&str>, attacks: &[AttackRow]) -> Alert {
         write!(message, "\n{} more.", attacks.len() - listed).unwrap();
     }
     message.push_str(
-        "\nprefixd creates no rule for these by itself. Check the open attacks on the Events page and create a manual mitigation where one is still needed.",
+        "\nprefixd creates no rule for these by itself. Check the open attacks on the Reports page and create a manual mitigation where one is still needed.",
     );
     let hash = Sha256::new()
         .chain_update(pop)
@@ -220,6 +225,21 @@ mod tests {
         assert!(alert.message.contains("\n2 more."), "{}", alert.message);
     }
 
+    impl UnprotectedWindow {
+        /// The messages of one pass, all taken by a destination.
+        fn tell(
+            &mut self,
+            customers: HashMap<Option<String>, Vec<AttackRow>>,
+            now: DateTime<Utc>,
+        ) -> usize {
+            let due = self.due(customers, now);
+            for (customer, attacks) in &due {
+                self.mark(customer.clone(), attacks);
+            }
+            due.len()
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn one_pass_leaves_room_in_the_queue_and_tells_everyone_in_the_end() {
         let customers = || -> HashMap<_, _> {
@@ -229,8 +249,34 @@ mod tests {
         };
         let mut window = UnprotectedWindow::default();
         let now = Utc::now();
-        let told: Vec<_> = (0..4).map(|_| window.due(customers(), now).len()).collect();
+        let told: Vec<_> = (0..4).map(|_| window.tell(customers(), now)).collect();
         assert_eq!(told, [8, 8, 4, 0]);
+    }
+
+    /// An attack counts as told once one destination took the message.
+    #[tokio::test]
+    async fn a_message_that_no_queue_takes_is_tried_again() {
+        let destination = serde_json::json!({"type": "generic", "url": "http://127.0.0.1:9"});
+        let config =
+            serde_json::from_value(serde_json::json!({"destinations": [destination, destination]}));
+        let alerting = AlertingService::new(config.unwrap());
+        let fill = |index: usize| {
+            let queue = alerting.destination_in_flight[index].clone();
+            let free = u32::try_from(queue.available_permits()).unwrap();
+            queue.try_acquire_many_owned(free).unwrap()
+        };
+        let mut window = UnprotectedWindow::default();
+        let mut pass = || {
+            let customers = HashMap::from([(None, vec![attack(1, "x")])]);
+            window.notify(&alerting, "iad1", false, customers, Utc::now());
+            std::mem::take(&mut *alerting.lock_notified()).len()
+        };
+        let (first, second) = (fill(0), fill(1));
+        assert_eq!([pass(), pass()], [1, 1]);
+        drop(second);
+        assert_eq!([pass(), pass()], [1, 0]);
+        drop(first);
+        assert_eq!(pass(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -247,11 +293,11 @@ mod tests {
         };
         let mut window = UnprotectedWindow::default();
         let now = Utc::now();
-        assert_eq!(window.due(one(1), now).len(), 1);
+        assert_eq!(window.tell(one(1), now), 1);
         tokio::time::advance(QUIET).await;
-        assert_eq!(window.due(one(1), now).len(), 0);
-        assert_eq!(window.due(one(0), now).len(), 1);
+        assert_eq!(window.tell(one(1), now), 0);
+        assert_eq!(window.tell(one(0), now), 1);
         tokio::time::advance(QUIET).await;
-        assert_eq!(window.due(one(0), now).len(), 0);
+        assert_eq!(window.tell(one(0), now), 0);
     }
 }

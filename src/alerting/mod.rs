@@ -1853,7 +1853,8 @@ impl AlertingService {
     /// Fire an alert to all destinations (non-blocking, spawns one task per
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
-    pub fn notify(self: &Arc<Self>, alert: Alert) {
+    /// Returns whether at least one destination took the alert into its queue.
+    pub fn notify(self: &Arc<Self>, alert: Alert) -> bool {
         #[cfg(test)]
         self.lock_notified().push(alert.clone());
         let resolve = is_resolve_alert(&alert);
@@ -1868,8 +1869,9 @@ impl AlertingService {
             }
         }
         if self.config.destinations.is_empty() || !self.has_any_recipient(&alert.event_type) {
-            return;
+            return false;
         }
+        let mut queued = false;
         let alert = Arc::new(alert);
         // A request that starts the alert keeps its ID on each delivery's log
         // lines. The span covers only the spawned future.
@@ -1881,6 +1883,7 @@ impl AlertingService {
             let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
                 continue;
             };
+            queued = true;
             let this = Arc::clone(self);
             let alert = Arc::clone(&alert);
             let span = span.clone();
@@ -1903,10 +1906,9 @@ impl AlertingService {
                 .instrument(span),
             );
         }
+        queued
     }
 
-    /// Reserve one delivery slot without waiting. A full destination drops only
-    /// that delivery and is counted and logged without naming its URL or secret.
     fn reserve_delivery(
         &self,
         index: usize,
