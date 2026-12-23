@@ -367,6 +367,27 @@ describe("no-change notices inside edit dialogs", () => {
     expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
   })
 
+  it("keeps reports_end when a source is saved, and changes it only when asked", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: { ...source, reports_end: true } } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+
+    for (const [index, change, sent] of [
+      [0, (dialog: HTMLElement) => fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Weight" }), { target: { value: "2" } }), { weight: 2, reports_end: true }],
+      [1, (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole("checkbox", { name: "Tells when an attack ends" })), { weight: 1, reports_end: false }],
+    ] as const) {
+      await inDetails("fastnetmon", "Edit")
+      const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+      expect(within(dialog).getByRole("checkbox", { name: "Tells when an attack ends" })).toBeChecked()
+      change(dialog)
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+      confirmSaveReview()
+      await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(index + 1))
+      expect(bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[index].body).config.sources.fastnetmon).toMatchObject(sent)
+    }
+  })
+
   it("names a changed reports_end in the review", () => {
     const on = { ...correlation(), sources: { fastnetmon: { ...source, reports_end: true } } }
     const off = { ...correlation(), sources: { fastnetmon: source } }

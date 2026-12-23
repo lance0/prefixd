@@ -2,7 +2,7 @@
 
 import { useRef, type ReactNode } from "react"
 import Link from "next/link"
-import { ArrowUpRight, BookOpen, CircleDashed, FileText, Gauge, KeyRound, ListFilter, Radar, Send, Users, Waypoints } from "lucide-react"
+import { ArrowUpRight, BookOpen, CircleDashed, FileText, Flag, Gauge, KeyRound, ListFilter, Radar, Send, Users, Waypoints } from "lucide-react"
 import { Fact, Heading, MoreLink, PanelFrame, Path, Statement, type PanelProps } from "@/components/dashboard/details"
 import { ReportRate } from "@/components/dashboard/report-parts"
 import { Ago, StatusIcon } from "@/components/dashboard/rule-parts"
@@ -83,6 +83,9 @@ function Trust({ row, config }: { row: DetectorRow; config: CorrelationConfig })
             {direction === "outgoing" ? "It reports outgoing attacks" : direction === "given" ? "Its reports say the direction"
               : direction === "missing" ? <>Not recognized{quiet(row.webhook || row.name === "alertmanager" ? "This way in has no field for the direction" : "Its last reports don't say the direction")}</> : <span className="text-muted-foreground">Not known</span>}
           </Fact>
+        )}
+        {isConfirming(row) ? null : (
+          <Fact icon={Flag} label="End">{settings?.reports_end ? <>Tells when an attack ends{quiet("Each attack is shown as open until then")}</> : <>Not told{quiet("So no attack of it is shown as open")}</>}</Fact>
         )}
       </dl>
     </section>
