@@ -6,6 +6,8 @@ never a production destination. Follow [shared setup, packet pair, add, undo
 and form](router-test.md). All commands here and there come from [our
 2026-12-22 FRR run](../reference/qualification/router-test-frr-2026-12-22.md).
 
+Before you open the session, [check your router vendor's FlowSpec advisories](../reference/vendors.md#before-you-open-a-flowspec-session).
+
 **Stop** on a reset, unexpected route or control loss. Withdraw by ID now,
 isolate the test session if necessary and restore its original policy only
 after the speaker is empty. Confirm removal and count again. No test on a

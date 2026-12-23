@@ -67,6 +67,28 @@ export function BigRate({ bps, unitClassName }: { bps: number; unitClassName?: s
   )
 }
 
+/** The numbers of the Live view and the wall. Null is unknown; undefined is not loaded yet. */
+export interface Figures {
+  /** Bits per second. */
+  traffic: number | null | undefined
+  attacks: string | null | undefined
+  rules: number | null | undefined
+  highest: string | null | undefined
+}
+
+export function figuresOf(data: OverviewData): Figures {
+  const { attacks, rates, rules, status, total } = data
+  const noReports = rates.status === "loading" ? undefined : null
+  const hasReports = rates.page !== undefined
+
+  return {
+    traffic: hasReports ? total : noReports,
+    attacks: hasReports ? openWords(rates) : noReports,
+    rules: status === "current" || status === "stale" ? rules.length : status === "loading" ? undefined : null,
+    highest: hasReports ? highestWords(data) ?? (attacks.length > 0 ? null : "None") : noReports,
+  }
+}
+
 const MOST_NEEDS = 4
 
 /** Rules in trouble and attacks without a rule. Nothing is there when nothing waits for a person. */
@@ -132,7 +154,7 @@ interface Check {
 }
 
 /** Whether prefixd would act on the next attack. */
-function readiness(health: HealthResponse): Check[] {
+export function readiness(health: HealthResponse): Check[] {
   const { automation, mode, gobgp } = health
   const isOn = automation?.state === "active"
   const isConnected = gobgp.status === "connected"

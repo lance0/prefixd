@@ -7,6 +7,8 @@ import policy. Follow [shared setup, packet pair, add, undo and form](router-tes
 at once. Isolate the test peer if needed. Verify removal and traffic before
 restoring the original policy. Keep management outside the test path.
 
+Before you open the session, [check your router vendor's FlowSpec advisories](../reference/vendors.md#before-you-open-a-flowspec-session).
+
 1. **Before.** Record `show version`, `show chassis hardware` and
    `show system resource-monitor fpc` (Juniper [version](https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/show-version.html),
    [hardware](https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/show-chassis-hardware.html)
