@@ -93,7 +93,7 @@ async fn wait_for_row_wait(ctx: &common::TestContext, blocker: i32) {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT * FROM mitigations%FOR UPDATE%')"
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT * FROM mitigations%FOR UPDATE%' AND datname = current_database())"
             ).bind(blocker).fetch_one(&ctx.pool).await.unwrap();
             if waiting { break; }
             tokio::task::yield_now().await;
@@ -409,7 +409,7 @@ async fn postgres_expiry_during_audit_wait_rolls_back_the_tentative_update() {
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO audit_log%')")
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO audit_log%' AND datname = current_database())")
                 .bind(blocker).fetch_one(&ctx.pool).await.unwrap();
             if waiting { break; } tokio::task::yield_now().await;
         }
@@ -455,7 +455,7 @@ async fn postgres_safelist_committed_during_audit_wait_refuses_with_guardrail() 
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO audit_log%')")
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%INSERT INTO audit_log%' AND datname = current_database())")
                 .bind(blocker).fetch_one(&ctx.pool).await.unwrap();
             if waiting { break; } tokio::task::yield_now().await;
         }
@@ -604,7 +604,7 @@ async fn postgres_blocked_preparation_recovers_pool_before_blocker_release() {
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-lifetime-preparation-test' AND query LIKE '%FROM mitigations WHERE mitigation_id = $1%')")
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-lifetime-preparation-test' AND query LIKE '%FROM mitigations WHERE mitigation_id = $1%' AND datname = current_database())")
                     .bind(blocker).fetch_one(&ctx.pool).await.unwrap();
                 if waiting { break; } tokio::task::yield_now().await;
             }
@@ -615,7 +615,7 @@ async fn postgres_blocked_preparation_recovers_pool_before_blocker_release() {
             .unwrap()
             .unwrap();
         let blocked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-lifetime-preparation-test'",
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-lifetime-preparation-test' AND datname = current_database()",
         ).bind(blocker).fetch_one(&ctx.pool).await.unwrap();
         eprintln!(
             "attempt={attempt}, blocked_lifetime_statements={blocked}, pool_size={}, pool_idle={}",

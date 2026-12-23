@@ -101,7 +101,8 @@ async fn wait_on_lock(pool: &PgPool, blocker: i32, application: &str, pattern: &
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
                  WHERE $1 = ANY(pg_blocking_pids(pid))
-                   AND application_name = $2 AND query LIKE $3)",
+                   AND application_name = $2 AND query LIKE $3
+                   AND datname = current_database())",
             )
             .bind(blocker)
             .bind(application)
@@ -125,7 +126,8 @@ async fn wait_app_idle(pool: &PgPool, application: &str) {
         loop {
             let busy: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE application_name = $1 AND state IS DISTINCT FROM 'idle')",
+                 WHERE application_name = $1 AND state IS DISTINCT FROM 'idle'
+                   AND datname = current_database())",
             )
             .bind(application)
             .fetch_one(pool)
