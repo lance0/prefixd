@@ -18,7 +18,7 @@ const number = (value: number) => value.toLocaleString("en-US")
 const TARGET = "min-w-0 rounded-sm font-mono text-[13px] underline-offset-4 wrap-anywhere hover:underline"
 
 function Rules({ id, facts: { rules, isLoading } }: { id: string; facts: CustomerFacts }) {
-  const { data, error } = useDiversions()
+  const { data, isOld } = useDiversions()
   const own = rules?.get(id) ?? []
   const diverted = (data ?? []).filter((row) => row.customer_id === id)
 
@@ -36,7 +36,7 @@ function Rules({ id, facts: { rules, isLoading } }: { id: string; facts: Custome
           )}
         </Several>
       )}
-      {error ? <p className="mt-1 text-muted-foreground">Whether an address is diverted to a scrubber is not known.</p> : diverted.map((row) => (
+      {isOld ? <p className="mt-1 text-muted-foreground">Whether an address is diverted to a scrubber is not known.</p> : diverted.map((row) => (
         <p key={row.id} className="mt-1"><Link href={`/scrubbers#diversion-${row.id}`} className={TARGET}>{row.rule.nlri.dst_prefix}</Link> <span className="text-muted-foreground">Diversion to {row.profile.id}: {diversionWords(row).label.toLowerCase()}</span></p>
       ))}
     </section>

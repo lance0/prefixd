@@ -781,6 +781,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal group an attack, an event a report and a source a detector on every
   page. What could not be loaded, could not be read again, is not known or is
   empty reads the same everywhere.
+  When a read gets no answer, what was read before stops counting as current
+  within a minute, before the request itself fails: reports, attacks, rules in
+  the search, diversions, scrubbers, protected addresses and detectors.
 - **Messages about rules are one low line** that goes away after 5 seconds, one
   for all rules at a time, with the address of a rule that ended. A rule that
   is only extended, as each further report does, raises none.

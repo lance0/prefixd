@@ -1,0 +1,187 @@
+import { Suspense } from "react"
+import { act, screen, waitFor, within } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import AdminPage from "@/app/(dashboard)/admin/page"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
+import InventoryPage from "@/app/(dashboard)/inventory/page"
+import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import { GroupsTab } from "@/components/dashboard/correlation/groups-tab"
+import { EventsContentLive } from "@/components/dashboard/events-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
+import { ScrubbersContent } from "@/components/dashboard/scrubbers-content"
+import type { SignalGroup } from "@/lib/api"
+import { diversion } from "./support/diverted-indicator"
+import { serveDetectorReads } from "./support/detectors"
+import { deferred, json, operatorResponse, signIn, useFakeController } from "./support/fake-controller"
+import { at, customer, entry, renderLive, report, rule, serveInventory } from "./support/inventory"
+import { itemButton } from "./support/list-page"
+
+// A read that gets no answer fails only after a minute. What it brought before is old long before that.
+
+const controller = useFakeController()
+const ADDRESS = "203.0.113.20"
+const attack = { state: "open", coverage: "none", rules_refused: 0, rules_live: 0, closes_at: at(3000) } as const
+const group: SignalGroup = { group_id: "group", victim_ip: ADDRESS, vector: "udp_flood", created_at: at(-60), window_expires_at: at(3000), derived_confidence: 0.4, source_count: 1, status: "open", corroboration_met: false, playbook_name: null }
+const waiting = { signal_id: "s-1", source: "cpu", vector: null, pop: "iad1", customer_id: null, service_id: null, interface: null, confidence: 0.5, ingested_at: at(-9), expires_at: at(3000) }
+const profiles = { enabled: true, profiles: { a: { armed: true, ready: true, readiness: "ready", observed_at: null, latch_reason: null } }, configuration: [{ id: "a", revision: "v1", ipv4_target: "192.0.2.99", ipv6_target: null }] }
+
+beforeEach(() => {
+  signIn(controller, "credentials", operatorResponse("admin"))
+  serveInventory(controller, { customers: [customer("acme", ["203.0.113.0/24"])], rules: [rule("one", ADDRESS)], reports: [report("one", ADDRESS, { source: "fastnetmon", attack })], safelist: [entry("192.0.2.1/32")] })
+  controller.route("GET", "/v1/mitigations/one", () => json(rule("one", ADDRESS)))
+  controller.route("GET", "/v1/pops", () => json([]))
+  controller.route("GET", "/v1/signal-groups", () => json({ groups: [group], count: 1, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/diversions", () => json([diversion({ status: "active", customer_id: "acme" }, "203.0.113.21/32")]))
+  controller.route("GET", "/v1/scrubbers", () => json(profiles))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 1, confidence_threshold: 0.5, default_weight: 1, sources: { fastnetmon: { weight: 1, type: "detector", confidence_mapping: {} }, cpu: { weight: 1, type: "telemetry", confidence_mapping: {}, mode: "corroborating", match_dimensions: ["pop"] } } }, loaded_at: at(0), revision: "c" }))
+})
+
+const hang = (path: string) => controller.route("GET", path, () => deferred<Response>().promise)
+
+const wait = async (seconds: number) => {
+  for (let second = 0; second < seconds; second++) await act(() => vi.advanceTimersByTimeAsync(1_000))
+}
+
+const clocked = (test: () => Promise<void>) => async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+
+  try {
+    await test()
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
+const details = () => screen.getByRole("complementary", { name: "Details" })
+
+describe("a read that does not answer", () => {
+  it("does not leave a report with an attack that is open", clocked(async () => {
+    renderLive(<EventsContentLive />, "/events?id=one")
+    await waitFor(() => expect(within(details()).getByText("This attack is still open and has no live rule.")).toBeInTheDocument())
+    hang("/v1/events")
+    await wait(25)
+    expect(within(details()).getByText("It was open when this report was last read.")).toBeInTheDocument()
+    expect(screen.queryByText("Add a rule by hand if it still needs one.")).not.toBeInTheDocument()
+    expect(screen.getByText("The reports could not be read again.")).toBeInTheDocument()
+  }))
+
+  it("does not leave a count of the open attacks", clocked(async () => {
+    renderLive(<GroupsTab />, "/correlation?tab=groups")
+    expect(await screen.findByText(/1 is open now/)).toBeInTheDocument()
+    hang("/v1/signal-groups")
+    await wait(25)
+    expect(screen.getByText(/How many are open now is not known/)).toBeInTheDocument()
+    expect(screen.getByText("The open attacks could not be read again.")).toBeInTheDocument()
+  }))
+
+  it("does not leave a diversion as active", clocked(async () => {
+    renderLive(<ScrubbersContent />, "/scrubbers")
+    expect(await screen.findByText("Active")).toBeInTheDocument()
+    hang("/v1/diversions")
+    await wait(25)
+    expect(screen.getByText("Active when last read")).toBeInTheDocument()
+    expect(screen.getByText("The scrubbers could not be read again, so their state now is not known.")).toBeInTheDocument()
+  }))
+
+  it("does not leave a scrubber as ready", clocked(async () => {
+    renderLive(<ScrubbersContent />, "/scrubbers")
+    const card = await screen.findByRole("region", { name: "Scrubbers" })
+    expect(await within(card).findByText("Ready")).toBeInTheDocument()
+    hang("/v1/scrubbers")
+    await wait(25)
+    expect(within(card).queryByText("Ready")).not.toBeInTheDocument()
+    expect(screen.getByText("The scrubbers could not be read again, so their state now is not known.")).toBeInTheDocument()
+  }))
+
+  it("does not leave the rules without a word about diversions", clocked(async () => {
+    renderLive(<RulesView />, "/mitigations")
+    await screen.findByText(ADDRESS)
+    hang("/v1/diversions")
+    await wait(25)
+    expect(screen.getByText(/^Diversion state unknown\./)).toBeInTheDocument()
+  }))
+
+  it("does not leave a customer with a diversion or a last report", clocked(async () => {
+    renderLive(<InventoryPage />, "/inventory?id=acme")
+    await screen.findByRole("complementary", { name: "Details" })
+    await wait(2)
+    expect(within(details()).getByText("Diversion to scrubber-a: active")).toBeInTheDocument()
+    expect(screen.queryByText("The reports could not be read.")).not.toBeInTheDocument()
+    hang("/v1/diversions")
+    hang("/v1/events")
+    await wait(50)
+    expect(within(details()).getByText("Whether an address is diverted to a scrubber is not known.")).toBeInTheDocument()
+    expect(screen.getByText("The reports could not be read.")).toBeInTheDocument()
+  }))
+
+  it("does not leave the rule of a diverted address without a word", clocked(async () => {
+    controller.route("GET", "/v1/diversions", () => json([diversion({}, `${ADDRESS}/32`)]))
+    await act(async () => { renderLive(<Suspense fallback={null}><MitigationDetailPage params={Promise.resolve({ id: "one" })} /></Suspense>, "/mitigations/one") })
+    expect(await screen.findByRole("link", { name: /^Diverted through/ })).toBeInTheDocument()
+    hang("/v1/diversions")
+    await wait(25)
+    expect(screen.getByText("Diversion state unknown")).toBeInTheDocument()
+  }))
+
+  it("does not say beside the owner of an address that it is protected", clocked(async () => {
+    controller.route("GET", "/v1/safelist", () => json([entry("203.0.113.1/32")]))
+    renderLive(<InventoryPage />, "/inventory?q=203.0.113.1")
+    expect(await screen.findByText(/It is a protected address/)).toBeInTheDocument()
+    hang("/v1/safelist")
+    await wait(25)
+    expect(screen.getByText(/Whether it is a protected address is not known/)).toBeInTheDocument()
+  }))
+
+  it("does not leave an answer about a protected address as one about now", clocked(async () => {
+    renderLive(<AdminPage />, "/admin?tab=safelist&q=192.0.2.1")
+    expect(await screen.findByRole("button", { name: /^Remove/ })).toBeInTheDocument()
+    hang("/v1/safelist")
+    await wait(25)
+    expect(screen.getByText(/This is from an earlier read/)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /^Remove/ })).not.toBeInTheDocument()
+  }))
+
+  it("does not leave a detector with its last reports", clocked(async () => {
+    serveDetectorReads(controller, [report("one", ADDRESS, { source: "fastnetmon", attack })])
+    renderLive(<CorrelationPage />, "/correlation?id=fastnetmon")
+    await waitFor(() => expect(within(details()).getByText(ADDRESS)).toBeInTheDocument())
+    hang("/v1/events")
+    await wait(50)
+    expect(within(details()).getByText("Its reports could not be read")).toBeInTheDocument()
+    expect(itemButton("fastnetmon").closest("li")).toHaveTextContent("Not known")
+    expect(screen.getByText("Not everything that the detectors reported could be read.")).toBeInTheDocument()
+  }))
+
+  it("does not leave a detector with signals that wait", clocked(async () => {
+    serveDetectorReads(controller)
+    controller.route("GET", "/v1/signals/corroborator/cache", () => json({ total: 1, by_source: [], signals: [waiting] }))
+    renderLive(<CorrelationPage />, "/correlation?id=cpu")
+    await waitFor(() => expect(within(details()).getByText(/^Any attack at/)).toBeInTheDocument())
+    expect(itemButton("cpu").closest("li")).toHaveTextContent("No signal kept")
+    hang("/v1/signals/corroborator/cache")
+    hang("/v1/signals/corroborator/activity")
+    await wait(50)
+    expect(within(details()).getByText("Its waiting signals could not be read")).toBeInTheDocument()
+    expect(itemButton("cpu").closest("li")).not.toHaveTextContent("No signal kept")
+  }))
+})
+
+describe("a rule whose page answers while the live rules do not", () => {
+  const openRule = async () => {
+    await act(async () => { renderLive(<Suspense fallback={null}><MitigationDetailPage params={Promise.resolve({ id: "one" })} /></Suspense>, "/mitigations/one") })
+    await wait(31)
+
+    return screen.findByRole("region", { name: "What is proven" })
+  }
+
+  it("is compared with the speaker", clocked(async () => {
+    controller.route("GET", "/v1/mitigations", ({ query }) => (query.has("victim_ip") ? json({ mitigations: [], count: 0, next_cursor: null, has_more: false }) : deferred<Response>().promise))
+    expect(await openRule()).toHaveTextContent("Yes, a matching rule")
+  }))
+
+  it("is not called missing by a read from before the rule", clocked(async () => {
+    controller.route("GET", "/v1/mitigations", ({ query }) => (query.has("victim_ip") ? json({ mitigations: [], count: 0, next_cursor: null, has_more: false }) : deferred<Response>().promise))
+    controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(-700), observation_scope: "adapter_local_flow_spec", routes: [] }))
+    expect(await openRule()).toHaveTextContent("Checking")
+  }))
+})

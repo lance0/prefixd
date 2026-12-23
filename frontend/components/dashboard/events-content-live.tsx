@@ -74,7 +74,7 @@ export function EventsContentLive() {
   const detectors = [...new Set([...detectorSources(correlation?.config).matchSources, ...(list.rows ?? []).map(({ source }) => source)])].toSorted()
 
   return (
-    <WithDetails id={selected} onSelect={select} panel={selected === null ? null : (props) => (shown ? <EventDetailPanel event={shown} isOld={list.error !== undefined} {...props} /> : <EventPanelById id={selected} {...props} />)}>
+    <WithDetails id={selected} onSelect={select} panel={selected === null ? null : (props) => (shown ? <EventDetailPanel event={shown} isOld={list.isStale} {...props} /> : <EventPanelById id={selected} {...props} />)}>
       <PageHeader
         title="Reports"
         note="What the detectors sent, and what came of it."

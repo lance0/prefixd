@@ -113,15 +113,15 @@ function Connection({ row }: { row: DetectorRow }) {
 }
 
 function LastReports({ name }: { name: string }) {
-  const { data, error, mutate } = useEvents({ source: name, limit: 5 })
-  const reports = error ? undefined : data?.events
+  const { data, isOld, mutate } = useEvents({ source: name, limit: 5 })
+  const reports = isOld ? undefined : data?.events
 
   if (reports?.length === 0) return null
 
   return (
     <section aria-label="What it reported last">
       <Heading>What it reported last</Heading>
-      {error ? <div className="-my-4"><ErrorState title="Its reports could not be read" onRetry={() => { void mutate() }} /></div> : reports ? (
+      {isOld ? <div className="-my-4"><ErrorState title="Its reports could not be read" onRetry={() => { void mutate() }} /></div> : reports ? (
         <ul className="-mt-1">
           {reports.map((report) => (
             <li key={report.event_id} className="flex items-baseline justify-between gap-3 py-1">
@@ -147,12 +147,12 @@ function whereWords({ customer_id: customer, pop, service_id: service, interface
 /** Its signals that wait for an attack to confirm. Only an admin can read them. */
 function Waiting({ name }: { name: string }) {
   const { formatTime } = useTimeFormat()
-  const { data, error, mutate } = useCachedCorroborators({ source: name, limit: 5 })
+  const { data, isOld, mutate } = useCachedCorroborators({ source: name, limit: 5 })
 
   return (
     <section aria-label="Waiting signals">
-      <Heading aside={data && !error && data.total > data.signals.length ? `${data.signals.length} of ${data.total}` : null}>Waiting for an attack to confirm</Heading>
-      {error ? <div className="-my-4"><ErrorState title="Its waiting signals could not be read" onRetry={() => { void mutate() }} /></div>
+      <Heading aside={data && !isOld && data.total > data.signals.length ? `${data.signals.length} of ${data.total}` : null}>Waiting for an attack to confirm</Heading>
+      {isOld ? <div className="-my-4"><ErrorState title="Its waiting signals could not be read" onRetry={() => { void mutate() }} /></div>
         : !data ? <div role="status" aria-label="Loading its waiting signals"><Skeleton className="h-10" /></div>
           : data.signals.length === 0 ? <p className="text-muted-foreground">None right now.</p> : (
             <ul className="-mt-1">

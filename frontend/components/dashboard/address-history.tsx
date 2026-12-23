@@ -111,7 +111,7 @@ function useHistory(address: string, show: string, selected: string | null) {
   useEffect(() => { if (long.data) goOn() }, [long.data])
 
   const list: ListState<Entry> = {
-    rows, isOld: false, hasMore: isCut && "maybe", isFull: limit === MOST_ROWS, error, readAt: read?.at ?? null, retry: () => { void mutate() },
+    rows, isOld: false, hasMore: isCut && "maybe", isFull: limit === MOST_ROWS, error, isStale: isOld, readAt: read?.at ?? null, retry: () => { void mutate() },
     more: !isLong || long.data ? "idle" : long.error ? "failed" : "loading",
     loadMore: async () => {
       const last = rows?.at(-1)

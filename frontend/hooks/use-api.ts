@@ -200,13 +200,7 @@ export function useWithdrawalCache() {
 }
 
 export function useSafelist() {
-  return useSWR(
-    "safelist",
-    api.getSafelist,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-    }
-  )
+  return useOwnRead("safelist", api.getSafelist)
 }
 
 export function usePops() {
@@ -349,7 +343,11 @@ export function useAlertingConfig() {
 
 /** Outstanding scrubber diversions. The Scrubbers page and WebSocket refresh share this key. */
 export function useDiversions() {
-  return useSWR("scrubber-diversions", api.getDiversions, { refreshInterval: REFRESH_INTERVAL })
+  return useOwnRead("scrubber-diversions", api.getDiversions)
+}
+
+export function useScrubbers() {
+  return useOwnRead("scrubber-profiles", api.getScrubbers)
 }
 
 /** `limit` is for the reports and for the rules, each. */
@@ -379,12 +377,7 @@ export function useSignalGroups(params?: {
 }) {
   const key = params ? ["signal-groups", JSON.stringify(params)] : "signal-groups"
 
-  const fetcher = () => api.getSignalGroups(params)
-
-  return useSWR(key, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(key, () => api.getSignalGroups(params))
 }
 
 export function useSignalGroupDetail(id: string | null) {
@@ -395,11 +388,11 @@ const DETECTOR_READS = { refreshInterval: 30_000, revalidateOnFocus: true }
 
 /** The newest reports of the last 24 hours, at most 1,000, and when that time began. */
 export function useDayOfReports() {
-  return useSWR("detector-day", async () => {
+  return useOwnRead("detector-day", async () => {
     const start = controllerNow() - 86_400_000
 
     return { start, ...await api.getEvents({ start: new Date(start).toISOString(), limit: 1000 }) }
-  }, DETECTOR_READS)
+  }, DETECTOR_READS.refreshInterval)
 }
 
 /** The newest stored report of each of these detectors, however old, or null. */
@@ -412,7 +405,7 @@ export function useNewestReports(names: string[] | null) {
 }
 
 export function useCorroboratorActivity() {
-  return useSWR("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS)
+  return useOwnRead("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS.refreshInterval)
 }
 
 export function useCorrelationConfig() {
@@ -433,12 +426,5 @@ export function useCachedCorroborators(params: {
 } | null = {}) {
   const key = params === null ? null : `cached-corroborators:${params.source ?? ""}:${params.limit ?? 100}`
 
-  return useSWR(
-    key,
-    () => api.getCachedCorroborators(params ?? {}),
-    {
-      refreshInterval: 30_000,
-      revalidateOnFocus: true,
-    },
-  )
+  return useOwnRead(key, () => api.getCachedCorroborators(params ?? {}), DETECTOR_READS.refreshInterval)
 }

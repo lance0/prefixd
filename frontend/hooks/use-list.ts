@@ -2,8 +2,10 @@
 
 import { useEffect, useRef, useState } from "react"
 import { unstable_serialize, useSWRConfig } from "swr"
+import { useEverySecond } from "@/hooks/use-controller-now"
 import { useSWR } from "@/hooks/use-swr"
 import { controllerNow } from "@/lib/controller-clock"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 
 /** Rows that are read at first, and how many more with each "Load more". */
 export const PAGE_ROWS = 100
@@ -40,6 +42,8 @@ export interface ListState<T> {
   /** The last read failed. The rows, if any, are from `readAt`. */
   error: Error | undefined
   readAt: string | null
+  /** The last read failed or takes too long, so the rows say nothing about now. */
+  isStale: boolean
   retry: () => void
   /** Makes the list longer. Answers with the ID of the first older row, or null when that is of no use any more. */
   loadMore: () => Promise<string | null>
@@ -72,7 +76,7 @@ function keepRows<T extends object>(rows: T[], known: T[], idOf: (row: T) => str
  * asks for all of them at once, so a row that changed or came late is right the next
  * time, wherever it stands. `query` is what the filters ask for, or null to ask for nothing.
  */
-export function useList<T extends object>(source: ListSource<T>, query: object | null): ListState<T> & { interval: number } {
+export function useList<T extends object>(source: ListSource<T>, query: object | null): ListState<T> {
   const { cache } = useSWRConfig()
   const key = query === null ? null : [source.name, "list", JSON.stringify(query)]
   const of = unstable_serialize(key)
@@ -99,6 +103,8 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   })
 
   const isOld = data !== undefined && data.of !== of
+  // A longer list is read less often, which alone does not make it old.
+  const isLate = useEverySecond(() => (data && !isOld && controllerNow() - Date.parse(data.readAt) - (interval - refreshInterval(0)) > STALE_AFTER_MS ? 1 : 0)) === 1
   // Rows for other filters are no answer to these ones.
   const shown = key === null || (isOld && error) ? undefined : data
   const state = more?.of === of ? more.state : "idle"
@@ -126,6 +132,6 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
   return {
     rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: (shown?.size ?? 0) >= MOST_ROWS,
-    error, readAt: shown?.readAt ?? null, retry: () => { void mutate() }, loadMore, more: state, interval,
+    error, readAt: shown?.readAt ?? null, isStale: error !== undefined || isLate, retry: () => { void mutate() }, loadMore, more: state,
   }
 }

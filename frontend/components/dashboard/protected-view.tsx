@@ -245,7 +245,7 @@ function Entries({ entries, all, onRemove }: { entries: SafelistEntry[]; all: Sa
 
 /** What must never get a rule: whether an address is among it, the entries, adding and removing them. */
 export function ProtectedView() {
-  const { data, error, mutate } = useSafelist()
+  const { data, error, isOld, mutate } = useSafelist()
   const { canManageSafelist } = usePermissions()
   const { values: { q }, refusal, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
   const protection = useProtectionLossConfirmation()
@@ -344,18 +344,18 @@ export function ProtectedView() {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <PageHeader {...TITLE} actions={canManageSafelist ? <Button variant="outline" onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
-      {adding === null ? null : <AddDialog prefix={adding} entries={error ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
+      {adding === null ? null : <AddDialog prefix={adding} entries={isOld ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
       {protection.dialog}
       {saved ? <SavedNotice saved={saved} /> : null}
       {unknown ? <UnknownNotice change={unknown} /> : null}
       {removal ? <RemovalNotice {...removal} /> : null}
-      {data && error ? <StaleState title="The protected addresses could not be read again." readAt={null} onRetry={retry} /> : null}
+      {data && isOld ? <StaleState title="The protected addresses could not be read again." readAt={null} onRetry={retry} /> : null}
       {data ? (
         <>
           <Filters onClear={isFiltered ? clear : null}>
             <TextFilter key={cleared} isWide label="Search protected addresses" placeholder="Is 192.0.2.1 protected?" value={q} onChange={(value, isStep) => change({ q: value }, isStep)} />
           </Filters>
-          <Answer>{asked ? <ProtectionAnswer isOld={error !== undefined} text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
+          <Answer>{asked ? <ProtectionAnswer isOld={isOld} text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
         </>
       ) : null}
       {data && refusal !== null ? <Card className="py-0"><Refusal onClear={clear}>{refusal}</Refusal></Card> : asked && data && shown.length === 0 ? null : (
@@ -365,7 +365,7 @@ export function ProtectedView() {
               <div className="flex min-h-12 items-center border-b px-4 py-2"><p>{isFiltered ? `${number(shown.length)} of ` : ""}{number(entries.length)} {entries.length === 1 ? "entry" : "entries"}</p></div>
               {entries.length === 0 ? <EmptyState title="No address is protected" description="Every address of a customer can get a rule. Add at least the loopbacks and link addresses of the routers." />
                 : shown.length === 0 ? <EmptyState title="No entry matches" description="The search looks at prefixes, reasons and who added them." />
-                  : <Entries entries={shown} all={entries} onRemove={canManageSafelist && !error ? remove : null} />}
+                  : <Entries entries={shown} all={entries} onRemove={canManageSafelist && !isOld ? remove : null} />}
               <p className="border-t px-4 py-3 text-pretty text-muted-foreground">They count at every location that shares this database. {canManageSafelist ? "" : "An admin can change them."}</p>
             </>
           )}

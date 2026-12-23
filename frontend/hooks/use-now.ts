@@ -146,8 +146,8 @@ export function useNow(): NowView {
 
   const settled = [groups, correlation, playbooks, refusals].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
 
-  const isComplete = groups.data !== undefined && !groups.error && !groups.data.has_more && correlation.data !== undefined && !correlation.error
-    && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && reportsCover(refusals.data, now - RECENT_REPORT_MS)
+  const isComplete = groups.data !== undefined && !groups.isOld && !groups.data.has_more && correlation.data !== undefined && !correlation.error
+    && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && performance.now() - refusals.data.receivedAt <= STALE_AFTER_MS && reportsCover(refusals.data, now - RECENT_REPORT_MS)
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null }
 

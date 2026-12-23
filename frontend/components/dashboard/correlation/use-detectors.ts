@@ -15,7 +15,8 @@ export interface Detectors {
   isCut: boolean
   /** The first answer is on its way. */
   isLoading: boolean
-  error: Error | undefined
+  /** One of the reads failed or takes too long. */
+  isOld: boolean
   retry: () => void
 }
 
@@ -25,8 +26,8 @@ const NONE: string[] = []
 export function useDetectors(config: CorrelationConfig): Detectors {
   const day = useDayOfReports()
   const confirming = useCorroboratorActivity()
-  const today = day.error ? undefined : day.data
-  const signals = confirming.error ? undefined : confirming.data
+  const today = day.isOld ? undefined : day.data
+  const signals = confirming.isOld ? undefined : confirming.data
 
   const detectors = useMemo(
     () => detectorsOf(config, [...(today?.events ?? []).map(({ source }) => source), ...(signals ?? []).map(({ source }) => source)]),
@@ -44,7 +45,7 @@ export function useDetectors(config: CorrelationConfig): Detectors {
     reports: today?.events,
     isCut: today?.has_more ?? false,
     isLoading: day.isLoading || confirming.isLoading || newest.isLoading,
-    error: day.error ?? confirming.error ?? newest.error,
+    isOld: day.isOld || confirming.isOld || newest.error !== undefined,
     retry: () => { void Promise.all([day.mutate(), confirming.mutate(), newest.mutate()]) },
   }
 }
