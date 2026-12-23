@@ -578,8 +578,8 @@ impl std::fmt::Display for UnknownKey {
 /// not read as coverage of them.
 pub const CHECK_SKIPPED: &[&str] = &[
     "speaker connection, daemon version and rustbgpd Unix socket ownership",
-    "playbook checks against the speaker's FlowSpec match and blackhole-lease capabilities \
-     (checked as if the speaker supports every match component and the lease)",
+    "playbook checks against the speaker's live FlowSpec match and blackhole-lease \
+     capabilities (checked against the configured backend's static capabilities)",
     "blackhole, VPN scope and injection-lease support checks against the speaker",
     "scrubber readiness probes and outstanding-diversion checks",
     "database connection, registration, fencing and migrations",
@@ -682,17 +682,33 @@ pub struct AppConfig {
     startup_sources: Option<StartupConfigSources>,
 }
 
-/// The speaker checks `--check` and preflight can run without a live speaker.
-fn permissive_speaker() -> crate::bgp::SpeakerCapabilities {
-    crate::bgp::SpeakerCapabilities {
-        rule_reader: false,
-        peer_observer: false,
-        daemon_health: false,
-        blackhole: false,
-        blackhole_lease: true,
-        blackhole_export: false,
-        flowspec_export: false,
-        flowspec_match: crate::bgp::FlowSpecMatchSupport::ALL,
+/// The capabilities of the configured speaker backend before connecting, for
+/// `--check` and the next-start playbook check. Each matches what its
+/// announcer reports through [`crate::bgp::FlowSpecAnnouncer::capabilities`].
+pub(crate) fn configured_capabilities(settings: &Settings) -> crate::bgp::SpeakerCapabilities {
+    use crate::bgp::{FlowSpecMatchSupport, SpeakerCapabilities};
+    let speaker = |rule_reader,
+                   peer_observer,
+                   daemon_health,
+                   blackhole,
+                   blackhole_lease,
+                   blackhole_export,
+                   flowspec_export| {
+        SpeakerCapabilities {
+            rule_reader,
+            peer_observer,
+            daemon_health,
+            blackhole,
+            blackhole_lease,
+            blackhole_export,
+            flowspec_export,
+            flowspec_match: FlowSpecMatchSupport::ALL,
+        }
+    };
+    match settings.bgp.mode {
+        BgpMode::Mock => speaker(true, true, false, true, true, true, true),
+        BgpMode::Sidecar | BgpMode::Gobgp => speaker(true, true, false, false, false, false, false),
+        BgpMode::Rustbgpd => speaker(true, true, true, true, true, true, true),
     }
 }
 
@@ -778,7 +794,7 @@ impl AppConfig {
         }
         if let Some(playbooks) = &loaded.playbooks {
             let path = config_dir.join("playbooks.yaml");
-            let limits = playbooks.check_limits(settings, permissive_speaker());
+            let limits = playbooks.check_limits(settings, configured_capabilities(settings));
             check.errors.extend(
                 limits
                     .ttl
@@ -840,8 +856,8 @@ impl AppConfig {
     /// after connecting: the database URL, the HTTP TLS files,
     /// the OIDC client secret, the speaker endpoint, credentials and TLS files,
     /// scrubber readiness credentials, and the playbook checks against settings. The playbook
-    /// checks assume a speaker that supports every FlowSpec match component
-    /// and the injection lease; startup repeats them against the real speaker.
+    /// checks use the configured backend's static speaker capabilities; startup
+    /// repeats them against the real speaker.
     pub fn preflight_errors(&self, config_dir: &Path) -> Vec<String> {
         Self::preflight(&self.settings, Some(&self.playbooks), config_dir)
     }
@@ -880,7 +896,7 @@ impl AppConfig {
             let path = config_dir.join("playbooks.yaml");
             errors.extend(
                 playbooks
-                    .check_limits(settings, permissive_speaker())
+                    .check_limits(settings, configured_capabilities(settings))
                     .refused
                     .into_iter()
                     .map(|error| format!("{}: {error}", path.display())),
@@ -1790,6 +1806,71 @@ mod tests {
         )
         .unwrap();
         directory
+    }
+
+    #[tokio::test]
+    async fn configured_backend_capabilities_match_each_announcer() {
+        use crate::bgp::{FlowSpecAnnouncer, GoBgpAnnouncer, MockAnnouncer};
+        let mut settings: Settings = crate::config::parse_yaml(SHIPPED).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        let mock = MockAnnouncer::new();
+        let speaker: &dyn FlowSpecAnnouncer = &mock;
+        assert_eq!(configured_capabilities(&settings), speaker.capabilities());
+
+        let gobgp = GoBgpAnnouncer::new("http://127.0.0.1:1".into());
+        let speaker: &dyn FlowSpecAnnouncer = &gobgp;
+        for mode in [BgpMode::Gobgp, BgpMode::Sidecar] {
+            settings.bgp.mode = mode;
+            assert_eq!(
+                configured_capabilities(&settings),
+                speaker.capabilities(),
+                "{mode:?}"
+            );
+        }
+
+        #[cfg(feature = "bgp-rustbgpd")]
+        {
+            settings.bgp.mode = BgpMode::Rustbgpd;
+            let rustbgpd = crate::bgp::RustBgpdAnnouncer::test_announcer();
+            let speaker: &dyn FlowSpecAnnouncer = &rustbgpd;
+            assert_eq!(configured_capabilities(&settings), speaker.capabilities());
+        }
+    }
+
+    #[test]
+    fn check_uses_the_configured_backend_capabilities() {
+        let directory = fixture();
+        let mut settings: Settings = crate::config::parse_yaml(SHIPPED).unwrap();
+        settings.mode = OperationMode::Enforced;
+        settings.blackhole.enabled = true;
+        settings.blackhole.leased = true;
+        settings.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+        settings.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 120}\n",
+        )
+        .unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        std::fs::write(
+            directory.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let check = AppConfig::check(directory.path());
+        assert!(check.is_ok(), "{:?}", check.errors);
+
+        settings.bgp.mode = BgpMode::Gobgp;
+        std::fs::write(
+            directory.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        let errors = AppConfig::check(directory.path()).errors.join(" ");
+        assert!(
+            errors.contains("blackhole") && errors.contains("injection lease"),
+            "{errors}"
+        );
     }
 
     #[test]

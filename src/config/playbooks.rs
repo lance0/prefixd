@@ -519,11 +519,11 @@ impl Playbooks {
             errors.push("blackhole playbooks cannot use a VPN automatic default scope".into());
         }
 
-        if let Err(error) =
-            crate::guardrails::check_blackhole_playbooks(settings, speaker.blackhole_lease, self)
-        {
-            errors.push(error.to_string());
-        }
+        errors.extend(
+            crate::guardrails::blackhole_playbook_errors(settings, speaker.blackhole_lease, self)
+                .into_iter()
+                .map(|message| crate::error::PrefixdError::Config(message).to_string()),
+        );
         errors.extend(self.unban_hold_errors(settings));
         errors
     }
@@ -560,11 +560,12 @@ impl Playbooks {
     /// the text holds the limit, so equal text means equal limit.
     pub fn check_limits_for(
         &self,
-        running: &crate::config::Settings,
+        running_books: &Playbooks,
+        running_settings: &crate::config::Settings,
         next: Option<&crate::config::Settings>,
         speaker: crate::bgp::SpeakerCapabilities,
     ) -> PlaybookChecks {
-        let running = self.check_limits(running, speaker);
+        let running = self.check_limits(running_settings, speaker);
         let mut checks = PlaybookChecks {
             errors: running.running_errors().collect(),
             warnings: running.running_warnings().collect(),
@@ -573,14 +574,29 @@ impl Playbooks {
         let Some(next) = next else {
             return checks;
         };
-        let next = self.check_limits(next, speaker);
-        checks.errors.extend(
-            next.refused
-                .iter()
-                .filter(|issue| !running.reports(issue))
-                .map(|issue| next_start_limit_message(issue)),
-        );
-        for issue in next.ttl.iter().chain(&next.warnings) {
+        let next_speaker = {
+            let configured = crate::config::configured_capabilities(next);
+            if next.bgp.mode == running_settings.bgp.mode {
+                speaker.stricter(configured)
+            } else {
+                configured
+            }
+        };
+        let next_limits = self.check_limits(next, next_speaker);
+        let running_under_next = running_books.check_limits(next, next_speaker);
+        for issue in &next_limits.refused {
+            if running.reports(issue) {
+                continue;
+            }
+            if running_under_next.reports(issue) {
+                let warning = next_start_limit_message(issue);
+                checks.next_start_warnings.push(warning.clone());
+                checks.warnings.push(warning);
+            } else {
+                checks.errors.push(next_start_limit_message(issue));
+            }
+        }
+        for issue in next_limits.ttl.iter().chain(&next_limits.warnings) {
             if !running.reports(issue) {
                 let warning = next_start_limit_message(issue);
                 checks.next_start_warnings.push(warning.clone());
@@ -1131,6 +1147,34 @@ impl Playbooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_backend_next_start_keeps_live_capabilities_when_stricter() {
+        let books = Playbooks::from_yaml(
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 120}\n",
+        )
+        .unwrap();
+        let mut next: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        next.bgp.mode = crate::config::BgpMode::Mock;
+        next.mode = crate::config::OperationMode::Enforced;
+        next.blackhole.enabled = true;
+        next.blackhole.leased = true;
+        next.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+        let mut running = next.clone();
+        running.mode = crate::config::OperationMode::DryRun;
+
+        let mut live = crate::config::configured_capabilities(&next);
+        live.blackhole_lease = false;
+        let checks = books.check_limits_for(&books, &running, Some(&next), live);
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("after the next restart (prefixd.yaml):")
+                && checks.warnings[0].contains("injection lease"),
+            "{checks:?}"
+        );
+    }
 
     fn valid_playbook() -> Playbook {
         Playbook {

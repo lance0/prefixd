@@ -474,7 +474,7 @@ pub async fn get_config_playbooks(
 /// running limits and those in `prefixd.yaml` for the next start. Warnings are
 /// the next-start issues that only warn and a `prefixd.yaml` that could not be
 /// read. No errors = valid.
-pub(super) fn check_playbooks(
+pub(super) async fn check_playbooks(
     state: &AppState,
     books: &crate::config::Playbooks,
 ) -> (Vec<String>, Vec<String>) {
@@ -510,7 +510,9 @@ pub(super) fn check_playbooks(
             None
         }
     };
+    let running = state.playbooks.read().await;
     let checks = books.check_limits_for(
+        &running,
         &state.settings,
         next.as_ref(),
         state.announcer.capabilities(),
@@ -601,7 +603,7 @@ pub async fn update_playbooks(
         let loaded_at = *state.playbooks_loaded_at.read().await;
         (guard.value.clone(), loaded_at)
     };
-    let (mut errors, warnings) = check_playbooks(&state, &new_playbooks);
+    let (mut errors, warnings) = check_playbooks(&state, &new_playbooks).await;
     errors.extend(new_playbooks.missing_mode_errors(&running));
     if running.mixes_a_switch(&new_playbooks) {
         errors.push(

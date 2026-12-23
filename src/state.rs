@@ -623,7 +623,7 @@ impl AppState {
     /// which holds secrets.
     pub(crate) fn next_start_limits(&self) -> std::result::Result<Settings, String> {
         const WARNING: &str = "prefixd.yaml could not be read or parsed; playbook limits after the next restart were not checked";
-        let content = std::fs::read_to_string(self.config_dir.join("prefixd.yaml"))
+        let content = crate::config::read_required(&self.config_dir.join("prefixd.yaml"))
             .map_err(|_| WARNING.to_string())?;
         let (settings, _) = Settings::from_yaml(&content).map_err(|_| WARNING.to_string())?;
         Ok(settings)
@@ -734,6 +734,7 @@ impl AppState {
         // FlowSpec TTL conflict only warns there, as it does at startup. An
         // issue the running limits already report is not repeated.
         let checks = playbooks.check_limits_for(
+            &playbooks_guard,
             &self.settings,
             Some(&settings),
             self.announcer.capabilities(),
