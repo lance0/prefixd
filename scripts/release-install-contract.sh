@@ -18,6 +18,7 @@
 #   - both architectures' tarballs exist. A release before arm64 artifacts fails
 #     here; see the release checklist for archived releases;
 #   - this architecture's prefixd and prefixdctl run and report the release version;
+#   - from v0.30.1 on, the tarball's systemd/ units equal dist/systemd at the tag;
 #   - the SBOM is CycloneDX JSON;
 #   - each image in the signed manifest resolves by its X.Y.Z tag to the recorded
 #     index digest, that digest is an index of exactly linux/amd64 and
@@ -88,6 +89,38 @@ reported="$("$work/bin/prefixdctl" --version)"
 reported="$("$work/bin/prefixd" --version)"
 [ "$reported" = "prefixd $version" ] || fail "tarball prefixd reports '$reported'"
 echo "ok: $arch tarball binaries run"
+
+# Releases through v0.30.0 predate the units in the tarball.
+has_units() {
+    local major minor patch _
+    IFS=. read -r major minor patch _ <<<"${1%%-*}"
+    [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]] || return 1
+    if [ "$major" -gt 0 ] || [ "$minor" -gt 30 ]; then
+        return 0
+    fi
+    [ "$minor" -eq 30 ] && [ "$patch" -gt 0 ]
+}
+if has_units "$version"; then
+    [ -d "$work/bin/systemd" ] ||
+        fail "$tag $arch tarball has no systemd/ units; releases after v0.30.0 ship them"
+    expected="$work/units"
+    mkdir -p "$expected"
+    tree="$(gh api "repos/$repo/git/trees/$commit?recursive=1" \
+        --jq '.tree[] | select(.type == "blob" and (.path | startswith("dist/systemd/"))) | [.path, .sha] | @tsv')" ||
+        fail "cannot read dist/systemd from $repo at $tag"
+    [ -n "$tree" ] || fail "$tag has no dist/systemd units in the tag"
+    while IFS=$'\t' read -r path sha; do
+        [ -n "$path" ] || continue
+        rel="${path#dist/systemd/}"
+        mkdir -p "$expected/$(dirname "$rel")"
+        gh api "repos/$repo/git/blobs/$sha" \
+            -H "Accept: application/vnd.github.raw" >"$expected/$rel" ||
+            fail "cannot read $path from $repo at $tag"
+    done <<<"$tree"
+    diff -r "$expected" "$work/bin/systemd" >/dev/null ||
+        fail "$tag $arch tarball systemd/ units differ from dist/systemd at the tag"
+    echo "ok: $arch tarball units match $tag"
+fi
 
 jq -e '.bomFormat == "CycloneDX"' prefixd-sbom.cdx.json >/dev/null || fail "prefixd-sbom.cdx.json is not CycloneDX"
 echo "ok: SBOM is CycloneDX"

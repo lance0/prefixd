@@ -581,6 +581,49 @@ withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
+### Customer policy profiles
+
+Remove `policy_profile` from each customer in `inventory.yaml`. The setting
+never changed mitigation decisions, even when set to `strict`. Existing files
+still load with any value. Startup, successful reload and `prefixd --check`
+warn once, listing up to three customer IDs and the number of others.
+The warning does not change the check's exit status.
+
+Update clients that expect `policy_profile` in `GET /v1/config/inventory`
+or `GET /v1/ip/{ip}/history`. Neither response includes the field anymore.
+Upgrade the dashboard with the controller: older inventory searches expect
+the field to be present.
+
+### Systemd units in the release tarball
+
+Releases after 0.30.0 carry the systemd units under `systemd/` in
+`prefixd-linux-*.tar.gz`: `prefixd.service`, the GoBGP drop-in under
+`prefixd.service.d/` and the rustbgpd drop-in under `rustbgpd.service.d/`.
+Releases through v0.30.0 have no units in the tarball; keep using the copy in
+that release's source checkout for those versions.
+
+Unpack the tarball for your architecture and compare its unit with the
+installed one:
+
+```bash
+tar -xzf prefixd-linux-amd64.tar.gz systemd
+diff -u /etc/systemd/system/prefixd.service systemd/prefixd.service
+```
+
+If the installed unit has local changes, move them to a drop-in first with
+`sudo systemctl edit prefixd`; installing the new unit replaces the whole file.
+A release can change `ExecStart`, security settings or the default `RUST_LOG`,
+and a drop-in overrides those only where it sets them. Then install the unit and
+check the result with its drop-ins before restarting prefixd:
+
+```bash
+sudo install -m 0644 systemd/prefixd.service /etc/systemd/system/prefixd.service
+sudo systemctl daemon-reload
+systemctl cat prefixd
+```
+
+Compare the GoBGP and rustbgpd drop-ins in the same way if you installed them.
+
 ### Monitor rustbgpd read aborts
 
 Replace log filters for “local intent changed during the read” with
@@ -765,7 +808,7 @@ values and failed on a later attack, mitigation, diversion or sign-in. See
 The path names customers, services and assets by position, for example
 `customers[0].services[0].allowed_port`, and never includes the value. The old
 documented, unimplemented `range_end` asset field is reported as an unknown
-key; `policy_profile` remains accepted even though it has no runtime effect.
+key. See also [customer policy profiles](#customer-policy-profiles).
 Run the check with the new binary before upgrading and correct or remove each
 reported key:
 

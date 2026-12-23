@@ -147,7 +147,7 @@ describe("local FlowSpec inventory", () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     controller.route("GET", "/v1/speaker/routes", () => failure(502))
     controller.route("GET", "/v1/config/inventory", () => json({
-      customers: [{ customer_id: "customer-a", name: "Customer A", policy_profile: "standard", prefixes: ["203.0.113.0/24"], services: [] }],
+      customers: [{ customer_id: "customer-a", name: "Customer A", prefixes: ["203.0.113.0/24"], services: [] }],
       total_customers: 1, total_services: 0, total_assets: 0, loaded_at: "2026-10-23T03:00:00Z",
     }))
     renderApp(<InventoryPage />, { url: "/inventory" })

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
+  Upgrade the dashboard with the controller and update inventory and IP history
+  clients that require `policy_profile`. Delete the key from `inventory.yaml`
+  to clear the warning.
 - **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
   Detector reports no longer create a rule for port 0. A report with only port
   0 now skips playbooks with `require_top_ports: true` and can match a later,
@@ -336,6 +340,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
+  tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
+  rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
+  install contract checks that a newer tarball's units equal those at the tag,
+  and the deployment guide directs local unit changes to drop-ins.
+- **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
+  `prefixdctl mitigations get` prints the detail API's `export_evidence` in
+  words: when it was read, how many Established sessions have the rule in their
+  outgoing table, and each session that does not with its reason. No evidence
+  yet, historical evidence and a speaker that does not report export have
+  separate texts. `-f json` keeps the field as sent, including values this CLI
+  does not recognize.
 - **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
   The new cookbook recipe follows one detector report through the rule, speaker
   and peer export evidence, extension, confirmed withdrawal, audit, address
@@ -656,6 +672,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Inventory and IP history no longer return `policy_profile`. The dashboard
+  no longer displays or searches it. The setting never affected mitigation.
 - **The prefixd bat is the logo of the dashboard** and its browser icon.
 - **The dashboard has a new look, menu and main page.** The menu at the side
   has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
@@ -976,6 +994,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A locked table can no longer stall a full reconciliation pass indefinitely
+  during inventory reads, signal expiry or cache cleanup. Each read or write
+  preparation has five seconds. A failed read never counts as an empty inventory.
+  Each pass expires up to 10,000 signal groups and removes up to 10,000 expired
+  corroborating signals, oldest first. Later passes drain the remaining backlog.
 - **Detector reports with destination port 0 no longer make a port 0 rule.**
   Flow records use 0 for fragments or unknown ports, which a FlowSpec port
   component never matches. Policy removes 0 before allowed-port filtering,
@@ -1352,6 +1375,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[Set up directory sign-in on a Compose install](docs/how-to/oidc.md#compose-install-step-by-step).**
+  The walkthrough starts from the quickstart stack and adds a certificate,
+  HTTPS nginx, a client-secret file, configuration, start and check commands,
+  and the local Admin fallback for an issuer outage. The optional
+  `docker-compose.https.yml` and `configs/nginx-https.conf` files provide one
+  HTTPS ingress example and callback logging. The guide also states Keycloak's
+  required ECDSA and EdDSA key providers and records the dated Compose test
+  coverage.
 - **[Run a standby and restore a backup](docs/how-to/failover-and-backup.md).**
   The guide includes a local drill for controller loss, PostgreSQL outages,
   replica promotion and recovery with live speaker rules.

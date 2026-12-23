@@ -122,26 +122,27 @@ docker compose exec frr vtysh -c "show bgp ipv4 flowspec"
 ```
 
 After one reconciliation pass (30 seconds by default), prefixd reads rustbgpd's
-per-peer export evidence. The CLI's JSON subset omits that field, so read the
-authenticated API:
+per-peer export evidence. Read the rule again with the CLI:
 
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/cli.token)" |
-  curl -sS -K - "http://localhost/v1/mitigations/$MITIGATION_ID" |
-  jq .export_evidence
+docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd \
+  prefixdctl mitigations get "$MITIGATION_ID" < .prefixd/cli.token
 ```
 
-With the lab overlay or a connected router peer, the peer row shows
-`"disposition": "committed"` with `"detail": "in the peer's Adj-RIB-Out"`. That
-means rustbgpd put the route in that peer's outbound BGP table. It does not mean
-the peer received or accepted it, installed it or enforces it. FRR's received
-table shows a BGP speaker took the update, still without dataplane filtering;
-prefixd never observes router installation or traffic.
+The `Export:` line names when export was read, how many Established peers have
+the rule in their outgoing BGP table (Adj-RIB-Out), and each peer that does not
+with its reason. With the lab overlay or a connected router peer, it reports
+`the rule is in the outgoing table (Adj-RIB-Out) of 1 of 1 Established peers`.
+That means rustbgpd put the route in that peer's outbound BGP table. It does not
+mean the peer received or accepted it, installed it or enforces it. FRR's
+received table shows a BGP speaker took the update, still without dataplane
+filtering; prefixd never observes router installation or traffic.
 
 Without an Established peer, as on the plain quickstart stack with the sample
 peer, `prefixdctl status` is `degraded` with
-`flowspec_export_unexported` and `no_established_peer`, and the evidence names
-`not_established_peers`. That means no peer was sent the rule.
+`flowspec_export_unexported` and `no_established_peer`, and `mitigations get`
+lists the configured peer as `not Established (...); sent nothing`. That means
+no peer was sent the rule.
 
 ## 4. Extend the rule while the attack lasts
 

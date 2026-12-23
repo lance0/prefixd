@@ -1628,7 +1628,6 @@ customers:
     prefixes:
       - "203.0.113.0/24"
       - "2001:db8:ac00::/48"
-    policy_profile: normal
     services:
       - service_id: dns
         name: "DNS Servers"
@@ -1646,7 +1645,6 @@ customers:
 | `customer_id` | string | Unique identifier |
 | `name` | string | Display name |
 | `prefixes` | list | Owned IP prefixes |
-| `policy_profile` | string | Policy strictness: strict, normal, relaxed |
 | `services` | list | Services within customer |
 
 Every prefix must be an IPv4 or IPv6 CIDR and every asset `ip` a literal address.
@@ -1705,12 +1703,9 @@ allowed_ports:
   tcp: [80, 443]   # HTTP/HTTPS
 ```
 
-### Policy Profiles
-
-`policy_profile` accepts `strict`, `normal` or `relaxed` and defaults to `normal`.
-The controller carries this metadata through inventory lookup and returns it in
-API customer context. Profiles have no implemented effect on thresholds,
-automatic escalation or TTLs.
+Older inventories can contain `policy_profile` on a customer. It never
+affected mitigation decisions. Startup, reload and `prefixd --check` ignore
+any value and warn once per file. Delete the line to clear the warning.
 
 ---
 
@@ -2533,6 +2528,10 @@ services:
     environment:
       PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY}
 ```
+
+Put the value in single quotes in `.env`, as in `WEBHOOK_SECRET='ab$cd'`.
+Without them, Compose replaces `$cd` with the value of a variable named `cd`,
+usually nothing, and the alert goes out with a wrong secret.
 
 prefixd reads the variable each time it sends an alert and never writes its
 value to `alerting.yaml`. Adding or changing a variable needs a controller
