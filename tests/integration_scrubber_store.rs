@@ -858,6 +858,71 @@ async fn exercise_return_leg_pair_store(
     );
 }
 
+/// Each save compares the stored snapshot with the one that it writes, as JSON
+/// text. A time written with other digits would refuse every later save, so the
+/// rows of an earlier release could neither renew nor withdraw.
+#[tokio::test]
+async fn saved_diversions_keep_the_text_of_their_times() {
+    let context = common::TestContext::new().await;
+    let settings = &context.state.settings;
+    let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+    context
+        .repo
+        .register_speaker_target(&settings.pop, &target, false)
+        .await
+        .unwrap();
+    for (host, created, expires) in [
+        (41, "2026-12-22T10:00:00Z", "2026-12-22T10:01:00.120Z"),
+        (
+            42,
+            "2026-12-22T10:00:00.123400Z",
+            "2026-12-22T10:01:00.123456700Z",
+        ),
+        (
+            43,
+            "2026-12-22T10:00:00.100Z",
+            "2026-12-22T10:01:00.123456789Z",
+        ),
+    ] {
+        let mut intent = diversion(&settings.pop, host);
+        intent.created_at = serde_json::from_value(created.into()).unwrap();
+        intent.expires_at = serde_json::from_value(expires.into()).unwrap();
+        let mut row = context
+            .repo
+            .admit_diversion(&intent, &profile(), &settings.quotas, None)
+            .await
+            .unwrap();
+        // Exactly what a released controller stored, whatever this one writes.
+        sqlx::query(
+            "UPDATE scrubber_diversions SET snapshot_json = (snapshot_json::jsonb
+             || jsonb_build_object('created_at', $2::text, 'expires_at', $3::text))::text
+             WHERE id = $1",
+        )
+        .bind(row.id)
+        .bind(created)
+        .bind(expires)
+        .execute(&context.pool)
+        .await
+        .unwrap();
+        row.status = DiversionStatus::Withdrawing;
+        row.withdrawal_reason = Some("fixture withdrawal".into());
+        context
+            .repo
+            .save_diversion(&row, "scrubber_withdraw_requested", None)
+            .await
+            .unwrap();
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT snapshot_json::jsonb->>'created_at', snapshot_json::jsonb->>'expires_at'
+             FROM scrubber_diversions WHERE id = $1",
+        )
+        .bind(row.id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (created.into(), expires.into()));
+    }
+}
+
 #[tokio::test]
 async fn postgres_return_leg_pairs_count_twice_and_refuse_victim_sources() {
     let context = common::TestContext::new().await;

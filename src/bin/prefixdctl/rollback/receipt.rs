@@ -270,6 +270,24 @@ mod tests {
         assert_eq!(details.validate(), Err(INVALID));
     }
 
+    /// The checksum covers the text of each time, so writing other digits for
+    /// the same instant would refuse every receipt already stored.
+    #[test]
+    fn a_stored_receipt_keeps_its_checksum() {
+        let key = format!("v1:{}", "d".repeat(64));
+        let mut row = row(&key);
+        row.timestamp = "2026-12-01T01:00:00.123400Z".parse().unwrap();
+        row.details_json = row
+            .details_json
+            .replace("2026-12-01T01:00:00Z", "2026-12-01T01:00:00.123400Z")
+            .replace("2026-12-01T00:00:00Z", "2026-12-01T00:00:00.120Z");
+        let mut details: serde_json::Value = serde_json::from_str(&row.details_json).unwrap();
+        details["checksum"] =
+            "4789e5e23d7a59fd1baaafde9da8726434fa1fd77c439744fc7102f7e87cccad".into();
+        row.details_json = details.to_string();
+        assert_eq!(lookup(vec![row], &key), Ok(Some(Uuid::from_u128(71))));
+    }
+
     #[test]
     fn distinguish_prior_upgrade_and_reject_duplicate_or_invalid_receipts() {
         let key = format!("v1:{}", "d".repeat(64));

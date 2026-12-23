@@ -6,6 +6,8 @@ mod pagerduty;
 mod slack;
 mod teams;
 mod telegram;
+#[cfg(test)]
+mod timestamp_tests;
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
 use crate::observability::{ActorType, CreationActor};
