@@ -233,6 +233,7 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
         )}
         {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
         {review.dialog}
+        {doc.protectionDialog}
 
         {isAdmin && isDirty && (
           <div className="flex justify-end gap-2">
@@ -428,6 +429,7 @@ function SignalSourceCards({ locked }: { locked: boolean }) {
           <CorrelationAlerts draft={doc} mine={doc.base.config} onLoad={handleLoad} />
         ) : null}
         {review.dialog}
+        {doc.protectionDialog}
         {sources.length === 0 ? (
           <EmptyState
             title="No signal sources configured"

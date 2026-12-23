@@ -1,6 +1,7 @@
 mod inventory;
 mod observe;
 mod playbooks;
+pub mod protection;
 mod revision;
 mod settings;
 mod vpn_scope;
@@ -14,6 +15,27 @@ pub(crate) use revision::{
 };
 pub use settings::*;
 pub use vpn_scope::*;
+
+pub(crate) fn safelist_network(prefix: &str) -> Option<ipnet::IpNet> {
+    prefix
+        .parse()
+        .ok()
+        .or_else(|| prefix.parse::<std::net::IpAddr>().ok().map(Into::into))
+}
+
+pub(crate) fn protection_warnings(coverage: &protection::Coverage) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if coverage.empty() {
+        warnings.push("inventory is empty: no customer addresses are eligible for new bans".into());
+    }
+    let count = coverage.fully_exempt();
+    if count > 0 {
+        warnings.push(format!(
+            "safelist covers all addresses of {count} customer(s) in at least one address family"
+        ));
+    }
+    warnings
+}
 
 use anyhow::Result;
 use std::fmt;
@@ -720,6 +742,20 @@ impl AppConfig {
             loaded.playbooks.as_ref(),
             config_dir,
         ));
+        if let Some(inventory) = &loaded.inventory
+            && let Some(networks) = settings
+                .safelist
+                .prefixes
+                .iter()
+                .map(|s| safelist_network(s))
+                .collect::<Option<Vec<_>>>()
+        {
+            check
+                .warnings
+                .extend(protection_warnings(&protection::Coverage::new(
+                    inventory, &networks,
+                )));
+        }
         if let Some(playbooks) = &loaded.playbooks {
             let path = config_dir.join("playbooks.yaml");
             for (observing, issue) in playbooks.ttl_issues(settings) {

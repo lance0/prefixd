@@ -18,6 +18,7 @@ beforeEach(() => {
     status: "healthy", mode: "enforced", version: "test", pop: "test", uptime_seconds: 10,
     bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" },
     auth_mode: "credentials", bgp_session_up: false,
+    protection_warnings: [], playbook_ttl_warnings: [],
     speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } },
   }
   controller.route("GET", "/v1/health/detail", () => {
@@ -532,5 +533,49 @@ describe("controller strip", () => {
     act(() => { vi.advanceTimersByTime(185_000) })
     expect(screen.getByRole("status")).toHaveTextContent("The controller has not answered for 3 minutes.")
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
+  })
+
+  it("shows protection warnings and playbook TTL warnings in the shared controller strip", async () => {
+    served!.protection_warnings = [
+      "inventory is empty: no customer addresses are eligible for new bans",
+      "safelist covers all addresses of 2 customer(s) in at least one address family",
+    ]
+    served!.playbook_ttl_warnings = ["playbook edge has a FlowSpec step beyond the running TTL limits"]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("inventory is empty: no customer addresses are eligible for new bans")
+    fireEvent.click(screen.getByRole("button", { name: "2 more warnings" }))
+    const items = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem")
+    expect(items.map((item) => item.textContent)).toEqual([
+      "safelist covers all addresses of 2 customer(s) in at least one address family",
+      "playbook edge has a FlowSpec step beyond the running TTL limits",
+    ])
+  })
+
+  it("shows unknown protection coverage instead of an empty warning list", async () => {
+    served!.protection_warnings = null
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Protection coverage is unknown. Inventory and safelist coverage could not be read.")
+  })
+
+  it("shows no warning for empty protection and playbook TTL warning lists", async () => {
+    await show()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+  })
+
+  it("keeps a serious warning ahead of protection warnings in the shared strip", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "database_unavailable", message: "" }]
+    served!.protection_warnings = ["inventory is empty: no customer addresses are eligible for new bans"]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read.")
+    expect(screen.getByRole("button", { name: "1 more warning" })).toBeInTheDocument()
+  })
+
+  it("shows protection warnings inside the shell on a page other than administration", async () => {
+    signIn(controller, "none", null)
+    served!.protection_warnings = ["inventory is empty: no customer addresses are eligible for new bans"]
+    vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+    renderApp(<WebSocketProvider><Shell>Page</Shell></WebSocketProvider>)
+    await waitFor(() => expect(screen.getByLabelText("Controller warning")).toHaveTextContent("inventory is empty: no customer addresses are eligible for new bans"))
   })
 })
