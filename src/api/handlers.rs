@@ -5690,7 +5690,7 @@ pub async fn require_active_controller(
 /// phase logs it; a caller outside a phase must log it itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
-        PrefixdError::Database(_) => {
+        PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
             tracing::error!(
                 error = %error,
                 sqlstate = error.sqlstate().as_deref(),
@@ -5718,9 +5718,9 @@ pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
         // A lifecycle phase already logged a budget timeout. A caller outside
         // a phase must log it itself.
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
-        PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_) => {
-            log_database_error(error, context)
-        }
+        PrefixdError::Database(_)
+        | PrefixdError::ReadStatementLimit(_)
+        | PrefixdError::SafelistCommitUnknown(_) => log_database_error(error, context),
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
 }

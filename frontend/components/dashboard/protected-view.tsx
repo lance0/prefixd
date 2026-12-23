@@ -17,9 +17,9 @@ import { Card } from "@/components/ui/card"
 import { useSafelist } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { addSafelist, apiErrorMessage, removeSafelist, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type Mitigation, type SafelistEntry } from "@/lib/api"
+import { addSafelist, apiErrorMessage, getSafelistFresh, removeSafelist, requestOutcomeUnknown, type Mitigation, type SafelistEntry } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
-import { parseNetwork, widthOf, type Network } from "@/lib/destination"
+import { parseNetwork, widthOf, withoutMapping, type Network } from "@/lib/destination"
 import { effectsOf, protectionOf } from "@/lib/safelist"
 import { actionWords } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
@@ -154,7 +154,53 @@ function RemovalNotice({ prefix, error }: { prefix: string; error: Error | null 
 
   if (!error) return <p role="status">{name} is no longer an entry.</p>
 
-  return <p role="alert" className="text-pretty text-destructive">{requestOutcomeUnknown(error) ? <>Whether {name} was removed is not known. {REQUEST_OUTCOME_UNKNOWN_MESSAGE}</> : <>{name} could not be removed. {apiErrorMessage(error)}</>}</p>
+  return <p role="alert" className="text-pretty text-destructive">{name} could not be removed. {apiErrorMessage(error)}</p>
+}
+
+type ListCheck =
+  | { kind: "loading" }
+  | { kind: "present"; prefix: string }
+  | { kind: "absent" }
+  | { kind: "unreadable" }
+
+interface UnknownChange {
+  prefix: string
+  action: "add" | "remove"
+  check: ListCheck
+}
+
+/** Compare stored and requested networks by family, bits and length. */
+function sameNetwork(left: string, right: string) {
+  const a = parseNetwork(left)
+  const b = parseNetwork(right)
+
+  if (!a || !b) return false
+
+  const mappedA = withoutMapping(a)
+  const mappedB = withoutMapping(b)
+
+  return mappedA.ipv6 === mappedB.ipv6 && mappedA.bits === mappedB.bits && mappedA.length === mappedB.length
+}
+
+/** A write whose answer was lost: the list decides whether the entry is there now. */
+function UnknownNotice({ change }: { change: UnknownChange }) {
+  const nameOf = (prefix: string) => <span className={MONO}>{prefix}</span>
+  const lost = "The controller's answer to the change got lost."
+
+  if (change.check.kind === "present") {
+    return (
+      <p role="alert" className="text-pretty text-destructive">
+        {nameOf(change.check.prefix)} is in the list. {lost}
+        {change.action === "add" ? <> Rules it covers are withdrawn within the next check, about 30 seconds; look at the <Link href="/mitigations?status=active" className={LINK}>active rules</Link>.</> : null}
+      </p>
+    )
+  }
+  const name = nameOf(change.prefix)
+
+  if (change.check.kind === "absent") return <p role="alert" className="text-pretty text-destructive">{name} is not in the list. {lost}</p>
+  if (change.check.kind === "loading") return <p role="alert" className="text-pretty text-destructive">{lost} Reading the list again to see whether {name} is there.</p>
+
+  return <p role="alert" className="text-pretty text-destructive">{lost} The list could not be read again, so whether {name} is there is not known.</p>
 }
 
 /** Whether what was asked for is protected, and by which entry. */
@@ -207,6 +253,7 @@ export function ProtectedView() {
   const [saved, setSaved] = useState<Saved | null>(null)
   const [refused, setRefused] = useState<string | null>(null)
   const [removal, setRemoval] = useState<{ prefix: string; error: Error | null } | null>(null)
+  const [unknown, setUnknown] = useState<UnknownChange | null>(null)
   const from = useRef<HTMLElement | null>(null)
   const entries = data ?? NO_ENTRIES
   const asked = useMemo(() => parseNetwork(q), [q])
@@ -218,11 +265,30 @@ export function ProtectedView() {
     setAdding(prefix)
   }
 
+  const checkList = (prefix: string, action: UnknownChange["action"]) => {
+    setSaved(null)
+    setRemoval(null)
+    setUnknown({ prefix, action, check: { kind: "loading" } })
+    void getSafelistFresh().then(
+      (entries) => {
+        void mutate(entries, { revalidate: false })
+        const found = entries.find((entry) => sameNetwork(entry.prefix, prefix))
+        setUnknown((current) => current && current.prefix === prefix && current.action === action
+          ? { ...current, check: found ? { kind: "present", prefix: found.prefix } : { kind: "absent" } }
+          : current)
+      },
+      () => setUnknown((current) => current && current.prefix === prefix && current.action === action
+        ? { ...current, check: { kind: "unreadable" } }
+        : current),
+    )
+  }
+
   const save = async (prefix: string, reason: string) => {
     setIsSaving(true)
     setRefused(null)
     setSaved(null)
     setRemoval(null)
+    setUnknown(null)
 
     try {
       await protection.run({
@@ -235,7 +301,15 @@ export function ProtectedView() {
           void mutate().catch(() => {})
         },
         // It can also come after the question whether to lose the protection.
-        onError: (problem) => { setRefused(requestOutcomeUnknown(problem) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(problem)) },
+        onError: (problem) => {
+          if (requestOutcomeUnknown(problem)) {
+            setRefused(null)
+            setAdding(null)
+            checkList(prefix, "add")
+          } else {
+            setRefused(apiErrorMessage(problem))
+          }
+        },
       })
 
       return true
@@ -246,15 +320,22 @@ export function ProtectedView() {
 
   const remove = async (prefix: string) => {
     setSaved(null)
+    setUnknown(null)
 
     try {
       await removeSafelist(prefix)
       setRemoval({ prefix, error: null })
+      void mutate().catch(() => {})
     } catch (error_) {
-      setRemoval({ prefix, error: error_ instanceof Error ? error_ : new Error(String(error_)) })
-    }
+      const error = error_ instanceof Error ? error_ : new Error(String(error_))
 
-    void mutate().catch(() => {})
+      if (requestOutcomeUnknown(error)) {
+        checkList(prefix, "remove")
+      } else {
+        setRemoval({ prefix, error })
+        void mutate().catch(() => {})
+      }
+    }
   }
 
   const retry = () => { void mutate() }
@@ -265,6 +346,7 @@ export function ProtectedView() {
       {adding === null ? null : <AddDialog prefix={adding} entries={error ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
       {protection.dialog}
       {saved ? <SavedNotice saved={saved} /> : null}
+      {unknown ? <UnknownNotice change={unknown} /> : null}
       {removal ? <RemovalNotice {...removal} /> : null}
       {data && error ? <StaleState title="The protected addresses could not be read again." readAt={null} onRetry={retry} /> : null}
       {data ? (

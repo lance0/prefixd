@@ -276,6 +276,16 @@ pub(super) fn withdrawal_commit(error: PrefixdError) -> PrefixdError {
     }
 }
 
+/// Only the safelist add or delete COMMIT can leave its answer unknown. The
+/// fence and every lock wait happen before dispatch, so a driver error there
+/// is a lost COMMIT reply.
+pub(super) fn safelist_commit(error: PrefixdError) -> PrefixdError {
+    match error {
+        PrefixdError::Database(source) => PrefixdError::SafelistCommitUnknown(source),
+        other => other,
+    }
+}
+
 pub(super) fn check_new_mitigation_rate(current: u32, max: u32) -> Result<()> {
     if current >= max {
         return Err(PrefixdError::GuardrailViolation(
@@ -4743,6 +4753,7 @@ impl RepositoryTrait for Repository {
             Some(fence),
         )
         .await
+        .map_err(safelist_commit)
     }
 
     async fn remove_safelist_fenced(
@@ -4777,7 +4788,8 @@ impl RepositoryTrait for Repository {
             tx,
             Some(fence),
         )
-        .await?;
+        .await
+        .map_err(safelist_commit)?;
         Ok(removed)
     }
 

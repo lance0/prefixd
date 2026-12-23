@@ -1050,6 +1050,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
+  Adding or removing a safelist entry now distinguishes a lost COMMIT reply
+  from a failure before commit, which stays `500 internal_error`. The dashboard
+  says the result is not known, reads the list again and shows whether the
+  entry is there. `prefixdctl safelist add` and `safelist remove` name the
+  entries and covered rules to check before retrying. A lost add does not run
+  the immediate sweep; reconciliation withdraws covered enforced-origin
+  blackhole and non-host FlowSpec rules from the stored entry, while covered
+  dry-run rules stay until they expire.
 - `scripts/compose-bootstrap.sh` waits for the controller's `/v1/health` before
   reading the database, so a run immediately after `docker compose up` no
   longer fails with `relation "operators" does not exist` while startup
