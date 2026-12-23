@@ -20,6 +20,7 @@ covers the daemon.
 |------------|-----------|
 | Run prefixd and rustbgpd on my machine | [Quickstart](tutorials/quickstart.md) |
 | Mitigate a target by hand and withdraw it | [Manual mitigation and withdrawal](cookbook/manual-mitigation.md) |
+| Follow one attack from detector report to review | [Attack walkthrough](cookbook/attack-to-review.md) |
 | Manually divert a host through a configured scrubber | [Scrubber diversion](how-to/scrubber-diversion.md) |
 | Configure scoped IPv4/IPv6 mitigation, automatic defaults and source-only authorization | [VPN FlowSpec](how-to/vpn-flowspec.md) |
 | Keep an existing FlowSpec rule for longer | [Extend a mitigation](how-to/extending-mitigations.md) |
@@ -58,6 +59,7 @@ Follow a complete procedure for a flow with recorded evidence.
 | [Cookbook index](cookbook/README.md) | Recipes, the evidence behind each, and flows without a recipe yet. |
 | [Manual mitigation and withdrawal](cookbook/manual-mitigation.md) | Guardrail rejection, creation, speaker read-back, withdrawal and audit. |
 | [Dry-run rollout](cookbook/dry-run-rollout.md) | Rehearse policy without speaker calls, clear the rehearsal and enforce. |
+| [Attack walkthrough](cookbook/attack-to-review.md) | Detector report to rule, export evidence, extension, withdrawal, history, incident report and stuck cases. |
 
 ## How-to
 
@@ -117,6 +119,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [Speaker profile qualification](reference/qualification/speaker-profiles-2026-10-18.md) | Dated shared-image rustbgpd/GoBGP runtime, security, persistence and local-rule evidence. |
 | [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
+| [Attack walkthrough](reference/qualification/attack-to-review-2026-12-23.md) | Dated report-to-review run on the rustbgpd profile with an FRR lab peer: export evidence, extension, withdrawal, audit and speaker-down recovery; no router enforcement. |
 | [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | Receipt and withdrawal with `pbrd` off and no `ipset` or `iptables`. Route selection alone did not drop packets. I did not test `pbrd` enabled. |
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
