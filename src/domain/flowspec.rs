@@ -449,32 +449,6 @@ impl FlowSpecRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnnouncementStatus {
-    Pending,
-    Announced,
-    Withdrawn,
-    Failed,
-}
-
-impl AnnouncementStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Announced => "announced",
-            Self::Withdrawn => "withdrawn",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl std::fmt::Display for AnnouncementStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
