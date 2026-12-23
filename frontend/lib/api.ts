@@ -557,12 +557,15 @@ export const withdrawDiversion = (id: string, reason: string) => fetchApi<Scrubb
 // Cache for deduplicating in-flight requests (client-swr-dedup pattern)
 const requestCache = new Map<string, Promise<unknown>>()
 
-/** Drop in-flight mitigation reads so post-mutation revalidation cannot reuse an older response. */
-export function invalidateMitigationRequestCache() {
+/** Forget reads of these paths that are still running, so the next read cannot get an older answer. */
+export function forgetPendingReads(...paths: string[]) {
   for (const key of requestCache.keys()) {
-    if (key.startsWith(`${API_BASE}/v1/mitigations`)) requestCache.delete(key)
+    if (paths.some((path) => key.startsWith(`${API_BASE}${path}`))) requestCache.delete(key)
   }
 }
+
+/** Drop in-flight mitigation reads so post-mutation revalidation cannot reuse an older response. */
+export const invalidateMitigationRequestCache = () => forgetPendingReads("/v1/mitigations")
 
 // Debounce auth-expired events: only dispatch once per 2s window
 let authExpiredTimer: ReturnType<typeof setTimeout> | null = null
