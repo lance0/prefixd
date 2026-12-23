@@ -25,7 +25,6 @@ use tower_sessions::{
     ExpiredDeletion, Expiry, Session, SessionManagerLayer, SessionStore,
     cookie::time::OffsetDateTime,
 };
-use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::AppState;
 use crate::config::AuthMode;
@@ -234,6 +233,7 @@ pub async fn refresh_session(
         Err(error) => {
             // A driver message can include the session ID, which is a credential.
             tracing::warn!(
+                error = %error,
                 sqlstate = error.sqlstate().as_deref(),
                 "session refresh failed"
             );
@@ -260,13 +260,14 @@ pub async fn create_auth_layer(
     config: impl Into<crate::config::AuthConfig>,
     secure_cookies: bool,
 ) -> AuthLayer<BoundedSessionStore> {
+    let store = BoundedSessionStore::new(pool, repo.clone());
     tokio::spawn(delete_expired_forever(
-        PostgresStore::new(pool.clone()),
+        store.clone(),
         repo.clone(),
         Duration::from_secs(60),
     ));
     AuthLayer::new(
-        BoundedSessionStore::new(pool, repo.clone()),
+        store,
         AuthBackend::new(repo, config),
         SessionCookie::new(secure_cookies),
     )

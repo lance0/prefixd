@@ -799,7 +799,7 @@ pub enum PrefixdError {
     #[error("database work timed out before commit")]
     DatabaseBudgetExceeded,
 
-    #[error("database error: {0}")]
+    #[error("database error: {}", database_error_text(.0))]
     Database(#[from] sqlx::Error),
 
     /// PostgreSQL canceled a read at the statement limit this client imposed.
@@ -951,8 +951,7 @@ impl PrefixdError {
         }
     }
 
-    /// The SQLSTATE of a database error. Log this where the driver message
-    /// could carry a credential, such as a row in a constraint detail.
+    /// The SQLSTATE of a database error, for structured log fields and tests.
     pub fn sqlstate(&self) -> Option<String> {
         match self {
             Self::Database(error)
@@ -965,9 +964,9 @@ impl PrefixdError {
         }
     }
 
-    /// Operator-facing text for API answers. Database driver text stays in the
-    /// log; every database failure kind shares one message that does not claim
-    /// that nothing was saved.
+    /// Operator-facing text for API answers. Database failures share one
+    /// message that does not claim that nothing was saved; safe detail stays
+    /// in the log through the `Database` display text.
     pub fn public_message(&self) -> String {
         match self {
             Self::Database(_)
@@ -1085,6 +1084,50 @@ impl PrefixdError {
     pub fn status_code(&self) -> axum::http::StatusCode {
         self.code().status()
     }
+}
+
+/// Text for a database failure in logs and answers. Value-bearing driver
+/// messages (data exceptions, raised exceptions, constraint errors, unknown
+/// classes, and undecodable values) become SQLSTATE and the table, column and
+/// constraint names where the driver has them. Other errors keep driver text.
+pub fn database_error_text(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::ColumnDecode { index, .. } => {
+            return format!("undecodable column {index}");
+        }
+        sqlx::Error::Decode(_) => return "undecodable database value".into(),
+        _ => {}
+    }
+    let Some(driver) = error.as_database_error() else {
+        return error.to_string();
+    };
+    let code = driver.code();
+    let safe_class = code
+        .as_deref()
+        .and_then(|code| code.get(..2))
+        .is_some_and(|class| {
+            matches!(class, "08" | "25" | "40" | "42" | "53" | "55" | "57" | "58")
+        });
+    if safe_class {
+        return error.to_string();
+    }
+    let mut text = match code.as_deref() {
+        Some(code) => format!("SQLSTATE {code}"),
+        None => "SQLSTATE unknown".to_string(),
+    };
+    let column = driver
+        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+        .and_then(|error| error.column());
+    for (label, value) in [
+        ("table", driver.table()),
+        ("column", column),
+        ("constraint", driver.constraint()),
+    ] {
+        if let Some(value) = value {
+            text.push_str(&format!(", {label} {value}"));
+        }
+    }
+    text
 }
 
 fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
@@ -1683,5 +1726,106 @@ mod tests {
             PrefixdError::InvalidRequest("bad field".into()).public_message(),
             "invalid request: bad field"
         );
+    }
+
+    #[test]
+    fn database_error_text_hides_values_and_keeps_ordinary_driver_text() {
+        use sqlx::error::{DatabaseError, ErrorKind};
+        use std::borrow::Cow;
+
+        #[derive(Debug)]
+        struct Driver {
+            message: &'static str,
+            code: Option<&'static str>,
+            table: Option<&'static str>,
+            constraint: Option<&'static str>,
+        }
+        impl std::fmt::Display for Driver {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.message)
+            }
+        }
+        impl std::error::Error for Driver {}
+        impl DatabaseError for Driver {
+            fn message(&self) -> &str {
+                self.message
+            }
+            fn code(&self) -> Option<Cow<'_, str>> {
+                self.code.map(Cow::Borrowed)
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn constraint(&self) -> Option<&str> {
+                self.constraint
+            }
+            fn table(&self) -> Option<&str> {
+                self.table
+            }
+            fn kind(&self) -> ErrorKind {
+                ErrorKind::Other
+            }
+        }
+
+        const VALUE: &str = "seeded-row-value";
+        for (code, keep) in [
+            (Some("22P02"), false),
+            (Some("P0001"), false),
+            (Some("23514"), false),
+            (Some("ZZ001"), false),
+            (None, false),
+            (Some("08006"), true),
+            (Some("42P01"), true),
+            (Some("42601"), true),
+            (Some("57014"), true),
+            (Some("42501"), true),
+            (Some("55P03"), true),
+        ] {
+            let error = PrefixdError::Database(sqlx::Error::Database(Box::new(Driver {
+                message: VALUE,
+                code,
+                table: Some("operators"),
+                constraint: Some("operators_role_known"),
+            })));
+            let text = error.to_string();
+            if keep {
+                assert!(text.contains(VALUE), "{code:?}: {text}");
+            } else {
+                assert!(!text.contains(VALUE), "{code:?}: {text}");
+                assert!(text.contains("SQLSTATE"), "{code:?}: {text}");
+                if let Some(code) = code {
+                    assert!(text.contains(code), "{code:?}: {text}");
+                }
+                assert!(text.contains("table operators"), "{code:?}: {text}");
+                assert!(
+                    text.contains("constraint operators_role_known"),
+                    "{code:?}: {text}"
+                );
+            }
+        }
+
+        let decode = PrefixdError::Database(sqlx::Error::ColumnDecode {
+            index: "role".into(),
+            source: Box::new(std::io::Error::other("seeded-role-value")),
+        });
+        assert_eq!(
+            decode.to_string(),
+            "database error: undecodable column role"
+        );
+        let decode = PrefixdError::Database(sqlx::Error::Decode(Box::new(std::io::Error::other(
+            "seeded-value",
+        ))));
+        assert_eq!(
+            decode.to_string(),
+            "database error: undecodable database value"
+        );
+        let protocol = PrefixdError::Database(sqlx::Error::Protocol("seeded-driver-detail".into()));
+        assert!(protocol.to_string().contains("seeded-driver-detail"));
     }
 }

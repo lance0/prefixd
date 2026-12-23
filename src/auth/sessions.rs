@@ -7,7 +7,7 @@ use axum::{
 use sqlx::PgPool;
 use tokio::time::Instant;
 use tower_sessions::{
-    SessionStore,
+    ExpiredDeletion, SessionStore,
     session::{Id, Record},
     session_store,
 };
@@ -160,8 +160,8 @@ impl BoundedSessionStore {
 }
 
 fn write_failed(error: PrefixdError) -> session_store::Error {
-    // A driver message can include the record and its ID, a credential.
     tracing::warn!(
+        error = %error,
         sqlstate = error.sqlstate().as_deref(),
         "session write failed"
     );
@@ -183,6 +183,23 @@ impl fmt::Debug for BoundedSessionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedSessionStore")
             .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl ExpiredDeletion for BoundedSessionStore {
+    async fn delete_expired(&self) -> session_store::Result<()> {
+        let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+        Repository::credential_write(&self.pool, deadline, async |conn| {
+            sqlx::query(
+                "DELETE FROM tower_sessions.session WHERE expiry_date < (now() at time zone 'utc')",
+            )
+            .execute(conn)
+            .await?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| session_store::Error::Backend(error.to_string()))
     }
 }
 

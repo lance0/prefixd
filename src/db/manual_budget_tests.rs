@@ -750,7 +750,7 @@ async fn manual_creation_retirement_database_errors_name_the_mitigation_in_one_l
         let host = format!("203.0.113.{}", 95 + index);
         let marker = format!("manual-retirement-driver-failure-{kind}");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE FUNCTION reject_manual_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+            "CREATE FUNCTION reject_manual_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; END $$; \
              CREATE TRIGGER reject_manual_retirement BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_manual_retirement();"
         )))
         .execute(&pool)
@@ -1519,7 +1519,7 @@ async fn manual_routes_use_the_shared_database_error_answer_and_log_once() {
     for (kind, path, body) in cases {
         let marker = format!("manual-driver-failure-{kind}");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE OR REPLACE FUNCTION reject_manual_creation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+            "CREATE OR REPLACE FUNCTION reject_manual_creation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; END $$; \
              DROP TRIGGER IF EXISTS reject_manual_creation ON mitigations; \
              CREATE TRIGGER reject_manual_creation BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_manual_creation();"
         )))

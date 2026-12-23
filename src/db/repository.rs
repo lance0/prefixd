@@ -559,7 +559,11 @@ impl Repository {
             .map_err(|error| match error {
                 // Not a ban's own data: a resend can succeed after a repair.
                 error @ (sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
-                    tracing::error!(%pop, %error, "automation control row could not be decoded");
+                    tracing::error!(
+                        %pop,
+                        error = %crate::error::database_error_text(&error),
+                        "automation control row could not be decoded"
+                    );
                     PrefixdError::AutomationStateUnavailable(
                         "the automation pause state could not be read; see controller logs",
                     )
@@ -1035,7 +1039,11 @@ impl Repository {
             return Ok(AutomationControl::never_paused(pop));
         }
         AutomationControl::from_row(&row).map_err(|error| {
-            tracing::error!(%pop, %error, "automation control row could not be decoded");
+            tracing::error!(
+                %pop,
+                error = %crate::error::database_error_text(&error),
+                "automation control row could not be decoded"
+            );
             PrefixdError::AutomationStateUnavailable(
                 "the automation pause state could not be read; see controller logs",
             )
@@ -6830,7 +6838,8 @@ struct OperatorRow {
     username: String,
     #[sqlx(try_from = "String")]
     password_hash: crate::domain::SecretString,
-    role: String,
+    #[sqlx(try_from = "String")]
+    role: OperatorRole,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     created_at: Timestamp,
     created_by: Option<String>,
@@ -6982,14 +6991,11 @@ impl TryFrom<OperatorRow> for Operator {
     /// An unknown role fails closed: the operator is refused, never read as a
     /// default role.
     fn try_from(row: OperatorRow) -> Result<Self> {
-        let role: OperatorRole = row.role.parse().map_err(|_| {
-            PrefixdError::Internal(format!("operator {:?} has an unknown role", row.username))
-        })?;
         Ok(Self {
             operator_id: row.operator_id,
             username: row.username,
             password_hash: row.password_hash,
-            role,
+            role: row.role,
             created_at: row.created_at,
             created_by: row.created_by,
             last_login_at: row.last_login_at,

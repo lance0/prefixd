@@ -94,6 +94,14 @@ impl std::str::FromStr for OperatorRole {
     }
 }
 
+impl TryFrom<String> for OperatorRole {
+    type Error = std::io::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse().map_err(std::io::Error::other)
+    }
+}
+
 /// Response type for API (excludes sensitive fields)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OperatorResponse {

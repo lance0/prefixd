@@ -8656,7 +8656,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
         .await
         .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("not in the required range"));
+    assert!(format!("{error:#}").contains("undecodable column"));
     // Ownership validation fails closed for this POP; no write may bypass the corrupt inventory.
     assert_eq!(
         ctx.repo
@@ -8742,7 +8742,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     .await
     .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("not in the required range"));
+    assert!(format!("{error:#}").contains("undecodable column"));
     assert_eq!(speaker.list_active().await.unwrap().len(), 1);
     assert_eq!(speaker.announcements.lock().unwrap().len(), 1);
     assert_eq!(speaker.withdrawals.lock().unwrap().len(), 2);
@@ -8805,7 +8805,8 @@ async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_contro
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success());
                 assert!(stderr.contains("database error"), "{stderr}");
-                assert!(stderr.contains("not in the required range"), "{stderr}");
+                assert!(stderr.contains("undecodable column"), "{stderr}");
+                assert!(!stderr.contains("not in the required range"), "{stderr}");
                 assert!(!stderr.contains("panicked"), "{stderr}");
                 let restore = format!("UPDATE {table} SET {field} = NOW()");
                 sqlx::query(sqlx::AssertSqlSafe(restore))
@@ -13494,7 +13495,7 @@ mod admission_retirement_tests {
             let blackhole = kind == "blackhole";
             let marker = format!("detector-retirement-driver-{kind}");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "CREATE FUNCTION reject_detector_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+                "CREATE FUNCTION reject_detector_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; END $$; \
                  CREATE TRIGGER reject_detector_retirement BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_detector_retirement();"
             )))
             .execute(&context.pool)

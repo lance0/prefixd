@@ -57,7 +57,7 @@ fn trained_router(ctx: &TestContext) -> Router {
 
 async fn fail_mitigation_insert(ctx: &TestContext, marker: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION reject_mitigation_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; CREATE TRIGGER reject_mitigation_insert BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_mitigation_insert();"
+        "CREATE FUNCTION reject_mitigation_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; END $$; CREATE TRIGGER reject_mitigation_insert BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_mitigation_insert();"
     )))
     .execute(&ctx.pool)
     .await
@@ -66,7 +66,7 @@ async fn fail_mitigation_insert(ctx: &TestContext, marker: &str) {
 
 async fn fail_mitigation_insert_by_rule(ctx: &TestContext, source: &str, fragment: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE FUNCTION reject_mitigation_by_rule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.match_json LIKE '%fragment%' THEN RAISE EXCEPTION '{fragment}'; ELSE RAISE EXCEPTION '{source}'; END IF; END $$; CREATE TRIGGER reject_mitigation_by_rule BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_mitigation_by_rule();"
+        "CREATE FUNCTION reject_mitigation_by_rule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.match_json LIKE '%fragment%' THEN RAISE EXCEPTION '{fragment}' USING ERRCODE = '42501'; ELSE RAISE EXCEPTION '{source}' USING ERRCODE = '42501'; END IF; END $$; CREATE TRIGGER reject_mitigation_by_rule BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_mitigation_by_rule();"
     )))
     .execute(&ctx.pool)
     .await
@@ -82,10 +82,10 @@ async fn fail_owner_lookups(ctx: &TestContext, first: &str, second: &str) {
          CREATE FUNCTION fail_owner_lookup() RETURNS SETOF withdrawal_requests_real LANGUAGE plpgsql AS $$ \
          BEGIN \
            IF EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 743 AND objid = 9 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) THEN \
-             RAISE EXCEPTION '{second}'; \
+             RAISE EXCEPTION '{second}' USING ERRCODE = '42501'; \
            END IF; \
            PERFORM pg_advisory_lock(743, 9); \
-           RAISE EXCEPTION '{first}'; \
+           RAISE EXCEPTION '{first}' USING ERRCODE = '42501'; \
            RETURN QUERY SELECT * FROM withdrawal_requests_real; \
          END $$; \
          CREATE VIEW withdrawal_requests AS SELECT * FROM fail_owner_lookup();"
@@ -100,7 +100,7 @@ async fn fail_table_reads(ctx: &TestContext, table: &str, marker: &str) {
     let function = format!("fail_{table}_read");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE {table} RENAME TO {real}; \
-         CREATE FUNCTION {function}() RETURNS SETOF {real} LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; RETURN QUERY SELECT * FROM {real}; END $$; \
+         CREATE FUNCTION {function}() RETURNS SETOF {real} LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; RETURN QUERY SELECT * FROM {real}; END $$; \
          CREATE VIEW {table} AS SELECT * FROM {function}();"
     )))
     .execute(&ctx.pool)
