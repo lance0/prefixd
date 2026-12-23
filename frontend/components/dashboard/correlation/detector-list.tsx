@@ -40,12 +40,11 @@ function LastReport({ row, isLoading }: { row: DetectorRow; isLoading: boolean }
   return <span className="flex min-w-0 items-center gap-2"><StatusDot tone="muted" /><span className="truncate">{last.kind === "none" ? "No report stored" : "No signal kept"}</span></span>
 }
 
-const COLUMNS = "@2xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)] @4xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)_minmax(0,.7fr)]"
+const REPORT_COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)] @4xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)_minmax(0,.8fr)]"
+const WATCH_COLUMNS = "@2xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)] @4xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)_minmax(0,.7fr)]"
 
 /** What the list says about the heartbeat of one detector. */
-function LastHeartbeat({ row }: { row: DetectorRow }) {
-  const { heartbeat } = row
-
+function LastHeartbeat({ heartbeat }: { heartbeat: NonNullable<DetectorRow["heartbeat"]> }) {
   if (heartbeat.isLoading) return <Skeleton className="h-4 w-20" />
 
   const tone = heartbeat.state === "silent" ? "warn" : heartbeat.state === "current" ? "ok" : "muted"
@@ -75,6 +74,8 @@ interface DetectorListProps {
 /** One line for each detector: whether it reports, and how much it counts. */
 export function DetectorList({ config, detectors: { rows, isLoading, isCut, reports, isOld, retry }, selected, onSelect, canEdit }: DetectorListProps) {
   const { formatMoment } = useTimeFormat()
+  const showHeartbeats = rows.some((row) => row.heartbeat !== null)
+  const columns = showHeartbeats ? WATCH_COLUMNS : REPORT_COLUMNS
   const reporting = rows.filter(({ activity }) => activity.isRecent).length
   const isSilenceKnown = rows.length > 0 && rows.every(({ activity }) => activity.count === 0)
   const others = rows.filter((row) => !isSetUp(row)).length
@@ -99,8 +100,8 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
         <EmptyState title="No detectors" description={`None is set up${isOld ? "" : ", and none reported in the last 24 hours"}. A report of a new one counts with the default weight.${canEdit ? "" : " An admin can add detectors here."}`} action={<a href={DETECTOR_GUIDE} target="_blank" rel="noopener noreferrer" className="rounded-sm underline underline-offset-4">Detector guides<span className="sr-only"> (opens in a new tab)</span></a>} />
       ) : (
         <div className="@container">
-          <div aria-hidden="true" className={cn("hidden gap-x-4 px-4 pt-2.5 pb-1 text-xs text-muted-foreground @2xl:grid", COLUMNS)}>
-            <span>Detector</span><span>Last report</span><span>Last heartbeat</span><span>In 24 hours</span><span>Counts</span><span className="@max-4xl:hidden">Outgoing attacks</span>
+          <div aria-hidden="true" className={cn("hidden gap-x-4 px-4 pt-2.5 pb-1 text-xs text-muted-foreground @2xl:grid", columns)}>
+            <span>Detector</span><span>Last report</span>{showHeartbeats ? <span>Last heartbeat</span> : null}<span>In 24 hours</span><span>Counts</span><span className="@max-4xl:hidden">Outgoing attacks</span>
           </div>
           <ul aria-label="Detectors">
             {rows.map((row) => {
@@ -110,14 +111,12 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
 
               return (
                 <ItemRow
-                  key={row.name} id={row.name} columns={COLUMNS} isSelected={selected === row.name} onSelect={onSelect} name={<Name>{row.name}</Name>}
+                  key={row.name} id={row.name} columns={columns} isSelected={selected === row.name} onSelect={onSelect} name={<Name>{row.name}</Name>}
                   below={<>{mark === "Not set up" ? null : <span className="truncate">{kindWords(row)}</span>}{mark ? <span className="shrink-0 font-medium text-warning">{mark}</span> : null}</>}
                 >
                   <LastReport row={row} isLoading={isLoading} />
-                  <LastHeartbeat row={row} />
-                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">
-                    <span className="block">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
-                  </span>
+                  {row.heartbeat ? <LastHeartbeat heartbeat={row.heartbeat} /> : null}
+                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
                   <span className="truncate tabular-nums @max-2xl:hidden"><span className="sr-only">In 24 hours: </span>{count}</span>
                   <span className="truncate @max-2xl:hidden"><span className="sr-only">Counts: </span>{trust}</span>
                   <span className="truncate text-muted-foreground @max-4xl:hidden"><span className="sr-only">Outgoing attacks: </span>{outgoingWords(row)}</span>
@@ -128,7 +127,9 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
         </div>
       )}
       <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
-        No attack reports can mean a quiet link. A missed heartbeat means the detector has not checked in on time.
+        {showHeartbeats
+          ? "No attack reports can mean a quiet link. A missed heartbeat means the detector has not checked in on time."
+          : "A detector is silent while there is no attack, so silence alone is no fault."}
         {isCut ? <> Counted from the newest {reports?.length.toLocaleString("en-US")} reports{oldest ? <>, since <time dateTime={oldest}>{formatMoment(oldest)}</time></> : null}. A detector that is not set up can be missing here.</> : null}
       </p>
     </Card>

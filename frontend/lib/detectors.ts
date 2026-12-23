@@ -193,43 +193,14 @@ export function heartbeatOf(detector: Detector, evidence: WatchEvidence): Heartb
   }
   if (!isWatch(raw)) return { ...base, uptimeSeconds, state: "unknown", reason: "malformed" }
 
-  const interval = raw.interval_seconds
-  const last = raw.last_heartbeat_age_seconds
-  const elapsed = raw.watch_elapsed_seconds
-  let reason: HeartbeatReason = null
-  let state: HeartbeatState
-
-  if (raw.liveness === "unknown") {
-    state = "unknown"
-    reason = raw.reset_reason === "standby" ? "standby" : raw.reset_reason === "credential_store_unavailable" ? "credential_store_unavailable" : "reset"
-  } else if (raw.reset_reason !== null) {
-    return { ...base, watch: null, uptimeSeconds, state: "unknown", reason: "malformed" }
-  } else if (raw.liveness === "current") {
-    if (last === null || last >= interval) return { ...base, watch: null, uptimeSeconds, state: "unknown", reason: "malformed" }
-    state = "current"
-  } else if (raw.liveness === "waiting") {
-    if (last !== null) return { ...base, watch: null, uptimeSeconds, state: "unknown", reason: "malformed" }
-    state = "waiting"
-  } else {
-    if (last !== null ? last < interval : elapsed === null || elapsed < interval) return { ...base, watch: null, uptimeSeconds, state: "unknown", reason: "malformed" }
-    state = "silent"
-  }
-
-  const traffic = raw.traffic
-  const trafficAge = raw.traffic_age_seconds
-  const trafficFits = traffic === "not_monitored" ? trafficAge === null
-    : traffic === "current" ? trafficAge !== null && trafficAge < interval
-      : traffic === "stale" ? trafficAge === null || trafficAge >= interval
-        : true
-
-  if (!trafficFits || (traffic === "current" && state !== "current")) return { ...base, uptimeSeconds, state: "unknown", reason: "malformed" }
+  const reset: string | null = raw.reset_reason
 
   return {
-    state,
+    state: raw.liveness,
     watch: raw,
-    interval,
-    reason,
-    expectsTraffic: traffic !== "not_monitored",
+    interval: raw.interval_seconds,
+    reason: reset === "standby" || reset === "credential_store_unavailable" ? reset : reset === null ? null : "reset",
+    expectsTraffic: raw.traffic !== "not_monitored",
     uptimeSeconds,
     isLoading: false,
   }
@@ -270,7 +241,7 @@ export function heartbeatWords(heartbeat: Heartbeat): EvidenceWords {
     case "waiting":
       return { tone: "muted", lead: "No beat yet", rest: interval === null ? "It has not checked in yet." : `A beat is expected within ${secondsWords(interval)} of the watch start.` }
     case "current":
-      return { tone: "ok", lead: `Checked in ${ageWords(watch?.last_heartbeat_age_seconds ?? 0)}`, rest: interval === null ? "" : `The limit is ${secondsWords(interval)} without a beat.` }
+      return { tone: "ok", lead: watch?.last_heartbeat_age_seconds == null ? "Checked in" : `Checked in ${ageWords(watch.last_heartbeat_age_seconds)}`, rest: interval === null ? "" : `The limit is ${secondsWords(interval)} without a beat.` }
     case "silent": {
       const last = watch?.last_heartbeat_age_seconds ?? null
 
@@ -279,8 +250,6 @@ export function heartbeatWords(heartbeat: Heartbeat): EvidenceWords {
         : { tone: "warn", lead: `Silent for ${secondsWords(last)}`, rest: `The last beat was ${ageWords(last)}.${interval === null ? "" : ` The limit is ${secondsWords(interval)}.`}` }
     }
   }
-
-  return { tone: "muted", lead: "Not known", rest: "The controller's health could not be read or is old." }
 }
 
 /** The short words for the list. */
@@ -293,15 +262,13 @@ export function heartbeatShortWords(heartbeat: Heartbeat): string {
     case "inactive": return "Not active yet"
     case "unknown": return "Not known"
     case "waiting": return "No beat yet"
-    case "current": return ageWords(watch?.last_heartbeat_age_seconds ?? 0)
+    case "current": return watch?.last_heartbeat_age_seconds == null ? "Checked in" : ageWords(watch.last_heartbeat_age_seconds)
     case "silent": {
       const last = watch?.last_heartbeat_age_seconds ?? null
 
       return last === null ? "Silent since start" : `Silent for ${secondsWords(last)}`
     }
   }
-
-  return "Not known"
 }
 
 /** The traffic evidence, when the watch expects counters or has something to say about them. */
@@ -317,7 +284,7 @@ export function trafficWords(heartbeat: Heartbeat): EvidenceWords | null {
       case "waiting":
         return { tone: "muted", lead: "Waiting for the first traffic progress", rest: `Counters must advance within ${limit} of the watch start.` }
       case "current":
-        return { tone: "ok", lead: `Last progress ${ageWords(age ?? 0)}`, rest: `Traffic should advance within ${limit}.` }
+        return { tone: "ok", lead: age === null ? "Traffic current" : `Last progress ${ageWords(age)}`, rest: `Traffic should advance within ${limit}.` }
       case "stale":
         return { tone: "warn", lead: age === null ? "No traffic progress since the watch started" : `No traffic progress for ${secondsWords(age)}`, rest: `Traffic should advance within ${limit}.` }
       case "unobserved": {
@@ -352,7 +319,7 @@ export function trafficShortWords(heartbeat: Heartbeat): string | null {
     const age = watch.traffic_age_seconds
 
     if (watch.traffic === "waiting") return "Traffic: none yet"
-    if (watch.traffic === "current") return `Traffic ${ageWords(age ?? 0)}`
+    if (watch.traffic === "current") return age === null ? "Traffic current" : `Traffic ${ageWords(age)}`
     if (watch.traffic === "stale") return age === null ? "Traffic: no progress since start" : `Traffic: no progress for ${secondsWords(age)}`
     if (watch.traffic === "unobserved") return "Traffic: not observed"
     return null

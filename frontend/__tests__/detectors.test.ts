@@ -207,7 +207,7 @@ describe("detector heartbeat evidence", () => {
     expect(watchEvidenceOf(undefined, true, false)).toEqual({ kind: "unknown", loading: false })
   })
 
-  it("refuses a watch record with a missing or inconsistent field", () => {
+  it("treats missing fields, unreadable ages and unknown states as unknown", () => {
     const malformed = (broken: unknown) => at(watched, current([broken as DetectorWatch]))
     const expectUnknown = (broken: unknown) => {
       const heartbeat = malformed(broken)
@@ -223,18 +223,8 @@ describe("detector heartbeat evidence", () => {
     expectUnknown({ ...watch(), last_heartbeat_age_seconds: undefined })
     expectUnknown({ ...watch(), reset_reason: undefined })
     expectUnknown({ ...watch(), interval_seconds: 0 })
-    // A current beat past the limit, or without an age, is not current.
-    expectUnknown({ ...watch(), liveness: "current", last_heartbeat_age_seconds: null })
-    expectUnknown({ ...watch(), liveness: "current", last_heartbeat_age_seconds: 90 })
-    // A missing beat is not overdue before the interval or without a start.
-    expectUnknown({ ...watch(), liveness: "waiting", last_heartbeat_age_seconds: 5 })
-    expectUnknown({ ...watch(), liveness: "silent", last_heartbeat_age_seconds: 10 })
-    expectUnknown({ ...watch(), liveness: "silent", last_heartbeat_age_seconds: null, watch_elapsed_seconds: 10 })
-    expectUnknown({ ...watch(), reset_reason: "standby" })
-    expectUnknown({ ...watch(), traffic: "current", traffic_age_seconds: null })
-    expectUnknown({ ...watch(), traffic: "current", traffic_age_seconds: 90 })
-    expectUnknown({ ...watch(), traffic: "stale", traffic_age_seconds: 10 })
-    expectUnknown({ ...watch(), traffic: "not_monitored", traffic_age_seconds: 5 })
+    expectUnknown({ ...watch(), traffic_age_seconds: "12" })
+    expectUnknown({ ...watch(), watch_elapsed_seconds: false })
   })
 
   it("includes a watched source from health that the settings and reports do not have", () => {

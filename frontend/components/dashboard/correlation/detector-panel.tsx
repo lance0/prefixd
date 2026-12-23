@@ -28,7 +28,7 @@ const AUTH: Record<WebhookAuth["type"], string> = { hmac: "Signs each message", 
 
 function hintOf(kind: Activity["last"]["kind"]): string {
   return kind === "none" ? "It may never have reported, or its reports were too old and are gone. If it should report, check how it is connected."
-    : "A quiet link can have no attack reports. Check the last heartbeat separately."
+    : "A quiet link can have no attack reports."
 }
 
 /** What the last read proves about its reports, and no more. */
@@ -66,8 +66,7 @@ function Warnings({ row, config }: { row: DetectorRow; config: CorrelationConfig
 const quiet = (text: ReactNode) => <span className="block text-muted-foreground">{text}</span>
 
 /** When it last called in and whether its traffic counters still advance. */
-function Heartbeat({ row }: { row: DetectorRow }) {
-  const { heartbeat } = row
+function Heartbeat({ heartbeat }: { heartbeat: NonNullable<DetectorRow["heartbeat"]> }) {
   const words = heartbeatWords(heartbeat)
   const traffic = trafficWords(heartbeat)
   const watchTime = heartbeat.watch?.watch_elapsed_seconds ?? null
@@ -249,7 +248,7 @@ export function DetectorPanel({ row, config, isLoading, editor, ...props }: Dete
   return (
     <PanelFrame {...props} title={<bdi>{name}</bdi>} isAddress={false} note={kindWords(row)} actions={editor ? <Actions row={row} editor={editor} /> : null}>
       <Reporting row={row} isLoading={isLoading} />
-      <Heartbeat row={row} />
+      {row.heartbeat ? <Heartbeat heartbeat={row.heartbeat} /> : null}
       <Warnings row={row} config={config} />
       <Trust row={row} config={config} />
       {isConfirming(row) ? (isAdmin ? <Waiting name={name} /> : null) : <LastReports key={name} name={name} />}

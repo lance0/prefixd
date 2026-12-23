@@ -207,6 +207,31 @@ describe("the details of a detector", () => {
 describe("detector heartbeats", () => {
   const watched = (own: Partial<SourceConfig> = {}) => source({ heartbeat_interval_seconds: 90, ...own })
 
+  it.each([
+    { controller: "current", watches: [] },
+    { controller: "legacy", watches: undefined },
+  ])("leaves the report-only view intact without watches on a $controller controller", async ({ watches }) => {
+    serveHealth(watches)
+    await open("/correlation?id=fastnetmon")
+
+    expect(details()).toHaveTextContent("Last report")
+    expect(screen.queryByText("Last heartbeat")).not.toBeInTheDocument()
+    expect(row("fastnetmon")).not.toHaveTextContent(/heartbeat/i)
+    expect(within(details()).queryByRole("region", { name: "Heartbeat" })).not.toBeInTheDocument()
+    expect(screen.getByText(/silence alone is no fault/)).toBeVisible()
+  })
+
+  it("keeps a configured watch visible when the first health read fails", async () => {
+    serve({ sources: { fastnetmon: watched() } })
+    controller.route("GET", "/v1/health/detail", () => failure(503))
+    await open("/correlation?id=fastnetmon")
+
+    expect(screen.getByText("Last heartbeat")).toBeInTheDocument()
+    expect(row("fastnetmon")).toHaveTextContent("Last heartbeat: Not known")
+    expect(heartbeatDetails()).toHaveTextContent("The controller's health could not be read or is old.")
+    expect(screen.queryByText(/silence alone is no fault/)).not.toBeInTheDocument()
+  })
+
   it("lists watched detectors that never called in and shows each heartbeat state next to the last report", async () => {
     serve({
       sources: {

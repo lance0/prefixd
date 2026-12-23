@@ -7,7 +7,7 @@ import { activityOf, detectorsOf, heartbeatOf, isConfirming, watchEvidenceOf, ty
 
 export interface DetectorRow extends Detector {
   activity: Activity
-  heartbeat: Heartbeat
+  heartbeat: Heartbeat | null
 }
 
 export interface Detectors {
@@ -37,13 +37,16 @@ export function useDetectors(config: CorrelationConfig): Detectors {
   const loading = health.data === undefined && !health.error
   const evidence = useMemo(() => watchEvidenceOf(health.data, isHealthCurrent, loading), [health.data, isHealthCurrent, loading])
 
-  const detectors = useMemo(() => {
+  const { detectors, showHeartbeats } = useMemo(() => {
     const watched = health.data && Array.isArray(health.data.detector_watches)
       ? health.data.detector_watches.flatMap((watch) => (typeof watch?.source === "string" ? [watch.source] : []))
       : []
     const reporting = [...(today?.events ?? []).map(({ source }) => source), ...(signals ?? []).map(({ source }) => source)]
 
-    return detectorsOf(config, reporting, watched)
+    const detectors = detectorsOf(config, reporting, watched)
+    const showHeartbeats = watched.length > 0 || detectors.some(({ settings }) => settings?.heartbeat_interval_seconds != null)
+
+    return { detectors, showHeartbeats }
   }, [config, today, signals, health.data])
 
   const seen = new Set(today?.events.map(({ source }) => source))
@@ -56,7 +59,7 @@ export function useDetectors(config: CorrelationConfig): Detectors {
     rows: detectors.map((detector) => ({
       ...detector,
       activity: activityOf(detector, reads, today?.start ?? 0),
-      heartbeat: heartbeatOf(detector, evidence),
+      heartbeat: showHeartbeats ? heartbeatOf(detector, evidence) : null,
     })),
     reports: today?.events,
     isCut: today?.has_more ?? false,
