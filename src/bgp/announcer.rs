@@ -1135,10 +1135,9 @@ impl FlowSpecMatchSupport {
         tcp_flags: true,
     };
 
-    /// Refuses, before any RPC, a rule with a component this speaker cannot
-    /// encode. Dropping the component instead would widen the rule.
-    pub fn require(self, nlri: &FlowSpecNlri) -> Result<()> {
-        for (present, supported, component) in [
+    /// Match components this speaker cannot encode for `nlri`, in rule order.
+    fn unsupported_components(self, nlri: &FlowSpecNlri) -> impl Iterator<Item = &'static str> {
+        [
             (
                 nlri.src_prefix.is_some(),
                 self.source_prefix,
@@ -1152,15 +1151,34 @@ impl FlowSpecMatchSupport {
                 "packet length",
             ),
             (nlri.tcp_flags.is_some(), self.tcp_flags, "TCP flags"),
-        ] {
-            if present && !supported {
-                return Err(crate::error::PrefixdError::InvalidRequest(format!(
-                    "the selected speaker cannot encode the {component} match"
-                )));
-            }
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .filter_map(|(present, supported, component)| (present && !supported).then_some(component))
     }
+
+    /// Refuses, before any RPC, a rule with a component this speaker cannot
+    /// encode. Dropping the component instead would widen the rule.
+    pub fn require(self, nlri: &FlowSpecNlri) -> Result<()> {
+        match self.unsupported_components(nlri).next() {
+            Some(component) => Err(unsupported_match_error(component)),
+            None => Ok(()),
+        }
+    }
+
+    /// Every refusal [`Self::require`] would report for `nlri`, in rule order.
+    pub(crate) fn unsupported_match_errors(
+        self,
+        nlri: &FlowSpecNlri,
+    ) -> impl Iterator<Item = PrefixdError> {
+        self.unsupported_components(nlri)
+            .map(unsupported_match_error)
+    }
+}
+
+fn unsupported_match_error(component: &str) -> PrefixdError {
+    PrefixdError::InvalidRequest(format!(
+        "the selected speaker cannot encode the {component} match"
+    ))
 }
 
 /// Observation availability, not the success of a recent read or rule delivery.
