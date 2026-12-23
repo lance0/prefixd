@@ -1,11 +1,12 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useSWRConfig, type ScopedMutator, type SWRResponse } from "swr"
 import { toast } from "@/components/ui/toast"
+import { RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 import { useAuth } from "@/hooks/use-auth"
 import { refreshConfiguration } from "@/hooks/use-api"
-import { reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"
+import { protectionLossSamplesText, reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"
 import { conflictReasonOf, type ConflictReason } from "@/lib/config-revision"
 
 export interface SaveFailure<T> {
@@ -44,6 +45,8 @@ export interface ConfigDraft<T> {
   retry: () => Promise<void>
   /** Loads the file from disk on the controller, then reads the result. */
   reload: () => Promise<void>
+  /** Confirmation dialog for a reload refused by protection loss; render once with the draft. */
+  protectionDialog: ReactNode
 }
 
 function asError<E>(cause: E): Error {
@@ -65,12 +68,12 @@ export function useReloadBoundary(run: () => void) {
 }
 
 /** Reloads the files on the controller, then rereads every section and settles the open drafts. */
-export async function reloadConfiguration(mutate: ScopedMutator): Promise<ReloadResponse> {
+export async function reloadConfiguration(mutate: ScopedMutator, confirmProtectionLoss?: string): Promise<ReloadResponse> {
   const announce = () => reloadListeners.forEach((run) => run())
   announce()
 
   try {
-    const outcome = await reloadConfig()
+    const outcome = await reloadConfig(confirmProtectionLoss !== undefined ? { confirmProtectionLoss } : undefined)
     await refreshConfiguration(mutate)
     await Promise.all([...drafts].map((settle) => settle(outcome)))
 
@@ -96,6 +99,7 @@ export function useConfigDraft<T extends { revision: string }>(
 ): ConfigDraft<T> {
   const { operator, refresh } = useAuth()
   const { mutate: mutateAll } = useSWRConfig()
+  const protection = useProtectionLossConfirmation()
   const [base, setBase] = useState<T | null>(null)
   const [refused, setRefused] = useState<ConflictReason | null>(null)
   const [problem, setProblem] = useState<Error | null>(null)
@@ -230,11 +234,22 @@ export function useConfigDraft<T extends { revision: string }>(
     setReading(true)
 
     try {
-      const status = reloadStatus(await reloadConfiguration(mutateAll))
+      await protection.run({
+        action: (confirmProtectionLoss) => reloadConfiguration(mutateAll, confirmProtectionLoss),
+        confirmLabel: "Confirm reload",
+        alternative: RELOAD_ALTERNATIVE,
+        onResult: (outcome) => {
+          const status = reloadStatus(outcome)
+          const description = status.protection ? protectionLossSamplesText(status.protection) : null
+          const options = description ? { description } : undefined
 
-      if (status.tone !== "ok") toast.warning(status.text)
-    } catch (error_) {
-      setProblem(new Error(reloadStatus(asError(error_)).text))
+          if (status.tone !== "ok") toast.warning(status.text, options)
+          else if (status.protection) toast.success(status.text, options)
+        },
+        onError: (error) => {
+          setProblem(new Error(reloadStatus(error).text))
+        },
+      })
     } finally {
       setReading(false)
     }
@@ -246,7 +261,7 @@ export function useConfigDraft<T extends { revision: string }>(
     conflict,
     unsupported,
     saveBlocked,
-    busy: saving || reading,
+    busy: saving || reading || protection.busy,
     problem: problem ?? (data ? error ?? null : null),
     savedUnread,
     maybeOwn,
@@ -256,5 +271,6 @@ export function useConfigDraft<T extends { revision: string }>(
     refuse: async (cause: unknown) => (await recordFailure(cause, false)).reason !== null,
     retry: async () => { await latest() },
     reload,
+    protectionDialog: protection.dialog,
   }
 }

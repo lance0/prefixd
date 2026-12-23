@@ -133,6 +133,39 @@ async fn health_detail_503_credential_outage_is_typed_and_secret_free() {
     assert_eq!(body["code"], "authentication_required", "{text}");
 }
 
+#[tokio::test]
+async fn protection_warnings_follow_persisted_rows_and_distinguish_unknown() {
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(state(repo.clone(), true));
+    let detail = || get(&app, "/v1/health/detail", None);
+    assert_eq!(detail().await.1["protection_warnings"], json!([]));
+    repo.insert_safelist("0.0.0.0/0", "seed", None)
+        .await
+        .unwrap();
+    let (_, body, text) = detail().await;
+    assert!(
+        body["protection_warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("1 customer"),
+        "{text}"
+    );
+    assert!(
+        get(&app, "/v1/health", None)
+            .await
+            .1
+            .get("protection_warnings")
+            .is_none()
+    );
+    repo.remove_safelist("0.0.0.0/0").await.unwrap();
+    assert_eq!(detail().await.1["protection_warnings"], json!([]));
+    repo.insert_safelist("broken", "seed", None).await.unwrap();
+    assert_eq!(
+        detail().await.1.get("protection_warnings"),
+        Some(&Value::Null)
+    );
+}
+
 /// The real binary: only `main` runs the startup gate.
 #[tokio::test]
 async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
@@ -146,6 +179,7 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     let mut settings = ctx.state.settings.clone();
     settings.http.listen = format!("127.0.0.1:{port}");
     settings.http.auth.mode = AuthMode::None;
+    settings.safelist.prefixes.push("203.0.113.0/24".into());
     let mut books = common::test_playbooks();
     books.playbooks[0].steps[0].ttl_seconds = 1900;
     let directory = tempfile::tempdir().unwrap();
@@ -163,7 +197,7 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
         .arg("--config")
         .arg(directory.path())
         .env("DATABASE_URL", &settings.storage.connection_string)
-        .stdout(std::process::Stdio::null())
+        .stdout(std::fs::File::create(directory.path().join("startup.log")).unwrap())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -183,6 +217,20 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     tokio::time::timeout(std::time::Duration::from_secs(60), ready)
         .await
         .expect("the controller became ready");
+    let logs = std::fs::read_to_string(directory.path().join("startup.log")).unwrap();
+    assert!(logs.contains("safelist covers all addresses of 1 customer"));
+    let detail = reqwest::get(format!("{base}/v1/health/detail"))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        detail["protection_warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("1 customer")
+    );
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))

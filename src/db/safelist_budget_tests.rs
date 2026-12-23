@@ -52,7 +52,7 @@ fn inventory() -> Inventory {
         "customers": [{
             "customer_id": "owner",
             "name": "Owner",
-            "prefixes": ["203.0.113.0/24", "2001:db8::/32"],
+            "prefixes": ["203.0.112.0/20", "2001:db8::/32"],
             "services": []
         }]
     }))
@@ -371,7 +371,8 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE")
+        // Let the coverage SELECT through; block the upsert itself.
+        sqlx::query("LOCK TABLE safelist IN SHARE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();
@@ -1822,4 +1823,253 @@ async fn safelist_delete_does_not_cancel_a_saved_withdrawal() {
             .unwrap();
     assert_eq!(remove_audit, 1);
     original_pool_settings(&single).await;
+}
+
+const RELOAD_ALERTING: &str = "destinations: []\n";
+
+fn reload_state(
+    pool: &PgPool,
+    speaker: Arc<FaultyBlackholes>,
+    running_inventory: Inventory,
+    disk_inventory: &Inventory,
+) -> (tempfile::TempDir, Arc<AppState>) {
+    let mut settings = settings();
+    settings.alerting = Default::default();
+    let books = include_str!("../../configs/playbooks.yaml");
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in [
+        ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
+        (
+            "inventory.yaml",
+            serde_saphyr::to_string(disk_inventory).unwrap(),
+        ),
+        ("playbooks.yaml", books.into()),
+        ("alerting.yaml", RELOAD_ALERTING.into()),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let state = AppState::new(
+        settings,
+        running_inventory,
+        Playbooks::from_yaml(books).unwrap(),
+        Arc::new(Repository::new(pool.clone())),
+        speaker,
+        dir.path().to_path_buf(),
+    )
+    .unwrap();
+    (dir, state)
+}
+
+async fn blocker_pid(blocker: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **blocker)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reload_blocked_on_safelist_does_not_hold_config_readers() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let inventory = inventory();
+    let (_dir, state) = reload_state(&single, speaker, inventory.clone(), &inventory);
+
+    let mut blocker = pool.begin().await.unwrap();
+    let pid = blocker_pid(&mut blocker).await;
+    sqlx::query("LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let mut reload = std::pin::pin!(state.reload_config());
+    tokio::select! {
+        result = &mut reload => panic!("reload never blocked on the safelist read: {result:?}"),
+        _ = wait_on_lock(&pool, pid, SAFELIST_APP, "%FROM safelist%") => {}
+    }
+
+    // A ban waits for the lifecycle turn. Config readers and alert queueing
+    // must still work, and health must answer with unknown coverage.
+    let app = router(&state);
+    let mut ban = std::pin::pin!(post_json(
+        &app,
+        "/v1/events",
+        json!({
+            "event_id": "queued-ban", "source": "detector-a", "timestamp": chrono::Utc::now(),
+            "victim_ip": "203.0.113.10", "vector": "udp_flood", "top_dst_ports": [53],
+            "pps": 50000, "confidence": 0.9
+        })
+    ));
+    assert!(state.mitigation_lock.try_lock().is_err());
+    assert!(futures_util::poll!(ban.as_mut()).is_pending());
+    let get = async |path: &'static str| {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for path in [
+            "/v1/config/inventory",
+            "/v1/config/playbooks",
+            "/v1/config/alerting",
+            "/v1/config/correlation",
+            "/v1/config/settings",
+        ] {
+            get(path).await;
+        }
+        let alerts = state.alerting.read().await;
+        alerts.notify(crate::alerting::Alert::test_alert());
+        assert_eq!(alerts.lock_notified().len(), 1);
+    })
+    .await
+    .expect("configuration or alert queue blocked by reload");
+
+    // The only connection is busy. Drive health's three-second observation
+    // deadline, then the rest of the five-second lifecycle read budget.
+    let mut health = std::pin::pin!(get("/v1/health/detail"));
+    tokio::time::pause();
+    assert!(futures_util::poll!(health.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(3001)).await;
+    let detail = tokio::time::timeout(Duration::from_millis(500), health)
+        .await
+        .expect("health waited for reload");
+    tokio::time::resume();
+    assert_eq!(detail.get("protection_warnings"), Some(&Value::Null));
+    assert!(futures_util::poll!(reload.as_mut()).is_pending());
+    assert!(futures_util::poll!(ban.as_mut()).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let result = futures_util::poll!(reload.as_mut());
+    tokio::time::resume();
+    assert!(
+        matches!(
+            result,
+            std::task::Poll::Ready(Err(crate::ReloadError::Internal(
+                PrefixdError::StorageUnavailable
+            )))
+        ),
+        "{result:?}"
+    );
+    blocker.rollback().await.unwrap();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), ban)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(body["mitigation_id"].is_string(), "{body}");
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn reload_reads_inventory_before_waiting_for_the_lifecycle_lock() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let inventory = inventory();
+    let (dir, state) = reload_state(&single, speaker, inventory.clone(), &inventory);
+
+    let held = state.mitigation_lock.lock().await;
+    std::fs::write(dir.path().join("inventory.yaml"), "customers: [\n").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), state.reload_config()).await;
+    drop(held);
+    match result {
+        Ok(Err(crate::ReloadError::Invalid { file, .. })) => {
+            assert_eq!(file, "inventory.yaml")
+        }
+        Ok(Ok(report)) => panic!("invalid inventory reloaded: {report:?}"),
+        Ok(Err(error)) => panic!("unexpected reload error: {error:?}"),
+        Err(_) => panic!("reload waited for the lifecycle lock before reading inventory.yaml"),
+    }
+    assert_eq!(
+        state.inventory.read().await.customers[0].prefixes,
+        inventory.customers[0].prefixes
+    );
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn reload_publishes_inventory_read_before_a_safelist_wait() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let approved = inventory();
+    let (dir, state) = reload_state(&single, speaker, Inventory::new(vec![]), &approved);
+
+    let mut blocker = pool.begin().await.unwrap();
+    let pid = blocker_pid(&mut blocker).await;
+    sqlx::query("LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let mut reload = std::pin::pin!(state.reload_config());
+    tokio::select! {
+        result = &mut reload => panic!("reload never blocked on the safelist read: {result:?}"),
+        _ = wait_on_lock(&pool, pid, SAFELIST_APP, "%FROM safelist%") => {}
+    }
+    // The reload already read inventory.yaml. Reopening it at publish would
+    // fail on this unparsable content instead of publishing the reviewed bytes.
+    std::fs::write(dir.path().join("inventory.yaml"), "customers: [\n").unwrap();
+
+    blocker.rollback().await.unwrap();
+    let report = reload
+        .await
+        .expect("reload publishes the inventory bytes read before the wait");
+    assert!(report.reloaded.contains(&"inventory".to_string()));
+    let live = state.inventory.read().await;
+    assert_eq!(live.customers.len(), 1);
+    assert_eq!(live.customers[0].customer_id, "owner");
+    assert_eq!(live.customers[0].prefixes, approved.customers[0].prefixes);
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn reload_answer_is_bounded_when_the_audit_log_is_locked() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let inventory = inventory();
+    let (_dir, state) = reload_state(&single, speaker, inventory.clone(), &inventory);
+    let app = router(&state);
+
+    let mut blocker = pool.begin().await.unwrap();
+    let pid = blocker_pid(&mut blocker).await;
+    sqlx::query("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(post_json(&app, "/v1/config/reload", json!({})));
+    tokio::select! {
+        result = &mut call => panic!("audit insert never blocked: {result:?}"),
+        _ = wait_on_lock(&pool, pid, SAFELIST_APP, "%INSERT INTO audit_log%") => {}
+    }
+    let (status, body) = match tokio::time::timeout(Duration::from_secs(3), &mut call).await {
+        Ok(answer) => answer,
+        Err(_) => panic!("reload answer waited on the locked audit_log"),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["reloaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "inventory"),
+        "{body}"
+    );
+    assert!(
+        logs.text().contains("configuration reload audit timed out"),
+        "{}",
+        logs.text()
+    );
+
+    // The cancelled write must return its session even before the blocker releases.
+    original_pool_settings(&single).await;
+    blocker.rollback().await.unwrap();
 }
