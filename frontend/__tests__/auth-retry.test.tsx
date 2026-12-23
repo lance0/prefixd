@@ -82,9 +82,11 @@ describe("auth check retry behavior", () => {
           <div>Protected</div>
         </RequireAuth>,
       )
+      const status = screen.getByRole("status")
+      expect(status).toBeEmptyDOMElement()
       await flush()
 
-      const status = screen.getByRole("status")
+      expect(screen.getByRole("status")).toBe(status)
       expect(status).toHaveTextContent(AUTH_CHECKING_MESSAGE)
       expect(within(status).getByText(AUTH_CHECKING_MESSAGE)).toHaveClass("sr-only")
       expect(status.parentElement!.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
