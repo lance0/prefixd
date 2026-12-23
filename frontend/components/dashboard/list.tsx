@@ -360,7 +360,7 @@ function extentWords(name: string, count: number, { hasMore, isFull }: Pick<List
  * these filters, not readable. Rows that could not be read again stay, and say so.
  */
 export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, refusal, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
-  const { isOld, hasMore, isFull, error, readAt, retry, loadMore, more } = list
+  const { isOld, hasMore, isFull, error, isStale, readAt, retry, loadMore, more } = list
   // That there was nothing for the filters from before says nothing about these ones.
   const rows = isOld && list.rows?.length === 0 ? undefined : list.rows
   const days = useDays(rows ?? NOTHING, timeOf)
@@ -380,14 +380,14 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
 
   return (
     <Card role="region" aria-label={name[0].toUpperCase() + name.slice(1)} aria-busy={isOld || undefined} className="@container gap-0 py-0">
-      {error && rows ? <div className="border-b px-4"><StaleState title={`The ${name} could not be read again.`} readAt={readAt} onRetry={retry} /></div> : null}
+      {isStale && rows ? <div className="border-b px-4"><StaleState title={`The ${name} could not be read again.`} readAt={readAt} onRetry={retry} /></div> : null}
       {!rows ? (error ? (
         <Message icon={TriangleAlert} isFailure title={`The ${name} could not be loaded`} action={<Button variant="outline" size="sm" onClick={retry}>Retry</Button>}>{failure(error)}</Message>
       ) : (
         <div role="status" aria-label={`Loading ${name}`} className="[animation:appear_0s_300ms_both]">
           {[0, 1, 2, 3, 4, 5, 6, 7].map((line) => <div key={line} className="flex h-12 items-center px-4 not-first:border-t"><Skeleton className="h-4 w-full" /></div>)}
         </div>
-      )) : rows.length === 0 ? (error ? (
+      )) : rows.length === 0 ? (isStale ? (
         <Message icon={Inbox} title={`No ${name} when they were last read`} action={onClear ? <Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button> : null}>There can be some by now.</Message>
       ) : onClear ? (
         <Message icon={SearchX} title={`No ${name} match these filters`} action={<Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button>}>There may be others outside of them.</Message>

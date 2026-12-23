@@ -155,7 +155,7 @@ export function useOverview(): OverviewData {
   // ponytail: the controller lists rules by when they were added, so one page cannot prove that none is missing. Ask by the time of the end once it can.
   const history = useMitigations({ status: ["expired", "withdrawn"], limit: ENDED_READ })
   const past = history.data?.mitigations ?? NO_ROWS
-  const endedIs = history.error ? "unknown" : !history.data ? "loading" : history.data.has_more ? "newest" : "known"
+  const endedIs = history.isOld ? "unknown" : !history.data ? "loading" : history.data.has_more ? "newest" : "known"
   const names = useNames()
   const { formatClock } = useTimeFormat()
   const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker }, health: detail } } = view

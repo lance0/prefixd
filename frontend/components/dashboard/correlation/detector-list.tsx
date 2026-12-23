@@ -50,7 +50,7 @@ interface DetectorListProps {
 }
 
 /** One line for each detector: whether it reports, and how much it counts. */
-export function DetectorList({ config, detectors: { rows, isLoading, isCut, reports, error, retry }, selected, onSelect, canEdit }: DetectorListProps) {
+export function DetectorList({ config, detectors: { rows, isLoading, isCut, reports, isOld, retry }, selected, onSelect, canEdit }: DetectorListProps) {
   const { formatMoment } = useTimeFormat()
   const reporting = rows.filter(({ activity }) => activity.isRecent).length
   const isSilenceKnown = rows.length > 0 && rows.every(({ activity }) => activity.count === 0)
@@ -62,18 +62,18 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
       <div className="flex min-h-12 flex-wrap items-center gap-x-1.5 border-b px-4 py-2">
         <p>
           {rows.length} {rows.length === 1 ? "detector" : "detectors"}
-          {reports && !isLoading && !error && (reporting > 0 || isSilenceKnown) ? <span className="text-muted-foreground">, {reporting === rows.length ? "all reported" : reporting === 0 ? "none reported" : `${reporting} reported`} in the last 24 hours</span> : null}
+          {reports && !isLoading && !isOld && (reporting > 0 || isSilenceKnown) ? <span className="text-muted-foreground">, {reporting === rows.length ? "all reported" : reporting === 0 ? "none reported" : `${reporting} reported`} in the last 24 hours</span> : null}
           {others > 0 ? <span className="text-muted-foreground">, {others} not set up</span> : null}
         </p>
       </div>
-      {error ? (
+      {isOld ? (
         <div role="status" className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b px-4 py-3">
           <p className="text-pretty"><strong className="font-medium text-warning">Not everything that the detectors reported could be read.</strong> So a detector that is not set up can be missing here.</p>
           <Button variant="outline" size="sm" onClick={retry}>Retry</Button>
         </div>
       ) : null}
       {rows.length === 0 ? (
-        <EmptyState title="No detectors" description={`None is set up${error ? "" : ", and none reported in the last 24 hours"}. A report of a new one counts with the default weight.${canEdit ? "" : " An admin can add detectors here."}`} />
+        <EmptyState title="No detectors" description={`None is set up${isOld ? "" : ", and none reported in the last 24 hours"}. A report of a new one counts with the default weight.${canEdit ? "" : " An admin can add detectors here."}`} />
       ) : (
         <div className="@container">
           <div aria-hidden="true" className={cn("hidden gap-x-4 px-4 pt-2.5 pb-1 text-xs text-muted-foreground @2xl:grid", COLUMNS)}>

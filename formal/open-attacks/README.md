@@ -50,6 +50,16 @@ them. The switch in parentheses removes one.
    deadline, if expiry did not have the row first. `SeeLateRenewal` shows this, and
    `RulesEnd` that the rule still ends. The rule stays locked until then. Expiry
    compares `updated_at`, so a renewal must write it.
+6. **Turning off a source is not a stored end (`stored end`).** A creates a
+   rule, B extends it, then B's source turns off. A's exact end finds the rule
+   through A's links, outside the usual selection. B no longer renews it, but
+   keeps its TTL. Only a stored end for B lets A cut that TTL short. An added
+   row or a paired unban counts, including one in the current decision.
+7. **Choose one report for the step (`latest stop`, `shortest ttl`, `event
+   order`).** Choose the latest receipt plus the action's age, then the
+   shortest TTL among ties, then the lowest event UUID. Use that TTL for both
+   the half-step check and the new deadline. Apply the lifetime cap to the
+   result. `RightHolder` checks the choice even when the deadlines agree.
 
 ### Limits that no guard removes
 
@@ -88,7 +98,7 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
 | No renewal after the attacks ended | `NotAfterEnd`: at the decision, an attack that lists the rule is open and no decision has ended it |
 | No renewal past the stop or the deadline, or while paused, deferred or withdrawing | `NotPastStop`, `WithinLifetime`, `NotPastDeadline`, `NotPaused`, `NotDeferred`, `NotWithdrawing` |
 | No renewal while safelisted, with the setting off, for a changed customer or playbook, or of a blackhole or a person's rule | `NotSafelisted`, `NotOff`, `NotChanged`, `NotManual` |
-| A renewal writes the smallest of three deadlines: one TTL from now, the stop, the lifetime | `RightDeadline`. It works out the stop from the ghost, not from the guards |
+| A renewal writes the smallest of three deadlines: one selected TTL from now, the stop, the lifetime | `RightDeadline` uses an independent comparison of the two reports. `RightHolder` checks the chosen ID in runs with `Witness` on |
 | An unban ends its own ban and, if its source names only the victim, the other ban of the same source. It changes no other attack, also when it lands late | `UnbanEndsIts`. It works out this set from the layout, not from the selection of the action |
 | No unban shortens or withdraws a rule that another open or `unknown` attack lists | `UnbanSpares` |
 | An unban leaves no renewable rule of its source behind when no other attack lists it | `NoneLeft` |
@@ -118,7 +128,9 @@ reached:
 | `SeeMixed`, `SeeAllThree` | One unban keeps one rule and ends another; one keeps, holds and withdraws |
 
 The properties do not trust the stored end. A ghost, `over`, records that a
-decision ended the attack, also when a control loses the write.
+decision must leave evidence of an end, even when a control loses the write.
+`Gone` also checks whether the source is off. Turning it back on must first
+store the ends.
 
 ## Guards
 
@@ -131,6 +143,8 @@ decision ended the attack, also when a control loses the write.
 | `safelist`, `setting`, `policy`, `kind` | `NotSafelisted`, `NotOff`, `NotChanged`, `NotManual` |
 | `turn`: a process that lost its turn, and has the old playbook, writes | `NotWithoutTurn`, `NotChanged` |
 | `step`: write the stop instead of one TTL | `RightDeadline` |
+| `latest stop`, `shortest ttl`: use the shortest TTL across all stops, or ignore TTL on a tie | `RightDeadline` |
+| `event order`: take the higher ID when both stop and TTL tie | `RightHolder` |
 | `rule lock`: a COMMIT that takes too long does not lock the rule | `LandsAsDecided` |
 | `check again`: trust the first read and skip every check after the lock | `NotAfterEnd`, `NotPastDeadline`, `NotPaused`, `NotDeferred`, `NotWithdrawing`, `NotSafelisted` |
 | `later`, `half`, `minimum` | `NeverShorter`, `Paced`, `Paced` |
@@ -147,6 +161,7 @@ decision ended the attack, also when a control loses the write.
 | `read again`: decide on the rules that were read before the locks | `ResultTable` |
 | `own rules`: decide only on the selection of today | `ResultTable` |
 | `last writer`: ignore a last writer without a stored end | `LastKeepsTTL` |
+| `stored end`: treat a disabled source as proof the last writer ended | `LastKeepsTTL` |
 | `kept ids`, `replay sets`: do not store the kept rules, or read the held ones from the present rules | `SameAnswer` |
 | `replay plans`, `replay ends`: decide a replay again, or end the attacks of today | `ReplayIdle`; for the first also `SameAnswer` |
 | `expiry` | `RulesEnd` |
@@ -205,7 +220,10 @@ pair. Rule 1 can also be a blackhole or a person's rule.
 
 The clock has whole steps: a TTL is 2, renewal starts with 1 left, and the age is 3. A
 running ban or unban takes no time. `later`, `half` and `minimum` need a finer clock
-with a TTL of 4. A new attack arrives at step 0 or 1. A failed ban without a rule can
+with a TTL of 4. `SecondTTL` defaults to 0 (use the first TTL). With one rule
+and one Alertmanager source the runner also checks TTLs 2 and 4 in both orders
+at age 7, and equal TTLs. Attack numbers stand for UUID order. A new attack
+arrives at step 0 or 1. A failed ban without a rule can
 be sent again up to step 4, and time goes on until the last deadline has passed.
 `Budget` limits operator changes, restarts and lost or failed commits together.
 Undoing a change is free.
@@ -221,14 +239,15 @@ Not modeled:
   [lease model](../leases/README.md); the speaker, and a late add or delete. `Expire`
   ends at the saved withdrawal; the [first model](../rule-ownership/README.md) covers
   the rest;
-- fence loss, except for one stale renewal; other POPs, except for their safelist
+- the interval before fence loss is detected (`StaleRenewal` starts after
+  detection); other POPs, except for their safelist
   entries; and the change between dry-run and enforced, which startup treats like
   an edited setting; and a setting or mode that is changed and changed back over two
   starts before one pass has finished;
 - the identity of a second POP, and the check of the mode of an attack;
 - the revision of a pause: a pause and a resume between the check of a ban and its
   write look like no pause;
-- a policy, TTL or age of its own for each holder or action, and how an attack past
+- different policies or ages per holder or action, and how an attack past
   its age is shown;
 - different hold times: each rule of an unban is held or not, for one step;
 - a target that an unban refuses, and a delete that fails and succeeds later;
@@ -253,16 +272,18 @@ The model cannot check these. They add to the bars of slice 2 in the ADR.
   section 5.
 - A rule and its link commit together. A link of an attack with a missing or `refused`
   answer protects the rule from another unban and never renews it.
-- A replay keeps the status, the three sets and the pending operation IDs after expiry,
-  a reclaimed or replaced rule and a retry, with real hold times, three writers and
-  different TTLs and ages.
+- A new-style replay keeps the status, the three sets and the pending operation
+  IDs after expiry, a reclaimed or replaced rule and a retry, with real hold
+  times, three writers and different TTLs and ages. Old and all-off records
+  retain ADR 036 replay semantics; the model checks only the new replay.
 - A renewal writes the deadline and `updated_at` together, without a speaker call or an
   audit entry. Tests cover a late COMMIT against a waiting expiry, and an unknown lease
   bound.
 
 ### Measured runs
 
-2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The bounded check took
+Before the 2026-12-23 shared-rule amendment, OpenJDK 21, four TLC workers,
+on a busy shared host. The bounded check took
 122 seconds. All 27 actions were reached, and each of the 45 guards has a control that
 fails or, for `old holder`, a run without it that holds. 78 expected failures were
 caught, witnesses and limits included. "Changes" is `Budget`. "Some" is the layouts
