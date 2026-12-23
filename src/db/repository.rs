@@ -4338,8 +4338,9 @@ impl RepositoryTrait for Repository {
         pop: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Vec<Mitigation>> {
-        let rows = sqlx::query_as::<_, MitigationRow>(
-            r#"
+        self.read_phase("expired_mitigation_inventory", async |db| {
+            let rows = sqlx::query_as::<_, MitigationRow>(
+                r#"
             SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
                    match_json, action_type, action_params_json, status,
                    created_at, updated_at, expires_at, withdrawn_at,
@@ -4352,12 +4353,14 @@ impl RepositoryTrait for Repository {
             WHERE status IN ('active', 'escalated') AND expires_at <= $1
               AND ($2::text IS NULL OR pop = $2)
             "#,
-        )
-        .bind(now)
-        .bind(pop)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(Mitigation::from_row).collect()
+            )
+            .bind(now)
+            .bind(pop)
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
+            rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
     }
 
     async fn insert_safelist(
@@ -5604,18 +5607,32 @@ impl RepositoryTrait for Repository {
     }
 
     async fn expire_signal_groups(&self) -> Result<()> {
-        let mut tx = self.write_transaction(3000, 4000).await?;
-        let expired = sqlx::query_as::<_, SignalGroupRow>(
-            "UPDATE signal_groups SET status = 'expired'
+        const OP: &str = "expire_signal_groups";
+        let (tx, expired) = self
+            .prepare_write(OP, false, "signal expiry timed out", async |db| {
+                let mut tx = db.write_transaction(3000, 4000).await?;
+                let expired = sqlx::query_as::<_, SignalGroupRow>(
+                    "UPDATE signal_groups SET status = 'expired'
              WHERE status = 'open' AND window_expires_at <= statement_timestamp()
              RETURNING *",
+                )
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(SignalGroup::try_from)
+                .collect::<Result<Vec<_>>>()?;
+                Ok((tx, expired))
+            })
+            .await?;
+        self.commit_prepared(
+            OP,
+            CommitContext::Batch {
+                count: expired.len(),
+            },
+            tx,
+            None,
         )
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(SignalGroup::try_from)
-        .collect::<Result<Vec<_>>>()?;
-        tx.commit().await?;
+        .await?;
         for group in expired {
             super::record_group_timeout(&group);
         }
@@ -5623,18 +5640,21 @@ impl RepositoryTrait for Repository {
     }
 
     async fn list_open_signal_groups(&self) -> Result<Vec<SignalGroup>> {
-        let rows: Vec<SignalGroupRow> = sqlx::query_as(
-            r#"
+        self.read_phase("list_open_signal_groups", async |db| {
+            let rows: Vec<SignalGroupRow> = sqlx::query_as(
+                r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
                    derived_confidence, source_count, status, corroboration_met,
                    primary_dimensions, playbook_name, pass_stamp
             FROM signal_groups
             WHERE status = 'open'
             "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(TryInto::try_into).collect()
+            )
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
+            rows.into_iter().map(TryInto::try_into).collect()
+        })
+        .await
     }
 
     async fn find_open_groups_by_dimensions(
@@ -5875,11 +5895,14 @@ impl RepositoryTrait for Repository {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::db::traits::CorroboratorSweepStats> {
-        // Two statements: one DELETE-RETURNING grouped by source for
-        // per-source attribution on the expired metric; another for
-        // attached rows (no source attribution — they aren't cache misses).
-        let unattached_rows: Vec<(String, i64)> = sqlx::query_as(
-            r#"
+        // Commit both deletes together. If the attached sweep stalls, the
+        // next pass can still count every unattached miss by source.
+        const OP: &str = "delete_expired_corroborating_signals";
+        let (tx, unattached_rows, attached) = self
+            .prepare_write(OP, false, "cache sweep timed out", async |db| {
+                let mut tx = db.write_transaction(3000, 4000).await?;
+                let unattached_rows: Vec<(String, i64)> = sqlx::query_as(
+                    r#"
             WITH deleted AS (
                 DELETE FROM corroborating_signals
                 WHERE expires_at <= $1
@@ -5888,12 +5911,12 @@ impl RepositoryTrait for Repository {
             )
             SELECT source, COUNT(*)::BIGINT AS n FROM deleted GROUP BY source
             "#,
-        )
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await?;
-        let attached: (i64,) = sqlx::query_as(
-            r#"
+                )
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await?;
+                let attached: (i64,) = sqlx::query_as(
+                    r#"
             WITH deleted AS (
                 DELETE FROM corroborating_signals
                 WHERE expires_at <= $1
@@ -5902,9 +5925,22 @@ impl RepositoryTrait for Repository {
             )
             SELECT COUNT(*) FROM deleted
             "#,
+                )
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                Ok((tx, unattached_rows, attached))
+            })
+            .await?;
+        let count = attached.0 + unattached_rows.iter().map(|(_, n)| n).sum::<i64>();
+        self.commit_prepared(
+            OP,
+            CommitContext::Batch {
+                count: count as usize,
+            },
+            tx,
+            None,
         )
-        .bind(now)
-        .fetch_one(&self.pool)
         .await?;
         let unattached_expired = unattached_rows
             .into_iter()
@@ -5956,22 +5992,25 @@ impl RepositoryTrait for Repository {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Vec<(String, u64)>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            r#"
+        self.read_phase("count_cached_corroborators_by_source", async |db| {
+            let rows: Vec<(String, i64)> = sqlx::query_as(
+                r#"
             SELECT source, COUNT(*)::BIGINT AS n
             FROM corroborating_signals
             WHERE expires_at > $1
               AND cardinality(attached_group_ids) = 0
             GROUP BY source
             "#,
-        )
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(source, n)| (source, n.max(0) as u64))
-            .collect())
+            )
+            .bind(now)
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(source, n)| (source, n.max(0) as u64))
+                .collect())
+        })
+        .await
     }
 
     async fn corroborator_source_activity(
