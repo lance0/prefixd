@@ -68,7 +68,7 @@ async function fetchLiveRules(): Promise<LiveRules> {
 const lastStates = new WeakMap<Mitigation, RuleState>()
 
 /** The same object as long as the state says the same, so that a row draws again only for a change. */
-function steadyState(mitigation: Mitigation, context: RuleStateContext): RuleState {
+export function steadyState(mitigation: Mitigation, context: RuleStateContext): RuleState {
   const found = ruleState(mitigation, context)
   const last = lastStates.get(mitigation)
 

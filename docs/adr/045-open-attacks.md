@@ -186,10 +186,12 @@ one that still runs after an hour. Hence the warning in section 7.
 
 The age is a hard stop for automatic work. A rule's stop is the latest of its
 holders' receipt times plus the age for its action, or `max_lifetime_seconds` if
-that comes first. No renewal passes it. A late retry of a failed ban is refused if
-its TTL would pass it. The attack itself closes at the longer of the two ages, so a
-discard that stopped after an hour stays visible. A person can still extend the rule
-by hand.
+that comes first. No renewal passes it. The stop is checked when a deadline is
+written: if the later holder then ends, the stop moves back, and the rule can
+outlive it by less than one TTL. A late retry of a failed ban is refused if its TTL
+would pass it. The attack itself closes at the longer of the two ages, so a discard
+that stopped after an hour stays visible. A person can still extend the rule by
+hand.
 
 `reports_end: true` under `sources` in `correlation.yaml` turns this on for one
 source. It works with correlation off.
@@ -214,12 +216,37 @@ earlier. It is written only if it is later than the present one and leaves at le
 the minimum TTL. Otherwise the rule keeps its deadline.
 
 **Order.** Controller turn, lifecycle lock, `automation_controls` row shared, rules
-by ID for update, events by ID shared. After the last wait, one statement reads the
-database clock and checks everything again: turn held, automation not paused,
-deadline not passed, no pending withdrawal, no deferral, a holder still open,
-setting on, not safelisted. The lifecycle lock also covers inventory and policy: the
-rule must have the same customer, and the enforced playbook must select the same
-match, action and rate for a holder. The signal gate is not asked again.
+by ID for update. After the last wait, one statement reads the database clock and
+checks everything again: turn held, automation not paused, deadline not passed, no
+pending withdrawal, no deferral, a holder still open, setting on, not safelisted. The
+lifecycle lock also covers inventory and policy: the rule must have the same customer,
+and the enforced playbook must select the same match, action and rate for a holder.
+The signal gate is not asked again.
+
+**A late COMMIT.** These promises hold for the moment of that statement. An end that
+was committed before it always wins, and every later renewal sees the end. The COMMIT
+can land later, also after the old deadline or a lost turn. It cannot set a deadline
+that the statement would not have allowed at its own time. The rule stays locked until
+then. The events do not, so an end does not wait for a renewal, and the COMMIT can land
+after it. A renewal also writes `updated_at`. An expiry that waited for the row then
+finds it changed and leaves the rule until its new deadline.
+
+**What remains:**
+
+- A renewal whose COMMIT was sent before an end was committed can land after it. The
+  deadline is at most one TTL step after the last check, so the rule ends at most one
+  step after the end. An unban that selects the rule waits for its lock and is not
+  affected.
+- A ban whose COMMIT of a new rule is still in flight when its unban decides creates
+  that rule afterward. The attack has ended, so the rule is never renewed.
+- A safelist entry from another POP does not wait for this controller's lifecycle
+  lock. It misses a ban whose event is not yet visible when its statement starts, also
+  if that event commits before the entry. The attack can open, but no rule is renewed
+  while the entry exists. If it is removed before the deadline, renewal goes on.
+- The same holds for a ban insert that is in flight while its setting is turned off
+  and on again.
+- Two withdrawals by people, the first with its COMMIT still in flight, can each see
+  the rule of the other as live. The attack then stays shown as open without a rule.
 
 **Never renewed:** a blackhole, a rule a person created, a rule with `deferred_by`,
 and a rule past its deadline. Renewal is its own write. The extension of today
@@ -232,7 +259,7 @@ next successful read.
 
 | | What a deadline means at the speaker |
 | --- | --- |
-| Leased (rustbgpd) | One lease covers all rules of the controller. In a database outage renewal of the lease stops one lease after the latest stored deadline, and the speaker removes the rules within one more. A longer rule can therefore keep a shorter one installed, as in [ADR 003](003-fail-open-ttl.md) |
+| Leased (rustbgpd) | One lease covers all rules of the controller. In a database outage its renewal stops one margin after the latest deadline of the owner that the controller has observed. The margin is the larger of the lease and the reconciliation interval plus a third of the lease ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)). The speaker removes the rules within one more lease plus its RIB queue lag. A longer rule can therefore keep a shorter one installed. The observed deadline can be one from before a deferral, for example at a standby that could not read the lower one ([ADR 036](036-unban-hold.md#5-bounds)). It is never later than a deadline that the rule once had, so never past its stop at that time |
 | Unleased (all GoBGP rules) | Nothing. If prefixd stops, the rule stays until prefixd returns and removes it, also past the maximum age |
 
 **Load.** Each check first finishes withdrawals and expiries, then renews up to 100
@@ -243,13 +270,20 @@ leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
 
 ### 6. Two attacks on one rule
 
-An unban first ends its attacks. Then, in the same transaction and after locking the
-rules, it decides on each rule it selects today, and on each other rule those
-attacks hold that the same source created:
+An unban reads its rules, then takes the lock of its ID and the rules by ID. While it
+waits, a COMMIT can link one more rule. With all locks held, a new statement therefore
+reads the selection and the linked rules again. If there is a rule that is not locked,
+the unban rolls back and starts over, because rules are locked in the order of their
+IDs. All attempts share the time limit of today. If it runs out before the COMMIT is
+sent, nothing is stored. The answer is then a retryable `503`.
+
+The unban then ends its attacks. In the same transaction it decides on each rule it
+selects today, and on each other rule those attacks hold that the same source created:
 
 - **Kept**, with its deadline, if another open or `unknown` attack lists it. A rule
-  outside today's selection is also kept unless its last writer has a stored end,
-  so no other report loses its TTL. The new answer is `rule_kept`.
+  outside today's selection is also kept unless its last writer has a stored end, so
+  the report that wrote it last keeps its TTL. An earlier report with a longer TTL can
+  lose the rest of it, as today. The new answer is `rule_kept`.
 - **Withdrawn or held** under [ADR 036](036-unban-hold.md) otherwise, as today.
 
 | Attacks end | Result |
@@ -261,7 +295,12 @@ attacks hold that the same source created:
 A source without the setting holds nothing, as today. One unban can keep, hold and
 withdraw different rules. It stores the kept ones in a new `unban_kept_ids`, beside
 the two sets of today, so a replay gives the same answer whatever holds the rules by
-then. `rule_kept` is the answer only if nothing was held or withdrawn.
+then. The status of a replay comes from the three stored sets and is fixed. Today it
+can change while a withdrawal finishes: under ADR 036 a replay of `unban_deferred`
+answers `withdrawn` once the rule has ended or a new ban has reclaimed it. A replay
+changes no attack and starts no new work. It retries the deletes that are pending, so
+an error can be followed by a success.
+`rule_kept` is the answer only if nothing was held or withdrawn.
 
 ### 7. What an operator sees
 
@@ -340,25 +379,33 @@ retry and a playbook TTL above it. The age only closes attacks for display. Bars
 - A dashboard save keeps the setting. Check and health show it for every source.
 - The one-way migration runs on a filled 034 database; its lock time is recorded.
 
-**2. Keep live rules alive.** Sections 5 and 6, the stop and `attack.ending`. Before it merges, a
-TLA+ model under `formal/` must pass, with two attacks, rules and sources, pause,
-restart, a safelist entry and an unknown commit. No rule may be renewed after its
-end, stop or deadline, and no unban may shorten or withdraw a rule that an open or
-`unknown` attack lists. Removing any one guard must fail the model. Bars:
+**2. Keep live rules alive.** Sections 5 and 6, the stop and `attack.ending`. Before it
+merges, the [TLA+ model](../../formal/open-attacks/README.md) must pass (`just
+check-open-attacks`, and `just check-open-attacks-deep` for larger bounds), with two
+attacks, rules and sources, pause, restart, a safelist entry and an unknown commit.
+No rule may be renewed after its end, stop or deadline, and no unban may shorten or
+withdraw a rule that an open or `unknown` attack lists. Removing any one guard must
+fail the model. Bars:
 
 - One ban with TTL 120 keeps one rule for 1900 seconds: at most one write per half
   TTL, no audit entry, no add or delete.
 - An unban, withdrawal, pause, safelist entry, setting or inventory change, or lost
   turn that commits while a renewal waits for a lock wins.
+- A renewal whose COMMIT lands after the old deadline, before the expiry check has the
+  row, keeps its rule until the new deadline, and the rule then ends. If an end commits
+  while that COMMIT is in flight, the rule ends within one TTL step of the end.
+- An unban that waits for a COMMIT that adds a rule decides on the new set. When its
+  time runs out before the COMMIT is sent, it stores nothing and answers `503`.
 - Each row of section 6 gives its result, also with a hold, a source without the
   setting and a restart in between.
 - B extends the rule of A and prefixd stops before the answer of B is written. An end
   of A leaves the deadline alone, also with a shorter hold. A late answer of B does
   not reopen B after its own end.
 - One unban that keeps, holds and withdraws gives the same answer on replay, also
-  after the holders change.
-- No automatic deadline passes the stop, and the warning comes first. An expired,
-  deferred or manual rule and a blackhole never move.
+  after the holders change, a held rule ends or a new ban reclaims it.
+- No automatic write sets a deadline past the stop, and the warning comes first. A
+  renewal never moves an expired, deferred or manual rule or a blackhole. A new ban can
+  still extend an expired rule that is not yet swept, as today.
 - A database loss right after a commit, a stale read and a lost lease end each
   leased rule within the bound of section 5. A test records what GoBGP keeps.
 - The supported load holds with synchronized deadlines, a slow repair pass and a
