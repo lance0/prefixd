@@ -1,13 +1,13 @@
 "use client"
 
-import { useCallback, useState } from "react"
 import Link from "next/link"
 import { Card } from "@/components/ui/card"
-import { useIsLate } from "@/hooks/use-data-freshness"
+import { useEverySecond } from "@/hooks/use-controller-now"
 import type { OverviewData } from "@/hooks/use-overview"
 import { useSWR } from "@/hooks/use-swr"
 import * as api from "@/lib/api"
 import type { EventsResponse, HealthResponse } from "@/lib/api"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 import { Ready } from "./parts"
 
 const REFRESH = 5_000
@@ -15,25 +15,18 @@ const SPEAKER_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/referenc
 const DETECTOR_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/README.md#start-by-task"
 const DRY_RUN_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/cookbook/dry-run-rollout.md"
 const LINK = "shrink-0 rounded-sm underline underline-offset-4 hover:text-foreground"
-const hasReport = (page: EventsResponse) => page.events.length > 0
+/** Polls until a report is stored. Outside of the hook, since a new function restarts the timer. */
+const untilReport = (latest?: { value: EventsResponse }) => (latest && latest.value.events.length > 0 ? 0 : REFRESH)
 
-/** One configuration answer with its receipt time; an error or an old answer is no answer. */
-function useSetupRead<T>(key: string, read: () => Promise<T>, enabled: boolean, done?: (value: T) => boolean) {
-  const [stopped, setStopped] = useState(false)
-  const refreshInterval = useCallback(
-    (latest: { value: T } | undefined) => (stopped || (latest !== undefined && done?.(latest.value)) ? 0 : REFRESH),
-    [done, stopped],
-  )
+/** One answer; a failed or an old one is no answer. */
+function useSetupRead<T>(key: string, read: () => Promise<T>, enabled: boolean, refreshInterval: number | ((latest?: { value: T }) => number) = REFRESH) {
   const { data, error, isLoading } = useSWR(
     enabled ? key : null,
     async () => ({ value: await read(), receivedAt: performance.now() }),
-    {
-      refreshInterval,
-      revalidateOnFocus: !stopped,
-      onSuccess: (latest) => { if (done?.(latest.value)) setStopped(true) },
-    },
+    { refreshInterval },
   )
-  const isOld = useIsLate(key, () => data ? performance.now() - data.receivedAt : Number.POSITIVE_INFINITY)
+  // Without the short time other views give a cached answer: an old one could show a finished step as open.
+  const isOld = useEverySecond(() => (data && performance.now() - data.receivedAt <= STALE_AFTER_MS ? 0 : 1)) === 1
 
   return enabled && data && !error && !isLoading && !isOld ? data.value : undefined
 }
@@ -79,7 +72,7 @@ export function setupLines(health: HealthResponse, totalCustomers: number): Line
 /** Quiet Overview and Live: the setup steps until a report is stored, otherwise the ready list. */
 export function Setup({ data }: { data: OverviewData }) {
   const health = data.health
-  const reports = useSetupRead("setup-reports", () => api.getEvents({ limit: 1 }), true, hasReport)
+  const reports = useSetupRead("setup-reports", () => api.getEvents({ limit: 1 }), true, untilReport)
   const applies = data.status === "current" && data.rules.length === 0 && reports?.events.length === 0 && healthKnown(health)
   const inventory = useSetupRead("setup-inventory", api.getConfigInventory, applies)
 

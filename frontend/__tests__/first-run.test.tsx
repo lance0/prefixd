@@ -119,7 +119,7 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
     expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
   })
 
-  it("stops asking for reports after one is stored", async () => {
+  it("stops polling for reports after one is stored", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
 
     try {
@@ -127,12 +127,11 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
       await open(view)
       await ready()
       const asked = () => controller.calls("GET", "/v1/events").filter((request) => request.query.toString() === "limit=1").length
+      // The timer that started before the first answer still asks once.
+      await act(() => vi.advanceTimersByTimeAsync(6_000))
       const count = asked()
       expect(count).toBeGreaterThan(0)
       await act(() => vi.advanceTimersByTimeAsync(60_000))
-      expect(asked()).toBe(count)
-      window.dispatchEvent(new Event("focus"))
-      await act(async () => { await Promise.resolve() })
       expect(asked()).toBe(count)
     } finally {
       vi.useRealTimers()
@@ -181,6 +180,27 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
       await ready()
       expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("never shows an old answer after a return to the tab", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const visibility = vi.spyOn(document, "visibilityState", "get")
+
+    try {
+      await open(view)
+      await setup()
+      controller.route("GET", "/v1/events", ({ query }) => query.toString() === "limit=1" ? deferred<Response>().promise : list("events", events))
+      visibility.mockReturnValue("hidden")
+      document.dispatchEvent(new Event("visibilitychange"))
+      await act(() => vi.advanceTimersByTimeAsync(20_000))
+      visibility.mockReturnValue("visible")
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")) })
+      await act(() => vi.advanceTimersByTimeAsync(1_000))
+      expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
+    } finally {
+      visibility.mockRestore()
       vi.useRealTimers()
     }
   })
