@@ -336,6 +336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
+  tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
+  rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
+  install contract checks that a newer tarball's units equal those at the tag,
+  and the deployment guide directs local unit changes to drop-ins.
 - **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
   `prefixdctl mitigations get` prints the detail API's `export_evidence` in
   words: when it was read, how many Established sessions have the rule in their
