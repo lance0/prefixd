@@ -195,8 +195,12 @@ are final. Without results, retry transport failures, `408`, `429` (wait
 `retry_after_seconds`) and `502`/`503`/`504`, not other `4xx` responses.
 Follow [webhook retry rules](generic-webhook.md#delivery-and-retries) with
 the same active `AlarmID`. `attack_already_ended` is a success without a rule.
-Use a fresh `AlarmID` per attack. Keep the channel on the destination-IP host
-policy: a source-keyed or outgoing alarm has no `IP_dst` and stores nothing.
+Use a fresh `AlarmID` per attack.
+
+**Attach the channel only to a policy for incoming traffic.** The payload has no
+direction, so prefixd can't tell an outgoing alarm from an incoming one. An alarm
+without `IP_dst` stores nothing, but an outgoing alarm whose `IP_dst` is in your
+inventory can create a rule for that address.
 
 ## 4. Preview and send the sample
 
