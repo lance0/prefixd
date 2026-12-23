@@ -81,7 +81,7 @@ async fn fail_owner_lookups(ctx: &TestContext, first: &str, second: &str) {
         "ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
          CREATE FUNCTION fail_owner_lookup() RETURNS SETOF withdrawal_requests_real LANGUAGE plpgsql AS $$ \
          BEGIN \
-           IF EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 743 AND objid = 9) THEN \
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 743 AND objid = 9 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) THEN \
              RAISE EXCEPTION '{second}'; \
            END IF; \
            PERFORM pg_advisory_lock(743, 9); \
@@ -181,7 +181,7 @@ async fn wait_for_lock_waiter(pool: &PgPool, query: &str) {
     let waiting = async {
         loop {
             let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid() LIMIT 1",
+                "SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid() AND datname = current_database() LIMIT 1",
             )
             .bind(query)
             .fetch_optional(pool)

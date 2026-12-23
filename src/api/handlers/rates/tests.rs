@@ -405,7 +405,8 @@ async fn readers_that_wait_share_one_read_and_its_failure() {
     let reads = async || -> i64 {
         sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT source, victim_ip%'",
+             WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT source, victim_ip%'
+               AND datname = current_database()",
         )
         .fetch_one(&pool)
         .await

@@ -4,7 +4,9 @@ use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecWriter};
 use crate::config::{
     AuthMode, BgpMode, BlackholeConfig, Inventory, OperationMode, Playbooks, Settings,
 };
-use crate::db::turn_tests::{configure_synchronous_standby, wait_backend_gone, wait_sync_rep};
+use crate::db::turn_tests::{
+    configure_synchronous_standby, postgres_own, wait_backend_gone, wait_sync_rep,
+};
 use crate::domain::{
     ActionParams, ActionType, AttackVector, BlackholeRule, MatchCriteria, Mitigation,
     MitigationIntent, WithdrawalRequest,
@@ -867,10 +869,11 @@ async fn safelist_failing_speaker_stops_after_first_completion_and_reconciles_th
 
 #[tokio::test]
 async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
+    // Changes synchronous_standby_names for the whole server; keep its own server.
     let _metrics = METRICS_TEST_LOCK.lock().await;
     // Lost COMMIT reply for the safelist upsert: durable entry, unknown log, no sweep.
     {
-        let (_container, pool) = postgres().await;
+        let (_container, pool) = postgres_own().await;
         let single = lifecycle_pool(&pool, SAFELIST_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = state(&single, speaker.clone());
@@ -944,7 +947,7 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
     }
     // Fence loss before the upsert commits: 503 and no entry or sweep.
     {
-        let (_container, pool) = postgres().await;
+        let (_container, pool) = postgres_own().await;
         let single = lifecycle_pool(&pool, SAFELIST_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = state(&single, speaker.clone());
@@ -1289,8 +1292,9 @@ async fn safelist_leaves_rule_with_another_active_owner() {
 
 #[tokio::test]
 async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_errors() {
+    // Changes synchronous_standby_names for the whole server; keep its own server.
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let (_container, pool) = postgres().await;
+    let (_container, pool) = postgres_own().await;
     let single = lifecycle_pool(&pool, SAFELIST_APP).await;
     let speaker = Arc::new(FaultyBlackholes::default());
     let state = state(&single, speaker.clone());

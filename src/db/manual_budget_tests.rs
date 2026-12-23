@@ -5,7 +5,7 @@ use super::*;
 use crate::bgp::{FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
 use crate::db::turn_tests::{
-    configure_synchronous_standby, lock_waiter, wait_backend_gone, wait_sync_rep,
+    configure_synchronous_standby, lock_waiter, postgres_own, wait_backend_gone, wait_sync_rep,
 };
 use crate::observability::metrics::{GUARDRAIL_REJECTIONS, METRICS_TEST_LOCK};
 use axum::Router;
@@ -420,7 +420,8 @@ async fn wait_manual_lock(pool: &PgPool) {
         loop {
             let blocked: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE application_name = $1 AND wait_event_type = 'Lock')",
+                 WHERE application_name = $1 AND wait_event_type = 'Lock'
+                   AND datname = current_database())",
             )
             .bind(MANUAL_APP)
             .fetch_one(pool)
@@ -1115,11 +1116,12 @@ async fn manual_blackhole_reserve_lets_the_post_add_audit_finish() {
 
 #[tokio::test]
 async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
+    // Changes synchronous_standby_names for the whole server; keep its own server.
     let _metrics = METRICS_TEST_LOCK.lock().await;
 
     // COMMIT held past the budget is not canceled and is acknowledged once.
     {
-        let (_container, pool) = postgres().await;
+        let (_container, pool) = postgres_own().await;
         let single = lifecycle_pool(&pool, MANUAL_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = manual_state(&single, speaker.clone(), manual_settings());
@@ -1176,7 +1178,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
 
     // A lost reply after the COMMIT landed leaves the row durable and logs unknown.
     {
-        let (_container, pool) = postgres().await;
+        let (_container, pool) = postgres_own().await;
         let single = lifecycle_pool(&pool, MANUAL_APP).await;
         configure_synchronous_standby(
             &pool,
@@ -1253,7 +1255,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
 
     // A lost reply for a rolled-back COMMIT leaves no row or audit.
     {
-        let (_container, pool) = postgres().await;
+        let (_container, pool) = postgres_own().await;
         let single = lifecycle_pool(&pool, MANUAL_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = manual_state(&single, speaker.clone(), manual_settings());
@@ -1320,7 +1322,8 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
 
 #[tokio::test]
 async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let single = lifecycle_pool(&pool, MANUAL_APP).await;
     let speaker = Arc::new(FaultyBlackholes::default());
     let state = manual_state(&single, speaker.clone(), manual_settings());

@@ -1705,7 +1705,7 @@ mod commit {
             .unwrap();
         let gone = async {
             while sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND datname = current_database())",
             )
             .bind(backend)
             .fetch_one(pool)

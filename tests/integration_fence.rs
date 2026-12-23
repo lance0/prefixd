@@ -184,7 +184,8 @@ async fn fence_holder(ctx: &TestContext, owner: &str) -> Option<i32> {
     let key = fence_lock_key(owner) as u64;
     sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted \
-         AND objsubid = 1 AND classid::bigint = $1 AND objid::bigint = $2",
+         AND objsubid = 1 AND classid::bigint = $1 AND objid::bigint = $2 \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
     )
     .bind((key >> 32) as i64)
     .bind((key & 0xffff_ffff) as i64)
