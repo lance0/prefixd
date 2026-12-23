@@ -9,6 +9,7 @@ enum Op {
     Ban(u64),
     Incoming(u64),
     OutgoingEnd(u64),
+    SynEnd(u64),
     Pair(&'static str),
     Unban(u64),
     Fire(u64),
@@ -69,8 +70,31 @@ fn sequence(seed: u64) -> Vec<Step> {
             (1, Resolve(a)),
             (1, Resolve(a)),
         ],
-        6 => vec![(1, FailBan), (1, Restart), (3479, Retry), (121, Sweep)],
-        7 => vec![(1, FailBan), (3481 + draw(119) as i64, Retry)],
+        6 => vec![
+            (1, FailBan),
+            (1, Restart),
+            (3479, Retry),
+            (121, Sweep),
+            // Only the ID selects this UDP rule, not the SYN vector.
+            (1, Ban(a)),
+            (1, SynEnd(a)),
+        ],
+        7 => vec![
+            (1, FailBan),
+            (3481 + draw(119) as i64, Retry),
+            (1, Ban(a)),
+            (1, Ban(b)),
+            // The failed operator delete ends both attacks. The first
+            // attack's ID must still find the original pending request.
+            (
+                1,
+                Withdraw {
+                    index: 0,
+                    fail: true,
+                },
+            ),
+            (1, SynEnd(a)),
+        ],
         _ => vec![
             (1, Ban(a)),
             (1, Unban(a)),
@@ -310,7 +334,13 @@ impl<'a> Run<'a> {
                 body["source"] = json!(source);
                 event(body).await
             }
-            Unban(id) => event(report(&id.to_string(), "unban")).await,
+            Unban(id) | SynEnd(id) => {
+                let mut body = report(&id.to_string(), "unban");
+                if matches!(op, SynEnd(_)) {
+                    body["vector"] = json!("syn_flood");
+                }
+                event(body).await
+            }
             Anonymous => {
                 let mut body = from(OTHER, "", "ban");
                 body["event_id"] = Value::Null;
@@ -420,7 +450,7 @@ impl<'a> Run<'a> {
                 }
             }
             Sources(_) => anyhow::ensure!(status.is_success(), "source update: {status} {answer}"),
-            Unban(id) | OutgoingEnd(id) | Resolve(id) if status.is_success() => {
+            Unban(id) | OutgoingEnd(id) | SynEnd(id) | Resolve(id) if status.is_success() => {
                 let (source, end) = if matches!(op, Resolve(_)) {
                     (OTHER, &answer["results"][0])
                 } else {
