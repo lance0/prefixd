@@ -395,6 +395,82 @@ async fn configured_safelist_precedes_promotion_even_after_failed_import() {
 }
 
 #[tokio::test]
+async fn takeover_waits_for_open_safelist_delete_and_does_not_reimport() {
+    let ctx = TestContext::new().await;
+    let poll = Duration::from_millis(200);
+    let list = vec![EXEMPT.to_string()];
+    let mut active = configured(&ctx, true, SLOW, SLOW, &list).await;
+    let owner = binding(&ctx).await.owner();
+    assert!(active.fence.is_active());
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+
+    let standby = configured(&ctx, true, poll, SLOW, &list).await;
+    assert!(!standby.fence.is_active());
+    assert_eq!(standby.state.settings.safelist.prefixes, list);
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+
+    // A deletion still open when the leader releases the fence.
+    let mut open = ctx.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM safelist WHERE prefix = $1")
+        .bind(EXEMPT)
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    let audit = prefixd::observability::AuditEntry::safelist_removed(EXEMPT, "operator", None);
+    sqlx::query(
+        "INSERT INTO audit_log (audit_id, timestamp, schema_version, actor_type, actor_id,
+         action, target_type, target_id, details_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(audit.audit_id)
+    .bind(audit.timestamp)
+    .bind(audit.schema_version as i32)
+    .bind(audit.actor_type.as_str())
+    .bind(&audit.actor_id)
+    .bind(&audit.action)
+    .bind(&audit.target_type)
+    .bind(&audit.target_id)
+    .bind(serde_json::to_string(&audit.details).unwrap())
+    .execute(&mut *open)
+    .await
+    .unwrap();
+
+    active.task.take().unwrap().abort();
+    let waiting = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_locks
+                 WHERE locktype = 'relation'
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                   AND relation = 'safelist'::regclass
+                   AND mode = 'ShareRowExclusiveLock'
+                   AND NOT granted",
+            )
+            .fetch_optional(&ctx.pool)
+            .await
+            .unwrap()
+            {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("promotion did not wait for the safelist table lock");
+    assert_eq!(fence_holder(&ctx, &owner).await, Some(waiting));
+    assert!(!standby.fence.is_active());
+    assert_eq!(standby.readiness().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(standby.ingest().await, StatusCode::SERVICE_UNAVAILABLE);
+
+    open.commit().await.unwrap();
+    standby.wait_until(true, Duration::from_secs(8)).await;
+    assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert_eq!(standby.ingest().await, StatusCode::ACCEPTED);
+    assert!(standby.mutations() > 0);
+}
+
+#[tokio::test]
 async fn failed_initial_import_never_serves_a_partial_safelist() {
     let ctx = TestContext::new().await;
     let key = fence_lock_key(&binding(&ctx).await.owner());
