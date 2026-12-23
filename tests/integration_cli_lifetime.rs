@@ -1535,6 +1535,12 @@ async fn cli_human_output_claims_stored_intent_never_delivery() {
         stdout.contains(&format!("Status:         active ({INTENT})\n")),
         "{stdout}"
     );
+    assert!(
+        stdout.contains(
+            "Export:         unavailable (this controller did not report export evidence)\n"
+        ),
+        "{stdout}"
+    );
 
     let (code, stdout, stderr) = run_cli(&api, &["mitigations", "get", DRY_RUN]).await;
     assert_eq!(code, Some(0), "{stderr}");
@@ -1542,6 +1548,7 @@ async fn cli_human_output_claims_stored_intent_never_delivery() {
         stdout.contains(&format!("Status:         active ({DRY})\n")),
         "{stdout}"
     );
+    assert!(!stdout.contains("Export:"), "{stdout}");
 
     for args in [
         &["status"][..],
@@ -1598,4 +1605,105 @@ async fn cli_human_output_claims_stored_intent_never_delivery() {
         server.abort();
         let _ = server.await;
     }
+}
+
+#[tokio::test]
+async fn cli_mitigations_get_words_export_evidence_and_keeps_unknown_json() {
+    const OBSERVED: &str = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
+    const UNKNOWN: &str = "01936b8e-7c4d-7000-8000-000000000099";
+    let observed_evidence = serde_json::json!({
+        "status": "observed", "historical": false,
+        "observed_at": "2026-10-20T12:00:00Z",
+        "peers": [
+            {"peer_address": "192.0.2.10", "disposition": "committed", "reason": "",
+             "explain_code": "", "detail": "", "advertised_path_id": 0},
+            {"peer_address": "192.0.2.11", "disposition": "withheld",
+             "reason": "export_policy\u{1b}[31m", "explain_code": "policy_denied",
+             "detail": "export policy denied this route", "advertised_path_id": 0},
+            {"peer_address": "2001:db8::12", "disposition": "pending",
+             "reason": "not_yet_committed", "explain_code": "",
+             "detail": "", "advertised_path_id": 0}
+        ],
+        "not_established_peers": [{"peer_address": "192.0.2.13", "state": "active"}],
+        "counts": {"committed": 1, "withheld": 1, "pending": 1},
+        "warning": null, "error": null,
+        "future_field": {"kept": ["as", "sent"]}
+    });
+    let unknown_evidence = serde_json::json!({
+        "status": "future_status", "historical": false, "observed_at": null,
+        "peers": [], "not_established_peers": null,
+        "counts": {"committed": 0, "withheld": 0, "pending": 0},
+        "warning": null, "error": null, "future_field": true
+    });
+    let row = |id: &str, evidence: &serde_json::Value| {
+        serde_json::json!({
+            "mitigation_id": id, "status": "active", "customer_id": null,
+            "victim_ip": "203.0.113.10", "dst_prefix": "203.0.113.10/32",
+            "vector": "udp_flood", "action_type": "discard", "rate_bps": null,
+            "origin_mode": "enforced",
+            "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
+            "scope_hash": "scope", "export_evidence": evidence
+        })
+    };
+    let observed_row = row(OBSERVED, &observed_evidence);
+    let unknown_row = row(UNKNOWN, &unknown_evidence);
+    let app = status_fixture("enforced", serde_json::json!(2))
+        .route(
+            &format!("/v1/mitigations/{OBSERVED}"),
+            get(move || async move { Json(observed_row) }),
+        )
+        .route(
+            &format!("/v1/mitigations/{UNKNOWN}"),
+            get(move || async move { Json(unknown_row) }),
+        );
+    let (api, server) = serve_fixture(app).await;
+
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "get", OBSERVED]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(
+            "Export:         the rule is in the outgoing table (Adj-RIB-Out) of 1 of 3 Established peers, read at 2026-10-20T12:00:00Z\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  Peer 192.0.2.11: withheld, reason export_policy\\u{1b}[31m, explain code policy_denied: export policy denied this route\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  Peer 2001:db8::12: pending, reason not_yet_committed\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  Peer 192.0.2.13: not Established (active); sent nothing\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains('\u{1b}'), "{stdout}");
+    assert!(!stdout.to_lowercase().contains("install"), "{stdout}");
+    assert!(!stdout.to_lowercase().contains("enforc"), "{stdout}");
+
+    let (code, stdout, stderr) =
+        run_cli(&api, &["--format", "json", "mitigations", "get", OBSERVED]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["export_evidence"], observed_evidence);
+
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "get", UNKNOWN]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Export:         unrecognized export evidence status \"future_status\"\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.to_lowercase().contains("not exported"), "{stdout}");
+
+    let (code, stdout, stderr) =
+        run_cli(&api, &["--format", "json", "mitigations", "get", UNKNOWN]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["export_evidence"], unknown_evidence);
+
+    server.abort();
+    let _ = server.await;
 }

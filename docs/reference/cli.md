@@ -747,12 +747,47 @@ failing the command. In JSON, `mitigations list`
 returns the [decision summary](api.md#get-mitigation) and `mitigations get`
 adds the recorded correlation snapshot.
 
+When the detail response carries `export_evidence`, `get` prints an `Export:`
+line before the rule fields. It names when reconciliation read the
+speaker's per-peer export, how many Established peers have the rule in their
+outgoing BGP table (Adj-RIB-Out), and one indented line for every peer that
+does not, with its disposition, reason and detail. Configured peers without an
+Established session are listed as sent nothing. Committed means the speaker
+placed the route in that peer's Adj-RIB-Out, not that a router received,
+installed or enforces it.
+
+The line distinguishes states instead of treating missing information as an
+empty peer list: `not_observed` says no reconciliation pass has read export
+evidence yet; `historical` says the retained evidence is not current until a
+fresh complete read; `unsupported` says this speaker does not report per-peer
+export (rustbgpd does, GoBGP does not); `error` says export is unknown; and
+`no_local_route` says the speaker holds no local route, which reconciliation
+re-adds. When a failed FlowSpec refresh retains the last complete read's peer
+rows, `get` prints `At the last complete read, <time>, the rule was in the
+outgoing table (Adj-RIB-Out) of X of Y Established peers`, counting `X` from
+the committed rows rather than the API's zeroed `counts`, before the peers
+that did not have the rule. A failed blackhole read with no retained rows
+names the attempted read time instead and prints no last-complete-read line.
+Configured peers without an Established session are omitted in the
+non-historical error state because they come from a separate session read.
+Historical evidence that also failed keeps the historical heading and the
+last-complete-read count from its retained rows. An unrecognized status from a
+newer controller is printed as unrecognized without failing the command.
+Output from the API is escaped for terminal display like other CLI text.
+`-f json` keeps `export_evidence` exactly as the API sent it, including unknown
+values and added fields, and leaves exit codes unchanged. Older controllers
+that omit the field print `Export:         unavailable (this controller did not
+report export evidence)` for an active non-dry-run rule; dry-run and terminal
+rows omit the line. A null field prints `Export:         unavailable (the
+controller sent no export evidence)`.
+
 ```bash
 prefixdctl mitigations get <id>
 
 # Example output:
 # Mitigation ID:  01936b8e-7c4d-7000-8000-000000000001
 # Status:         active (active intent; not confirmed by the router)
+# Export:         the rule is in the outgoing table (Adj-RIB-Out) of 1 of 1 Established peers, read at 2026-01-18T10:31:00Z
 # Victim IP:      203.0.113.10/32
 # Vector:         udp_flood
 # Action:         police

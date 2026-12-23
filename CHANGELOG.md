@@ -336,6 +336,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
+  `prefixdctl mitigations get` prints the detail API's `export_evidence` in
+  words: when it was read, how many Established sessions have the rule in their
+  outgoing table, and each session that does not with its reason. No evidence
+  yet, historical evidence and a speaker that does not report export have
+  separate texts. `-f json` keeps the field as sent, including values this CLI
+  does not recognize.
 - **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
   The new cookbook recipe follows one detector report through the rule, speaker
   and peer export evidence, extension, confirmed withdrawal, audit, address
