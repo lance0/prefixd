@@ -50,6 +50,33 @@ Read from the vendor's latest documentation on 2026-12-22 and re-checked 2026-12
   [Vector normalization](#vector-normalization).
 - The sample's `time` is Unix seconds; prefixd expects RFC 3339 `timestamp`, so it is unmapped and receipt time is used.
 
+## Detector liveness
+
+This recipe is a ban-only anomaly receiver, not a periodic sender. The Webhook action
+is a Response action, not a scheduled task; this recipe adds it to **When an anomaly is
+detected…** and leaves the expiry panel empty. **Periodic Execution** repeats an action
+every 5 seconds for Packet Sensor, Packet Filter, Sensor Cluster and Filter Cluster, or
+every 5–60 seconds for Flow Sensor, only while an anomaly is active. **Manual
+Execution** runs the action only from Reports » Tools » Anomalies. Neither runs on a
+quiet network. See [Response actions and
+Webhook](https://docs.andrisoft.com/wanguard/latest/Configuration__Network__Policy__Response.html#webhook)
+and [Attributes &
+Tokens](https://docs.andrisoft.com/wanguard/latest/Appendix_4__Conditional_Parameters__Dynamic_Parameters.html).
+An anomaly notification, periodic anomaly refresh or manual execution is not proof that
+Wanguard or its sensors are healthy, and does not refresh a watch: [attack reports never
+refresh a heartbeat watch](../../reference/api.md#detector-heartbeat).
+
+The `X-Wanguard-Signature` HMAC authenticates this webhook adapter only. The heartbeat
+endpoint requires a source-bound ingest bearer token (see [Detector
+heartbeat](../../reference/api.md#detector-heartbeat)); the Wanguard signature cannot
+authenticate there. To watch Wanguard liveness, a separate scheduler must check actual
+Wanguard service or sensor/feed evidence and send `POST /v1/detectors/heartbeat` with
+that token and the watch settings in [Detector
+heartbeats](../../reference/configuration.md#detector-heartbeats). A cron POST on its
+own proves only that cron runs. Wanguard's Webhook body carries no counter age, so leave
+`heartbeat_traffic` off. When no independent check of Wanguard exists, leave the
+heartbeat watch off and use Wanguard's own monitoring.
+
 ## 1. Start in dry-run
 
 Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading

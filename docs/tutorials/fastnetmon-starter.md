@@ -28,7 +28,7 @@ docker compose up -d fastnetmon
 ```
 
 - The second `compose-bootstrap.sh` asks you to choose a dashboard password. It
-  also writes FastNetMon's token, which can only post events as `fastnetmon`,
+  also writes FastNetMon's token, bound to the `fastnetmon` source,
   to `.prefixd/fastnetmon.token`. FastNetMon can't start before that file
   exists.
 - The last command builds a small image: FastNetMon's official one plus
@@ -134,6 +134,43 @@ the mirror and connect it with the
 you already run FastNetMon: it can post to this dry-run controller at
 `http://<this machine>`, over a network you trust.
 
+## Monitor the collector
+
+This optional exercise needs controller and dashboard images with detector
+heartbeats. The kit stays in dry-run. Use a private evaluation machine with
+rootful Docker: the companion shares FastNetMon's network and PID namespaces,
+reads a root-only token and sends HTTP over the kit network.
+
+1. In **Detectors**, edit `fastnetmon`, set **Longest gap (seconds)** to `90`,
+   review and save. Leave **Expects traffic counters** off for the quiet demo.
+   For a steady feed, check it and set `FASTNETMON_COUNTER=netflow` or
+   `FASTNETMON_COUNTER=sflow` in `.env`.
+2. In a fresh demo, run `cp lab/interop/configs/fastnetmon.conf .prefixd/`
+   and add `FASTNETMON_CONF=./.prefixd/fastnetmon.conf` to `.env`. If a custom
+   copy already exists, use that instead. In the copy replace `prometheus = off`
+   with the [three loopback settings](../how-to/detectors/fastnetmon.md#choose-what-to-watch).
+   Do not publish port 9209.
+3. Copy the kit grant and start both services together. Recreating FastNetMon
+   loses its ban list. Repeat this step after replacing the collector or token
+   so the companion joins the new namespaces and reads the new file.
+
+   ```bash
+   sudo install -o root -g root -m 0400 .prefixd/fastnetmon.token .prefixd/heartbeat.token
+   docker compose --profile rustbgpd --profile heartbeat up -d --force-recreate fastnetmon fastnetmon-heartbeat
+   docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl status < .prefixd/cli.token
+   ```
+
+Allow a timer cycle for startup. The companion checks PID 1 and the same
+loopback metrics as the [host timer](../how-to/detectors/fastnetmon.md#check-results).
+It has separate temporary counter state. Stopping FastNetMon also stops
+the companion. Check that the watch turns silent after the gap, then start
+both again as above.
+
+To return to the default kit, clear the traffic checkbox and gap and save.
+Run `docker compose --profile rustbgpd --profile heartbeat rm -sfv fastnetmon-heartbeat`
+and `sudo rm .prefixd/heartbeat.token`. Keep `.prefixd/fastnetmon.token`:
+the ban hook still needs it.
+
 ## Blackhole or FlowSpec?
 
 FastNetMon Community can announce a blackhole route by itself, and that is often
@@ -175,7 +212,7 @@ edited files, [remove the kit](#remove-everything) and set up the real thing:
 ## Remove everything
 
 ```bash
-docker compose down --volumes --rmi local
+docker compose --profile rustbgpd --profile heartbeat down --volumes --rmi local
 rm -rf .env .prefixd
 ```
 

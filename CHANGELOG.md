@@ -371,6 +371,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   show receipt and traffic ages. Doctor fails on silent detectors or stale
   traffic. Prometheus counts watches by state. Missing beats do not trigger
   alerts or change rules.
+  The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
+  checks the collector and optionally tracks NetFlow or sFlow progress.
+  [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
+  notification path without sending attack reports.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification
