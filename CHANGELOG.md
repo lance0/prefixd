@@ -336,6 +336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
+  tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
+  rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
+  install contract checks that a newer tarball's units equal those at the tag,
+  and the deployment guide directs local unit changes to drop-ins.
 - **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
   The new cookbook recipe follows one detector report through the rule, speaker
   and peer export evidence, extension, confirmed withdrawal, audit, address

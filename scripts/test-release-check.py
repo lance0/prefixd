@@ -58,17 +58,19 @@ if args[:3] == ["buildx", "imagetools", "create"]:
         with open(os.environ["TEST_LOG"], "a") as log:
             log.write(" ".join(args[3:]) + "\n")
 elif args[:3] == ["buildx", "imagetools", "inspect"]:
+    version = os.environ.get("TEST_VERSION", "1.2.3")
     if "{{json .Image}}" in args:
         print(json.dumps({f"linux/{a}": {"os": "linux", "architecture": a, "config": {"Labels": {
-            "org.opencontainers.image.version": "1.2.3", "org.opencontainers.image.revision": "c"*40
+            "org.opencontainers.image.version": version, "org.opencontainers.image.revision": "c"*40
         }}} for a in ("amd64", "arm64")}))
     else:
         print(json.dumps(images[args[3]]))
 elif args[:2] == ["image", "inspect"]:
-    print("c" * 40 if ".revision" in args[-1] else "1.2.3")
+    print("c" * 40 if ".revision" in args[-1] else os.environ.get("TEST_VERSION", "1.2.3"))
 elif args[0] == "run":
     name = "prefixdctl" if "prefixdctl" in args else "prefixd"
-    print({"--version": name + " 1.2.3", "-u": "999"}.get(args[-1], "container"))
+    version = os.environ.get("TEST_VERSION", "1.2.3")
+    print({"--version": name + " " + version, "-u": "999"}.get(args[-1], "container"))
 elif args[0] == "port":
     print("127.0.0.1:1")
 else:
@@ -286,6 +288,7 @@ class FakeDockerTests(unittest.TestCase):
                 "GITHUB_REPOSITORY": "example/prefixd",
                 "TEST_IMAGES": json.dumps(self.images),
                 "TEST_LOG": str(self.root / "log"),
+                **getattr(self, "extra_env", {}),
             },
             text=True,
             capture_output=True,
@@ -359,9 +362,98 @@ class JoinImageTests(FakeDockerTests):
         self.refused(self.join(self.AMD64, self.ARM64), f"expected {self.JOINED}")
 
 
+class TarballTests(FakeDockerTests):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        self.script = self.repo / "scripts/release-tarball.sh"
+        self.script.write_bytes(SCRIPT.with_name("release-tarball.sh").read_bytes())
+        (self.repo / "LICENSE").write_text("license text\n")
+        units = self.repo / "dist/systemd"
+        (units / "prefixd.service.d").mkdir(parents=True)
+        (units / "rustbgpd.service.d").mkdir(parents=True)
+        self.units = {}
+        for rel, text in (
+            ("prefixd.service", "[Unit]\nDescription=prefixd\n"),
+            ("prefixd.service.d/gobgp.conf", "[Service]\nUser=prefixd\n"),
+            ("rustbgpd.service.d/prefixd.conf", "[Service]\nStateDirectoryMode=0700\n"),
+        ):
+            path = units / rel
+            path.write_text(text)
+            path.chmod(0o644)
+            self.units[f"systemd/{rel}"] = text
+        self.bins = self.root / "target"
+        self.bins.mkdir()
+        self.programs = {}
+        for name in ("prefixd", "prefixdctl"):
+            path = self.bins / name
+            text = f"#!/bin/sh\necho {name}\n"
+            path.write_text(text)
+            path.chmod(0o755)
+            self.programs[name] = text
+        self.out = self.root / "out/prefixd-linux-amd64.tar.gz"
+
+    def build(self):
+        return subprocess.run(
+            ["bash", str(self.script), str(self.bins), str(self.out)],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_archive_tree_modes_and_contents(self):
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.out) as tar:
+            members = {member.name: member for member in tar.getmembers()}
+            expected = {
+                "prefixd",
+                "prefixdctl",
+                "LICENSE",
+                "systemd",
+                "systemd/prefixd.service",
+                *self.units,
+                "systemd/prefixd.service.d",
+                "systemd/rustbgpd.service.d",
+            }
+            self.assertEqual(set(members), expected)
+            for directory in ("systemd", "systemd/prefixd.service.d", "systemd/rustbgpd.service.d"):
+                self.assertTrue(members[directory].isdir(), directory)
+                self.assertEqual(members[directory].mode, 0o755, directory)
+            for name in ("prefixd", "prefixdctl"):
+                self.assertEqual(members[name].mode, 0o755, name)
+                self.assertEqual(
+                    tar.extractfile(members[name]).read().decode(), self.programs[name]
+                )
+            self.assertEqual(members["LICENSE"].mode, 0o644)
+            for name, text in self.units.items():
+                self.assertEqual(members[name].mode, 0o644, name)
+                self.assertEqual(tar.extractfile(members[name]).read().decode(), text)
+            for member in members.values():
+                self.assertEqual(
+                    (member.uid, member.gid, member.uname, member.gname),
+                    (0, 0, "", ""),
+                    member.name,
+                )
+
+    def test_missing_units_fail_the_build(self):
+        (self.repo / "dist/systemd/prefixd.service").unlink()
+        result = self.build()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("missing release unit: dist/systemd/prefixd.service", result.stderr)
+        self.assertFalse(self.out.exists())
+
+
 class InstallContractTests(FakeDockerTests):
     DIGEST = f"sha256:{'d' * 64}"
     COMMIT = "c" * 40
+    UNITS = (
+        ("prefixd.service", "[Unit]\nDescription=prefixd\n"),
+        ("prefixd.service.d/gobgp.conf", "[Service]\nUser=prefixd\n"),
+        ("rustbgpd.service.d/prefixd.conf", "[Service]\nStateDirectoryMode=0700\n"),
+    )
 
     def setUp(self):
         super().setUp()
@@ -371,38 +463,37 @@ class InstallContractTests(FakeDockerTests):
         self.executable(
             self.bin / "gh",
             "#!/usr/bin/env python3\n"
-            "import sys\n"
-            'if sys.argv[1:2] == ["api"]:\n'
-            f'    print("{self.COMMIT}")\n'
+            "import json, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            'if args[:1] == ["api"]:\n'
+            "    url = args[1]\n"
+            '    if "/commits/refs/tags/" in url:\n'
+            f'        print("{self.COMMIT}")\n'
+            '    elif "/git/trees/" in url:\n'
+            '        fixture = json.loads(Path(os.environ["TEST_TAG_UNITS"]).read_text())\n'
+            '        jq = args[args.index("--jq") + 1]\n'
+            '        sys.exit(subprocess.run(["jq", "-r", jq], input=json.dumps(fixture),\n'
+            "            text=True).returncode)\n"
+            '    elif "/git/blobs/" in url:\n'
+            '        fixture = json.loads(Path(os.environ["TEST_TAG_UNITS"]).read_text())\n'
+            '        sys.stdout.write(fixture["blobs"][url.rsplit("/", 1)[1]])\n'
+            "    else:\n"
+            '        print("example/prefixd")\n'
             "else:\n"
             '    print("example/prefixd")\n',
         )
+        self.tag_units = self.root / "tag-units.json"
+        self.extra_env = {"TEST_TAG_UNITS": str(self.tag_units), "TEST_VERSION": "1.2.3"}
+        self.write_tag_units(dict(self.UNITS))
         self.assets = self.root / "assets"
         self.assets.mkdir()
-        for architecture, machine in (("amd64", "x86_64"), ("arm64", "aarch64")):
-            # Each tarball's programs run only on their own architecture.
-            with tarfile.open(self.assets / f"prefixd-linux-{architecture}.tar.gz", "w:gz") as tar:
-                for name in ("prefixd", "prefixdctl"):
-                    program = self.root / name
-                    self.executable(
-                        program,
-                        f'#!/bin/sh\n[ "$(uname -m)" = {machine} ] && echo "{name} 1.2.3"\n',
-                    )
-                    tar.add(program, name)
         (self.assets / "prefixd-sbom.cdx.json").write_text('{"bomFormat": "CycloneDX"}')
         repos = (REPO, f"{REPO}-dashboard")
         (self.assets / "image-digests.txt").write_text(
             "".join(f"{repo} {self.DIGEST}\n" for repo in repos)
         )
-        artifacts = {
-            name: "sha256:" + hashlib.sha256((self.assets / name).read_bytes()).hexdigest()
-            for name in (
-                "prefixd-linux-amd64.tar.gz",
-                "prefixd-linux-arm64.tar.gz",
-                "prefixd-sbom.cdx.json",
-            )
-        }
-        manifest = {
+        self.base_manifest = {
             "schema": "prefixd.release-manifest/v1",
             "release": {
                 "repository": "lance0/prefixd",
@@ -425,7 +516,7 @@ class InstallContractTests(FakeDockerTests):
                 },
             },
             "platforms": ["linux/amd64", "linux/arm64"],
-            "artifacts": artifacts,
+            "artifacts": {},
             "speaker": {
                 "rustbgpd": {
                     "minimum_version": "0.88.0",
@@ -434,14 +525,57 @@ class InstallContractTests(FakeDockerTests):
             },
             "upgrades": [],
         }
+        self.images = {}
+        self.write_release("v1.2.3", dict(self.UNITS))
+
+    def write_tag_units(self, units):
+        tree = []
+        blobs = {}
+        for number, (rel, content) in enumerate(units.items()):
+            sha = f"{number:040x}"
+            blobs[sha] = content
+            tree.append({"type": "blob", "path": f"dist/systemd/{rel}", "sha": sha})
+        tree.append({"type": "tree", "path": "dist/systemd", "sha": "0" * 40})
+        self.tag_units.write_text(json.dumps({"tree": tree, "blobs": blobs}))
+
+    def write_release(self, tag, units):
+        version = tag[1:]
+        for architecture, machine in (("amd64", "x86_64"), ("arm64", "aarch64")):
+            # Each tarball's programs run only on their own architecture.
+            with tarfile.open(self.assets / f"prefixd-linux-{architecture}.tar.gz", "w:gz") as tar:
+                for name in ("prefixd", "prefixdctl"):
+                    program = self.root / f"{name}-{architecture}"
+                    self.executable(
+                        program,
+                        f'#!/bin/sh\n[ "$(uname -m)" = {machine} ] && echo "{name} {version}"\n',
+                    )
+                    tar.add(program, name)
+                for rel, content in units.items():
+                    staged = self.root / "staged-units" / rel
+                    staged.parent.mkdir(parents=True, exist_ok=True)
+                    staged.write_text(content)
+                    staged.chmod(0o644)
+                    tar.add(staged, f"systemd/{rel}")
+        manifest = json.loads(json.dumps(self.base_manifest))
+        manifest["release"]["version"] = version
+        manifest["release"]["tag"] = tag
+        manifest["artifacts"] = {
+            name: "sha256:" + hashlib.sha256((self.assets / name).read_bytes()).hexdigest()
+            for name in (
+                "prefixd-linux-amd64.tar.gz",
+                "prefixd-linux-arm64.tar.gz",
+                "prefixd-sbom.cdx.json",
+            )
+        }
         (self.assets / "prefixd-release-manifest.json").write_text(json.dumps(manifest))
         (self.assets / "prefixd-release-manifest.sigstore.json").write_text("{}\n")
         self.checksum()
-        self.images = {
-            f"{repo}{reference}": index(self.DIGEST, "amd64", "arm64")
-            for repo in repos
-            for reference in (":1.2.3", ":1.2", f"@{self.DIGEST}")
-        }
+        minor = ".".join(version.split(".")[:2])
+        for repo in (REPO, f"{REPO}-dashboard"):
+            for reference in (f":{version}", f":{minor}", f"@{self.DIGEST}"):
+                self.images[f"{repo}{reference}"] = index(self.DIGEST, "amd64", "arm64")
+        self.extra_env["TEST_VERSION"] = version
+        self.tag = tag
 
     def checksum(self):
         (self.assets / "SHA256SUMS").write_text(
@@ -453,7 +587,7 @@ class InstallContractTests(FakeDockerTests):
 
     def contract(self, machine):
         with unittest.mock.patch.dict(os.environ, {"TEST_MACHINE": machine}):
-            return self.run_script("release-install-contract.sh", "v1.2.3", str(self.assets))
+            return self.run_script("release-install-contract.sh", self.tag, str(self.assets))
 
     def test_each_architecture_runs_its_own_tarball(self):
         for machine, architecture in (("x86_64", "amd64"), ("aarch64", "arm64")):
@@ -461,6 +595,27 @@ class InstallContractTests(FakeDockerTests):
                 result = self.contract(machine)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"ok: {architecture} tarball binaries run", result.stdout)
+                self.assertIn(f"ok: {architecture} tarball units match {self.tag}", result.stdout)
+
+    def test_tarball_without_units_fails_after_v0_30_0(self):
+        self.write_release("v0.30.1", {})
+        self.refused(self.contract("x86_64"), "has no systemd/ units")
+
+    def test_tarball_without_units_is_accepted_through_v0_30_0(self):
+        self.write_release("v0.30.0", {})
+        result = self.contract("x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("tarball units", result.stdout)
+
+    def test_units_must_equal_the_tag(self):
+        changed = dict(self.UNITS)
+        changed["prefixd.service"] += "# changed\n"
+        self.write_release("v1.2.3", changed)
+        self.refused(self.contract("x86_64"), "units differ from dist/systemd at the tag")
+
+    def test_tag_without_units_fails_after_v0_30_0(self):
+        self.write_tag_units({})
+        self.refused(self.contract("x86_64"), "has no dist/systemd units in the tag")
 
     def test_missing_arm64_tarball_fails_on_both_architectures(self):
         (self.assets / "prefixd-linux-arm64.tar.gz").unlink()
