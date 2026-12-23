@@ -255,6 +255,25 @@ pub enum PlaybookAction {
     Blackhole,
 }
 
+/// The actions a rule of a multi-rule step may take. Blackhole is a step of
+/// its own.
+#[derive(utoipa::ToSchema)]
+#[schema(rename_all = "lowercase")]
+pub(crate) enum PlaybookRuleAction {
+    Police,
+    Discard,
+}
+
+impl PlaybookRuleAction {
+    fn from_action(action: PlaybookAction) -> Option<Self> {
+        match action {
+            PlaybookAction::Police => Some(Self::Police),
+            PlaybookAction::Discard => Some(Self::Discard),
+            PlaybookAction::Blackhole => None,
+        }
+    }
+}
+
 impl PlaybookAction {
     fn flowspec(self, rate_bps: Option<u64>) -> FlowSpecAction {
         FlowSpecAction {
@@ -276,6 +295,7 @@ impl PlaybookAction {
 pub struct PlaybookRule {
     #[serde(rename = "match")]
     pub match_criteria: PlaybookRuleMatch,
+    #[schema(value_type = PlaybookRuleAction)]
     pub action: PlaybookAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_bps: Option<u64>,
@@ -385,7 +405,7 @@ impl PlaybookRule {
     }
 
     fn check(&self) -> std::result::Result<(), String> {
-        if self.action == PlaybookAction::Blackhole {
+        if PlaybookRuleAction::from_action(self.action).is_none() {
             return Err("a rule cannot blackhole; a blackhole is a step of its own".into());
         }
         self.flowspec_action()
