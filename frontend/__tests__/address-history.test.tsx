@@ -31,7 +31,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/ip/203.0.113.10/history", ({ query }) => {
     const limit = Number(query.get("limit"))
 
-    return json({ ip: "203.0.113.10", customer: { customer_id: "c", name: "Example Hosting", policy_profile: "strict" }, service: { service_id: "s", name: "DNS" }, events: events.slice(0, limit), mitigations: rules.slice(0, limit) })
+    return json({ ip: "203.0.113.10", customer: { customer_id: "c", name: "Example Hosting" }, service: { service_id: "s", name: "DNS" }, events: events.slice(0, limit), mitigations: rules.slice(0, limit) })
   })
   controller.route("GET", "/v1/events", () => json({ events: [], count: 0, has_more: false, next_cursor: null }))
   serveLive(() => rules.filter(({ status }) => status === "active"))
@@ -58,7 +58,7 @@ describe("One address", () => {
     expect(itemIds()).not.toContain("rule-120")
     expect(screen.getByText("The newest 101 entries. There can be older ones.")).toBeInTheDocument()
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("203.0.113.10")
-    expect(screen.getByText("DNS · Example Hosting · Policy strict")).toBeInTheDocument()
+    expect(screen.getByText("DNS · Example Hosting")).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole("button", { name: "Load more" }))
     await waitFor(() => expect(itemIds()).toHaveLength(152))

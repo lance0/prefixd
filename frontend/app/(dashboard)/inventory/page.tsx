@@ -29,12 +29,9 @@ function CustomerSection({ customer, defaultOpen }: { customer: ConfigCustomer; 
           {open ? <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" /> : <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />}
           <h2 className="truncate text-sm font-semibold">{customer.name}</h2>
         </button>
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <Tag>{customer.policy_profile}</Tag>
-          <span className="text-muted-foreground tabular-nums">
-            {customer.services.length} services · {totalAssets} IPs
-          </span>
-        </div>
+        <span className="text-sm text-muted-foreground tabular-nums">
+          {customer.services.length} services · {totalAssets} IPs
+        </span>
         <div className="flex w-full flex-wrap items-center gap-2 pl-6 text-xs">
           <Link href={`/mitigations?ip=${customer.customer_id}`} className="inline-flex min-h-6 items-center rounded-sm font-mono text-muted-foreground hover:text-foreground hover:underline">
             {customer.customer_id}
@@ -96,8 +93,6 @@ export default function InventoryPage() {
       if (c.customer_id.toLowerCase().includes(q)) return true
 
       if (c.name.toLowerCase().includes(q)) return true
-
-      if (c.policy_profile.toLowerCase().includes(q)) return true
 
       if (c.prefixes.some((p) => p.includes(q))) return true
 

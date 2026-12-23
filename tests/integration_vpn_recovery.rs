@@ -14,7 +14,7 @@ use prefixd::{
     AppState,
     api::create_test_router,
     bgp::{DaemonHealthObserver, FlowSpecReader, check_vpn_startup},
-    config::{BgpMode, Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings},
+    config::{BgpMode, Customer, Inventory, OperationMode, Playbooks, Settings},
     db::{Repository, RepositoryTrait},
     domain::{FlowSpecRule, Mitigation, MitigationStatus, SpeakerTarget, mitigation_rule},
     scheduler::ReconciliationLoop,
@@ -44,7 +44,6 @@ fn inventory() -> Inventory {
         customer_id: "recovery-owner".into(),
         name: "Recovery owner".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8:100::/48".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }])
 }
