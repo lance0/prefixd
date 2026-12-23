@@ -55,6 +55,7 @@ fmt:
 # ruff.toml; uvx fetches the pinned ruff.
 python:
     python3 scripts/test-compose-bootstrap.py
+    python3 scripts/test-fastnetmon-heartbeat.py
     python3 scripts/test-release-check.py
     python3 scripts/test-release-manifest.py
     python3 scripts/test-restore-result.py
