@@ -65,7 +65,7 @@ Each token has a name, one scope and optional bindings:
 
 | Scope | Reaches |
 |-------|---------|
-| `ingest` | Only `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except `GET /v1/auth/me` and `GET /v1/ws/feed`, which answer any token with 401, and public routes, which need no credential. |
+| `ingest` | Only `POST /v1/detectors/heartbeat`, `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except `GET /v1/auth/me` and `GET /v1/ws/feed`, which answer any token with 401, and public routes, which need no credential. |
 | `operator` | Every route whose [minimum role](#route-access) is Viewer or Operator, except session-only routes ([preferences](#notification-preferences) and identity management) |
 | `admin` | Every route whose [minimum role](#route-access) is Viewer, Operator or Admin, except session-only routes: [token management](#api-token-management), operator create/delete and password changes, [directory accounts](#directory-accounts-admin-session-only) and [notification preferences](#notification-preferences) |
 
@@ -194,6 +194,7 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
 | `/v1/audit` | GET | Operator |
 | `/v1/events`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/detectors/heartbeat` | POST | Ingest token bound to a watched source only, in credentials mode |
 | `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
 | `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
 
@@ -221,6 +222,40 @@ status filters return `400` rather than being discarded. Unknown vector and
 concrete POP names still match no rows.
 
 ---
+
+## Detector heartbeat
+
+Send `POST /v1/detectors/heartbeat` over HTTPS outside the isolated kit.
+Use `Authorization: Bearer <ingest token>` and `Content-Type: application/json`.
+The token selects the [watched source](configuration.md#detector-heartbeats)
+at the receiving POP. A token without a POP binding works at any POP.
+Cookies and adapter signatures do not count.
+
+Send `{}` for liveness. On a traffic watch send `{"traffic_age_seconds":null}`
+until a counter advances, then send whole seconds since the last increase
+on the sender's monotonic clock, for example `{"traffic_age_seconds":12}`.
+Neither null nor omission refreshes traffic evidence. Without a traffic watch
+omit the field. A replay counts again. Drop missed sends rather than queueing
+old beats. Stagger senders and bound each attempt to two seconds.
+
+| Status | Meaning |
+| --- | --- |
+| `204` | Empty response. Receipt recorded in memory. |
+| `400` | Invalid object, duplicate or unknown key (including source, POP or timestamp), age outside unsigned 64-bit whole seconds, or traffic field on a liveness-only watch |
+| `401` | Missing, ambiguous, malformed, unknown, revoked or expired bearer token |
+| `403` | Wrong auth mode, non-ingest token (including Admin), wrong POP or unwatched source |
+| `408` | Body read exceeded 30 seconds |
+| `413` | More than 1024 bytes including whitespace, also for streamed bodies |
+| `415` | Missing or wrong media type |
+| `429` | [Rate limit](#rate-limiting) reached |
+| `503` | Standby, lost ownership, watch reset or token store unavailable |
+
+The controller checks the global rate and common request limits first, then
+ownership, mode, credential and watch before reading the body. A well-formed
+token costs one indexed lookup. The usual best-effort `last_used_at` update
+can run even on a refused request. No receipt needs a database write.
+Heartbeats never create events, signal groups or rules. Attack reports
+never refresh a watch.
 
 ## Events
 
@@ -4975,6 +5010,17 @@ rule. The rule reports `ttl_out_of_bounds` just as on creation.
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
 no rules. It does not change `status`.
 
+`detector_watches` lists watched sources by name, or `[]` when off. Each
+entry has `source`, `interval_seconds`, `watch_elapsed_seconds` and
+`last_heartbeat_age_seconds` (null before the first receipt). `liveness` is
+`waiting`, `current`, `silent` or `unknown`. `traffic` is `not_monitored`,
+`waiting`, `current`, `stale` or `unobserved` during silence or loss of
+observation. `traffic_age_seconds` adds elapsed time to the last numeric
+age and stays null without evidence. At the interval limit a gap is overdue.
+`reset_reason` is null during observation, `standby` or
+`credential_store_unavailable` while elapsed time and ages are unavailable.
+These observations do not affect `status`, readiness or incidents.
+
 `open_attacks` has `sources`, which maps each source to its effective
 [`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
 `police` and `discard`. It does not change `status`.
@@ -7109,7 +7155,7 @@ Updates the current operator's notification preferences. `muted_events` contains
 ## Rate Limiting
 
 `http.rate_limit` sets one token bucket size (`burst`) and refill rate
-(`events_per_second`, default 500 and 100/s). Each request class gets its own
+(`events_per_second`, default 500 and 100/s). Each class except heartbeat gets its own
 bucket per client, so a detector flood cannot exhaust an operator's withdrawal
 or a probe:
 
@@ -7117,6 +7163,7 @@ or a probe:
 |-------|----------|
 | `ingest` | `POST /v1/events`, `POST /v1/events/batch` |
 | `preview` | `POST /v1/events/preview` |
+| `heartbeat` | `POST /v1/detectors/heartbeat`: fixed 5/s, burst 50 across all clients before authentication, then one acceptance per second per source across token rotations |
 | `signals` | `POST /v1/signals/*` |
 | `mutation` | Every other `POST`, `PUT` and `DELETE`, including withdrawals |
 | `read` | `GET` requests, including `GET /v1/health/detail` |
@@ -7125,7 +7172,7 @@ or a probe:
 
 The client is the TCP peer address; IPv6 peers share one bucket per /64.
 Clients behind a reverse proxy share the proxy's bucket for each class.
-Only event preview sends `Retry-After` on `429`.
+Event preview and heartbeat send `Retry-After` on `429`.
 
 The two `/v1/auth/oidc/` routes redirect to `/login?sso_error=rate_limited`
 instead. Other routes return:
@@ -7141,7 +7188,7 @@ instead. Other routes return:
 ```
 
 Every rejection increments `prefixd_http_rate_limited_total{class}`. The log
-does not have a line for each one. The first rejection in a class logs the
+omits per-source heartbeat refusals. The first bucket rejection in a class logs the
 warning `rate limit exceeded`, and then that class logs at most one more every
 60 seconds, for all clients together:
 
