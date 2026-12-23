@@ -36,19 +36,18 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
   const object = (value: JsonValue | undefined): { [key: string]: JsonValue } =>
     value instanceof Object && !Array.isArray(value) ? value : {}
 
-  const guardrails = object(settings?.guardrails)
   const timers = object(settings?.timers)
 
   const nonnegativeInteger = (value: JsonValue | undefined) =>
     Number.isInteger(value) && Number(value) >= 0 ? Number(value) : Number.NaN
 
-  const minimum = Math.max(1, nonnegativeInteger(guardrails.min_ttl_seconds ?? timers.min_ttl_seconds))
+  const minimum = Math.max(1, nonnegativeInteger(timers.min_ttl_seconds))
   const sourceOnly = mitigation.dst_prefix === ""
   const scopePolicy = mitigation.vpn_scope ? readVpnScopes(settings)[mitigation.vpn_scope.name] : undefined
 
   const maximum = sourceOnly
-    ? Math.min(nonnegativeInteger(guardrails.max_ttl_seconds ?? timers.max_ttl_seconds), scopePolicy?.max_source_only_ttl_seconds ?? 0)
-    : nonnegativeInteger(guardrails.max_ttl_seconds ?? timers.max_ttl_seconds)
+    ? Math.min(nonnegativeInteger(timers.max_ttl_seconds), scopePolicy?.max_source_only_ttl_seconds ?? 0)
+    : nonnegativeInteger(timers.max_ttl_seconds)
 
   const eligible = permissions.isOperator && settings?.mode === "enforced" && settings?.pop === mitigation.pop
     && (mitigation.customer_id !== null || sourceOnly) && (!sourceOnly || scopePolicy !== undefined)

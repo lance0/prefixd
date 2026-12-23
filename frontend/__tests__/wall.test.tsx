@@ -71,7 +71,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
   controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
   controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [], total_playbooks: 0, loaded_at: at(0) }))
-  controller.route("GET", "/v1/config/settings", () => json({ settings: { mode: "enforced", pop: "iad1", guardrails: { min_ttl_seconds: 30, max_ttl_seconds: 1800 } }, loaded_at: at(0) }))
+  controller.route("GET", "/v1/config/settings", () => json({ settings: { mode: "enforced", pop: "iad1", timers: { min_ttl_seconds: 30, max_ttl_seconds: 1800 } }, loaded_at: at(0) }))
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
 })
 

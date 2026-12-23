@@ -149,8 +149,8 @@ fn flowspec_ttl_check_uses_admission_limits() {
             110,
         ),
         (
-            SHIPPED.replace("guardrails:", "guardrails:\n  min_ttl_seconds: 150"),
-            "guardrails.min_ttl_seconds",
+            SHIPPED.replace("min_ttl_seconds: 30", "min_ttl_seconds: 150"),
+            "timers.min_ttl_seconds",
             150,
         ),
         (

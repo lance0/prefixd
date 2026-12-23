@@ -62,7 +62,7 @@ impl FlowSpecReader for Speaker {
 fn state(context: &common::TestContext, speaker: Arc<Speaker>) -> Arc<AppState> {
     let mut settings = context.state.settings.clone();
     settings.mode = prefixd::config::OperationMode::Enforced;
-    settings.guardrails.min_ttl_seconds = Some(1);
+    settings.timers.min_ttl_seconds = 1;
     AppState::new(
         settings,
         common::test_inventory(),

@@ -445,29 +445,7 @@ fn extend(
         guardrails(state).validate_rule(intent, live.now.safelisted)?;
     }
     let mut rule = owner.clone();
-    if owner.action_type == ActionType::Blackhole {
-        crate::guardrails::extend_blackhole(
-            &state.settings.blackhole,
-            &mut rule,
-            intent.ttl_seconds,
-            event.event_id,
-            ban.observing.at,
-            intent.unban_hold_seconds,
-        )?;
-    } else {
-        rule.extend_ttl(
-            intent.ttl_seconds,
-            event.event_id,
-            ban.observing.at,
-            intent.unban_hold_seconds,
-        );
-        if rule.expires_at > owner.expires_at {
-            crate::guardrails::validate_total_lifetime(
-                rule.expires_at - rule.created_at,
-                state.settings.guardrails.max_lifetime_seconds,
-            )?;
-        }
-    }
+    extend_detector_rule(state, &mut rule, intent, event.event_id, ban.observing.at)?;
     Ok(Applied {
         effect: ObservedEffect::Extend,
         rule,

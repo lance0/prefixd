@@ -1792,7 +1792,7 @@ mod tests {
     }
     fn vpn_settings() -> Settings {
         let mut settings = Fixture::settings();
-        settings.guardrails.min_ttl_seconds = Some(1);
+        settings.timers.min_ttl_seconds = 1;
         settings.bgp.vpn_scopes = serde_json::from_value(json!({
             "TRANSIT": {"family":"ipv4", "rd":"64500:40", "route_targets":["64500:777"], "allow_source_only":true},
             "TRANSIT6": {"family":"ipv6", "rd":"64500:60", "route_targets":["64500:777"], "allow_source_only":true}
