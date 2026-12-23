@@ -335,7 +335,7 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     let initial_expiry = mitigation.expires_at;
     assert_eq!(
         initial_expiry - mitigation.created_at,
-        chrono::Duration::seconds(60),
+        jiff::SignedDuration::from_secs(60),
         "the shipped unknown_conservative playbook TTL"
     );
 

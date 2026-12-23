@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::operations::publish;
@@ -56,7 +56,7 @@ pub(crate) async fn read_attacks(
 }
 
 /// What was received before this time has reached its maximum age.
-fn opened_after(state: &AppState) -> DateTime<Utc> {
+fn opened_after(state: &AppState) -> Timestamp {
     state.clock.now() - AttackPolicy::max_age(&state.settings)
 }
 
@@ -144,7 +144,7 @@ pub(crate) async fn end_attacks_of_sources(
     state: &AppState,
     turn: &Turn,
     sources: &HashSet<String>,
-    off_at: DateTime<Utc>,
+    off_at: Timestamp,
 ) -> Result<()> {
     let sources: Vec<_> = sources.iter().cloned().collect();
     let scope = AttackScope::OpenOf(opened_after(state), &sources);

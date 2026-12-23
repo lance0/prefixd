@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -637,7 +637,7 @@ pub async fn generate_incident_report(
     };
 
     // Determine earliest timestamp across all events/mitigations for audit range
-    let earliest: Option<DateTime<Utc>> = {
+    let earliest: Option<Timestamp> = {
         let event_min = events.iter().map(|e| e.event_timestamp).min();
         let mit_min = mitigations.iter().map(|m| m.created_at).min();
         match (event_min, mit_min) {
@@ -734,11 +734,11 @@ pub async fn generate_incident_report(
     let peak_bps: Option<i64> = events.iter().filter_map(|e| e.bps).max();
     let peak_pps: Option<i64> = events.iter().filter_map(|e| e.pps).max();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Build timeline entries
     struct TimelineEntry {
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         kind: String,
         description: String,
     }
@@ -808,7 +808,7 @@ pub async fn generate_incident_report(
 
     md.push_str(&format!("# Incident Report — {}\n\n", ip));
 
-    md.push_str(&format!("- **Generated**: {}\n", now.to_rfc3339()));
+    md.push_str(&format!("- **Generated**: {}\n", crate::time::rfc3339(now)));
     if is_cidr {
         md.push_str("- **Scope**: exact destination CIDR. Individual host events and mitigations within this range are not aggregated.\n");
     }
@@ -855,7 +855,7 @@ pub async fn generate_incident_report(
         for entry in &timeline {
             md.push_str(&format!(
                 "| {} | {} | {} |\n",
-                entry.timestamp.to_rfc3339(),
+                crate::time::rfc3339(entry.timestamp),
                 entry.kind,
                 entry.description,
             ));
@@ -872,7 +872,7 @@ pub async fn generate_incident_report(
             md.push_str(&format!(
                 "| `{}` | {} | {} | {} | {} | {} |\n",
                 e.event_id,
-                e.event_timestamp.to_rfc3339(),
+                crate::time::rfc3339(e.event_timestamp),
                 e.source,
                 e.vector,
                 e.bps.map(format_bps).unwrap_or_else(|| "—".to_string()),
@@ -889,7 +889,7 @@ pub async fn generate_incident_report(
         md.push_str("|---------------|--------|--------|--------|--------|-------|---------------|----------|\n");
         for m in &mitigations {
             let end_time = m.withdrawn_at.unwrap_or(m.expires_at).min(now);
-            let duration_secs = (end_time - m.created_at).num_seconds().max(0);
+            let duration_secs = (end_time - m.created_at).as_secs().max(0);
             md.push_str(&format!(
                 "| `{}` | {} | {} | {} | `{}` | {} | {} | {} |\n",
                 m.mitigation_id,
@@ -911,7 +911,7 @@ pub async fn generate_incident_report(
                 m.vector,
                 m.match_criteria.dst_prefix,
                 report_match(&m.match_criteria),
-                m.expires_at.to_rfc3339(),
+                crate::time::rfc3339(m.expires_at),
                 crate::observability::format_duration(duration_secs),
             ));
         }
@@ -971,7 +971,7 @@ pub async fn generate_incident_report(
         for a in &audit_entries {
             md.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
-                a.timestamp.to_rfc3339(),
+                crate::time::rfc3339(a.timestamp),
                 a.action,
                 a.actor_id.as_deref().unwrap_or("system"),
                 a.target_id.as_deref().unwrap_or("—"),
@@ -1074,7 +1074,9 @@ mod tests {
         let lease = Arc::new(crate::domain::LeaseKeeper::new("scrape-test".into(), 60));
         // A stored future expiry keeps renewal inside its TTL bound, so only
         // the missing renewal-task progress can turn the scrape overdue.
-        lease.observe_intent_expiry(Some(chrono::Utc::now() + chrono::Duration::minutes(10)));
+        lease.observe_intent_expiry(Some(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+        ));
         lease.observe_add(crate::bgp::LeaseGeneration {
             incarnation: 1,
             sequence: 1,

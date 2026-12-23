@@ -10,7 +10,7 @@ fn setup(mode: OperationMode) -> (Fixture, Arc<FaultyBlackholes>, AttackEventInp
     let speaker = Arc::new(FaultyBlackholes::default());
     let state = Arc::get_mut(&mut f.state).unwrap();
     state.announcer = speaker.clone();
-    state.clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+    state.clock = Arc::new(crate::clock::ManualClock::new(jiff::Timestamp::now()));
     let mut input = event("split", "udp_flood", None);
     input.victim_ip = "203.0.113.30".into(); // Owned, outside the DNS service's port allowlist.
     input.top_dst_ports = Some((1..=8).collect());

@@ -507,7 +507,7 @@ async fn token(
     if let Some(body) = &behavior.token_body {
         return ([(header::CONTENT_TYPE, "application/json")], body.clone()).into_response();
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut claims = json!({
         "iss": url, "sub": "user-1", "aud": CLIENT, "iat": now, "exp": now + 300,
         "nonce": code.nonce, "groups": ["viewers"],

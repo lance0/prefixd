@@ -62,7 +62,7 @@ pub async fn create_token(
         request,
         &admin.username,
         &AccessWriter::Session(session),
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .map_err(AppError)?;
@@ -163,7 +163,7 @@ pub async fn revoke_token(
         state.repo.as_ref(),
         &name,
         &admin.username,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .map_err(AppError)?;

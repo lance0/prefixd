@@ -486,14 +486,17 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
         let evidence = BlackholeExportEvidence::from_read(
             &Ok(Some(peers.clone())),
             Some(&sessions),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         assert_eq!(evidence.warning.map(|warning| warning.reason), *warning);
         let not_established = evidence.not_established_peers.unwrap();
         assert_eq!(not_established.len(), 1);
         assert_eq!(not_established[0].peer_address, rustbgpd::UNREACHABLE_PEER);
-        let without_sessions =
-            BlackholeExportEvidence::from_read(&Ok(Some(peers.clone())), None, chrono::Utc::now());
+        let without_sessions = BlackholeExportEvidence::from_read(
+            &Ok(Some(peers.clone())),
+            None,
+            jiff::Timestamp::now(),
+        );
         assert_eq!(without_sessions.counts, evidence.counts);
         assert_eq!(
             without_sessions.not_established_peers.unwrap()[0].state,
@@ -1272,8 +1275,8 @@ async fn released_vpn_five_actions_use_authenticated_admission_and_exact_peer_by
                         "profile": profile,
                         "revision": "v1",
                         "policy_binding": "action-fixture",
-                        "observed_at": chrono::Utc::now(),
-                        "valid_until": chrono::Utc::now() + chrono::Duration::seconds(8),
+                        "observed_at": jiff::Timestamp::now(),
+                        "valid_until": jiff::Timestamp::now() + jiff::SignedDuration::from_secs(8),
                         "process_ready": true,
                         "filters_ready": true,
                         "target_reachable": true,

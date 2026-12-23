@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -66,8 +66,8 @@ pub struct OidcGrant {
     pub identity_id: Uuid,
     pub role: OperatorRole,
     pub display_name: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub last_login_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub last_login_at: Timestamp,
     /// Time left by the database clock when the row was read.
     pub remaining: Duration,
 }
@@ -83,8 +83,8 @@ pub struct SsoAccount {
     pub subject: String,
     /// The name from the latest sign-in. Users may be able to choose it.
     pub display_name: Option<String>,
-    pub first_login_at: DateTime<Utc>,
-    pub last_login_at: DateTime<Utc>,
+    pub first_login_at: Timestamp,
+    pub last_login_at: Timestamp,
     /// Set while the account is deleted; a sign-in that starts later clears it
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<Timestamp>,
 }

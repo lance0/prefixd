@@ -41,7 +41,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
 
 # Database (compile-time checked queries)
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "uuid"] }
 
 # gRPC for GoBGP
 tonic = "0.14"
@@ -68,7 +68,8 @@ thiserror = "2"
 
 # Utilities
 uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
+jiff-sqlx = { version = "1", features = ["postgres"] }
 sha2 = "0.11"
 tempfile = "3"
 getrandom = "0.4"
@@ -85,7 +86,7 @@ reqwest = { version = "0.13", features = ["json"] }
 urlencoding = "2"
 
 # OpenAPI
-utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
+utoipa = { version = "6", features = ["axum_extras", "jiff_0_2", "uuid"] }
 # No default features: those add reqwest 0.12 with a bundled CA list. Issuer
 # requests use the reqwest above and the system trust store (ADR 035).
 openidconnect = { version = "4.1.0", default-features = false, features = ["accept-rfc3339-timestamps", "accept-string-booleans"] }

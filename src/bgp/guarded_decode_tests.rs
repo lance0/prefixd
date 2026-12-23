@@ -1078,13 +1078,8 @@ mod deadlines {
 
     fn guarded_auth(
         lifetime: Duration,
-    ) -> (
-        Arc<ControllerFence>,
-        Turn,
-        ManualClock,
-        chrono::DateTime<chrono::Utc>,
-    ) {
-        let now = chrono::Utc::now();
+    ) -> (Arc<ControllerFence>, Turn, ManualClock, jiff::Timestamp) {
+        let now = jiff::Timestamp::now();
         let fence = Arc::new(ControllerFence::new(true));
         let turn = fence.begin_turn().unwrap();
         let clock = ManualClock::new(now);
@@ -1128,7 +1123,7 @@ mod deadlines {
             let rule = scoped_rule();
             let (_fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(5));
             let auth = AddAuth::new(&turn, expires_at, &clock);
-            clock.advance(chrono::Duration::seconds(10));
+            clock.advance(jiff::SignedDuration::from_secs(10));
             let outcome = if kind == "add" {
                 speaker
                     .add_guarded(&rule, stamp(), 30, auth)

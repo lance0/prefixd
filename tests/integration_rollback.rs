@@ -5,7 +5,8 @@ use std::net::TcpListener;
 use std::process::Stdio;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 
 use prefixd::db::migrate::{LOCK_KEY, MIGRATIONS};
 use prefixd::domain::{MitigationStatus, WithdrawalRequest, controller_owner};
@@ -46,10 +47,8 @@ const CANARY_TOKEN_HASH: &str = "CANARY-TOKEN-HASH-0123456789abcd";
 const CANARY_ENDPOINT: &str = "canary-endpoint.invalid:6553";
 const CANARY_REASON: &str = "CANARY-REASON-mitigation-withdrawal-free-text";
 
-fn fixed_time(value: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(value)
-        .expect("fixed timestamp")
-        .with_timezone(&Utc)
+fn fixed_time(value: &str) -> Timestamp {
+    value.parse().expect("fixed timestamp")
 }
 
 fn fixed_uuid(value: &str) -> Uuid {
@@ -182,7 +181,7 @@ async fn seed_baseline(pool: &PgPool) {
     .bind(fixed_uuid(ADMIN_ID))
     .bind(ADMIN_USERNAME)
     .bind(ADMIN_PASSWORD_HASH)
-    .bind(created_at)
+    .bind(created_at.to_sqlx())
     .execute(pool)
     .await
     .expect("seed admin");
@@ -197,7 +196,7 @@ async fn seed_baseline(pool: &PgPool) {
         )
         .bind(fixed_uuid(target_id))
         .bind(endpoint)
-        .bind(created_at)
+        .bind(created_at.to_sqlx())
         .execute(pool)
         .await
         .expect("seed target");
@@ -209,7 +208,7 @@ async fn seed_baseline(pool: &PgPool) {
         )
         .bind(pop)
         .bind(fixed_uuid(target_id))
-        .bind(created_at)
+        .bind(created_at.to_sqlx())
         .execute(pool)
         .await
         .expect("seed binding");
@@ -621,7 +620,7 @@ async fn seed_canaries(f: &Fixture) {
         )
         .bind(fixed_uuid("44444444-4444-4444-8444-444444444444"))
         .bind(CANARY_TOKEN_HASH.as_bytes())
-        .bind(created)
+        .bind(created.to_sqlx())
         .execute(pool)
         .await
         .expect("seed token canary");
@@ -633,7 +632,7 @@ async fn seed_canaries(f: &Fixture) {
                      $2, $2, 0)",
         )
         .bind(fixed_uuid("55555555-5555-4555-8555-555555555555"))
-        .bind(created)
+        .bind(created.to_sqlx())
         .execute(pool)
         .await
         .expect("seed identity canary");
@@ -648,7 +647,7 @@ async fn seed_canaries(f: &Fixture) {
     .bind(vec![7u8; 32])
     .bind(vec![8u8; 32])
     .bind(&hash)
-    .bind(fixed_time("2027-01-01T00:00:00Z"))
+    .bind(fixed_time("2027-01-01T00:00:00Z").to_sqlx())
     .execute(&f.t)
     .await
     .expect("seed login canary");
@@ -660,8 +659,8 @@ async fn seed_canaries(f: &Fixture) {
     .bind(fixed_uuid("66666666-6666-4666-8666-666666666666"))
     .bind(fixed_uuid("55555555-5555-4555-8555-555555555555"))
     .bind(&hash)
-    .bind(created)
-    .bind(fixed_time("2026-01-01T01:00:00Z"))
+    .bind(created.to_sqlx())
+    .bind(fixed_time("2026-01-01T01:00:00Z").to_sqlx())
     .execute(&f.t)
     .await
     .expect("seed grant canary");
@@ -670,7 +669,7 @@ async fn seed_canaries(f: &Fixture) {
          VALUES ('canary-session', $1, $2)",
     )
     .bind(b"CANARY-SESSION-bytes-0123456789".to_vec())
-    .bind(fixed_time("2027-01-01T00:00:00Z"))
+    .bind(fixed_time("2027-01-01T00:00:00Z").to_sqlx())
     .execute(&f.t)
     .await
     .expect("seed session canary");
@@ -680,7 +679,7 @@ async fn seed_canaries(f: &Fixture) {
          VALUES ($1, $2, 1, 'system', 'CANARY-AUDIT-details-actor-reason', 'event', $3)",
     )
     .bind(fixed_uuid("77777777-7777-4777-8777-777777777777"))
-    .bind(created)
+    .bind(created.to_sqlx())
     .bind("{\"reason\":\"CANARY-AUDIT-details-actor-reason\"}")
     .execute(&f.t)
     .await
@@ -1003,7 +1002,7 @@ async fn rollback_schema_migration_binding_and_safelist_refusals() {
             )
             .bind(pop)
             .bind(fixed_uuid(target))
-            .bind(fixed_time(BASELINE_TIME))
+            .bind(fixed_time(BASELINE_TIME).to_sqlx())
             .execute(&f.t)
             .await
             .expect("swapped binding");
@@ -1057,7 +1056,7 @@ async fn rollback_schema_migration_binding_and_safelist_refusals() {
             "INSERT INTO public.safelist (prefix, added_at, added_by, reason) VALUES ($1, $2, 'fixture', 'block')",
         )
         .bind(prefix)
-        .bind(fixed_time(BASELINE_TIME))
+        .bind(fixed_time(BASELINE_TIME).to_sqlx())
         .execute(pool)
         .await
         .expect("safelist entry");
@@ -1070,7 +1069,7 @@ async fn rollback_schema_migration_binding_and_safelist_refusals() {
          (audit_id, timestamp, schema_version, actor_type, actor_id, action, details_json) \
          VALUES ('88888888-8888-4888-8888-888888888888', $1, 1, 'system', 'source-only', 'event', '{}')",
     )
-    .bind(fixed_time("2026-06-01T00:00:00Z"))
+    .bind(fixed_time("2026-06-01T00:00:00Z").to_sqlx())
     .execute(&f.s)
     .await
     .expect("older clone activity");
@@ -1257,7 +1256,7 @@ async fn rollback_canaries_never_reach_output() {
              VALUES ('99999999-9999-4999-8999-999999999999', 'bad-hash', $1, 'operator', $2)",
         )
         .bind(&hash)
-        .bind(fixed_time(BASELINE_TIME))
+        .bind(fixed_time(BASELINE_TIME).to_sqlx())
         .execute(pool)
         .await
         .expect("malformed verifier");

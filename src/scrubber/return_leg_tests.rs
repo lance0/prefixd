@@ -961,11 +961,11 @@ async fn omitted_tcp_flags_divert_all_mirrored_tcp_from_the_victim() {
 
 #[test]
 fn readiness_requires_the_return_leg_object_exactly_for_pair_profiles() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut pair = profile("a");
     pair.return_leg = Some(return_leg());
     let report = |return_leg: serde_json::Value| {
-        let mut value = serde_json::json!({"profile":"a","revision":"fixture-v1","policy_binding":"fixture-policy-v1","observed_at":now,"valid_until":now+chrono::Duration::seconds(8),"process_ready":true,"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true});
+        let mut value = serde_json::json!({"profile":"a","revision":"fixture-v1","policy_binding":"fixture-policy-v1","observed_at":now,"valid_until":now+jiff::SignedDuration::from_secs(8),"process_ready":true,"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true});
         if !return_leg.is_null() {
             value["return_leg"] = return_leg;
         }

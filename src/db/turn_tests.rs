@@ -12,7 +12,7 @@ use crate::error::{PrefixdError, Result};
 use crate::fence::{ControllerFence, HeldEpoch};
 use crate::observability::CreationActor;
 use crate::scrubber::{Diversion, DiversionStatus, ScrubberProfile};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::AssertSqlSafe;
 use std::future::Future;
 use std::pin::Pin;
@@ -342,8 +342,8 @@ fn diversion(host: u8) -> Diversion {
             revision: 1,
             export_community: None,
         },
-        created_at: Utc::now(),
-        expires_at: Utc::now() + chrono::TimeDelta::seconds(60),
+        created_at: Timestamp::now(),
+        expires_at: Timestamp::now() + jiff::SignedDuration::from_secs(60),
         actor: "fixture-admin".into(),
         reason: "isolated persistence control".into(),
         dry_run: false,
@@ -360,7 +360,7 @@ fn diversion(host: u8) -> Diversion {
 }
 
 fn mitigation(event: &AttackEvent) -> Mitigation {
-    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let now = jiff::Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap();
     let mut mitigation = Mitigation::from_intent_at(
         MitigationIntent {
             event_id: event.event_id,
@@ -410,7 +410,7 @@ impl Prepared {
         let event = |host: u8| {
             AttackEvent::from_input(
                 serde_json::from_value(serde_json::json!({
-                    "event_id": Uuid::new_v4().to_string(), "timestamp": Utc::now(),
+                    "event_id": Uuid::new_v4().to_string(), "timestamp": Timestamp::now(),
                     "source": "turn-test", "victim_ip": format!("203.0.113.{host}"),
                     "vector": "udp_flood",
                 }))
@@ -426,7 +426,7 @@ impl Prepared {
         let stored = repo.get_mitigation(stored.mitigation_id).await.unwrap();
         let stored = stored.unwrap();
         let mut extended = stored.clone();
-        let later = stored.updated_at + chrono::TimeDelta::seconds(5);
+        let later = stored.updated_at + jiff::SignedDuration::from_secs(5);
         extended.extend_ttl(900, again.event_id, later, 0);
         // The same event takes part in both mitigation writes, one per case.
         let mut admitted = mitigation(&first);

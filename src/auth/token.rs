@@ -7,7 +7,7 @@
 //! the indexed lookup by hash needs no constant-time comparison.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
@@ -30,13 +30,13 @@ pub type TokenHash = [u8; 32];
 
 /// The latest expiry a token may have, from its creation: about 100 years.
 /// It keeps every expiry far inside the timestamp range.
-pub fn max_lifetime() -> TimeDelta {
-    TimeDelta::days(36_525)
+pub fn max_lifetime() -> SignedDuration {
+    SignedDuration::from_hours(24 * 36_525)
 }
 
 /// The active controller writes `last_used_at` at most this often per token.
-pub fn last_used_interval() -> TimeDelta {
-    TimeDelta::seconds(60)
+pub fn last_used_interval() -> SignedDuration {
+    SignedDuration::from_secs(60)
 }
 
 /// A new token and its hash. The plaintext goes to the creator once and is
@@ -83,7 +83,7 @@ pub struct NewToken {
     pub pop: Option<String>,
     /// Optional expiry, in the future; tokens do not expire by default
     #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 /// Only the new name and lifetime are caller-controlled. An omitted expiry
@@ -94,7 +94,7 @@ pub struct RotateToken {
     pub name: String,
     #[schema(required = true)]
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 }
 
 fn valid_pop(pop: &str) -> bool {
@@ -117,15 +117,15 @@ fn audit(actor: &str, action: &str, token: &ApiToken) -> AuditEntry {
     )
 }
 
-fn validate_expiry(expiry: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<()> {
+fn validate_expiry(expiry: Option<Timestamp>, now: Timestamp) -> Result<()> {
     if expiry.is_some_and(|expires| expires <= now) {
         return Err(PrefixdError::InvalidRequest(
             "expires_at must be in the future".into(),
         ));
     }
     let latest = now
-        .checked_add_signed(max_lifetime())
-        .ok_or_else(|| PrefixdError::Internal("clock outside the timestamp range".into()))?;
+        .checked_add(max_lifetime())
+        .map_err(|_| PrefixdError::Internal("clock outside the timestamp range".into()))?;
     if expiry.is_some_and(|expires| expires > latest) {
         return Err(PrefixdError::InvalidRequest(
             "expires_at must be within 100 years".into(),
@@ -152,7 +152,7 @@ pub async fn create(
     request: NewToken,
     actor: &str,
     writer: &AccessWriter,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<(ApiToken, String)> {
     let invalid = |message: &str| Err(PrefixdError::InvalidRequest(message.into()));
     validate_name(&request.name)?;
@@ -207,7 +207,7 @@ pub(crate) fn replacement(
             "cannot rotate a revoked token".into(),
         ));
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     validate_expiry(request.expires_at, now)?;
     let token = ApiToken {
         token_id: Uuid::new_v4(),
@@ -238,7 +238,7 @@ pub async fn rotate(
         return Err(PrefixdError::NotFound("token not found".into()));
     }
     validate_name(&request.name)?;
-    validate_expiry(request.expires_at, Utc::now())?;
+    validate_expiry(request.expires_at, Timestamp::now())?;
     let (plaintext, hash) = generate()?;
     let record = repo
         .rotate_api_token(original, request, &hash, session)
@@ -271,7 +271,7 @@ pub async fn revoke(
     repo: &dyn RepositoryTrait,
     name: &str,
     actor: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ApiToken> {
     if !is_valid_token_name(name) {
         return Err(PrefixdError::NotFound(format!("token {name:?} not found")));
@@ -307,7 +307,7 @@ pub async fn verify(
     repo: &dyn RepositoryTrait,
     presented: &[u8],
     local_pop: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<ApiToken> {
     let hash = parse(presented).ok_or_else(|| {
         PrefixdError::unauthorized(UnauthorizedCause::InvalidToken, "malformed API token")
@@ -359,7 +359,7 @@ pub async fn verify(
 
 /// Whether `last_used_at` is due for a stamp at `now`: at most once per
 /// [`last_used_interval`] per token.
-pub fn use_due(token: &ApiToken, now: DateTime<Utc>) -> bool {
+pub fn use_due(token: &ApiToken, now: Timestamp) -> bool {
     token
         .last_used_at
         .is_none_or(|used| used <= now - last_used_interval())
@@ -429,12 +429,7 @@ pub(crate) mod stamp_hook {
 /// request. The repository repeats the throttle, so concurrent requests write
 /// at most once per interval. Only the active controller calls this; a standby
 /// mutates nothing.
-pub async fn record_use(
-    repo: &dyn RepositoryTrait,
-    token_id: Uuid,
-    name: &str,
-    now: DateTime<Utc>,
-) {
+pub async fn record_use(repo: &dyn RepositoryTrait, token_id: Uuid, name: &str, now: Timestamp) {
     #[cfg(test)]
     stamp_hook::pause(token_id).await;
     if let Err(error) = repo
@@ -478,8 +473,8 @@ mod tests {
         }
     }
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap()
     }
 
     #[test]
@@ -757,7 +752,7 @@ mod tests {
         let last_used = || async { repo.list_api_tokens(None).await.unwrap()[0].last_used_at };
         // What the active controller does per request: verify, then stamp
         // when due. A standby only verifies, and verification writes nothing.
-        let active = |now: DateTime<Utc>| {
+        let active = |now: Timestamp| {
             let (repo, token) = (&repo, &token);
             async move {
                 let verified = verify(repo, token.as_bytes(), "p", now).await.unwrap();

@@ -10,7 +10,8 @@ use crate::db::{ListParams, MitigationListParams, MockRepository, Repository, Re
 use crate::domain::EventOutcome;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::sync::atomic::Ordering::SeqCst;
@@ -94,8 +95,8 @@ struct World {
 }
 
 /// In microseconds, as PostgreSQL stores it.
-fn now() -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
+fn now() -> Timestamp {
+    jiff::Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap()
 }
 
 fn settings() -> Settings {
@@ -184,7 +185,7 @@ impl World {
     }
 
     fn advance(&self, seconds: i64) {
-        self.clock.advance(TimeDelta::seconds(seconds));
+        self.clock.advance(SignedDuration::from_secs(seconds));
     }
 
     /// The one-second expiry check.
@@ -221,7 +222,7 @@ impl World {
 
     async fn open(&self) -> Vec<AttackRow> {
         let pop = &self.state.settings.pop;
-        let all = AttackScope::OpenAfter(DateTime::UNIX_EPOCH);
+        let all = AttackScope::OpenAfter(Timestamp::UNIX_EPOCH);
         let now = self.clock.now();
         self.state.repo.attacks(pop, all, now).await.unwrap()
     }
@@ -396,7 +397,7 @@ fn normalize(value: &mut Value, seen: &mut Vec<Uuid>) {
 
 /// One scripted day of detector, operator and timer input. Returns the short
 /// answers and, after every step, the answer, every rule and every speaker call.
-async fn day(db: &Db, clock: DateTime<Utc>, on: bool) -> (Vec<String>, Vec<Value>) {
+async fn day(db: &Db, clock: Timestamp, on: bool) -> (Vec<String>, Vec<Value>) {
     let w = World::at(db, Arc::new(ManualClock::new(clock)), |settings| {
         settings.quotas.max_active_per_customer = 3;
         settings.safelist.prefixes.clear();
@@ -788,7 +789,7 @@ async fn each_end_survives_its_undo(db: Db) {
     let late = |id: &str, action: &str, minutes: i64| {
         let mut late = report(id, action);
         late["victim_ip"] = json!("203.0.113.60");
-        late["timestamp"] = json!(w.clock.now() - TimeDelta::minutes(minutes));
+        late["timestamp"] = json!(w.clock.now() - SignedDuration::from_mins(minutes));
         late
     };
     w.event(late("late-1", "ban", 10)).await;
@@ -912,10 +913,10 @@ async fn each_end_survives_its_undo(db: Db) {
     // The maximum age counts from the receipt. A pass stores it for display.
     w.event(ban_for("age", "203.0.113.92")).await;
     let opened = w.attack("age").await.unwrap().ingested_at;
-    w.clock.set(opened + TimeDelta::seconds(21_599));
+    w.clock.set(opened + SignedDuration::from_secs(21_599));
     w.settle().await;
     assert_eq!(w.listed("?limit=1").await[0].1, "open/none");
-    w.clock.set(opened + TimeDelta::seconds(21_600));
+    w.clock.set(opened + SignedDuration::from_secs(21_600));
     assert!(w.listed("?limit=1").await[0].1.contains("max_age"));
     assert_eq!(w.ended_by("age").await, None);
     w.settle().await;
@@ -1033,7 +1034,7 @@ async fn each_end_covers_a_ban_without_an_answer(db: Db) {
         new.sources.get_mut(FNM).unwrap().reports_end = Some(on);
         let turned_on = sources_turned_on(&w.state, &guard.value, &new);
         assert_eq!(turned_on.len(), usize::from(on));
-        end_attacks_of_sources(&w.state, &w.turn(), &turned_on, Utc::now())
+        end_attacks_of_sources(&w.state, &w.turn(), &turned_on, Timestamp::now())
             .await
             .unwrap();
         guard.value = new;
@@ -1217,8 +1218,8 @@ async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     w.pass(&mut window).await;
     let alert = w.alerts().await.pop().unwrap();
     let until = w.attack("x1").await.unwrap().live_until.unwrap();
-    assert_eq!(until, w.clock.now() + TimeDelta::seconds(120));
-    let text = until.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    assert_eq!(until, w.clock.now() + SignedDuration::from_secs(120));
+    let text = until.strftime("%Y-%m-%d %H:%M:%S UTC").to_string();
     assert!(alert.message.contains(&text), "{}", alert.message);
     assert!(alert.message.contains("a resend cannot extend it"));
 
@@ -1227,7 +1228,7 @@ async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     w.event(ban_for("x2", "203.0.113.11")).await;
     db.fail_answers(false).await;
     let until = w.attack("x2").await.unwrap().live_until.unwrap();
-    while w.clock.now() < until - TimeDelta::seconds(20) {
+    while w.clock.now() < until - SignedDuration::from_secs(20) {
         w.pass(&mut window).await;
         assert_eq!(w.alerts().await.len(), 0, "waits for the summary");
         w.advance(5);
@@ -1287,7 +1288,7 @@ async fn an_expired_or_withdrawing_rule_is_not_live(db: Db) {
 
     // Past the deadline, not swept.
     let mut longer = rule("203.0.113.12", w.rules().await);
-    longer.expires_at += TimeDelta::seconds(600);
+    longer.expires_at += SignedDuration::from_secs(600);
     w.state.repo.update_mitigation(&longer).await.unwrap();
     let expired = rule(VICTIM, w.rules().await);
     w.clock.set(expired.expires_at);
@@ -1355,7 +1356,7 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
         &other.state,
         &other.turn(),
         &[FNM.into()].into(),
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .unwrap();
@@ -2098,7 +2099,7 @@ async fn an_unresolved_unban_refuses_admission(pool: &PgPool) {
 }
 
 /// `count` stored attacks of FastNetMon.
-async fn store_attacks(pool: &PgPool, name: &str, at: DateTime<Utc>, count: i64) {
+async fn store_attacks(pool: &PgPool, name: &str, at: Timestamp, count: i64) {
     sqlx::query(
         "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip,
                              vector, action, attack_mode, ban_admission_pop, outcome,
@@ -2107,7 +2108,7 @@ async fn store_attacks(pool: &PgPool, name: &str, at: DateTime<Utc>, count: i64)
                 'enforced', 'iad1', 'mitigated', $3 || '-' || n
          FROM generate_series(1, $2) n",
     )
-    .bind(at)
+    .bind(at.to_sqlx())
     .bind(count)
     .bind(name)
     .execute(pool)
@@ -2183,7 +2184,13 @@ async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
         .unwrap();
         Db::sql(pool, "ANALYZE events, attack_ends").await;
         let w = World::new(&db, |_| {});
-        store_attacks(pool, "old", w.clock.now() - TimeDelta::hours(6), 2_000).await;
+        store_attacks(
+            pool,
+            "old",
+            w.clock.now() - SignedDuration::from_hours(6),
+            2_000,
+        )
+        .await;
         store_attacks(pool, "current", w.clock.now(), 20_000).await;
         let start = Instant::now();
         w.settle().await;
@@ -2218,7 +2225,7 @@ async fn a_backlog_shrinks_and_hides_no_current_attack(pool: &PgPool) {
     let w = World::new(&db, |_| {});
     let batch = crate::db::repository::ATTACK_END_BATCH;
     for (name, hours, count) in [("old", 6, batch + 5), ("older", 24, 3)] {
-        let at = w.clock.now() - TimeDelta::hours(hours);
+        let at = w.clock.now() - SignedDuration::from_hours(hours);
         store_attacks(pool, name, at, count).await;
     }
     w.event(ban("current")).await;
@@ -2227,12 +2234,12 @@ async fn a_backlog_shrinks_and_hides_no_current_attack(pool: &PgPool) {
         assert_eq!(w.metrics(), ["all 1", "none 0", "some 0", "unknown 0"]);
         assert_eq!(stored_ends(pool).await, stored);
     }
-    let stored: Vec<(String, DateTime<Utc>)> =
+    let stored: Vec<(String, jiff_sqlx::Timestamp)> =
         sqlx::query_as("SELECT DISTINCT ended_by, ended_at FROM attack_ends")
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(stored, [("max_age".to_string(), w.clock.now())]);
+    assert_eq!(stored, [("max_age".to_string(), w.clock.now().to_sqlx())]);
     // A longer maximum age, up to its limit, opens none of them again.
     let longer = World::at(&db, w.clock.clone(), |settings| {
         settings.timers.open_attack_max_age_seconds.police = 86_400;
@@ -2271,7 +2278,7 @@ async fn a_page_shows_what_its_filter_saw(db: Db) {
         .unwrap();
     let page = while_waiting(
         pool,
-        "%SELECT event_id, external_event_id, source, event_timestamp%",
+        "%SELECT event_id, external_event_id, source, LEAST(event_timestamp%",
         w.listed("?attack=all"),
         async {
             Db::sql(
@@ -2451,7 +2458,7 @@ async fn a_source_turned_on_during_a_pass_is_read_again() {
     let mut window = UnprotectedWindow::default();
     let change = async {
         pause.entered.notified().await;
-        end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into(), Utc::now())
+        end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into(), Timestamp::now())
             .await
             .unwrap();
         set(&[FNM, "alertmanager"]).await;

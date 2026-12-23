@@ -125,7 +125,7 @@ pub use speaker::{
 use crate::api::error::{Json, Path, Query};
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -152,8 +152,8 @@ use crate::policy::PolicyEngine;
 
 use super::auth::{AuthPrincipal, require_auth, require_role};
 
-fn encode_list_cursor(timestamp: DateTime<Utc>, id: Uuid, prefix: &str) -> String {
-    let position = format!("{}\n{}", timestamp.to_rfc3339(), id);
+fn encode_list_cursor(timestamp: Timestamp, id: Uuid, prefix: &str) -> String {
+    let position = format!("{}\n{}", crate::time::rfc3339(timestamp), id);
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(position.as_bytes()))
 }
 
@@ -166,9 +166,7 @@ fn decode_list_cursor(value: &str, prefix: &str) -> Option<ListCursor> {
     let decoded = std::str::from_utf8(&bytes).ok()?;
     let (timestamp, id) = decoded.split_once('\n')?;
     Some(ListCursor {
-        timestamp: DateTime::parse_from_rfc3339(timestamp)
-            .ok()?
-            .with_timezone(&Utc),
+        timestamp: crate::time::parse_rfc3339(timestamp)?,
         id: id.parse().ok()?,
     })
 }
@@ -179,7 +177,7 @@ const MITIGATION_CURSOR_PREFIX: &str = "m1.";
 fn encode_mitigation_cursor(mitigation: &Mitigation) -> String {
     let position = format!(
         "{}\n{}",
-        mitigation.created_at.to_rfc3339(),
+        crate::time::rfc3339(mitigation.created_at),
         mitigation.mitigation_id
     );
     format!(
@@ -197,9 +195,7 @@ fn decode_mitigation_cursor(value: &str) -> Option<MitigationCursor> {
     let decoded = std::str::from_utf8(&bytes).ok()?;
     let (created_at, mitigation_id) = decoded.split_once('\n')?;
     Some(MitigationCursor {
-        created_at: DateTime::parse_from_rfc3339(created_at)
-            .ok()?
-            .with_timezone(&Utc),
+        created_at: crate::time::parse_rfc3339(created_at)?,
         mitigation_id: mitigation_id.parse().ok()?,
     })
 }
@@ -422,7 +418,7 @@ pub struct WithdrawalPendingResponse {
 impl WithdrawalPendingResponse {
     fn for_principal(pending: &crate::db::PendingWithdrawal, include_details: bool) -> Self {
         Self {
-            requested_at: pending.requested_at.to_rfc3339(),
+            requested_at: crate::time::rfc3339(pending.requested_at),
             operation_id: pending.operation_id,
             actor: include_details.then(|| pending.actor.clone()),
             reason: include_details.then(|| pending.reason.clone()),
@@ -607,10 +603,10 @@ impl From<&Mitigation> for MitigationResponse {
             fragment: m.match_criteria.fragment,
             packet_length: m.match_criteria.packet_length,
             tcp_flags: m.match_criteria.tcp_flags.clone(),
-            created_at: m.created_at.to_rfc3339(),
-            updated_at: m.updated_at.to_rfc3339(),
-            expires_at: m.expires_at.to_rfc3339(),
-            withdrawn_at: m.withdrawn_at.map(|t| t.to_rfc3339()),
+            created_at: crate::time::rfc3339(m.created_at),
+            updated_at: crate::time::rfc3339(m.updated_at),
+            expires_at: crate::time::rfc3339(m.expires_at),
+            withdrawn_at: m.withdrawn_at.map(crate::time::rfc3339),
             triggering_event_id: m.triggering_event_id,
             last_event_id: m.last_event_id,
             scope_hash: m.scope_hash.clone(),
@@ -620,10 +616,10 @@ impl From<&Mitigation> for MitigationResponse {
                 .as_ref()
                 .map(PolicyDecisionResponse::summary)
                 .map(Box::new),
-            acknowledged_at: m.acknowledged_at.map(|t| t.to_rfc3339()),
+            acknowledged_at: m.acknowledged_at.map(crate::time::rfc3339),
             acknowledged_by: m.acknowledged_by.clone(),
             origin_mode: m.origin_mode.map(|mode| mode.as_str().to_owned()),
-            unban_hold_until: m.unban_hold_until.map(|t| t.to_rfc3339()),
+            unban_hold_until: m.unban_hold_until.map(crate::time::rfc3339),
             deferred_by: m
                 .is_active()
                 .then_some(m.deferred_by.as_ref())
@@ -632,7 +628,7 @@ impl From<&Mitigation> for MitigationResponse {
                     operation_id: d.operation_id,
                     event_id: d.event_id,
                     source: d.source.clone(),
-                    deferred_at: d.deferred_at.to_rfc3339(),
+                    deferred_at: crate::time::rfc3339(d.deferred_at),
                 }),
             correlation: m
                 .policy_record()
@@ -784,13 +780,13 @@ fn default_limit() -> u32 {
     100
 }
 
-type DateRange = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+type DateRange = (Option<Timestamp>, Option<Timestamp>);
 
 fn parse_date_range(start: Option<&str>, end: Option<&str>) -> crate::error::Result<DateRange> {
     let parse = |value: Option<&str>, name: &str| {
         value
             .map(|value| {
-                value.parse::<DateTime<Utc>>().map_err(|_| {
+                crate::time::parse_rfc3339(value).ok_or_else(|| {
                     PrefixdError::InvalidRequest(format!(
                         "invalid {name} filter; expected an RFC3339 timestamp"
                     ))
@@ -1039,7 +1035,7 @@ pub struct CreateMitigationRequest {
     ttl_seconds: u32,
     /// Optional ceiling for this creation's expiry; later detector extensions are separate.
     #[serde(default)]
-    expires_at_cap: Option<DateTime<Utc>>,
+    expires_at_cap: Option<Timestamp>,
 }
 #[derive(Deserialize, ToSchema)]
 pub struct WithdrawRequest {
@@ -1693,7 +1689,7 @@ struct UnbanPlan {
     /// The POP's active rows the targets were checked against.
     owners: Vec<Mitigation>,
     refusal: Option<PrefixdError>,
-    now: chrono::DateTime<Utc>,
+    now: jiff::Timestamp,
 }
 
 /// What a resend or replay of a stored unban still has to do. It reads only the
@@ -2761,7 +2757,7 @@ async fn admit_ban(
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
     let mut input = input;
-    input.ingested_at = Utc::now();
+    input.ingested_at = Timestamp::now();
     input.ban_admission_pop = Some(state.settings.pop.clone());
     let crate::db::BanAdmission {
         control: automation,
@@ -3271,7 +3267,7 @@ async fn admit_ban(
                 .collect(),
         );
         let half_life = correlation_config.effective_decay_half_life(playbook_override);
-        let gate_at = chrono::Utc::now();
+        let gate_at = jiff::Timestamp::now();
         let derived_confidence = CorrelationEngine::compute_derived_confidence_decayed(
             &confidence_triples,
             gate_at,
@@ -3377,7 +3373,7 @@ async fn admit_ban(
                             playbook,
                             source_count,
                             &confidence_triples,
-                            Utc::now(),
+                            Timestamp::now(),
                         )
                 };
                 let actor = grant.creation_actor(automation.revision);
@@ -3996,7 +3992,7 @@ fn extend_detector_rule(
     rule: &mut Mitigation,
     intent: &MitigationIntent,
     event_id: Uuid,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> crate::error::Result<()> {
     if rule.action_type == ActionType::Blackhole {
         crate::guardrails::extend_blackhole(
@@ -4061,7 +4057,7 @@ async fn unattached_corroborators(
         return Ok(Vec::new());
     }
     let mut matches = repo
-        .find_matching_corroborators(&event.vector, &dims, Utc::now())
+        .find_matching_corroborators(&event.vector, &dims, Timestamp::now())
         .await?;
     matches.retain(|sig| {
         !group.is_some_and(|id| sig.attached_group_ids.contains(&id))
@@ -4095,7 +4091,7 @@ fn passes_fresh(
     playbook: &crate::config::Playbook,
     source_count: i32,
     scores: &[crate::correlation::ConfidenceTriple],
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) -> bool {
     use crate::correlation::CorrelationEngine;
     let gate = playbook.correlation.as_ref();
@@ -4133,7 +4129,7 @@ async fn renew_after_refusal(
     let scope = crate::policy::apply_default_scope(&state.settings, event, None)?;
     let mut sources = Vec::new();
     let mut scores = Vec::new();
-    let mut cutoff = Utc::now();
+    let mut cutoff = Timestamp::now();
     if correlation.enabled {
         // Signals first: one that joins the group meanwhile is then found twice,
         // never missed, and all of the evidence is from before the cutoff.
@@ -4162,7 +4158,7 @@ async fn renew_after_refusal(
         // By ID: a signal can lack the note that names its group, and a refusal
         // after correlation finds its event in the group already.
         cached.retain(|signal| !counted.contains(&signal.signal_id));
-        cutoff = Utc::now();
+        cutoff = Timestamp::now();
         if cached.iter().any(|signal| signal.expires_at <= cutoff) {
             return Ok(None);
         }
@@ -4204,7 +4200,7 @@ async fn renew_after_refusal(
             "mitigation_id": rule.mitigation_id,
             "action_type": rule.action_type,
             "rate_bps": rule.action_params.rate_bps,
-            "expires_at": rule.expires_at.to_rfc3339(),
+            "expires_at": crate::time::rfc3339(rule.expires_at),
             "playbook": playbook,
         });
         (answer, extension)
@@ -6132,7 +6128,7 @@ mod tests {
         persist_new_mitigation,
     };
     use crate::db::ListCursor;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use uuid::Uuid;
 
     #[test]
@@ -6163,9 +6159,7 @@ mod tests {
 
     #[test]
     fn test_cursor_encoding_known_value() {
-        let timestamp = "2026-10-18T00:00:00+00:00"
-            .parse::<DateTime<Utc>>()
-            .unwrap();
+        let timestamp = "2026-10-18T00:00:00+00:00".parse::<Timestamp>().unwrap();
         let id = Uuid::from_u128(1);
         let encoded =
             "MjAyNi0xMC0xOFQwMDowMDowMCswMDowMAowMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDE";
@@ -7566,7 +7560,7 @@ mod tests {
                 session_age_seconds: Some(98.3),
                 ..PeerStatus::default()
             }]));
-            let start = chrono::Utc::now();
+            let start = jiff::Timestamp::now();
             let clock = Arc::new(crate::clock::ManualClock::new(start));
             let state = state(
                 OperationMode::Enforced,
@@ -7576,7 +7570,7 @@ mod tests {
             )
             .with_clock(clock.clone())
             .unwrap();
-            let observed_at = start - chrono::Duration::seconds(100);
+            let observed_at = start - jiff::SignedDuration::from_secs(100);
             let evidence = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
                     peer_address: "192.0.2.10".into(),
@@ -7602,7 +7596,7 @@ mod tests {
             let app = crate::api::create_test_router(state);
             let request = tokio::spawn(async move { get(&app, "/v1/health/detail").await });
             repo.health_count_started.notified().await;
-            clock.advance(chrono::Duration::milliseconds(600));
+            clock.advance(jiff::SignedDuration::from_millis(600));
             tokio::time::advance(std::time::Duration::from_millis(600)).await;
             let (_, health) = request.await.unwrap();
             assert_eq!(health["status"], "healthy", "{health}");
@@ -7625,7 +7619,7 @@ mod tests {
                 session_age_seconds: Some(98.5),
                 ..PeerStatus::default()
             }]));
-            let start = chrono::Utc::now();
+            let start = jiff::Timestamp::now();
             let clock = Arc::new(crate::clock::ManualClock::new(start));
             let state = state(
                 OperationMode::Enforced,
@@ -7635,7 +7629,7 @@ mod tests {
             )
             .with_clock(clock.clone())
             .unwrap();
-            let observed_at = start - chrono::Duration::seconds(100);
+            let observed_at = start - jiff::SignedDuration::from_secs(100);
             let evidence = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
                     peer_address: "192.0.2.10".into(),
@@ -7658,7 +7652,7 @@ mod tests {
                 )]),
             );
             *speaker.peer_clock_advance.lock().unwrap() =
-                Some((clock.clone(), chrono::Duration::seconds(3)));
+                Some((clock.clone(), jiff::SignedDuration::from_secs(3)));
             let app = crate::api::create_test_router(state);
             let (_, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(health["status"], "healthy", "{health}");
@@ -7681,12 +7675,12 @@ mod tests {
                 session_age_seconds: Some(0.0),
                 ..PeerStatus::default()
             }]));
-            let start = chrono::Utc::now();
+            let start = jiff::Timestamp::now();
             let clock = Arc::new(crate::clock::ManualClock::new(start));
             let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None)
                 .with_clock(clock)
                 .unwrap();
-            let observed_at = start + chrono::Duration::seconds(5);
+            let observed_at = start + jiff::SignedDuration::from_secs(5);
             let evidence = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
                     peer_address: "192.0.2.10".into(),
@@ -7731,8 +7725,8 @@ mod tests {
                 ..PeerStatus::default()
             }]));
             let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
-            let now = chrono::Utc::now();
-            let observed_at = now - chrono::Duration::seconds(100);
+            let now = jiff::Timestamp::now();
+            let observed_at = now - jiff::SignedDuration::from_secs(100);
             let id = uuid::Uuid::new_v4();
             let complete = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
@@ -7797,8 +7791,8 @@ mod tests {
                 ..PeerStatus::default()
             }]));
             let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
-            let now = chrono::Utc::now();
-            let observed_at = now - chrono::Duration::seconds(100);
+            let now = jiff::Timestamp::now();
+            let observed_at = now - jiff::SignedDuration::from_secs(100);
             let id = uuid::Uuid::new_v4();
             let complete = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
@@ -8022,7 +8016,7 @@ mod tests {
         fn fastnetmon_ban(source: &str, victim: &str) -> Value {
             json!({
                 "event_id": uuid::Uuid::new_v4().to_string(),
-                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "timestamp": jiff::Timestamp::now().to_string(),
                 "source": source,
                 "victim_ip": victim,
                 "vector": "udp_flood",
@@ -8236,7 +8230,7 @@ mod tests {
                 Arc::new(MockAnnouncer::new()),
                 AuthMode::None,
             );
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let withheld = BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
                     peer_address: "192.0.2.1".into(),
@@ -8499,10 +8493,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let cap = chrono::Utc::now() + chrono::Duration::seconds(3600);
+            let cap = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(3600);
             assert!(extended.expires_at > created_expiry);
             assert!(extended.expires_at <= cap, "{}", extended.expires_at);
-            assert!(extended.expires_at > cap - chrono::Duration::seconds(10));
+            assert!(extended.expires_at > cap - jiff::SignedDuration::from_secs(10));
 
             // Another source cannot extend it either.
             let (status, _) =
@@ -9090,7 +9084,7 @@ playbooks:
 
     fn event(id: &str, vector: &str, src_ports: Option<&[u16]>) -> AttackEventInput {
         serde_json::from_value(serde_json::json!({
-            "event_id": id, "timestamp": chrono::Utc::now(), "source": "amp-test",
+            "event_id": id, "timestamp": jiff::Timestamp::now(), "source": "amp-test",
             "victim_ip": VICTIM, "vector": vector, "top_src_ports": src_ports,
             "confidence": 0.9,
         }))
@@ -9945,7 +9939,7 @@ playbooks:
 
         // TTL expiry withdraws an 8-port rule.
         let mut expiring = get(&f, ids[0]).await;
-        expiring.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expiring.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         f.repo.update_mitigation(&expiring).await.unwrap();
         reconciler.reconcile().await.unwrap();
         assert_eq!(get(&f, ids[0]).await.status, MitigationStatus::Expired);
@@ -10003,8 +9997,8 @@ playbooks:
             .unwrap();
         let id = first.mitigation_ids[0];
         let mut original = get(&f, id).await;
-        original.created_at = chrono::Utc::now() - chrono::Duration::seconds(500);
-        original.expires_at = chrono::Utc::now() + chrono::Duration::seconds(60);
+        original.created_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(500);
+        original.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60);
         f.repo.update_mitigation(&original).await.unwrap();
         assert!(matches!(
             ban(&f, event("cap-repeat", "udp_flood", None)).await,
@@ -11119,7 +11113,7 @@ pub(crate) mod wedged_speaker_tests {
         let mut next = intent(&state.settings.pop, "192.0.2.2/32");
         for row in [&mut first, &mut next] {
             row.activate();
-            row.expires_at = Utc::now() - chrono::Duration::seconds(1);
+            row.expires_at = Timestamp::now() - jiff::SignedDuration::from_secs(1);
         }
         first.origin_mode = Some(OperationMode::Enforced);
         next.origin_mode = Some(OperationMode::DryRun);
@@ -11193,7 +11187,7 @@ mod unban_hold_tests {
         repo: Arc<MockRepository>,
         speaker: Arc<FaultyBlackholes>,
         clock: Arc<ManualClock>,
-        start: chrono::DateTime<Utc>,
+        start: jiff::Timestamp,
     }
 
     fn fixture(hold: u32, ttl: u32) -> Fixture {
@@ -11219,7 +11213,7 @@ mod unban_hold_tests {
             crate::config::parse_yaml(include_str!("../../configs/inventory.yaml")).unwrap();
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = Utc::now();
+        let start = Timestamp::now();
         let clock = Arc::new(ManualClock::new(start));
         let state = AppState::new(
             settings,
@@ -11369,14 +11363,17 @@ mod unban_hold_tests {
         else {
             panic!("expected a committed deferral update");
         };
-        assert_eq!(mitigation.expires_at, row.expires_at.to_rfc3339());
+        assert_eq!(mitigation.expires_at, crate::time::rfc3339(row.expires_at));
         assert_eq!(
             mitigation.deferred_by.unwrap().operation_id,
             deferred_by.operation_id
         );
         assert_eq!(metric.get(), 1.0);
         assert_eq!(row.expires_at, hold);
-        assert_eq!(before.expires_at, hold + chrono::Duration::seconds(300));
+        assert_eq!(
+            before.expires_at,
+            hold + jiff::SignedDuration::from_secs(300)
+        );
         assert_eq!(
             deferred.mitigation_ids.first().copied(),
             Some(row.mitigation_id)
@@ -11390,13 +11387,13 @@ mod unban_hold_tests {
                     && entry.details["operation_id"] == deferred_by.operation_id.to_string())
         );
 
-        f.clock.advance(chrono::Duration::seconds(30));
+        f.clock.advance(jiff::SignedDuration::from_secs(30));
         assert_eq!(ban(&f, "b2").await.status, "extended");
         let row = only_row(&f).await;
         assert!(row.deferred_by.is_none());
         assert_eq!(
             row.expires_at,
-            f.start + chrono::Duration::seconds(630),
+            f.start + jiff::SignedDuration::from_secs(630),
             "the re-ban restored the TTL"
         );
         // The old deferred deadline passes without a withdrawal.
@@ -11431,14 +11428,14 @@ mod unban_hold_tests {
             )
         };
         assert_eq!(ban(&f, "b1").await.status, "accepted");
-        f.clock.advance(chrono::Duration::seconds(10));
+        f.clock.advance(jiff::SignedDuration::from_secs(10));
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         let row = only_row(&f).await;
         let hold = row.unban_hold_until.unwrap();
         assert_eq!(metrics(), (0.0, 0.0), "a deferral withdraws nothing");
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
 
-        f.clock.set(hold - chrono::Duration::seconds(1));
+        f.clock.set(hold - jiff::SignedDuration::from_secs(1));
         reconciler(&f).reconcile().await.unwrap();
         assert!(only_row(&f).await.is_active());
         assert_eq!(f.speaker.inner.announced_count().await, 1);
@@ -11491,7 +11488,7 @@ mod unban_hold_tests {
         );
         assert_eq!(alert.actor_type.as_deref(), Some("detector"));
         assert_eq!(alert.actor_id.as_deref(), entry.details["source"].as_str());
-        f.clock.advance(chrono::Duration::seconds(5));
+        f.clock.advance(jiff::SignedDuration::from_secs(5));
         assert_eq!(ban(&f, "b2").await.status, "accepted");
         let rows = f
             .repo
@@ -11515,7 +11512,7 @@ mod unban_hold_tests {
     async fn repeats_and_replays_keep_the_first_operation() {
         let f = fixture(300, 600);
         assert_eq!(ban(&f, "b1").await.status, "accepted");
-        f.clock.advance(chrono::Duration::seconds(10));
+        f.clock.advance(jiff::SignedDuration::from_secs(10));
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         let operation_id = only_row(&f).await.deferred_by.unwrap().operation_id;
 
@@ -11538,7 +11535,7 @@ mod unban_hold_tests {
         let target = only_row(&f).await.mitigation_id;
         assert_eq!(replay.deferred_ids, vec![target]);
 
-        f.clock.advance(chrono::Duration::seconds(40));
+        f.clock.advance(jiff::SignedDuration::from_secs(40));
         assert_eq!(ban(&f, "b2").await.status, "extended");
         assert!(only_row(&f).await.deferred_by.is_none());
         // A replay after the re-ban skips the reclaimed target without a 409.
@@ -11552,7 +11549,7 @@ mod unban_hold_tests {
             .await;
         let f = fixture(300, 600);
         assert_eq!(ban(&f, "b1").await.status, "accepted");
-        f.clock.advance(chrono::Duration::seconds(10));
+        f.clock.advance(jiff::SignedDuration::from_secs(10));
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         let row = only_row(&f).await;
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
@@ -11572,7 +11569,7 @@ mod unban_hold_tests {
         }));
         assert_eq!(f.speaker.flowspec_delete_owners.lock().unwrap().len(), 1);
         // Past the superseded deadline nothing is left to withdraw.
-        f.clock.advance(chrono::Duration::seconds(600));
+        f.clock.advance(jiff::SignedDuration::from_secs(600));
         reconciler(&f).reconcile().await.unwrap();
         assert_eq!(
             f.speaker.flowspec_delete_owners.lock().unwrap().len(),
@@ -11589,7 +11586,7 @@ mod unban_hold_tests {
         assert_eq!(row.unban_hold_until, Some(row.expires_at));
         assert_eq!(
             row.unban_hold_until.unwrap(),
-            f.start + chrono::Duration::seconds(60)
+            f.start + jiff::SignedDuration::from_secs(60)
         );
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         assert_eq!(only_row(&f).await.expires_at, row.expires_at);
@@ -11603,7 +11600,7 @@ mod unban_hold_tests {
             let f = fixture(300, 600);
             ban(&f, "b1").await;
             let row = only_row(&f).await;
-            f.clock.advance(chrono::Duration::seconds(elapsed));
+            f.clock.advance(jiff::SignedDuration::from_secs(elapsed));
             assert_eq!(unban(&f, "u1").await.status, status);
             let after = stored(&f, row.mitigation_id).await;
             assert_eq!(after.is_active(), deletes == 0);
@@ -11634,7 +11631,7 @@ mod unban_hold_tests {
         other.victim_ip = "203.0.113.11".into();
         other.match_criteria.dst_prefix = "203.0.113.11/32".into();
         other.scope_hash = other.match_criteria.compute_scope_hash();
-        other.expires_at = row.expires_at - chrono::Duration::seconds(600);
+        other.expires_at = row.expires_at - jiff::SignedDuration::from_secs(600);
         if longer {
             f.repo.insert_mitigation(&other).await.unwrap();
             lease.observe_leased_write(&other);
@@ -11758,7 +11755,7 @@ mod unban_hold_tests {
                         .await
                         .unwrap(),
                 );
-                let seconds = (bound - f.start).num_seconds();
+                let seconds = (bound - f.start).as_secs();
                 let mut last_renewed = 0;
                 for elapsed in (10..=seconds + 120).step_by(10) {
                     tokio::time::advance(std::time::Duration::from_secs(10)).await;
@@ -12165,7 +12162,7 @@ mod unban_hold_tests {
             f.repo.insert_mitigation(&sibling).await.unwrap();
             assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
             let deferral = stored(&f, row.mitigation_id).await.deferred_by.unwrap();
-            f.clock.advance(chrono::Duration::seconds(301));
+            f.clock.advance(jiff::SignedDuration::from_secs(301));
             if shared {
                 let mut owner = row.clone();
                 owner.mitigation_id = Uuid::new_v4();
@@ -12291,14 +12288,15 @@ mod unban_hold_tests {
             .lock()
             .await;
         let f = fixture(300, 600);
-        f.clock.set(f.start - chrono::Duration::hours(1));
+        f.clock.set(f.start - jiff::SignedDuration::from_hours(1));
         ban(&f, "b1").await;
         assert_eq!(f.speaker.flowspec_adds.load(SeqCst), 1);
         let row = only_row(&f).await;
         f.speaker.inner.restart().await;
 
         // Still live on the controller clock, whatever the host clock says.
-        f.clock.set(row.expires_at - chrono::Duration::seconds(1));
+        f.clock
+            .set(row.expires_at - jiff::SignedDuration::from_secs(1));
         reconciler(&f).reconcile().await.unwrap();
         assert_eq!(f.speaker.flowspec_adds.load(SeqCst), 2);
         f.speaker.inner.restart().await;
@@ -12328,7 +12326,7 @@ mod unban_hold_tests {
         late.mitigation_id = Uuid::new_v4();
         late.match_criteria.dst_ports = vec![123];
         late.scope_hash = late.match_criteria.compute_scope_hash();
-        late.expires_at = f.start + chrono::Duration::hours(1);
+        late.expires_at = f.start + jiff::SignedDuration::from_hours(1);
         f.clock.set(late.expires_at);
         let outcome = persist_new_mitigation(
             &f.state,
@@ -12420,7 +12418,7 @@ mod unban_hold_tests {
             ban(&f, "b1").await;
             assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
             let deferred = only_row(&f).await;
-            f.clock.advance(chrono::Duration::seconds(10));
+            f.clock.advance(jiff::SignedDuration::from_secs(10));
             if cap.is_some() {
                 let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
                 let AppError(error) = handle_ban(f.state.clone(), &grant, ban_input("b2"))

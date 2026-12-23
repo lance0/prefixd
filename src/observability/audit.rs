@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -69,7 +69,7 @@ impl CreationActor {
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AuditEntry {
     pub audit_id: Uuid,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub schema_version: u32,
     pub actor_type: ActorType,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,7 +93,7 @@ impl AuditEntry {
     ) -> Self {
         Self {
             audit_id: Uuid::new_v4(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             schema_version: 1,
             actor_type,
             actor_id,
@@ -205,7 +205,7 @@ impl AuditEntry {
             "scope": m.match_criteria,
             "action_type": m.action_type,
             "action_params": m.action_params,
-            "ttl_seconds": (m.expires_at - m.created_at).num_seconds(),
+            "ttl_seconds": (m.expires_at - m.created_at).as_secs(),
             "expires_at": m.expires_at,
             "origin_mode": m.origin_mode.map(crate::config::OperationMode::as_str),
             "reason": m.reason,
@@ -233,7 +233,7 @@ impl AuditEntry {
     pub fn unban_deferred(
         mitigation: &crate::domain::Mitigation,
         deferred: &crate::domain::DeferredUnban,
-        hold_until: chrono::DateTime<Utc>,
+        hold_until: jiff::Timestamp,
     ) -> Self {
         Self::new(
             ActorType::from_recorded(&deferred.actor_type),
@@ -529,7 +529,7 @@ mod tests {
                 actor_type: actor_type.into(),
                 actor: "anonymous".into(),
                 reason: "Detector unban: hold-test".into(),
-                deferred_at: Utc::now(),
+                deferred_at: Timestamp::now(),
             };
             let entry = AuditEntry::unban_deferred(&mitigation, &deferred, mitigation.expires_at);
             assert_eq!(entry.actor_type, expected, "{actor_type}");

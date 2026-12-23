@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
+  Some JSON fields now leave out trailing zeros of a fraction, for example
+  `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
+  and a few rare spellings of a report's time are refused.
 - **Check notification quiet hours in dashboard preferences.** Saved hours
   keep the same numbers but now follow the display time zone in each browser,
   including daylight saving changes. Select UTC to keep the old schedule.
@@ -713,6 +717,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **prefixd uses jiff instead of the unmaintained chrono for times.** The stored
+  instants, expiry and leases do not change, and there is no migration. See the
+  [upgrade guide](docs/how-to/upgrading.md#time-text-and-input) for the time text
+  and input that do. chrono stays in the build only for `openidconnect` and
+  `oauth2`, so the RUSTSEC-2026-0543 exception stays too.
 - **Changes can show older audit entries beyond the first 1,000.**
   The first page updates automatically. After **Load more** adds older entries,
   **Show latest changes** returns to the live list. For withdrawals and expiries that took

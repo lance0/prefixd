@@ -1,6 +1,6 @@
 use super::{Alert, AlertEventType, AlertSeverity, AlertingService};
 use crate::domain::{AttackCoverage, AttackRow};
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// After a message, the next one for the same customer waits this long.
 const QUIET: Duration = Duration::from_secs(300);
 /// Do not wait when a rule of an `unknown` attack ends this soon: three passes.
-const URGENT: TimeDelta = TimeDelta::seconds(15);
+const URGENT: SignedDuration = SignedDuration::from_secs(15);
 /// Each destination has a bounded queue. Customers above this wait for the next
 /// pass, so an attack on many of them does not fill it.
 const MESSAGES_PER_PASS: usize = 8;
@@ -39,7 +39,7 @@ impl UnprotectedWindow {
         dry_run: bool,
         customers: HashMap<Option<String>, Vec<AttackRow>>,
         complete: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         // An attack counts as told once a destination took the message into its
         // queue. Otherwise the next pass tries again.
@@ -58,7 +58,7 @@ impl UnprotectedWindow {
         &mut self,
         mut customers: HashMap<Option<String>, Vec<AttackRow>>,
         complete: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<(Option<String>, Vec<AttackRow>)> {
         let at = Instant::now();
         if complete {
@@ -96,11 +96,11 @@ fn key(attack: &AttackRow) -> (Uuid, bool) {
 }
 
 /// When an `unknown` attack loses a rule that a resend cannot bring back.
-fn deadline(attack: &AttackRow) -> Option<DateTime<Utc>> {
+fn deadline(attack: &AttackRow) -> Option<Timestamp> {
     attack.live_until.filter(|_| !attack.answered())
 }
 
-fn urgency(attack: &AttackRow) -> (bool, Option<DateTime<Utc>>, DateTime<Utc>, Uuid) {
+fn urgency(attack: &AttackRow) -> (bool, Option<Timestamp>, Timestamp, Uuid) {
     let until = deadline(attack);
     (until.is_none(), until, attack.ingested_at, attack.event_id)
 }
@@ -174,8 +174,8 @@ fn problem(attack: &AttackRow) -> String {
     }
 }
 
-fn utc(at: DateTime<Utc>) -> impl std::fmt::Display {
-    at.format("%Y-%m-%d %H:%M:%S UTC")
+fn utc(at: Timestamp) -> impl std::fmt::Display {
+    at.strftime("%Y-%m-%d %H:%M:%S UTC")
 }
 
 /// Detector text has no useful length of its own; one line always fits.
@@ -194,7 +194,7 @@ mod tests {
             source: text.into(),
             victim_ip: format!("203.0.113.{index}"),
             vector: text.into(),
-            ingested_at: DateTime::from_timestamp(1_000_000, 0).unwrap(),
+            ingested_at: jiff::Timestamp::from_second(1_000_000).unwrap(),
             outcome: EventOutcome::GuardrailRejected,
             outcome_reason: Some(text.into()),
             attack_mode: "enforced".into(),
@@ -239,7 +239,7 @@ mod tests {
         fn tell(
             &mut self,
             customers: HashMap<Option<String>, Vec<AttackRow>>,
-            now: DateTime<Utc>,
+            now: Timestamp,
         ) -> usize {
             let due = self.due(customers, true, now);
             for (customer, attacks) in &due {
@@ -257,7 +257,7 @@ mod tests {
                 .collect()
         };
         let mut window = UnprotectedWindow::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let told: Vec<_> = (0..4).map(|_| window.tell(customers(), now)).collect();
         assert_eq!(told, [8, 8, 4, 0]);
     }
@@ -277,7 +277,7 @@ mod tests {
         let mut window = UnprotectedWindow::default();
         let mut pass = || {
             let customers = HashMap::from([(None, vec![attack(1, "x")])]);
-            window.notify(&alerting, "iad1", false, customers, true, Utc::now());
+            window.notify(&alerting, "iad1", false, customers, true, Timestamp::now());
             std::mem::take(&mut *alerting.lock_notified()).len()
         };
         let (first, second) = (fill(0), fill(1));
@@ -301,7 +301,7 @@ mod tests {
             )])
         };
         let mut window = UnprotectedWindow::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert_eq!(window.tell(one(1), now), 1);
         tokio::time::advance(QUIET).await;
         assert_eq!(window.tell(one(1), now), 0);

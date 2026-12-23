@@ -30,7 +30,7 @@ async fn injected_paths_have_recent_age_across_reannouncement_and_withdrawal() {
     let speaker = fixture.connect().await;
     let rules: Vec<_> = contract::contract_rules().into_iter().take(2).collect();
     for _ in 0..2 {
-        let before = chrono::Utc::now().timestamp();
+        let before = jiff::Timestamp::now().as_second();
         for rule in &rules {
             speaker.announce(rule, authority::auth()).await.unwrap();
             speaker.announce(rule, authority::auth()).await.unwrap();
@@ -40,7 +40,7 @@ async fn injected_paths_have_recent_age_across_reannouncement_and_withdrawal() {
             let paths = fixture.paths(afi, TableType::Global).await;
             assert_eq!(paths.len(), 1, "duplicate announcement must keep one path");
             let age = paths[0].age.as_ref().expect("GoBGP path timestamp");
-            let after = chrono::Utc::now().timestamp();
+            let after = jiff::Timestamp::now().as_second();
             eprintln!(
                 "GoBGP injected path timestamp: afi={afi}, age={}, before={before}, after={after}",
                 age.seconds

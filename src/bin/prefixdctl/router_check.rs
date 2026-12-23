@@ -1,8 +1,8 @@
 //! Unlike the public listing, this command must not print a partial page.
 use super::{ALL_PAGE_LIMIT, CliError, Client, Page, Paging, emit, fetch};
 use crate::router_rules::{Expected, LiveRule, LiveRules, Schema, valid_pop};
-use chrono::{DateTime, Utc};
 use ipnet::IpNet;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{num::NonZeroU16, time::Duration};
@@ -24,7 +24,7 @@ pub(super) struct Candidate {
     status: String,
     origin_mode: Value,
     withdrawal_pending: Value,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
     dst_prefix: String,
     protocol: Value,
     dst_ports: Vec<u16>,
@@ -82,12 +82,12 @@ async fn read(client: &Client) -> Result<LiveRules, CliError> {
         "/v1/mitigations?status=active,escalated&pop={}&limit={ALL_PAGE_LIMIT}",
         urlencoding::encode(&health.pop)
     );
-    let listed_at = Utc::now();
+    let listed_at = Timestamp::now();
     let page = fetch(client, &path, parse).await?;
     if page.next()?.is_some() {
         return Err("more mitigation pages exist; refusing a partial router check".into());
     }
-    let now = Utc::now();
+    let now = Timestamp::now();
     let rules = page
         .rows
         .into_iter()

@@ -224,13 +224,13 @@ struct Scene {
     fence: Arc<ControllerFence>,
     turn: Turn,
     clock: ManualClock,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: jiff::Timestamp,
 }
 
 impl Scene {
     /// A mitigation with `lifetime` left.
     fn new(lifetime: Duration) -> Self {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let fence = Arc::new(ControllerFence::new(true));
         Self {
             turn: fence.begin_turn().unwrap(),
@@ -323,12 +323,12 @@ const ENDS: [End; 5] = [
 
 impl End {
     fn apply(self, scene: &Scene) {
-        let moment = chrono::TimeDelta::milliseconds(1);
+        let moment = jiff::SignedDuration::from_millis(1);
         match self {
             // As late as the timers of a loaded test machine allow.
             Self::Live => scene
                 .clock
-                .set(scene.expires_at - chrono::TimeDelta::seconds(20)),
+                .set(scene.expires_at - jiff::SignedDuration::from_secs(20)),
             Self::AtExpiry => scene.clock.set(scene.expires_at),
             Self::PastExpiry => scene.clock.set(scene.expires_at + moment),
             Self::Lost => scene.lose(false),
@@ -834,7 +834,7 @@ async fn an_add_lifetime_is_exclusive_and_never_grows() {
     let add = Mutation::Add(AddAuth::new(&scene.turn, scene.expires_at, &scene.clock));
     let check = |mutation, end| Attempts::new(mutation).check(end);
     assert_eq!(check(add, policy_end), Ok(now + second));
-    let moment = chrono::TimeDelta::milliseconds(1);
+    let moment = jiff::SignedDuration::from_millis(1);
     scene.clock.set(scene.expires_at - moment);
     assert_eq!(check(add, policy_end), Ok(now + Duration::from_millis(1)));
     scene.clock.set(scene.expires_at);
@@ -844,20 +844,16 @@ async fn an_add_lifetime_is_exclusive_and_never_grows() {
     assert_eq!(check(delete, now), Err(Stop::Budget));
 
     // A lifetime of centuries does not overflow an `Instant`.
-    let forever = AddAuth::new(
-        &scene.turn,
-        chrono::DateTime::<chrono::Utc>::MAX_UTC,
-        &scene.clock,
-    );
+    let forever = AddAuth::new(&scene.turn, jiff::Timestamp::MAX, &scene.clock);
     assert_eq!(check(Mutation::Add(forever), policy_end), Ok(policy_end));
 
     // One second left when the call starts; then the clock steps back an hour.
     scene
         .clock
-        .set(scene.expires_at - chrono::TimeDelta::seconds(1));
+        .set(scene.expires_at - jiff::SignedDuration::from_secs(1));
     let mut attempts = Attempts::new(add);
     attempts.prepare(policy_end, async {}).await.unwrap();
-    scene.clock.advance(-chrono::TimeDelta::hours(1));
+    scene.clock.advance(-jiff::SignedDuration::from_hours(1));
     let stop = attempts
         .prepare(policy_end, std::future::pending::<()>())
         .await;
@@ -872,7 +868,7 @@ async fn an_add_lifetime_is_exclusive_and_never_grows() {
     let start = tokio::time::Instant::now();
     let first = attempts.prepare(start + 30 * second, tokio::time::sleep(20 * second));
     first.await.unwrap();
-    scene.clock.advance(-chrono::TimeDelta::hours(1));
+    scene.clock.advance(-jiff::SignedDuration::from_hours(1));
     let retry = attempts.prepare(start + 50 * second, std::future::pending::<()>());
     assert_eq!(retry.await, Err(Stop::Expired));
     let elapsed = start.elapsed();

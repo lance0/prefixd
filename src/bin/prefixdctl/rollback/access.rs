@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use argon2::{Algorithm, Params, PasswordHash, Version};
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -40,8 +39,8 @@ struct TokenRow {
     scope: String,
     source: Option<String>,
     pop: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    expires_at: Option<Time>,
+    revoked_at: Option<Time>,
     revoked_by: Option<String>,
 }
 
@@ -50,7 +49,7 @@ struct IdentityRow {
     identity_id: Uuid,
     issuer: String,
     subject: String,
-    deleted_at: Option<DateTime<Utc>>,
+    deleted_at: Option<Time>,
     sign_in_cutoff: i64,
 }
 

@@ -98,7 +98,7 @@ pub fn build_message(alert: &Alert) -> String {
     lines.push(String::new());
     lines.push(format!(
         "<i>prefixd | {}</i>",
-        alert.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+        alert.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
     ));
 
     lines.join("\n")

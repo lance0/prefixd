@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -132,14 +132,17 @@ pub struct WithdrawalRequest {
     /// Route kind `rule_json` describes; rows from before migration 016 are FlowSpec.
     pub rule_kind: String,
     pub rule_json: String,
-    pub mitigation_updated_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub mitigation_updated_at: Timestamp,
     pub terminal_status: String,
     pub speaker_delete_required: bool,
     pub actor_type: String,
     pub actor: String,
     pub reason: String,
-    pub requested_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub requested_at: Timestamp,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub completed_at: Option<Timestamp>,
     /// NULL only for legacy or explicitly unbound mock/test operations.
     pub target_id: Option<Uuid>,
     /// The bound source of a detector unban, kept for the completion audit
@@ -186,7 +189,7 @@ impl WithdrawalRequest {
             actor_type: actor_type.into(),
             actor: actor.into(),
             reason,
-            requested_at: Utc::now(),
+            requested_at: Timestamp::now(),
             completed_at: None,
             target_id: None,
             detector_source: None,
@@ -342,7 +345,7 @@ pub async fn request_withdrawal(
         reason,
         speaker_delete_required,
         binding,
-        Utc::now(),
+        Timestamp::now(),
         None,
     )
     .await
@@ -363,7 +366,7 @@ pub async fn request_withdrawal_at(
     reason: String,
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let request = WithdrawalRequest::new(
@@ -407,7 +410,7 @@ pub async fn request_deferred_withdrawal(
     mitigation: &Mitigation,
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let request = deferred_withdrawal_request(mitigation, speaker_delete_required)?;
@@ -428,7 +431,7 @@ pub struct PreparedDetectorDeferral {
     pub mitigation_id: Uuid,
     pub expected: Mitigation,
     pub deferred: DeferredUnban,
-    pub hold_until: DateTime<Utc>,
+    pub hold_until: Timestamp,
     /// The row already carries a deferral; this event records only its own
     /// replay decision and keeps the first operation ID.
     pub already_deferred: bool,
@@ -513,9 +516,9 @@ pub fn prepare_detector_deferral(
     actor: &str,
     reason: String,
     unban_event_id: Uuid,
-    hold_until: DateTime<Utc>,
+    hold_until: Timestamp,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<PreparedDetectorDeferral> {
     let mut request =
         WithdrawalRequest::new(mitigation, false, actor_type, actor, reason.clone(), false)?;
@@ -549,7 +552,7 @@ pub fn prepare_stored_deferral_withdrawal(
     mitigation: &Mitigation,
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<PreparedDetectorWithdrawal> {
     let deferred = mitigation
         .deferred_by
@@ -602,7 +605,7 @@ pub async fn prepare_detector_withdrawal(
         reason,
         speaker_delete_required,
         binding,
-        Utc::now(),
+        Timestamp::now(),
     )
 }
 
@@ -621,7 +624,7 @@ pub fn prepare_detector_withdrawal_at(
     reason: String,
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<PreparedDetectorWithdrawal> {
     let mut request = WithdrawalRequest::new(
         mitigation,
@@ -650,7 +653,7 @@ pub(crate) async fn persist_withdrawal_at(
     mut request: WithdrawalRequest,
     current: Option<&Mitigation>,
     binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     request.target_id = binding.map(super::VerifiedSpeakerBinding::target_id);
@@ -731,14 +734,14 @@ async fn check_withdrawal_owner(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
 ) -> Result<()> {
-    check_withdrawal_owner_at(repo, request, Utc::now()).await
+    check_withdrawal_owner_at(repo, request, Timestamp::now()).await
 }
 
 /// Check ownership against the injected lifecycle clock.
 async fn check_withdrawal_owner_at(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
     let current = repo
         .get_mitigation(request.mitigation_id)
@@ -754,7 +757,7 @@ async fn check_withdrawal_owner_at(
 pub(crate) fn check_owner_in(
     request: &WithdrawalRequest,
     owners: &[Mitigation],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
     let current = owners
         .iter()
@@ -773,13 +776,13 @@ pub(crate) fn validate_withdrawal_owner(
     request: &WithdrawalRequest,
     current: &Mitigation,
     owners: &[Mitigation],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<()> {
     // PostgreSQL stores timestamptz at microsecond precision, while an
     // admission request may carry a nanosecond clock value in memory.
     if !current.is_active()
         || current.pop != request.pop
-        || current.updated_at.timestamp_micros() != request.mitigation_updated_at.timestamp_micros()
+        || current.updated_at.as_microsecond() != request.mitigation_updated_at.as_microsecond()
         || MitigationRoute::of(current).kind() != request.rule_kind
         || request_identity(current)? != request.nlri_hash
     {
@@ -1008,7 +1011,7 @@ pub const RETIRE_DRY_RUN_FLAG: &str = "--retire-dry-run-intent";
 /// pending requests are left to the scheduler, which completes them locally.
 pub async fn dry_run_intent(repo: &dyn RepositoryTrait, pop: &str) -> Result<Vec<Mitigation>> {
     let pending = repo.pending_withdrawals(Some(pop)).await?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     Ok(repo
         .active_mitigations_for_pop(pop)
         .await?
@@ -1111,10 +1114,16 @@ mod tests {
             WithdrawalRequest::new(&mitigation, false, "operator", "alice", "test".into(), true)
                 .unwrap();
         repo.insert_withdrawal_for_test(request.clone());
-        let error =
-            persist_withdrawal_at(&repo, request, Some(&mitigation), None, Utc::now(), None)
-                .await
-                .unwrap_err();
+        let error = persist_withdrawal_at(
+            &repo,
+            request,
+            Some(&mitigation),
+            None,
+            Timestamp::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&error, PrefixdError::Conflict { message, .. } if message == "withdrawal intent no longer matches mitigation"),
             "{error}"
@@ -1166,7 +1175,7 @@ mod tests {
         let mut request =
             WithdrawalRequest::new(&mitigation, false, "operator", "alice", "why".into(), true)
                 .unwrap();
-        request.requested_at = Utc::now() - chrono::Duration::minutes(5);
+        request.requested_at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
         let saved = repo.begin_withdrawal(&request, None).await.unwrap();
         let finished = repo
             .finish_withdrawal(&saved, None)
@@ -1347,7 +1356,7 @@ mod tests {
     #[tokio::test]
     async fn deferred_withdrawal_protects_shared_rules_at_the_injected_clock() {
         let repo = MockRepository::new();
-        let deferred_at = Utc::now() - chrono::Duration::hours(1);
+        let deferred_at = Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let mut current = mitigation("2001:db8::1/128");
         current.deferred_by = Some(DeferredUnban {
             operation_id: Uuid::new_v4(),
@@ -1360,10 +1369,10 @@ mod tests {
         });
         // The same canonical rule under a second spelling.
         let mut other = mitigation("2001:0DB8:0:0:0:0:0:1/128");
-        let now = Utc::now();
+        let now = Timestamp::now();
         // Live at the injected clock, already expired by wall time: only the
         // lifecycle clock protects the shared rule.
-        other.expires_at = now - chrono::Duration::minutes(30);
+        other.expires_at = now - jiff::SignedDuration::from_mins(30);
         repo.insert_mitigation(&current).await.unwrap();
         repo.insert_mitigation(&other).await.unwrap();
         assert!(matches!(
@@ -1379,7 +1388,7 @@ mod tests {
             &current,
             false,
             None,
-            now + chrono::Duration::minutes(1),
+            now + jiff::SignedDuration::from_mins(1),
             None,
         )
         .await
@@ -1636,7 +1645,7 @@ mod tests {
         check_withdrawal_owner(&repo, &request).await.unwrap();
         let drifts: [fn(&mut WithdrawalRequest); 4] = [
             |r| r.pop = "other".into(),
-            |r| r.mitigation_updated_at += chrono::Duration::seconds(1),
+            |r| r.mitigation_updated_at += jiff::SignedDuration::from_secs(1),
             |r| r.rule_kind = BLACKHOLE_KIND.into(),
             |r| r.nlri_hash = "drifted".into(),
         ];
@@ -1900,7 +1909,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
-        mitigation.extend_ttl(120, Uuid::new_v4(), Utc::now(), 0);
+        mitigation.extend_ttl(120, Uuid::new_v4(), Timestamp::now(), 0);
         repo.update_mitigation(&mitigation).await.unwrap();
         assert!(
             repo.finish_withdrawal(&request, None)

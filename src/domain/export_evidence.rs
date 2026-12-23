@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -166,7 +166,7 @@ pub struct BlackholeExportEvidence {
     pub historical: bool,
     /// Controller time of the read; preserved with historical rows on a failed
     /// refresh. Null when not observed or unsupported.
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
     /// One row per Established peer from a complete read, possibly historical.
     pub peers: Vec<PeerExport>,
     /// Configured peers without an Established session. A complete export read
@@ -187,20 +187,20 @@ pub struct BlackholeExportEvidence {
 #[derive(Debug, Clone)]
 struct FreshnessEvidence {
     peers: Vec<PeerExport>,
-    observed_at: DateTime<Utc>,
+    observed_at: Timestamp,
 }
 
 fn evidence_peers_stale(
     freshness: &FreshnessEvidence,
     sessions: &[PeerStatus],
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     if freshness.observed_at > now {
         // The complete export read followed the peer observation; session ages
         // sampled before that cannot be compared with this evidence.
         return false;
     }
-    let evidence_age = (now - freshness.observed_at).num_milliseconds() as f64 / 1000.0;
+    let evidence_age = (now - freshness.observed_at).as_millis() as f64 / 1000.0;
     for listed in &freshness.peers {
         let Some(current) = sessions
             .iter()
@@ -258,7 +258,7 @@ impl BlackholeExportEvidence {
     pub fn from_read(
         read: &crate::error::Result<Option<Vec<PeerExport>>>,
         sessions: Option<&[PeerStatus]>,
-        observed_at: DateTime<Utc>,
+        observed_at: Timestamp,
     ) -> Self {
         let not_established_peers = sessions.map(|sessions| {
             sessions
@@ -348,7 +348,7 @@ pub struct BlackholeExportSummary {
     /// At least part of this snapshot predates the last loss of ownership.
     pub historical: bool,
     /// Controller time of the last pass that observed export; null before one.
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
     /// Active enforced blackholes in that pass.
     pub blackholes: usize,
     /// Peer dispositions summed over the observed blackholes.
@@ -365,7 +365,7 @@ pub struct BlackholeExportSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct FlowSpecExportSummary {
     pub historical: bool,
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
     pub rules: usize,
     pub counts: DispositionCounts,
     pub errors: usize,
@@ -396,7 +396,7 @@ struct InventoryFailure {
 #[derive(Debug, Default)]
 struct Snapshot {
     inventory_error: Option<InventoryFailure>,
-    observed_at: Option<DateTime<Utc>>,
+    observed_at: Option<Timestamp>,
     epoch: Option<u64>,
     routes: HashMap<Uuid, StoredEvidence>,
 }
@@ -420,7 +420,7 @@ impl ExportEvidenceStore {
     /// Replace the snapshot with one pass's evidence, by mitigation ID, with prefix.
     pub fn replace(
         &self,
-        observed_at: DateTime<Utc>,
+        observed_at: Timestamp,
         epoch: u64,
         routes: HashMap<Uuid, (String, BlackholeExportEvidence)>,
     ) {
@@ -540,7 +540,7 @@ impl ExportEvidenceStore {
         &self,
         epoch: Option<u64>,
         sessions: Option<&[PeerStatus]>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> BlackholeExportSummary {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
         let mut summary = Self::summarize_snapshot(&snapshot, epoch, true);
@@ -620,8 +620,8 @@ mod tests {
     use crate::bgp::{PeerAdminState, PeerStatus, SessionState};
 
     fn health_summary_with_session(
-        observed_at: DateTime<Utc>,
-        now: DateTime<Utc>,
+        observed_at: Timestamp,
+        now: Timestamp,
         sessions: Option<Vec<PeerStatus>>,
     ) -> BlackholeExportSummary {
         let store = ExportEvidenceStore::default();
@@ -657,7 +657,7 @@ mod tests {
     fn inventory_failure_applies_only_to_its_own_epoch() {
         let store = ExportEvidenceStore::default();
         let id = Uuid::new_v4();
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         let committed = BlackholeExportEvidence::from_read(
             &Ok(Some(vec![peer(
                 "192.0.2.1",
@@ -686,8 +686,8 @@ mod tests {
 
     #[test]
     fn health_summary_marks_listed_peer_left_or_too_young_as_stale() {
-        let now = Utc::now();
-        let observed_at = now - chrono::Duration::seconds(100);
+        let now = Timestamp::now();
+        let observed_at = now - jiff::SignedDuration::from_secs(100);
         // Continuous session (older than evidence) and sessions without continuity data are current.
         for session in [
             established_session("192.0.2.1", Some(200.0)),
@@ -729,8 +729,8 @@ mod tests {
 
     #[test]
     fn health_summary_skips_session_comparison_when_evidence_postdates_observation() {
-        let now = Utc::now();
-        let observed_at = now + chrono::Duration::seconds(5);
+        let now = Timestamp::now();
+        let observed_at = now + jiff::SignedDuration::from_secs(5);
         let active = PeerStatus {
             state: SessionState::Active,
             ..established_session("192.0.2.1", Some(0.0))
@@ -743,8 +743,8 @@ mod tests {
     fn failed_refresh_keeps_freshness_evidence_and_empty_peer_error_answer() {
         let store = ExportEvidenceStore::default();
         let id = Uuid::new_v4();
-        let now = Utc::now();
-        let observed_at = now - chrono::Duration::seconds(100);
+        let now = Timestamp::now();
+        let observed_at = now - jiff::SignedDuration::from_secs(100);
         let complete = BlackholeExportEvidence::from_read(
             &Ok(Some(vec![peer(
                 "192.0.2.1",
@@ -794,7 +794,7 @@ mod tests {
                 "",
             )])),
             Some(&sessions),
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(
             evidence.not_established_peers,
@@ -852,8 +852,11 @@ mod tests {
             },
         ];
         for sessions in [None, Some(sessions.as_slice())] {
-            let evidence =
-                BlackholeExportEvidence::from_read(&Ok(Some(peers.clone())), sessions, Utc::now());
+            let evidence = BlackholeExportEvidence::from_read(
+                &Ok(Some(peers.clone())),
+                sessions,
+                Timestamp::now(),
+            );
             assert_eq!(evidence.peers, peers[..1]);
             assert_eq!(
                 evidence.counts,
@@ -883,8 +886,11 @@ mod tests {
                 );
             }
         }
-        let all_down =
-            BlackholeExportEvidence::from_read(&Ok(Some(peers[1..].to_vec())), None, Utc::now());
+        let all_down = BlackholeExportEvidence::from_read(
+            &Ok(Some(peers[1..].to_vec())),
+            None,
+            Timestamp::now(),
+        );
         assert_eq!(all_down.counts, DispositionCounts::default());
         assert!(all_down.peers.is_empty());
         assert_eq!(all_down.warning.unwrap().reason, "no_established_peer");
@@ -892,11 +898,14 @@ mod tests {
         let denied = BlackholeExportEvidence::from_read(
             &Ok(Some(vec![withheld.clone(), peers[1].clone()])),
             None,
-            Utc::now(),
+            Timestamp::now(),
         );
         assert_eq!(denied.warning.unwrap().reason, "export_policy");
-        let empty =
-            BlackholeExportEvidence::from_read(&Ok(Some(vec![])), Some(&sessions), Utc::now());
+        let empty = BlackholeExportEvidence::from_read(
+            &Ok(Some(vec![])),
+            Some(&sessions),
+            Timestamp::now(),
+        );
         assert!(
             empty
                 .not_established_peers
@@ -918,7 +927,7 @@ mod tests {
     }
 
     fn reason(peers: Vec<PeerExport>) -> Option<&'static str> {
-        BlackholeExportEvidence::from_read(&Ok(Some(peers)), None, Utc::now())
+        BlackholeExportEvidence::from_read(&Ok(Some(peers)), None, Timestamp::now())
             .warning
             .map(|warning| warning.reason)
     }
@@ -927,7 +936,7 @@ mod tests {
     fn a_failed_refresh_preserves_historical_rows_until_each_route_is_read_again() {
         let store = ExportEvidenceStore::default();
         let ids = [Uuid::new_v4(), Uuid::new_v4()];
-        let observed_at = Utc::now();
+        let observed_at = Timestamp::now();
         let committed = BlackholeExportEvidence::from_read(
             &Ok(Some(vec![peer(
                 "192.0.2.1",
@@ -952,7 +961,7 @@ mod tests {
             assert!(store.summary(epoch).historical);
         }
 
-        let later = observed_at + chrono::Duration::seconds(30);
+        let later = observed_at + jiff::SignedDuration::from_secs(30);
         let failed = BlackholeExportEvidence::from_read(
             &Err(crate::error::PrefixdError::Internal(
                 "speaker unavailable".into(),
@@ -1120,7 +1129,7 @@ mod tests {
                 ..PeerStatus::default()
             },
         ];
-        let now = Utc::now();
+        let now = Timestamp::now();
         let failed = BlackholeExportEvidence::from_read(
             &Err(crate::error::PrefixdError::Internal("read failed".into())),
             Some(&sessions),

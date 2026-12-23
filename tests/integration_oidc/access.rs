@@ -300,7 +300,7 @@ impl Write {
                     pop: None,
                     expires_at: None,
                 };
-                let now = chrono::Utc::now();
+                let now = jiff::Timestamp::now();
                 prefixd::auth::token::create(repo, request, "test", &writer, now)
                     .await
                     .map(|_| true)

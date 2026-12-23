@@ -150,7 +150,7 @@ fn table_text(report: &DoctorReport) -> String {
         human_text(&report.pop),
         human_text(&report.backend),
         human_text(&report.mode),
-        report.checked_at.to_rfc3339()
+        prefixd::time::rfc3339(report.checked_at)
     )
     .unwrap();
     writeln!(
@@ -246,7 +246,7 @@ mod tests {
             pop: "pop-a".into(),
             backend: "rustbgpd".into(),
             mode: "enforced".into(),
-            checked_at: chrono::Utc::now(),
+            checked_at: jiff::Timestamp::now(),
             leased_flowspec: true,
             result: Pass,
             checks: vec![check],

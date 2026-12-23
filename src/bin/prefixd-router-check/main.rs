@@ -8,9 +8,9 @@ mod tests;
 
 use std::{io::Read, net::IpAddr, path::PathBuf, process::ExitCode, time::Duration};
 
-use chrono::{DateTime, Utc};
 use clap::Parser;
 use ipnet::IpNet;
+use jiff::Timestamp;
 use router_rules::{Expected, LiveRules};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,7 +128,7 @@ fn verdicts(
     requests: &[Option<observation::Selector>],
     live: Option<&LiveRules>,
     result: &Check<observation::Snapshot>,
-    checked_at: DateTime<Utc>,
+    checked_at: Timestamp,
 ) -> (Vec<Row>, ExitCode) {
     let mut code = 0;
     let mut rows = Vec::with_capacity(requests.len());
@@ -159,7 +159,7 @@ fn report(
     requests: &[Option<observation::Selector>],
     live: Option<&LiveRules>,
     result: &Check<observation::Snapshot>,
-    [started, finished]: [DateTime<Utc>; 2],
+    [started, finished]: [Timestamp; 2],
     emit: impl FnOnce(Vec<Row>),
 ) -> Check<ExitCode> {
     if let Some(list) = live {
@@ -243,10 +243,14 @@ async fn check(args: Args) -> Check<ExitCode> {
             None
         };
     let emit = |rows| print_rows(rows, args.json);
-    let received = Utc::now();
+    let received = Timestamp::now();
     let requests: Vec<_> = if let Some(list) = &live {
         list.validate(received)?;
-        eprintln!("POP {} listed at {}", list.pop, list.listed_at.to_rfc3339());
+        eprintln!(
+            "POP {} listed at {}",
+            list.pop,
+            prefixd::time::rfc3339(list.listed_at)
+        );
         if list.rules.is_empty() {
             return Err("no live rules to check");
         }
@@ -280,7 +284,7 @@ async fn check(args: Args) -> Check<ExitCode> {
             &requests,
             Some(list),
             &Err("outside_profile"),
-            [received, Utc::now()],
+            [received, Timestamp::now()],
             emit,
         );
     }
@@ -289,7 +293,7 @@ async fn check(args: Args) -> Check<ExitCode> {
         .ok()
         .and_then(Result::ok)
         .ok_or("NETCONF connection failed")?;
-    let started = Utc::now();
+    let started = Timestamp::now();
     if let Some(list) = &live {
         list.check_time(started)?;
     }
@@ -303,7 +307,7 @@ async fn check(args: Args) -> Check<ExitCode> {
         &requests,
         live.as_ref(),
         &result,
-        [started.max(received), Utc::now()],
+        [started.max(received), Timestamp::now()],
         emit,
     )
 }

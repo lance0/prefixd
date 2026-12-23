@@ -64,13 +64,13 @@ fn identity(history: &[Migration], bindings: &[Binding]) -> String {
         hash.update(version.to_be_bytes());
         hash.update((name.len() as u64).to_be_bytes());
         hash.update(name.as_bytes());
-        hash.update(time.timestamp_micros().to_be_bytes());
+        hash.update(time.jiff().as_microsecond().to_be_bytes());
     }
     for (pop, id, time) in bindings {
         hash.update((pop.len() as u64).to_be_bytes());
         hash.update(pop.as_bytes());
         hash.update(id.as_bytes());
-        hash.update(time.timestamp_micros().to_be_bytes());
+        hash.update(time.jiff().as_microsecond().to_be_bytes());
     }
     format!("v1:{}", hex::encode(hash.finalize()))
 }

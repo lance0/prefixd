@@ -15,9 +15,7 @@ fn config() -> Config {
 
 #[test]
 fn live_deadlines_apply_at_read_and_completion() {
-    let start = "2026-12-22T10:00:00Z"
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
+    let start = "2026-12-22T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
     let list = LiveRules {
         schema: router_rules::Schema::V1,
         pop: "iad1".into(),
@@ -36,7 +34,7 @@ fn live_deadlines_apply_at_read_and_completion() {
 
 #[test]
 fn expiry_masks_only_its_own_verdict_including_a_missing_path() {
-    let start = "2026-12-22T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let start = "2026-12-22T10:00:00Z".parse::<Timestamp>().unwrap();
     let keys = [udp("203.0.113.31", 9100), hit(), udp("192.0.2.77", 9001)];
     let list = LiveRules {
         schema: router_rules::Schema::V1,
@@ -89,7 +87,7 @@ fn expiry_masks_only_its_own_verdict_including_a_missing_path() {
 
 #[test]
 fn a_list_that_goes_stale_during_observation_emits_nothing() {
-    let start = "2026-12-22T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let start = "2026-12-22T10:00:00Z".parse::<Timestamp>().unwrap();
     let list = LiveRules {
         schema: router_rules::Schema::V1,
         pop: "iad1".into(),

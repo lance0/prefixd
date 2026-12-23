@@ -157,7 +157,7 @@ async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_ne
         let mut updates = state.ws_broadcast.subscribe();
         let app = create_test_router(state.clone());
         let event = serde_json::json!({
-            "event_id": "retry-test", "timestamp": chrono::Utc::now(), "source": "test",
+            "event_id": "retry-test", "timestamp": jiff::Timestamp::now(), "source": "test",
             "victim_ip": "203.0.113.10", "vector": "udp_flood", "pps": 50000,
             "top_dst_ports": [53], "confidence": 0.9,
         });
@@ -182,7 +182,7 @@ async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_ne
         while updates.try_recv().is_ok() {}
         if path_kind == "expiry" {
             let mut mitigation = repo.get_mitigation(id).await.unwrap().unwrap();
-            mitigation.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            mitigation.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             repo.update_mitigation(&mitigation).await.unwrap();
             prefixd::domain::request_withdrawal(
                 repo.as_ref(),
@@ -800,7 +800,7 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
     };
     let repo = Arc::new(MockRepository::new());
     let speaker = Arc::new(MockAnnouncer::new());
-    let event_json = serde_json::json!({"event_id":"foreign-pop", "timestamp":chrono::Utc::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53]});
+    let event_json = serde_json::json!({"event_id":"foreign-pop", "timestamp":jiff::Timestamp::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53]});
     let event = AttackEvent::from_input(
         serde_json::from_value::<AttackEventInput>(event_json.clone()).unwrap(),
     );
@@ -837,7 +837,7 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
     foreign.mitigation_id = uuid::Uuid::new_v4();
     foreign.pop = "other-pop".into();
     foreign.triggering_event_id = event.event_id;
-    foreign.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    foreign.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     repo.insert_mitigation(&foreign).await.unwrap();
     let mut missing_foreign = foreign.clone();
     missing_foreign.mitigation_id = uuid::Uuid::new_v4();
@@ -1042,7 +1042,7 @@ async fn test_disjoint_detector_ports_reject_without_mutating_mitigations_or_spe
                 .unwrap();
                 let app = create_test_router(state);
                 let payload = serde_json::json!({
-                    "event_id": "disjoint-ports", "source": "detector_a", "timestamp": chrono::Utc::now(),
+                    "event_id": "disjoint-ports", "source": "detector_a", "timestamp": jiff::Timestamp::now(),
                     "victim_ip": "203.0.113.10", "vector": vector, "pps": 50000,
                     "top_dst_ports": [80, 443], "confidence": 0.9
                 });
@@ -1151,7 +1151,7 @@ async fn test_canonical_owner_preflight_preserves_existing_rule_and_reuses_detec
             .expires_at,
         existing.expires_at
     );
-    let event = serde_json::json!({"event_id":"reuse-canonical", "timestamp":chrono::Utc::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
+    let event = serde_json::json!({"event_id":"reuse-canonical", "timestamp":jiff::Timestamp::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
     let response = app
         .clone()
         .oneshot(
@@ -1729,7 +1729,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                     tokio::time::advance(Duration::from_secs(41)).await;
                 } else {
                     keeper.observe_intent_expiry(Some(
-                        chrono::Utc::now() + chrono::Duration::minutes(10),
+                        jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
                     ));
                 }
                 if matches!(case, "idle_expired" | "restart_not_live") {
@@ -2159,7 +2159,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 daemon["observed_at"]
                     .as_str()
                     .unwrap()
-                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .parse::<jiff::Timestamp>()
                     .is_ok()
             );
             assert_eq!(daemon["ready"], mode != 4);
@@ -2200,7 +2200,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             peer_json["observed_at"]
                 .as_str()
                 .unwrap()
-                .parse::<chrono::DateTime<chrono::Utc>>()
+                .parse::<jiff::Timestamp>()
                 .is_ok()
         );
         match mode {
@@ -3955,7 +3955,7 @@ async fn test_cursor_pagination_mitigations() {
 
 #[tokio::test]
 async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
-    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::domain::{
         ActionParams, ActionType, MatchCriteria, Mitigation, MitigationIntent, MitigationStatus,
     };
@@ -3963,7 +3963,7 @@ async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
     use uuid::Uuid;
 
     let (app, repo) = setup_app_correlation_with_repo(1, 0.5).await;
-    let timestamp: DateTime<Utc> = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
+    let timestamp: Timestamp = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
     let pop_a = "Edge / β +1";
     let pop_b = "iad1";
     // Interleave POPs and insert out of timestamp/UUID order; six rows fail other filters.
@@ -3992,10 +3992,10 @@ async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
         );
         mitigation.mitigation_id = Uuid::from_u128(id);
         mitigation.created_at = match id {
-            2 => timestamp + Duration::nanoseconds(1),
-            1 => timestamp - Duration::nanoseconds(1),
-            8 => timestamp - Duration::nanoseconds(3),
-            9 => timestamp + Duration::nanoseconds(2),
+            2 => timestamp + SignedDuration::from_nanos(1),
+            1 => timestamp - SignedDuration::from_nanos(1),
+            8 => timestamp - SignedDuration::from_nanos(3),
+            9 => timestamp + SignedDuration::from_nanos(2),
             _ => timestamp,
         };
         mitigation.status = if id % 2 == 0 {
@@ -4024,8 +4024,8 @@ async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
         acknowledged.into_iter().collect::<BTreeSet<_>>(),
         acknowledged_ids.into_iter().collect::<BTreeSet<_>>()
     );
-    let start = (timestamp - Duration::nanoseconds(2)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let end = (timestamp + Duration::nanoseconds(2)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let start = (timestamp - SignedDuration::from_nanos(2)).to_string();
+    let end = (timestamp + SignedDuration::from_nanos(2)).to_string();
     let filters = format!(
         "status=active,escalated&customer_id=cursor_customer&victim_ip=203.0.113.10&acknowledged=true&start={start}&end={end}"
     );
@@ -4148,14 +4148,14 @@ async fn test_mitigation_cursor_rejects_invalid_superseded_and_oversized_values(
     let timestamp = "2026-10-18T12:00:00Z";
     let id = "00000000-0000-0000-0000-000000000001";
     let encode = |value: &str| URL_SAFE_NO_PAD.encode(value.as_bytes());
-    // Chrono accepts RFC 3339 fractions beyond nanoseconds and ignores the extra zeros.
-    // These otherwise valid payloads isolate the encoded-input length guard.
-    let boundary_timestamp = format!("2026-10-18T12:00:00.{}Z", "0".repeat(35));
-    let oversized_timestamp = format!("2026-10-18T12:00:00.{}Z", "0".repeat(36));
+    // The parser ignores a zone name after the offset. These otherwise valid
+    // payloads isolate the encoded-input length guard.
+    let boundary_timestamp = format!("{timestamp}[{}]", "A".repeat(34));
+    let oversized_timestamp = format!("{timestamp}[{}]", "A".repeat(35));
     for value in [&boundary_timestamp, &oversized_timestamp] {
         assert_eq!(
-            chrono::DateTime::parse_from_rfc3339(value).unwrap(),
-            chrono::DateTime::parse_from_rfc3339(timestamp).unwrap()
+            value.parse::<jiff::Timestamp>().unwrap(),
+            timestamp.parse::<jiff::Timestamp>().unwrap()
         );
     }
     let boundary_cursor = format!("m1.{}", encode(&format!("{boundary_timestamp}\n{id}")));
@@ -11228,7 +11228,7 @@ async fn test_corroborator_attaches_to_matching_primary_group() {
         "source": "fastnetmon",
         "vector": "udp_flood",
         "victim_ip": "203.0.113.10",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "confidence": 0.9,
         "action": "ban"
     });
@@ -11308,7 +11308,7 @@ async fn test_primary_event_rejects_corroborating_source_before_write() {
         "source": "router-cpu",
         "vector": "udp_flood",
         "victim_ip": "203.0.113.10",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "confidence": 0.9,
         "action": "ban"
     });
@@ -11396,7 +11396,7 @@ async fn mitigation_count(repo: &Arc<dyn RepositoryTrait>) -> usize {
 #[tokio::test]
 async fn test_batch_rejects_corroborating_ban_per_item() {
     let (app, repo, announcer) = setup_corroborating_ban_paths();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = jiff::Timestamp::now().to_string();
     let body = serde_json::json!({
         "events": [
             {"timestamp": now, "source": "router-cpu", "victim_ip": "203.0.113.20",
@@ -11544,7 +11544,7 @@ async fn test_corroborator_does_not_match_via_undeclared_dimension() {
         "source": "fastnetmon",
         "vector": "udp_flood",
         "victim_ip": "203.0.113.10",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "confidence": 0.9,
         "action": "ban"
     });
@@ -11627,7 +11627,7 @@ async fn test_corroborator_attaches_on_interface_dimension() {
         "source": "fastnetmon",
         "vector": "udp_flood",
         "victim_ip": "203.0.113.10",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "confidence": 0.9,
         "action": "ban"
     });
@@ -11720,12 +11720,12 @@ async fn test_corroborator_rejected_when_correlation_disabled() {
 
 #[tokio::test]
 async fn test_expired_sweep_splits_attached_vs_unattached() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::CorroboratingSignal;
     use uuid::Uuid;
 
     let repo = MockRepository::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // Unattached, expired — should count toward unattached_expired.
     repo.insert_corroborating_signal(&CorroboratingSignal {
@@ -11738,8 +11738,8 @@ async fn test_expired_sweep_splits_attached_vs_unattached() {
         interface: None,
         confidence: Some(0.5),
         weight: 0.5,
-        ingested_at: now - Duration::seconds(600),
-        expires_at: now - Duration::seconds(60),
+        ingested_at: now - SignedDuration::from_secs(600),
+        expires_at: now - SignedDuration::from_secs(60),
         raw_details: None,
         attached_group_ids: vec![],
     })
@@ -11758,8 +11758,8 @@ async fn test_expired_sweep_splits_attached_vs_unattached() {
         interface: None,
         confidence: Some(0.5),
         weight: 0.5,
-        ingested_at: now - Duration::seconds(600),
-        expires_at: now - Duration::seconds(60),
+        ingested_at: now - SignedDuration::from_secs(600),
+        expires_at: now - SignedDuration::from_secs(60),
         raw_details: None,
         attached_group_ids: vec![Uuid::new_v4()],
     })
@@ -11778,7 +11778,7 @@ async fn test_expired_sweep_splits_attached_vs_unattached() {
         confidence: Some(0.5),
         weight: 0.5,
         ingested_at: now,
-        expires_at: now + Duration::seconds(300),
+        expires_at: now + SignedDuration::from_secs(300),
         raw_details: None,
         attached_group_ids: vec![],
     })
@@ -11797,12 +11797,12 @@ async fn test_expired_sweep_splits_attached_vs_unattached() {
 
 #[tokio::test]
 async fn test_expired_sweep_attributes_per_source() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::CorroboratingSignal;
     use uuid::Uuid;
 
     let repo = MockRepository::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // 2 expired unattached from router-cpu, 1 from pop-utilization
     for src in ["router-cpu", "router-cpu", "pop-utilization"] {
@@ -11816,8 +11816,8 @@ async fn test_expired_sweep_attributes_per_source() {
             interface: None,
             confidence: Some(0.5),
             weight: 0.5,
-            ingested_at: now - Duration::seconds(600),
-            expires_at: now - Duration::seconds(60),
+            ingested_at: now - SignedDuration::from_secs(600),
+            expires_at: now - SignedDuration::from_secs(60),
             raw_details: None,
             attached_group_ids: vec![],
         })
@@ -11837,12 +11837,12 @@ async fn test_expired_sweep_attributes_per_source() {
 
 #[tokio::test]
 async fn test_count_cached_corroborators_by_source() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::CorroboratingSignal;
     use uuid::Uuid;
 
     let repo = MockRepository::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     // 3 unattached unexpired from a, 1 unattached unexpired from b,
     // 1 attached unexpired from a (excluded), 1 expired unattached from a
@@ -11866,11 +11866,11 @@ async fn test_count_cached_corroborators_by_source() {
             interface: None,
             confidence: Some(0.5),
             weight: 0.5,
-            ingested_at: now + Duration::seconds(ingest_offset),
+            ingested_at: now + SignedDuration::from_secs(ingest_offset),
             expires_at: if expired {
-                now - Duration::seconds(60)
+                now - SignedDuration::from_secs(60)
             } else {
-                now + Duration::seconds(300)
+                now + SignedDuration::from_secs(300)
             },
             raw_details: None,
             attached_group_ids: if attached {
@@ -11895,12 +11895,12 @@ async fn test_count_cached_corroborators_by_source() {
 
 #[tokio::test]
 async fn test_corroborator_source_activity_merges_cache_rows() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::CorroboratingSignal;
     use uuid::Uuid;
 
     let repo = MockRepository::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     for (src, delta) in [
         ("router-cpu", 30),
@@ -11917,8 +11917,8 @@ async fn test_corroborator_source_activity_merges_cache_rows() {
             interface: None,
             confidence: Some(0.5),
             weight: 0.5,
-            ingested_at: now - Duration::seconds(delta),
-            expires_at: now + Duration::seconds(300),
+            ingested_at: now - SignedDuration::from_secs(delta),
+            expires_at: now + SignedDuration::from_secs(300),
             raw_details: None,
             attached_group_ids: vec![],
         })
@@ -11927,7 +11927,7 @@ async fn test_corroborator_source_activity_merges_cache_rows() {
     }
 
     let activity = repo
-        .corroborator_source_activity(now - Duration::minutes(10))
+        .corroborator_source_activity(now - SignedDuration::from_mins(10))
         .await
         .unwrap();
     let mut by_source: std::collections::HashMap<_, _> = activity
@@ -12016,7 +12016,7 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
         "source": "fastnetmon",
         "vector": "udp_flood",
         "victim_ip": "203.0.113.10",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
         "confidence": 0.7,
         "action": "ban"
     });
@@ -12110,7 +12110,7 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
     //      the playbook resolved, and
     //   3) asserting the flag stayed false even though source_count and
     //      derived_confidence advanced.
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::engine::{PrimaryDimensions, SignalGroup, SignalGroupStatus};
     use prefixd::correlation::{MatchDimension, SourceConfig, SourceMode};
     use uuid::Uuid;
@@ -12142,7 +12142,7 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
 
     // Seed a group as if a primary event already created it pointing at
     // a playbook that has since been removed from config.
-    let now = Utc::now();
+    let now = Timestamp::now();
     let group_id = Uuid::new_v4();
     repo.insert_signal_group(
         &SignalGroup {
@@ -12150,7 +12150,7 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
             victim_ip: "203.0.113.10".to_string(),
             vector: "udp_flood".to_string(),
             created_at: now,
-            window_expires_at: now + Duration::seconds(300),
+            window_expires_at: now + SignedDuration::from_secs(300),
             derived_confidence: 0.7,
             source_count: 1,
             status: SignalGroupStatus::Open,
@@ -12234,7 +12234,7 @@ async fn test_decay_refresh_lowers_derived_confidence() {
     // Without decay: weighted avg = (0.9 + 0.1) / 2 = 0.5
     // With decay (HL=60): aged effective weight = 1.0 * 0.5^3 = 0.125
     //   ⇒ (0.9*0.125 + 0.1*1.0) / (0.125 + 1.0) = 0.2125 / 1.125 ≈ 0.189
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::bgp::FlowSpecAnnouncer;
     use prefixd::correlation::engine::{PrimaryDimensions, SignalGroup, SignalGroupStatus};
     use prefixd::scheduler::ReconciliationLoop;
@@ -12247,8 +12247,8 @@ async fn test_decay_refresh_lowers_derived_confidence() {
     settings.correlation.window_seconds = 3600;
     settings.correlation.confidence_decay_half_life_seconds = 60;
 
-    let now = Utc::now();
-    let aged_ingested_at = now - Duration::seconds(180); // 3 half-lives
+    let now = Timestamp::now();
+    let aged_ingested_at = now - SignedDuration::from_secs(180); // 3 half-lives
 
     // Aged event: high confidence but old
     let aged_id = Uuid::new_v4();
@@ -12307,7 +12307,7 @@ async fn test_decay_refresh_lowers_derived_confidence() {
             victim_ip: "203.0.113.10".to_string(),
             vector: "udp_flood".to_string(),
             created_at: aged_ingested_at,
-            window_expires_at: now + Duration::seconds(1800),
+            window_expires_at: now + SignedDuration::from_secs(1800),
             derived_confidence: 0.5, // pre-decay weighted average
             source_count: 2,
             status: SignalGroupStatus::Open,
@@ -12372,7 +12372,7 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
     // derived_confidence below the configured threshold must NOT flip
     // the flag back to false. We seed two events (one aged, one fresh)
     // so decay actually shifts the weighted average.
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::bgp::FlowSpecAnnouncer;
     use prefixd::correlation::engine::{PrimaryDimensions, SignalGroup, SignalGroupStatus};
     use prefixd::scheduler::ReconciliationLoop;
@@ -12385,8 +12385,8 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
     settings.correlation.window_seconds = 3600;
     settings.correlation.confidence_decay_half_life_seconds = 60;
 
-    let now = Utc::now();
-    let aged_ingested_at = now - Duration::seconds(300); // 5 half-lives
+    let now = Timestamp::now();
+    let aged_ingested_at = now - SignedDuration::from_secs(300); // 5 half-lives
 
     // Aged event (conf=0.1, weight=1.0)
     let aged_id = Uuid::new_v4();
@@ -12445,7 +12445,7 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
             victim_ip: "203.0.113.10".to_string(),
             vector: "udp_flood".to_string(),
             created_at: aged_ingested_at,
-            window_expires_at: now + Duration::seconds(1800),
+            window_expires_at: now + SignedDuration::from_secs(1800),
             derived_confidence: 0.7, // was high when corroboration triggered
             source_count: 2,
             status: SignalGroupStatus::Open,
@@ -12502,7 +12502,7 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
 async fn test_decay_disabled_does_not_touch_groups() {
     // With half_life_seconds=0, refresh_decayed_confidence is a no-op
     // even on groups with very old events.
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::bgp::FlowSpecAnnouncer;
     use prefixd::correlation::engine::{PrimaryDimensions, SignalGroup, SignalGroupStatus};
     use prefixd::scheduler::ReconciliationLoop;
@@ -12514,15 +12514,15 @@ async fn test_decay_disabled_does_not_touch_groups() {
     let settings = test_settings_with_correlation(true, 1, 0.5);
     assert_eq!(settings.correlation.confidence_decay_half_life_seconds, 0);
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let event_id = Uuid::new_v4();
     repo.insert_event(&prefixd::domain::AttackEvent {
         event_id,
         external_event_id: None,
         source: "detector_a".to_string(),
         victim_ip: "203.0.113.10".to_string(),
-        event_timestamp: now - Duration::seconds(3600),
-        ingested_at: now - Duration::seconds(3600),
+        event_timestamp: now - SignedDuration::from_secs(3600),
+        ingested_at: now - SignedDuration::from_secs(3600),
         vector: "udp_flood".to_string(),
         protocol: None,
         bps: None,
@@ -12545,8 +12545,8 @@ async fn test_decay_disabled_does_not_touch_groups() {
             group_id,
             victim_ip: "203.0.113.10".to_string(),
             vector: "udp_flood".to_string(),
-            created_at: now - Duration::seconds(3600),
-            window_expires_at: now + Duration::seconds(7200),
+            created_at: now - SignedDuration::from_secs(3600),
+            window_expires_at: now + SignedDuration::from_secs(7200),
             derived_confidence: 0.85,
             source_count: 1,
             status: SignalGroupStatus::Open,
@@ -12593,7 +12593,7 @@ async fn test_decay_disabled_does_not_touch_groups() {
 
 #[tokio::test]
 async fn test_cache_listing_endpoint_returns_unattached_signals() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::{CorroboratingSignal, MatchDimension, SourceConfig, SourceMode};
     use uuid::Uuid;
 
@@ -12612,7 +12612,7 @@ async fn test_cache_listing_endpoint_returns_unattached_signals() {
         },
     );
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     repo.insert_corroborating_signal(&CorroboratingSignal {
         signal_id: Uuid::new_v4(),
         source: "router-cpu".to_string(),
@@ -12624,7 +12624,7 @@ async fn test_cache_listing_endpoint_returns_unattached_signals() {
         confidence: Some(0.5),
         weight: 0.5,
         ingested_at: now,
-        expires_at: now + Duration::seconds(300),
+        expires_at: now + SignedDuration::from_secs(300),
         raw_details: None,
         attached_group_ids: vec![],
     })
@@ -12642,7 +12642,7 @@ async fn test_cache_listing_endpoint_returns_unattached_signals() {
         confidence: Some(0.5),
         weight: 0.5,
         ingested_at: now,
-        expires_at: now + Duration::seconds(300),
+        expires_at: now + SignedDuration::from_secs(300),
         raw_details: None,
         attached_group_ids: vec![Uuid::new_v4()],
     })
@@ -12687,7 +12687,7 @@ async fn test_cache_listing_endpoint_source_filter_scopes_aggregates() {
     // Regression: when `?source=` is passed, total + by_source must
     // also be filtered to that source. Otherwise clients see a `total`
     // that doesn't match the rows they were just handed.
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::{CorroboratingSignal, MatchDimension, SourceConfig, SourceMode};
     use uuid::Uuid;
 
@@ -12709,7 +12709,7 @@ async fn test_cache_listing_endpoint_source_filter_scopes_aggregates() {
     }
 
     // Three rows: 2 router-cpu, 1 pop-utilization. All unattached + unexpired.
-    let now = Utc::now();
+    let now = Timestamp::now();
     for src in ["router-cpu", "router-cpu", "pop-utilization"] {
         repo.insert_corroborating_signal(&CorroboratingSignal {
             signal_id: Uuid::new_v4(),
@@ -12722,7 +12722,7 @@ async fn test_cache_listing_endpoint_source_filter_scopes_aggregates() {
             confidence: Some(0.5),
             weight: 0.5,
             ingested_at: now,
-            expires_at: now + Duration::seconds(300),
+            expires_at: now + SignedDuration::from_secs(300),
             raw_details: None,
             attached_group_ids: vec![],
         })
@@ -13412,7 +13412,7 @@ mod manual_protocol {
                         let value = format!("{boundary}{}", if oversized { "x" } else { "" });
                         assert_eq!(value.len(), if oversized { 1025 } else { 1024 });
                         let mut input = serde_json::json!({
-                            "event_id": "metadata-boundary", "timestamp": chrono::Utc::now(),
+                            "event_id": "metadata-boundary", "timestamp": jiff::Timestamp::now(),
                             "source": "metadata", "victim_ip": "203.0.113.10", "vector": "unknown"
                         });
                         input[field] = value.clone().into();
@@ -13492,7 +13492,7 @@ mod manual_protocol {
         let events: Vec<_> = (0..100)
             .map(|index| {
                 serde_json::json!({
-                    "event_id": format!("batch-boundary-{index}"), "timestamp": chrono::Utc::now(),
+                    "event_id": format!("batch-boundary-{index}"), "timestamp": jiff::Timestamp::now(),
                     "source": "batch-boundary", "victim_ip": "203.0.113.10", "vector": "unknown"
                 })
             })
@@ -13590,7 +13590,7 @@ mod manual_protocol {
                     payload("203.0.113.10", "udp")
                 } else {
                     serde_json::json!({
-                        "event_id": format!("port-boundary-{index}"), "timestamp": chrono::Utc::now(),
+                        "event_id": format!("port-boundary-{index}"), "timestamp": jiff::Timestamp::now(),
                         "source": "port-boundary", "victim_ip": "203.0.113.10", "vector": "udp_flood",
                         "pps": 50000, "confidence": 0.9
                     })
@@ -13770,7 +13770,7 @@ mod manual_protocol {
                 playbooks.playbooks[0].steps[0].rate_bps = rate;
                 drop(playbooks);
                 let request = serde_json::json!({
-                    "event_id": "invalid-action", "timestamp": chrono::Utc::now(),
+                    "event_id": "invalid-action", "timestamp": jiff::Timestamp::now(),
                     "source": "action-test", "victim_ip": "203.0.113.10", "vector": "udp_flood",
                     "pps": 50000, "top_dst_ports": [53], "confidence": 0.9
                 });
@@ -13831,7 +13831,7 @@ mod manual_protocol {
         let before =
             serde_json::to_value(repo.get_mitigation(owner.mitigation_id).await.unwrap()).unwrap();
         let event = serde_json::json!({
-            "event_id":"historical-action", "timestamp":chrono::Utc::now(), "source":"action-test",
+            "event_id":"historical-action", "timestamp":jiff::Timestamp::now(), "source":"action-test",
             "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9
         });
         let response = create_test_router(state)
@@ -13886,7 +13886,7 @@ mod manual_protocol {
         for &(ip, protocol, expected_protocol, ports) in cases {
             for action in [ActionType::Discard, ActionType::Police] {
                 let (state, repo, speaker) = state(AuthMode::None);
-                let cap = chrono::Utc::now() + chrono::Duration::seconds(60);
+                let cap = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60);
                 let ttl = match protocol {
                     "any" => 30,
                     "" => 1800,
@@ -13934,7 +13934,7 @@ mod manual_protocol {
                 assert_eq!(saved.status, MitigationStatus::Active);
                 assert_eq!(
                     saved.expires_at,
-                    cap.min(saved.created_at + chrono::Duration::seconds(ttl))
+                    cap.min(saved.created_at + jiff::SignedDuration::from_secs(ttl))
                 );
                 assert_eq!(speaker.mutations.load(SeqCst), 1);
                 assert_eq!(
@@ -14162,8 +14162,9 @@ mod manual_protocol {
             for remaining in [-1, 29] {
                 let (state, repo, speaker) = state(AuthMode::None);
                 let mut request = payload(ip, protocol);
-                request["expires_at_cap"] =
-                    serde_json::json!(chrono::Utc::now() + chrono::Duration::seconds(remaining));
+                request["expires_at_cap"] = serde_json::json!(
+                    jiff::Timestamp::now() + jiff::SignedDuration::from_secs(remaining)
+                );
                 assert_eq!(
                     post(state, request).await.status(),
                     StatusCode::UNPROCESSABLE_ENTITY
@@ -17012,7 +17013,7 @@ mod anonymous_auth {
         let app = router(AuthMode::Credentials, repo, MemoryStore::default());
         let cookie = login(&app, &viewer.username).await;
         let event = serde_json::json!({
-            "timestamp": chrono::Utc::now(),
+            "timestamp": jiff::Timestamp::now(),
             "source": "fastnetmon",
             "victim_ip": "203.0.113.10",
             "vector": "udp_flood",
@@ -17264,7 +17265,7 @@ mod anonymous_auth {
 
 #[tokio::test]
 async fn test_public_list_cursor_mock_tuple_order_and_filters() {
-    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::engine::{CorrelationEngine, SignalGroupStatus};
     use prefixd::domain::{AttackEvent, AttackEventInput};
     use prefixd::observability::{ActorType, AuditEntry};
@@ -17272,13 +17273,13 @@ async fn test_public_list_cursor_mock_tuple_order_and_filters() {
     use uuid::Uuid;
 
     let (app, repo) = setup_app_correlation_with_repo(1, 0.5).await;
-    let timestamp: DateTime<Utc> = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
+    let timestamp: Timestamp = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
     for id in [7_u128, 1, 8, 5, 9, 2, 6, 3, 4, 10, 11, 12, 13] {
         let position = match id {
-            8 => timestamp + Duration::nanoseconds(1),
-            9 => timestamp - Duration::nanoseconds(1),
-            10 => timestamp - Duration::seconds(2),
-            11 => timestamp + Duration::seconds(2),
+            8 => timestamp + SignedDuration::from_nanos(1),
+            9 => timestamp - SignedDuration::from_nanos(1),
+            10 => timestamp - SignedDuration::from_secs(2),
+            11 => timestamp + SignedDuration::from_secs(2),
             _ => timestamp,
         };
         if id <= 11 {
@@ -17326,8 +17327,8 @@ async fn test_public_list_cursor_mock_tuple_order_and_filters() {
         }
         repo.insert_signal_group(&group, None).await.unwrap();
     }
-    let start = (timestamp - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let end = (timestamp + Duration::seconds(2)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let start = (timestamp - SignedDuration::from_secs(1)).to_string();
+    let end = (timestamp + SignedDuration::from_secs(2)).to_string();
     for (endpoint, rows_key, id_key, prefix) in [
         ("events", "events", "event_id", "e1."),
         ("audit", "entries", "audit_id", "a1."),
@@ -17375,7 +17376,7 @@ mod list_filter_validation {
     use super::*;
     use argon2::{Argon2, PasswordHasher};
     use axum::Router;
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
     use prefixd::domain::{
         ActionParams, ActionType, AttackEvent, AttackEventInput, MatchCriteria, Mitigation,
@@ -17443,7 +17444,7 @@ mod list_filter_validation {
         assert_eq!(json["code"], "validation_failed", "{path}: {json}");
     }
 
-    fn mitigation(id: u128, at: DateTime<Utc>, status: MitigationStatus) -> Mitigation {
+    fn mitigation(id: u128, at: Timestamp, status: MitigationStatus) -> Mitigation {
         let ip = format!("203.0.113.{}", id + 10);
         let mut row = Mitigation::from_intent(
             MitigationIntent {
@@ -17473,11 +17474,11 @@ mod list_filter_validation {
         row
     }
 
-    async fn dated_fixture() -> (Router, DateTime<Utc>) {
+    async fn dated_fixture() -> (Router, Timestamp) {
         let repo = Arc::new(MockRepository::new());
-        let timestamp: DateTime<Utc> = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
+        let timestamp: Timestamp = "2026-10-18T12:00:00.123456789Z".parse().unwrap();
         for (id, delta) in [(1, -1), (2, 0), (3, 1)] {
-            let at = timestamp + Duration::seconds(delta);
+            let at = timestamp + SignedDuration::from_secs(delta);
             let mut event = AttackEvent::from_input(AttackEventInput {
                 direction: None,
                 outgoing_pps: None,
@@ -17521,8 +17522,9 @@ mod list_filter_validation {
     #[tokio::test]
     async fn dates_preserve_omission_offsets_and_exact_boundaries() {
         let (app, at) = dated_fixture().await;
-        let start = urlencoding::encode(&at.to_rfc3339()).into_owned();
-        let end = urlencoding::encode(&(at + Duration::seconds(1)).to_rfc3339()).into_owned();
+        let start = urlencoding::encode(&prefixd::time::rfc3339(at)).into_owned();
+        let end =
+            urlencoding::encode(&(at + SignedDuration::from_secs(1)).to_string()).into_owned();
         let offset_start = urlencoding::encode("2026-10-18T17:30:00.123456789+05:30").into_owned();
         let offset_end = urlencoding::encode("2026-10-18T08:00:01.123456789-04:00").into_owned();
         let relaxed_start = urlencoding::encode("2026-10-18 12:00:00.123456789+0000").into_owned();
@@ -17576,7 +17578,7 @@ mod list_filter_validation {
     #[tokio::test]
     async fn statuses_preserve_each_value_and_valid_duplicates() {
         let repo = Arc::new(MockRepository::new());
-        let at: DateTime<Utc> = "2026-10-18T12:00:00Z".parse().unwrap();
+        let at: Timestamp = "2026-10-18T12:00:00Z".parse().unwrap();
         let statuses = [
             MitigationStatus::Pending,
             MitigationStatus::Active,
@@ -17943,7 +17945,7 @@ async fn confidence_state_snapshot(state: &AppState) -> serde_json::Value {
     serde_json::json!({
         "events": state.repo.list_events(&params).await.unwrap(),
         "groups": state.repo.list_signal_groups(&Default::default(), &params).await.unwrap(),
-        "cache": state.repo.list_cached_corroborators(chrono::Utc::now(), 100, None).await.unwrap(),
+        "cache": state.repo.list_cached_corroborators(jiff::Timestamp::now(), 100, None).await.unwrap(),
         "mitigations": state.repo.list_mitigations(None, None, None, None,
             &prefixd::db::MitigationListParams { limit: 100, ..Default::default() }).await.unwrap(),
         "rules": state.announcer.reader().unwrap().list_active().await.unwrap(),
@@ -18065,7 +18067,7 @@ async fn confidence_corroborator_rejections_precede_mutations() {
     assert_eq!(
         state
             .repo
-            .count_cached_corroborators(chrono::Utc::now())
+            .count_cached_corroborators(jiff::Timestamp::now())
             .await
             .unwrap(),
         1
@@ -18705,7 +18707,7 @@ mod reason_and_bulk_validation {
 
 mod query_router_validator_boundaries {
     use super::*;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::correlation::{CorroboratingSignal, engine::CorrelationEngine};
     use prefixd::domain::{
         ActionParams, ActionType, AttackEvent, AttackEventInput, MatchCriteria, Mitigation,
@@ -18734,7 +18736,7 @@ mod query_router_validator_boundaries {
     #[tokio::test]
     async fn general_list_and_ip_history_limits_use_real_rows() {
         let (app, repo) = setup_app_correlation_with_repo(1, 0.5).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for id in 1_u128..=1001 {
             let mut event = AttackEvent::from_input(AttackEventInput {
                 direction: None,
@@ -19124,14 +19126,14 @@ mod query_router_validator_boundaries {
     #[tokio::test]
     async fn corroborator_query_clamps_preserve_rows_and_activity_window() {
         let (app, repo) = setup_app_correlation_with_repo(1, 0.5).await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for id in 1_u128..=1005 {
             let age = match id {
-                1002 => Duration::minutes(2),
-                1003 => Duration::minutes(90),
-                1004 => Duration::hours(23),
-                1005 => Duration::hours(25),
-                _ => Duration::seconds(30),
+                1002 => SignedDuration::from_mins(2),
+                1003 => SignedDuration::from_mins(90),
+                1004 => SignedDuration::from_hours(23),
+                1005 => SignedDuration::from_hours(25),
+                _ => SignedDuration::from_secs(30),
             };
             repo.insert_corroborating_signal(&CorroboratingSignal {
                 signal_id: Uuid::from_u128(id),
@@ -19144,7 +19146,7 @@ mod query_router_validator_boundaries {
                 confidence: Some(0.5),
                 weight: 0.5,
                 ingested_at: now - age,
-                expires_at: now + Duration::hours(1),
+                expires_at: now + SignedDuration::from_hours(1),
                 raw_details: None,
                 attached_group_ids: if id > 1001 {
                     vec![Uuid::new_v4()]
@@ -19184,16 +19186,16 @@ mod query_router_validator_boundaries {
             ("?minutes=1441", 1440, 1004),
             ("?minutes=4294967295", 1440, 1004),
         ] {
-            let before = Utc::now();
+            let before = Timestamp::now();
             let activity =
                 get_json(&app, &format!("/v1/signals/corroborator/activity{query}")).await;
-            let after = Utc::now();
+            let after = Timestamp::now();
             let since = activity["since"]
                 .as_str()
                 .unwrap()
-                .parse::<chrono::DateTime<Utc>>()
+                .parse::<jiff::Timestamp>()
                 .unwrap();
-            let window = Duration::minutes(minutes);
+            let window = SignedDuration::from_mins(minutes);
             assert!(
                 since >= before - window && since <= after - window,
                 "{query}"
@@ -19203,7 +19205,7 @@ mod query_router_validator_boundaries {
             assert_eq!(activity["sources"][0]["count"], expected, "{query}");
             assert_eq!(
                 activity["sources"][0]["last_seen"],
-                serde_json::json!(now - Duration::seconds(30))
+                serde_json::json!(now - SignedDuration::from_secs(30))
             );
         }
         for (endpoint, parameter) in [("cache", "limit"), ("activity", "minutes")] {
@@ -19546,7 +19548,7 @@ mod query_router_validator_boundaries {
             ] {
                 let external_id = format!("body-boundary-{declared}-{length}");
                 let payload = serde_json::json!({
-                    "event_id": external_id, "timestamp": Utc::now(), "source": "detector_a",
+                    "event_id": external_id, "timestamp": Timestamp::now(), "source": "detector_a",
                     "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9,
                     "bps": 100000000, "pps": 50000, "top_dst_ports": [53],
                 });
@@ -19641,7 +19643,7 @@ async fn test_dry_run_mitigation_is_not_announced_after_switch_to_enforced() {
     )
     .unwrap();
     assert!(dry_run.is_dry_run());
-    let event = serde_json::json!({"event_id":"dry-run-rehearsal", "timestamp":chrono::Utc::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
+    let event = serde_json::json!({"event_id":"dry-run-rehearsal", "timestamp":jiff::Timestamp::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
     let response = create_test_router(dry_run)
         .oneshot(
             Request::builder()
@@ -19661,7 +19663,7 @@ async fn test_dry_run_mitigation_is_not_announced_after_switch_to_enforced() {
     let id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
     let simulated = repo.get_mitigation(id).await.unwrap().unwrap();
     assert_eq!(simulated.status, MitigationStatus::Active);
-    assert!(simulated.expires_at > chrono::Utc::now());
+    assert!(simulated.expires_at > jiff::Timestamp::now());
     assert_eq!(speaker.announced_count().await, 0, "dry-run sent no RPC");
 
     // Controller B: same database and speaker, restarted in enforced mode.
@@ -19745,7 +19747,7 @@ async fn test_enforced_expiry_of_dry_run_row_never_deletes_speaker_state() {
     let repo = Arc::new(MockRepository::new());
     let speaker = Arc::new(MockAnnouncer::new());
     let mut simulated = dry_run_row(600);
-    simulated.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    simulated.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     repo.insert_mitigation(&simulated).await.unwrap();
     // A rule with the same NLRI that prefixd never announced must survive the expiry.
     speaker
@@ -19881,7 +19883,7 @@ async fn test_enforced_detector_event_does_not_extend_a_dry_run_simulation() {
     let simulated = dry_run_row(600);
     repo.insert_mitigation(&simulated).await.unwrap();
     let app = create_test_router(enforced_state(repo.clone(), speaker.clone()));
-    let event = serde_json::json!({"event_id":"enforced-over-simulation", "timestamp":chrono::Utc::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
+    let event = serde_json::json!({"event_id":"enforced-over-simulation", "timestamp":jiff::Timestamp::now(), "source":"test", "victim_ip":"203.0.113.10", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9});
     let response = app
         .oneshot(
             Request::builder()
@@ -21539,7 +21541,7 @@ async fn ingest_flood_does_not_rate_limit_withdrawal_or_readiness() {
     };
     let detector = "192.0.2.1:4000";
     let event = serde_json::json!({
-        "event_id": "flood-0", "timestamp": chrono::Utc::now(), "source": "test",
+        "event_id": "flood-0", "timestamp": jiff::Timestamp::now(), "source": "test",
         "victim_ip": "203.0.113.10", "vector": "udp_flood", "pps": 50000,
         "top_dst_ports": [53], "confidence": 0.9,
     });
