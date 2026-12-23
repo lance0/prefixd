@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { useSWRConfig, type ScopedMutator, type SWRResponse } from "swr"
 import { toast } from "@/components/ui/toast"
-import { useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
+import { RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 import { useAuth } from "@/hooks/use-auth"
 import { refreshConfiguration } from "@/hooks/use-api"
 import { protectionLossSamplesText, reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"
@@ -237,6 +237,7 @@ export function useConfigDraft<T extends { revision: string }>(
       await protection.run({
         action: (confirmProtectionLoss) => reloadConfiguration(mutateAll, confirmProtectionLoss),
         confirmLabel: "Confirm reload",
+        alternative: RELOAD_ALTERNATIVE,
         onResult: (outcome) => {
           const status = reloadStatus(outcome)
           const description = status.protection ? protectionLossSamplesText(status.protection) : null

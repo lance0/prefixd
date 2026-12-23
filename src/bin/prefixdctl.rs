@@ -620,6 +620,9 @@ struct HealthResponse {
     observing_playbooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     playbook_ttl_warnings: Vec<String>,
+    /// Inventory and safelist warnings; null when coverage could not be read.
+    #[serde(default)]
+    protection_warnings: Option<Vec<String>>,
     /// Controller (prefixd) version, shown as sent; an unreadable one reads as absent.
     #[serde(
         default,
@@ -1151,6 +1154,8 @@ use prefixd::config::protection::{Delta as ProtectionDelta, Impact as Protection
 struct ProtectionLossDetails {
     digest: String,
     reason: String,
+    #[serde(default)]
+    stale: bool,
     impact: ProtectionImpact,
 }
 
@@ -2163,6 +2168,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             for warning in &health.playbook_ttl_warnings {
                 println!("Playbook TTL warning: {}", human_text(warning));
             }
+            match &health.protection_warnings {
+                Some(warnings) => {
+                    for warning in warnings {
+                        println!("Protection warning: {}", human_text(warning));
+                    }
+                }
+                None => println!("Protection warning: unknown"),
+            }
             if !health.observing_playbooks.is_empty() {
                 let names: Vec<_> = health
                     .observing_playbooks
@@ -2791,8 +2804,11 @@ async fn cmd_safelist(
             }
             let resp = client.post_response("/v1/safelist", &body).await?;
             if !resp.status().is_success() {
-                return Err(
-                    protection_loss_or_http_error(resp, client, format, |digest| {
+                return Err(protection_loss_or_http_error(
+                    resp,
+                    client,
+                    format,
+                    |digest| {
                         safelist_add_retry_command(
                             client,
                             format,
@@ -2800,9 +2816,10 @@ async fn cmd_safelist(
                             reason.as_deref(),
                             digest,
                         )
-                    })
-                    .await,
-                );
+                    },
+                    None,
+                )
+                .await);
             }
             const MAY_BE_SAVED: &str =
                 "The safelist entry may be saved; check `prefixdctl safelist list`.";
@@ -3125,15 +3142,44 @@ fn http_error_from_body(client: &Client, status: StatusCode, body: &serde_json::
     format_http_error(HttpFailure::new(status, body), message, client.credential())
 }
 
+/// Name the trigger behind a protection-loss refusal. The stale flag is
+/// independent of the trigger, so a stale approval always says both what
+/// changed and why the proposal is still refused.
+fn protection_review_reason(reason: &str, stale: bool) -> String {
+    let trigger = match reason {
+        "whole_prefix" => {
+            "the exemption covers a default route, a whole customer prefix or all customer assets in one address family".to_owned()
+        }
+        "empty_inventory" => "the inventory is now empty".to_owned(),
+        "coverage_loss" => {
+            "at least 10% of eligible addresses or customers in one address family would lose protection".to_owned()
+        }
+        "customer_loss" => "the change removes all protected addresses for a customer".to_owned(),
+        "change_no_longer_risky" => "the proposal now falls below the review thresholds".to_owned(),
+        other => human_text(other),
+    };
+    if stale {
+        format!("the previous approval no longer matches; {trigger}")
+    } else {
+        trigger
+    }
+}
+
+/// The reload refusal names the other way out: restoring the running inventory
+/// lets the same reload apply the remaining edits.
+const RESTORE_INVENTORY_HINT: &str =
+    "To apply the other edits instead, restore inventory.yaml and reload.";
+
 /// Build the unconfirmed protection-loss refusal when the controller names
-/// one (a 409 carrying its digest, reason and impact). In JSON output the
-/// controller's refusal body stays on stdout; all formats name the impact and
-/// the exact confirming command.
+/// one (a 409 carrying its digest, reason, stale flag and impact). In JSON
+/// output the controller's refusal body stays on stdout; all formats name the
+/// impact and the exact confirming command.
 fn protection_loss_refusal(
     status: StatusCode,
     body: &serde_json::Value,
     format: OutputFormat,
     retry: impl FnOnce(&str) -> String,
+    alternative: Option<&str>,
 ) -> Option<CliError> {
     if status != StatusCode::CONFLICT
         || body["code"].as_str() != Some("protection_loss_unconfirmed")
@@ -3147,20 +3193,28 @@ fn protection_loss_refusal(
     if matches!(format, OutputFormat::Json) {
         println!("{}", serde_json::to_string_pretty(body).unwrap());
     }
-    let error_text = body["error"]
-        .as_str()
-        .map(human_text)
-        .unwrap_or_else(|| "protection loss requires confirmation".to_string());
     let mut message = format!(
-        "{status}: {error_text}\nReason: {}",
-        human_text(&details.reason)
+        "{status}: nothing applied; review protection loss\nReason: {}",
+        protection_review_reason(&details.reason, details.stale)
     );
     for line in protection_impact_lines(&details.impact) {
         message.push('\n');
         message.push_str(&line);
     }
-    message.push_str("\nConfirm the exact change with:\n");
-    message.push_str(&retry(&details.digest));
+    if let Some(alternative) = alternative {
+        message.push('\n');
+        message.push_str(alternative);
+    }
+    let command = retry(&details.digest);
+    if command
+        .chars()
+        .any(prefixd::observability::is_unsafe_display_char)
+    {
+        message.push_str("\nRetry command withheld: an argument contains unsafe display characters. Review the arguments and use --format json for the digest.");
+    } else {
+        message.push_str("\nConfirm the exact change with:\n");
+        message.push_str(&command);
+    }
     Some(CliError::new(
         ExitCategory::ProtectionLossUnconfirmed,
         message,
@@ -3176,10 +3230,11 @@ async fn protection_loss_or_http_error(
     client: &Client,
     format: OutputFormat,
     retry: impl FnOnce(&str) -> String,
+    alternative: Option<&str>,
 ) -> CliError {
     let status = resp.status();
     let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-    protection_loss_refusal(status, &body, format, retry)
+    protection_loss_refusal(status, &body, format, retry, alternative)
         .unwrap_or_else(|| http_error_from_body(client, status, &body))
 }
 
@@ -3220,12 +3275,14 @@ async fn cmd_reload(
     };
     let resp = client.post_response("/v1/config/reload", &body).await?;
     if !resp.status().is_success() {
-        return Err(
-            protection_loss_or_http_error(resp, client, format, |digest| {
-                reload_retry_command(client, format, digest)
-            })
-            .await,
-        );
+        return Err(protection_loss_or_http_error(
+            resp,
+            client,
+            format,
+            |digest| reload_retry_command(client, format, digest),
+            Some(RESTORE_INVENTORY_HINT),
+        )
+        .await);
     }
     let resp: ReloadResponse = response_json(resp).await?;
 

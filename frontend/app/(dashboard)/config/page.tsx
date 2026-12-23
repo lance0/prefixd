@@ -19,7 +19,7 @@ import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
 import { ObservingPlaybooksSummary } from "@/components/dashboard/playbook-observe-summary"
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
-import { ProtectionLossSamples, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
+import { ProtectionLossSamples, RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 
 const TABS = ["playbooks", "alerting"] as const
 
@@ -45,6 +45,7 @@ export default function ConfigPage() {
       await reloadProtection.run({
         action: (confirmProtectionLoss) => reloadConfiguration(mutate, confirmProtectionLoss),
         confirmLabel: "Confirm reload",
+        alternative: RELOAD_ALTERNATIVE,
         onResult: (outcome) => {
           const result = reloadStatus(outcome)
           setReloadResult(result)

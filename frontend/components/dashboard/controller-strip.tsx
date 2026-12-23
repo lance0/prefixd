@@ -163,6 +163,31 @@ function degradedWarnings(health: HealthResponse, named: { lease: boolean; route
   return Array.from(new Set(texts), (lead) => ({ id: lead, serious: true, lead }))
 }
 
+function protectionWarnings(health: HealthResponse): Warning[] {
+  if (health.protection_warnings === null) {
+    return [{
+      id: "protection",
+      serious: false,
+      lead: "Protection coverage is unknown.",
+      rest: "Inventory and safelist coverage could not be read.",
+    }]
+  }
+
+  return (health.protection_warnings ?? []).map((text, index) => ({
+    id: `protection-${index}`,
+    serious: false,
+    lead: text,
+  }))
+}
+
+function playbookTtlWarnings(health: HealthResponse): Warning[] {
+  return (health.playbook_ttl_warnings ?? []).map((text, index) => ({
+    id: `playbook-ttl-${index}`,
+    serious: false,
+    lead: text,
+  }))
+}
+
 function operationsWarning(health: HealthResponse, formatTime: (value: string) => string): Warning | null {
   const operations = health.operations
 
@@ -215,9 +240,11 @@ function warningsOf(health: HealthResponse, receiptAge: number, formatTime: (val
   const found = [
     lease,
     router,
-    automationWarning(health, formatMoment),
     ...degradedWarnings(health, { lease: lease !== null, router: router !== null }),
     operationsWarning(health, formatTime),
+    ...protectionWarnings(health),
+    ...playbookTtlWarnings(health),
+    automationWarning(health, formatMoment),
     health.auth_mode === "none" ? { id: "auth", serious: false, lead: "Authentication disabled.", rest: "Anyone who can reach this page has full access." } : null,
   ]
 

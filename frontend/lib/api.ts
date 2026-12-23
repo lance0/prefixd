@@ -66,6 +66,8 @@ export interface ProtectionLossImpact {
 export interface ProtectionLossRefusal {
   digest: string
   reason: string
+  /** The files changed since the last review, whether or not the change still removes protection. */
+  stale: boolean
   impact: ProtectionLossImpact
 }
 
@@ -119,9 +121,10 @@ export function parseProtectionLossImpact(value: JsonValue | undefined): Protect
 
 function parseProtectionLossRefusal(details: JsonValue | null): ProtectionLossRefusal | null {
   if (!isRecord(details) || !isText(details.digest) || details.digest.length === 0 || !isText(details.reason)) return null
+  if (typeof details.stale !== "boolean") return null
   const impact = parseProtectionLossImpact(details.impact)
 
-  return impact ? { digest: details.digest, reason: details.reason, impact } : null
+  return impact ? { digest: details.digest, reason: details.reason, stale: details.stale, impact } : null
 }
 
 function parseTakeover(value: JsonValue | undefined): ObserveSwitchTakeover | null {
@@ -1045,7 +1048,10 @@ export interface HealthResponse {
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */
   observing_playbooks?: string[]
+  /** Loaded playbooks whose FlowSpec first step would fail the running TTL limits. */
   playbook_ttl_warnings?: string[]
+  /** Current inventory and safelist warnings; null when coverage could not be read. */
+  protection_warnings?: string[] | null
   /** Whether detectors add and extend rules; additive, absent from older controllers. */
   automation?: {
     state: "active" | "paused" | "unknown"

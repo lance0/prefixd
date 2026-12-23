@@ -3568,10 +3568,15 @@ empty inventory, require [confirmation](#confirm-protection-loss). So does a
 non-host entry that contains a whole customer prefix or covers all assets of a
 customer with no prefix in that family. Host bits do not narrow a network:
 `203.0.113.10/2` covers `192.0.0.0/2`. A single host needs no confirmation.
-Neither does a smaller subnet unless it covers another whole prefix or
-asset-only customer. A refusal saves nothing and starts no withdrawals.
+Even a smaller subnet requires confirmation if it meets the
+[reload threshold](configuration.md#protection-loss) or removes any customer's
+last eligible address in either family. A refusal saves nothing and starts no withdrawals.
 Repeat the same `prefix` and `reason` with `confirm_protection_loss` after review.
 Re-adding a broad entry still requires confirmation.
+
+The safelist applies to **all POPs sharing this database**. The estimate
+uses only the receiving controller's inventory. Check other POPs before
+adding an entry, even when this controller does not ask for confirmation.
 
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
 IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
@@ -5765,7 +5770,9 @@ Authorization: Bearer <token>
 
 On `409 protection_loss_unconfirmed`, read `details.impact` before retrying.
 It has the shape of `protection` below. `details.reason` is `whole_prefix`,
-`empty_inventory`, `coverage_loss` or `review_changed`. Include the opaque
+`empty_inventory`, `coverage_loss`, `customer_loss` (last eligible address)
+or `change_no_longer_risky` (a stale retry below every threshold).
+`details.stale` reports a mismatched approval independently. Include the opaque
 `details.digest` as `confirm_protection_loss` in the JSON request. Never
 automate approval. Both routes require Admin on each request.
 
@@ -5775,6 +5782,8 @@ After a change or controller restart a stale digest gets another 409, even
 if the change now falls below the threshold. Review the new proposal. An
 invalid file still fails validation. If the controller cannot read coverage,
 it returns `503 storage_unavailable` without applying the proposal.
+An invalid stored prefix is identified in the controller log by `added_at`
+and the SHA-256 of the stored prefix text, not the raw value.
 
 ### Reload Configuration
 
@@ -5782,13 +5791,21 @@ it returns `503 storage_unavailable` without applying the proposal.
 POST /v1/config/reload
 ```
 
-Send an empty body or `{}` for an ordinary reload. To accept a
+Send an empty body, JSON `null` or an object without `confirm_protection_loss`
+for an ordinary reload. Other object fields are ignored. To accept a
 [reviewed change](#confirm-protection-loss), send
 `{"confirm_protection_loss":"<digest>"}` with `Content-Type: application/json`.
 
 **409 `protection_loss_unconfirmed`:** the inventory would become empty or
 [loss reaches 10%](configuration.md#protection-loss) in either family.
 Nothing reloads, including unrelated playbook edits. Files on disk stay edited.
+To apply the other edits without the loss, restore `inventory.yaml` and reload.
+
+A ban can wait behind the reload's safelist read for up to its five-second
+database budget. On timeout the reload fails without publishing; the queued
+ban then uses the running configuration. The ban has its own database budget.
+Health, configuration reads and alert queueing do not wait for that reload
+read lock. Health can report unknown coverage if storage is unavailable.
 
 **Response (200 OK):**
 

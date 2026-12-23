@@ -570,13 +570,14 @@ async fn overlapping_and_already_safelisted_coverage_is_counted_once() {
     .await;
     assert_eq!(status, StatusCode::OK, "{text}");
 
-    // A partial safelist strictly inside the customer prefix is exempt and
-    // already removes those addresses from what reload counts as protected.
+    // An approved partial exemption reduces the baseline for the reload.
     let f = fixture(
         AuthMode::None,
         inventory_one("cust_large", "Large", "203.0.113.0/24"),
     );
-    let (status, _, text) = safelist_add(&f.app, &[], "203.0.113.0/25", None, None).await;
+    let (status, body, text) = safelist_add(&f.app, &[], "203.0.113.0/25", None, None).await;
+    let digest = assert_protection_loss(status, &body, &text);
+    let (status, _, text) = safelist_add(&f.app, &[], "203.0.113.0/25", None, Some(&digest)).await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     write_inventory(f.dir.path(), &inventory(Vec::new()));
     let (status, body, text) = reload(&f.app, &[], None).await;
@@ -655,21 +656,125 @@ async fn safelist_default_routes_always_ask_even_with_empty_inventory() {
 }
 
 #[tokio::test]
-async fn safelist_broad_entries_ask_but_partial_and_host_entries_do_not() {
-    // Partial, host and strict-subprefix entries need no confirmation; the
-    // later whole-prefix request reports only still-protected addresses.
+async fn reload_distinguishes_expected_review_from_corrupt_storage() {
+    use sha2::{Digest, Sha256};
+    let f = fixture(AuthMode::None, common::test_inventory());
+    write_inventory(f.dir.path(), &inventory(vec![]));
+    let logs = common::log_capture::CapturedLogs::default();
+    let _guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let refused = prefixd::observability::CONFIG_RELOADS.with_label_values(&["refused"]);
+    let before = refused.get();
+    let (status, body, text) = reload(&f.app, &[], None).await;
+    assert_protection_loss(status, &body, &text);
+    let output = logs.text();
+    assert!(
+        output.lines().any(|line| line.contains("WARN")
+            && line.contains("configuration reload requires protection review")),
+        "{output}"
+    );
+    assert!(!output.contains("reload_config failed"), "{output}");
+    assert!(refused.get() > before);
+
+    const INVALID: &str = "bad-prefix-canary";
+    f.repo.insert_safelist(INVALID, "seed", None).await.unwrap();
+    let (status, _, text) = reload(&f.app, &[], None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    let output = logs.text();
+    assert!(
+        output.contains(&hex::encode(Sha256::digest(INVALID))),
+        "{output}"
+    );
+    assert!(!text.contains(INVALID) && !output.contains(INVALID));
+}
+
+#[tokio::test]
+async fn reload_accepts_legacy_objects_and_null_but_not_positional_approval() {
+    let f = fixture(AuthMode::None, common::test_inventory());
+    for input in [
+        None,
+        Some(Value::Null),
+        Some(json!({"source":"script"})),
+        Some(json!({"confirm_protection_loss":null})),
+    ] {
+        let (status, _, text) = reload(&f.app, &[], input).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+    for input in [
+        json!(true),
+        json!(["digest"]),
+        json!({"confirm_protection_loss":123}),
+    ] {
+        let (status, _, text) = reload(&f.app, &[], Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn partial_exemptions_cannot_silently_remove_half_or_the_last_address() {
+    for (network, first, last) in [
+        ("10.0.0.0/8", "10.0.0.0/9", "10.128.0.0/9"),
+        ("203.0.113.0/24", "203.0.113.0/25", "203.0.113.128/25"),
+        ("2001:db8::/48", "2001:db8::/49", "2001:db8:0:8000::/49"),
+    ] {
+        let f = fixture(AuthMode::None, inventory_one("a", "A", network));
+        for (prefix, reason) in [(first, "coverage_loss"), (last, "customer_loss")] {
+            let (status, body, text) = safelist_add(&f.app, &[], prefix, None, None).await;
+            let digest = assert_protection_loss(status, &body, &text);
+            assert_eq!(body["details"]["stale"], false);
+            assert_eq!(body["details"]["reason"], reason);
+            let (status, _, text) = safelist_add(&f.app, &[], prefix, None, Some(&digest)).await;
+            assert_eq!(status, StatusCode::CREATED, "{text}");
+        }
+    }
+
+    // One of eleven customers, two of thousands of addresses: neither 10%
+    // threshold applies. The last eligible pair must still trigger review.
+    let mut customers = vec![network_customer("small", "Small", &["203.0.113.0/30"])];
+    for n in 0..10 {
+        customers.push(network_customer(
+            &format!("large-{n}"),
+            "Large",
+            &[&format!("10.0.{n}.0/24")],
+        ));
+    }
+    let f = fixture(AuthMode::None, inventory(customers));
+    assert_eq!(
+        safelist_add(&f.app, &[], "203.0.113.0/31", None, None)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let (status, body, text) = safelist_add(&f.app, &[], "203.0.113.2/31", None, None).await;
+    assert_protection_loss(status, &body, &text);
+    assert_eq!(body["details"]["reason"], "customer_loss");
+    assert_delta_values(&body["details"]["impact"]["ipv4"], "0", "2", 0, 1);
+    for host in ["203.0.113.2/32", "203.0.113.3"] {
+        assert_eq!(
+            safelist_add(&f.app, &[], host, None, None).await.0,
+            StatusCode::CREATED
+        );
+    }
+}
+
+#[tokio::test]
+async fn safelist_broad_entries_ask_but_small_partial_and_host_entries_do_not() {
     let f = fixture(
         AuthMode::None,
         inventory_one("cust_prefix", "Prefix Customer", "203.0.113.0/24"),
     );
-    for prefix in ["203.0.113.0/25", "203.0.113.10", "203.0.113.0/31"] {
+    for prefix in ["203.0.113.0/28", "203.0.113.10", "203.0.113.0/31"] {
         let (status, _, text) = safelist_add(&f.app, &[], prefix, None, None).await;
         assert_eq!(status, StatusCode::CREATED, "{prefix}: {text}");
     }
     let (status, body, text) = safelist_add(&f.app, &[], "203.0.113.0/24", None, None).await;
     let digest = assert_protection_loss(status, &body, &text);
     assert_eq!(body["details"]["reason"], "whole_prefix", "{text}");
-    assert_delta_values(&body["details"]["impact"]["ipv4"], "0", "128", 0, 1);
+    assert_delta_values(&body["details"]["impact"]["ipv4"], "0", "240", 0, 1);
     let (status, _, text) = safelist_add(&f.app, &[], "203.0.113.0/24", None, Some(&digest)).await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
     let (status, entries, text) = send(&f.app, "GET", SAFELIST, &[], None).await;
@@ -702,7 +807,7 @@ async fn safelist_broad_entries_ask_but_partial_and_host_entries_do_not() {
 }
 
 #[tokio::test]
-async fn safelist_asset_only_customer_asks_only_when_all_assets_are_covered() {
+async fn safelist_asset_only_customer_asks_for_large_and_complete_losses() {
     let f = fixture(
         AuthMode::None,
         inventory(vec![asset_customer(
@@ -711,8 +816,10 @@ async fn safelist_asset_only_customer_asks_only_when_all_assets_are_covered() {
             &["198.51.100.10", "198.51.100.11", "198.51.100.12"],
         )]),
     );
-    // Covers two of three assets, so no confirmation.
-    let (status, _, text) = safelist_add(&f.app, &[], "198.51.100.8/30", None, None).await;
+    let (status, body, text) = safelist_add(&f.app, &[], "198.51.100.8/30", None, None).await;
+    let digest = assert_protection_loss(status, &body, &text);
+    assert_eq!(body["details"]["reason"], "coverage_loss");
+    let (status, _, text) = safelist_add(&f.app, &[], "198.51.100.8/30", None, Some(&digest)).await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
 
     // Covers every declared asset; only the remaining protected address counts.
@@ -860,7 +967,11 @@ async fn stale_digests_refuse_changed_candidates_and_baselines() {
     let (status, body, text) =
         reload(&f.app, &[], Some(json!({"confirm_protection_loss": stale}))).await;
     let fresh = assert_protection_loss(status, &body, &text);
-    assert_eq!(body["details"]["reason"], "review_changed", "{text}");
+    assert_eq!(body["details"]["stale"], true);
+    assert_eq!(
+        body["details"]["reason"], "change_no_longer_risky",
+        "{text}"
+    );
     assert_ne!(fresh, stale);
     let (status, current, text) = send(&f.app, "GET", "/v1/config/inventory", &[], None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
@@ -888,7 +999,8 @@ async fn stale_digests_refuse_changed_candidates_and_baselines() {
     let (status, body, text) =
         reload(&f.app, &[], Some(json!({"confirm_protection_loss": stale}))).await;
     let fresh = assert_protection_loss(status, &body, &text);
-    assert_eq!(body["details"]["reason"], "review_changed", "{text}");
+    assert_eq!(body["details"]["stale"], true);
+    assert_eq!(body["details"]["reason"], "empty_inventory", "{text}");
     assert_ne!(fresh, stale);
 
     let (status, current, text) = send(&f.app, "GET", "/v1/config/inventory", &[], None).await;
@@ -927,7 +1039,14 @@ async fn stale_digests_refuse_changed_candidates_and_baselines() {
     let (status, body, text) =
         reload(&f.app, &[], Some(json!({"confirm_protection_loss": stale}))).await;
     let _ = assert_protection_loss(status, &body, &text);
-    assert_eq!(body["details"]["reason"], "review_changed", "{text}");
+    assert_eq!(body["details"]["stale"], true);
+    assert_eq!(body["details"]["reason"], "empty_inventory", "{text}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("restore inventory.yaml")
+    );
     let (status, current, text) = send(&f.app, "GET", "/v1/config/inventory", &[], None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(current["total_customers"], 1, "{current}");
@@ -936,7 +1055,7 @@ async fn stale_digests_refuse_changed_candidates_and_baselines() {
     assert_eq!(running["playbooks"][0]["name"], "udp_flood", "{running}");
 
     // A safelist digest binds the reviewed entry. Supplying it for a
-    // different, exempt entry refuses instead of applying silently.
+    // different entry refuses instead of applying silently.
     let f = fixture(
         AuthMode::None,
         inventory_one("cust_a", "Customer A", "203.0.113.0/24"),
@@ -946,7 +1065,8 @@ async fn stale_digests_refuse_changed_candidates_and_baselines() {
     let (status, body, text) =
         safelist_add(&f.app, &[], "203.0.113.0/25", None, Some(&stale)).await;
     let _ = assert_protection_loss(status, &body, &text);
-    assert_eq!(body["details"]["reason"], "review_changed", "{text}");
+    assert_eq!(body["details"]["stale"], true);
+    assert_eq!(body["details"]["reason"], "coverage_loss", "{text}");
     let (status, entries, text) = send(&f.app, "GET", SAFELIST, &[], None).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(entries.as_array().unwrap().is_empty(), "{entries}");
@@ -1021,6 +1141,12 @@ async fn unreadable_coverage_cannot_authorize_a_change() {
     ] {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
         assert_eq!(body["code"], "storage_unavailable", "{text}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("stored safelist prefix")
+        );
         assert!(!text.contains("digest"));
     }
     f.repo.remove_safelist("invalid").await.unwrap();

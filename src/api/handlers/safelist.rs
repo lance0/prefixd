@@ -318,7 +318,7 @@ pub async fn list_safelist(
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Storage error or unknown safelist commit outcome; check the safelist and active mitigations before retrying"),
-        (status = 503, description = "Standby controller or lost controller fence")
+        (status = 503, description = "Standby, lost controller fence or storage_unavailable when coverage cannot be read", body = super::ErrorResponse)
     )
 )]
 pub async fn add_safelist(
@@ -376,7 +376,10 @@ pub async fn add_safelist(
         {
             Ok(Some(review)) => {
                 turn.ensure().map_err(|error| error.status_code())?;
-                return Ok(super::configuration::protection_refused(&review));
+                return Ok(super::configuration::protection_refused(
+                    &review,
+                    "nothing saved; review protection loss and retry with details.digest as confirm_protection_loss",
+                ));
             }
             Ok(None) => {}
             Err(error) => return Ok(super::AppError(error).into_response()),

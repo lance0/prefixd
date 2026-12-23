@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import {
@@ -34,11 +35,11 @@ const impact = (overrides: Partial<ProtectionLossImpact> = {}): ProtectionLossIm
   ...overrides,
 })
 
-function refusal(digest: string, detail: ProtectionLossImpact, reason = "safelist entry covers a customer prefix"): Response {
+function refusal(digest: string, detail: ProtectionLossImpact, reason = "safelist entry covers a customer prefix", stale = false): Response {
   return json({
     code: "protection_loss_unconfirmed",
     error: "protection loss needs confirmation",
-    details: { digest, reason, impact: detail },
+    details: { digest, reason, stale, impact: detail },
   }, 409)
 }
 
@@ -75,17 +76,43 @@ beforeEach(() => {
 
 afterEach(cleanup)
 
+it("reports a failed refresh after confirmation without retrying the saved change", async () => {
+  const writes: string[] = []
+  const errors: string[] = []
+  function Save() {
+    const { run, dialog } = useProtectionLossConfirmation()
+    const save = () => run({
+      action: async (digest) => {
+        if (!digest) throw new ApiError(409, await refusal("approved", impact()).text())
+        writes.push(digest)
+      },
+      confirmLabel: "Confirm add",
+      onResult: () => Promise.reject(new Error("Safelist refresh failed")),
+      onError: (error) => { errors.push(error.message) },
+    })
+
+    return <><button type="button" onClick={() => { void save() }}>Save</button>{dialog}</>
+  }
+  renderApp(<Save />)
+  fireEvent.click(screen.getByRole("button", { name: "Save" }))
+  fireEvent.click(await screen.findByRole("button", { name: "Confirm add" }))
+  await waitFor(() => expect(errors).toEqual(["Safelist refresh failed"]))
+  expect(writes).toEqual(["approved"])
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+})
+
 describe("protection loss error details", () => {
   it("reads every required field and treats the refusal as a permanent refusal", () => {
     const parsed = new ApiError(409, JSON.stringify({
       code: "protection_loss_unconfirmed",
       error: "protection loss needs confirmation",
-      details: { digest: "digest-1", reason: "inventory reload would remove most protection", impact: impact() },
+      details: { digest: "digest-1", reason: "inventory reload would remove most protection", stale: true, impact: impact() },
     }))
 
     expect(parsed.protectionLoss).toStrictEqual({
       digest: "digest-1",
       reason: "inventory reload would remove most protection",
+      stale: true,
       impact: impact(),
     })
     expect(apiErrorRefused(parsed)).toBe(true)
@@ -94,14 +121,16 @@ describe("protection loss error details", () => {
   })
 
   it.each([
-    ["missing digest", { digest: "", reason: "reason", impact: impact() }],
-    ["missing reason", { digest: "d1", impact: impact() }],
-    ["missing impact", { digest: "d1", reason: "reason" }],
-    ["missing ipv6", { digest: "d1", reason: "reason", impact: { ipv4: impact().ipv4, customers: [], omitted: 0 } }],
-    ["non-decimal address count", { digest: "d1", reason: "reason", impact: impact({ ipv4: { ...impact().ipv4, addresses_removed: "-1" } }) }],
-    ["negative customer count", { digest: "d1", reason: "reason", impact: impact({ ipv4: { ...impact().ipv4, customers_removed: -1 } }) }],
-    ["missing omitted", { digest: "d1", reason: "reason", impact: { ipv4: impact().ipv4, ipv6: impact().ipv6, customers: [] } }],
-    ["malformed customer", { digest: "d1", reason: "reason", impact: { ...impact(), customers: [{ id: "cust-1", name: 7 }] } }],
+    ["missing digest", { digest: "", reason: "reason", stale: false, impact: impact() }],
+    ["missing reason", { digest: "d1", stale: false, impact: impact() }],
+    ["missing stale", { digest: "d1", reason: "reason", impact: impact() }],
+    ["non-boolean stale", { digest: "d1", reason: "reason", stale: "yes", impact: impact() }],
+    ["missing impact", { digest: "d1", reason: "reason", stale: false }],
+    ["missing ipv6", { digest: "d1", reason: "reason", stale: false, impact: { ipv4: impact().ipv4, customers: [], omitted: 0 } }],
+    ["non-decimal address count", { digest: "d1", reason: "reason", stale: false, impact: impact({ ipv4: { ...impact().ipv4, addresses_removed: "-1" } }) }],
+    ["negative customer count", { digest: "d1", reason: "reason", stale: false, impact: impact({ ipv4: { ...impact().ipv4, customers_removed: -1 } }) }],
+    ["missing omitted", { digest: "d1", reason: "reason", stale: false, impact: { ipv4: impact().ipv4, ipv6: impact().ipv6, customers: [] } }],
+    ["malformed customer", { digest: "d1", reason: "reason", stale: false, impact: { ...impact(), customers: [{ id: "cust-1", name: 7 }] } }],
   ])("leaves no confirmable preview for %s", (_name, details) => {
     const parsed = new ApiError(409, JSON.stringify({
       code: "protection_loss_unconfirmed",
@@ -238,7 +267,7 @@ describe("safelist protection loss confirmation", () => {
       seen.push(body)
 
       if (seen.length === 1) return refusal("first-digest", impact())
-      if (seen.length === 2) return refusal("second-digest", second, "the safelist changed while confirming")
+      if (seen.length === 2) return refusal("second-digest", second, "coverage_loss", true)
 
       return json({ withdrawn_mitigation_ids: [] }, 201)
     })
@@ -250,9 +279,11 @@ describe("safelist protection loss confirmation", () => {
     await waitFor(() => expect(controller.calls("POST", "/v1/safelist")).toHaveLength(2))
 
     dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
-    expect(within(dialog).getByRole("status")).toHaveTextContent("changed before it was confirmed")
+    expect(within(dialog).getByRole("status")).toHaveTextContent("proposal or baseline changed since the last review")
+    expect(dialog).toHaveTextContent("At least 10% of eligible addresses or customers in one address family would lose protection.")
     expect(within(dialog).getByRole("region", { name: "Protection loss impact" })).toHaveTextContent("4096")
     expect(within(dialog).getByText(/Second Customer/)).toBeVisible()
+    expect(dialog).not.toHaveTextContent("restore inventory.yaml")
     expect(seen[1]).toMatchObject({ confirm_protection_loss: "first-digest" })
     await settle()
     expect(controller.calls("POST", "/v1/safelist")).toHaveLength(2)
@@ -275,6 +306,17 @@ describe("safelist protection loss confirmation", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(controller.calls("POST", "/v1/safelist").map(parseBody)).toStrictEqual([{ prefix, reason: "" }])
     expect(screen.getByRole("textbox", { name: "Safelist prefix" })).toHaveValue(prefix)
+    expect(dialog).not.toHaveTextContent("restore inventory.yaml")
+  })
+
+  it("names the customer loss reason on a safelist addition", async () => {
+    controller.route("POST", "/v1/safelist", () => refusal("customer-digest", impact(), "customer_loss"))
+    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
+    await addSafelist("203.0.113.0/24")
+
+    const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
+    expect(dialog).toHaveTextContent("At least one customer would lose the last eligible address in one address family.")
+    expect(within(dialog).queryByRole("status")).not.toBeInTheDocument()
   })
 
   it("shows the ordinary error instead of a dialog when the refusal details are incomplete", async () => {
@@ -313,6 +355,7 @@ describe("reload protection loss confirmation", () => {
 
     const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
     expect(within(dialog).getByText("inventory reload would remove most protection")).toBeVisible()
+    expect(dialog).toHaveTextContent("To apply the other edited files, restore inventory.yaml and reload again.")
     expect(controller.calls("POST", "/v1/config/reload")[0].body).toBeNull()
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm reload" }))
@@ -339,7 +382,7 @@ describe("reload protection loss confirmation", () => {
           ipv4: { addresses_added: "0", addresses_removed: "8192", customers_added: 0, customers_removed: 3 },
           customers: [{ id: "cust-3", name: "Third Customer" }],
           omitted: 0,
-        }), "the inventory changed while confirming")
+        }), "coverage_loss", true)
       }
       if (seen.length === 3) return pending.promise
 
@@ -353,7 +396,9 @@ describe("reload protection loss confirmation", () => {
     await waitFor(() => expect(seen).toHaveLength(2))
 
     dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
-    expect(within(dialog).getByRole("status")).toHaveTextContent("changed before it was confirmed")
+    expect(within(dialog).getByRole("status")).toHaveTextContent("proposal or baseline changed since the last review")
+    expect(dialog).toHaveTextContent("At least 10% of eligible addresses or customers in one address family would lose protection.")
+    expect(dialog).toHaveTextContent("To apply the other edited files, restore inventory.yaml and reload again.")
     expect(within(dialog).getByRole("region", { name: "Protection loss impact" })).toHaveTextContent("8192")
     expect(within(dialog).getByText(/Third Customer/)).toBeVisible()
     expect(seen[1]).toMatchObject({ confirm_protection_loss: "reload-1" })
@@ -380,6 +425,54 @@ describe("reload protection loss confirmation", () => {
     expect(status).toHaveTextContent("IPv6: addresses added 0, addresses removed 0")
     expect(screen.getByText(/Fourth Customer/)).toBeVisible()
     expect(screen.getByText("1 more affected customer not shown.")).toBeVisible()
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+  })
+
+  it("shows stale state and the current reason from the first refusal", async () => {
+    controller.route("POST", "/v1/config/reload", () => refusal("stale-reload", impact(), "empty_inventory", true))
+    renderApp(<AdminPage />, { url: "/admin" })
+    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+
+    const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
+    expect(within(dialog).getByRole("status")).toHaveTextContent("The proposal or baseline changed since the last review. The reason and counts below are current.")
+    expect(dialog).toHaveTextContent("The new inventory is empty. No customer addresses will be eligible for new rules.")
+    expect(dialog).toHaveTextContent("To apply the other edited files, restore inventory.yaml and reload again.")
+    await settle()
+    expect(controller.calls("POST", "/v1/config/reload")).toHaveLength(1)
+  })
+
+  it("keeps a stale approval of a safe reload waiting for confirmation", async () => {
+    const zero = impact({
+      ipv4: { addresses_added: "0", addresses_removed: "0", customers_added: 0, customers_removed: 0 },
+      ipv6: { addresses_added: "0", addresses_removed: "0", customers_added: 0, customers_removed: 0 },
+      customers: [],
+      omitted: 0,
+    })
+    let step = 0
+    controller.route("POST", "/v1/config/reload", (request) => {
+      step += 1
+
+      if (step === 1) return refusal("safe-1", zero, "change_no_longer_risky", true)
+      expect(parseBody(request)).toStrictEqual({ confirm_protection_loss: "safe-1" })
+
+      return json({
+        reloaded: ["inventory"],
+        restart_required: [],
+        protection: zero,
+        timestamp: "2026-12-22T08:00:00Z",
+      })
+    })
+    renderApp(<AdminPage />, { url: "/admin" })
+    fireEvent.click(await screen.findByRole("button", { name: "Reload configuration" }))
+
+    const dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
+    expect(within(dialog).getByRole("status")).toHaveTextContent("proposal or baseline changed since the last review")
+    expect(dialog).toHaveTextContent("This change now falls below the review thresholds.")
+    await settle()
+    expect(step).toBe(1)
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm reload" }))
+    await waitFor(() => expect(step).toBe(2))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 })

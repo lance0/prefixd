@@ -6,14 +6,16 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ApiError, type ProtectionLossDelta, type ProtectionLossImpact, type ProtectionLossRefusal } from "@/lib/api"
 
-const STALE_NOTICE = "The proposal changed before it was confirmed. Review the new counts before confirming."
+const STALE_NOTICE = "The proposal or baseline changed since the last review. The reason and counts below are current."
+export const RELOAD_ALTERNATIVE = "To apply the other edited files, restore inventory.yaml and reload again."
 
 function reviewReason(reason: string): string {
   switch (reason) {
     case "empty_inventory": return "The new inventory is empty. No customer addresses will be eligible for new rules."
     case "whole_prefix": return "This exemption covers a default route, a whole customer prefix or all customer assets in one address family."
     case "coverage_loss": return "At least 10% of eligible addresses or customers in one address family would lose protection."
-    case "review_changed": return "The previous approval no longer applies."
+    case "customer_loss": return "At least one customer would lose the last eligible address in one address family."
+    case "change_no_longer_risky": return "This change now falls below the review thresholds."
     default: return reason
   }
 }
@@ -82,14 +84,14 @@ export function ProtectionLossSamples({ impact }: { impact: ProtectionLossImpact
 
 export function ProtectionLossDialog({
   details,
-  notice,
+  alternative,
   busy,
   confirmLabel = "Confirm protection loss",
   onCancel,
   onConfirm,
 }: {
   details: ProtectionLossRefusal
-  notice?: string
+  alternative?: string
   busy: boolean
   confirmLabel?: string
   onCancel: () => void
@@ -104,9 +106,14 @@ export function ProtectionLossDialog({
             {reviewReason(details.reason)}
           </DialogDescription>
         </DialogHeader>
-        {notice ? (
+        {details.stale ? (
           <p role="status" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-foreground">
-            {notice}
+            {STALE_NOTICE}
+          </p>
+        ) : null}
+        {alternative ? (
+          <p className="rounded-md border bg-muted/40 p-3 text-xs text-muted-foreground">
+            {alternative}
           </p>
         ) : null}
         <div role="region" aria-label="Protection loss impact" tabIndex={0} className="min-w-0 space-y-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -132,6 +139,8 @@ export interface ProtectionLossRunOptions<T> {
   onResult: (result: T) => void | Promise<void>
   onError: (error: Error) => void | Promise<void>
   confirmLabel?: string
+  /** Another way to get the outcome without this change. */
+  alternative?: string
 }
 
 export interface ProtectionLossConfirmation {
@@ -144,7 +153,7 @@ export interface ProtectionLossConfirmation {
 
 interface PendingConfirmation {
   details: ProtectionLossRefusal
-  notice?: string
+  alternative?: string
   confirmLabel?: string
   confirm: () => void
   cancel: () => void
@@ -178,7 +187,12 @@ export function useProtectionLossConfirmation(): ProtectionLossConfirmation {
     return request.then(
       async (result) => {
         if (mounted.current) setPending(null)
-        await options.onResult(result)
+        try {
+          await options.onResult(result)
+        } catch (error_) {
+          // The write succeeded. A refresh failure must not reopen the review.
+          await options.onError(error_ instanceof Error ? error_ : new Error(String(error_)))
+        }
       },
       async (error_: unknown) => {
         const error = error_ instanceof Error ? error_ : new Error(String(error_))
@@ -195,7 +209,7 @@ export function useProtectionLossConfirmation(): ProtectionLossConfirmation {
 
         setPending({
           details: refusal,
-          notice: digest !== undefined ? STALE_NOTICE : undefined,
+          alternative: options.alternative,
           confirmLabel: options.confirmLabel,
           confirm: () => {
             if (busyRef.current) return
@@ -221,7 +235,7 @@ export function useProtectionLossConfirmation(): ProtectionLossConfirmation {
   const dialog = pending ? (
     <ProtectionLossDialog
       details={pending.details}
-      notice={pending.notice}
+      alternative={pending.alternative}
       busy={busy}
       confirmLabel={pending.confirmLabel}
       onCancel={pending.cancel}

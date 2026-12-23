@@ -11,6 +11,7 @@ use tokio::time::{Instant, timeout_at};
 pub struct ProtectionReview {
     pub digest: String,
     pub reason: &'static str,
+    pub stale: bool,
     pub impact: Impact,
 }
 
@@ -28,7 +29,15 @@ impl Snapshot {
         let networks = rows
             .iter()
             .map(|row| {
-                crate::config::safelist_network(&row.prefix).ok_or(PrefixdError::StorageUnavailable)
+                crate::config::safelist_network(&row.prefix).ok_or_else(|| {
+                    use sha2::{Digest, Sha256};
+                    tracing::error!(
+                        added_at = %row.added_at,
+                        prefix_sha256 = %hex::encode(Sha256::digest(row.prefix.as_bytes())),
+                        "invalid stored safelist prefix"
+                    );
+                    PrefixdError::InvalidStoredSafelist
+                })
             })
             .collect::<Result<_>>()?;
         Ok(Self { rows, networks })
@@ -61,11 +70,8 @@ impl Snapshot {
         } else {
             Ok(Some(Box::new(ProtectionReview {
                 digest,
-                reason: if confirmation.is_some() {
-                    "review_changed"
-                } else {
-                    reason
-                },
+                reason,
+                stale: confirmation.is_some(),
                 impact: impact.clone(),
             })))
         }
@@ -82,23 +88,34 @@ impl AppState {
         reason: Option<&str>,
         confirmation: Option<&str>,
     ) -> Result<Option<Box<ProtectionReview>>> {
-        if confirmation.is_none() && network.prefix_len() == network.max_prefix_len() {
+        let host = network.prefix_len() == network.max_prefix_len();
+        if confirmation.is_none() && host {
             return Ok(None);
         }
         let mut snapshot = Snapshot::read(repo).await?;
         let inventory = self.inventory.read().await;
         let old = snapshot.coverage(&inventory);
-        if confirmation.is_none() && !old.risky_add(network) {
-            return Ok(None);
-        }
         snapshot.networks.push(network);
-        let impact = old.delta(&snapshot.coverage(&inventory));
+        let new = snapshot.coverage(&inventory);
+        let impact = old.delta(&new);
+        let trigger = if old.risky_add(network) {
+            "whole_prefix"
+        } else if !host && (impact.ipv4.customers_removed > 0 || impact.ipv6.customers_removed > 0)
+        {
+            "customer_loss"
+        } else if !host && old.risky_reload(&new, &impact) {
+            "coverage_loss"
+        } else if confirmation.is_some() {
+            "change_no_longer_risky"
+        } else {
+            return Ok(None);
+        };
         snapshot.review(
             self,
             &inventory,
             ("safelist", prefix, reason),
             confirmation,
-            "whole_prefix",
+            trigger,
             &impact,
         )
     }

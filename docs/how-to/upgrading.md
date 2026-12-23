@@ -13,6 +13,15 @@ printed retry command. Do not feed the digest back automatically. If a
 reload was unintended, repair the files **before restarting**. The running
 configuration stayed unchanged, but a restart reads the edited files.
 
+Check every POP sharing the database before adding a safelist entry. The
+entry applies to all of them, but the estimate uses only the local inventory.
+Even a subnet inside one customer can require confirmation.
+
+Reload used to ignore the request body. Scripts sending anything other than
+an empty body, JSON `null` or a JSON object must switch to an empty body.
+`confirm_protection_loss` accepts a string or `null`. Count expected refusals
+separately from errors in `prefixd_config_reload_total{status="refused"}`.
+
 ## FastNetMon restart retries
 
 On each Community host, replace the script at `notify_script_path` after

@@ -26,11 +26,11 @@ const impact = (overrides: Partial<ProtectionLossImpact> = {}): ProtectionLossIm
   ...overrides,
 })
 
-function refusal(digest: string, detail: ProtectionLossImpact, reason = "inventory reload would remove most protection"): Response {
+function refusal(digest: string, detail: ProtectionLossImpact, reason = "inventory reload would remove most protection", stale = false): Response {
   return json({
     code: "protection_loss_unconfirmed",
     error: "protection loss needs confirmation",
-    details: { digest, reason, impact: detail },
+    details: { digest, reason, stale, impact: detail },
   }, 409)
 }
 
@@ -60,7 +60,7 @@ describe("config draft reload protection loss", () => {
       seen.push(body)
 
       if (seen.length === 1) return refusal("draft-1", impact())
-      if (seen.length === 2) return refusal("draft-2", newImpact, "the inventory changed while confirming")
+      if (seen.length === 2) return refusal("draft-2", newImpact, "coverage_loss", true)
 
       return json({
         reloaded: ["inventory"],
@@ -91,7 +91,9 @@ describe("config draft reload protection loss", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm reload" }))
     await waitFor(() => expect(seen).toHaveLength(2))
     dialog = await screen.findByRole("dialog", { name: "Confirm protection loss" })
-    expect(within(dialog).getByRole("status")).toHaveTextContent("changed before it was confirmed")
+    expect(within(dialog).getByRole("status")).toHaveTextContent("proposal or baseline changed since the last review")
+    expect(dialog).toHaveTextContent("At least 10% of eligible addresses or customers in one address family would lose protection.")
+    expect(dialog).toHaveTextContent("To apply the other edited files, restore inventory.yaml and reload again.")
     expect(within(dialog).getByRole("region", { name: "Protection loss impact" })).toHaveTextContent("2048")
     expect(seen[1]).toStrictEqual({ confirm_protection_loss: "draft-1" })
     await settle()

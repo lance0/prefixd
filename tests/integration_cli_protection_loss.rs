@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
-use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,10 +42,18 @@ fn refusal_body(digest: &str) -> Value {
         "error": "protection loss requires confirmation; nothing was saved",
         "details": {
             "digest": digest,
-            "reason": "the change removes all protected addresses for a customer",
+            "reason": "customer_loss",
+            "stale": false,
             "impact": impact()
         }
     })
+}
+
+fn refusal_with_reason(reason: &str, stale: bool) -> Value {
+    let mut body = refusal_body(DIGEST);
+    body["details"]["reason"] = json!(reason);
+    body["details"]["stale"] = json!(stale);
+    body
 }
 
 fn reload_success() -> Value {
@@ -182,12 +195,16 @@ async fn reload_refusal_reports_impact_and_the_exact_confirming_command() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("409 Conflict"), "{stderr}");
     assert!(
-        stderr.contains("the change removes all protected addresses for a customer"),
+        stderr.contains("Reason: the change removes all protected addresses for a customer"),
         "{stderr}"
     );
     assert_human_impact(&stderr);
     assert!(
         stderr.contains("Confirm the exact change with:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("To apply the other edits instead, restore inventory.yaml and reload."),
         "{stderr}"
     );
     assert!(
@@ -220,6 +237,10 @@ async fn reload_refusal_in_json_keeps_the_refusal_body_on_stdout() {
     );
     assert!(
         stderr.contains("Confirm the exact change with:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("To apply the other edits instead, restore inventory.yaml and reload."),
         "{stderr}"
     );
     assert!(
@@ -306,6 +327,10 @@ async fn safelist_add_refusal_and_confirmed_retry_carry_the_original_arguments()
         assert_eq!(code, Some(12), "{stderr}");
         assert!(stdout.is_empty(), "{stdout}");
         assert_human_impact(&stderr);
+        assert!(
+            !stderr.contains("restore inventory.yaml"),
+            "only a reload refusal names the restore path: {stderr}"
+        );
         assert_eq!(
             retry_command(&stderr),
             format!(
@@ -400,6 +425,32 @@ async fn printed_retry_commands_run_with_shell_metacharacters_intact() {
     );
 
     let prefix = "203.0.113.0/24 ' $(printf PWNED) ;";
+    for unsafe_reason in ["router \u{1b}[31m", "line\nbreak", "hidden\u{202e}text"] {
+        let (code, stdout, stderr) = run_cli(
+            &api,
+            &[
+                "--format",
+                "json",
+                "safelist",
+                "add",
+                "203.0.113.0/24",
+                "--reason",
+                unsafe_reason,
+            ],
+            &[],
+        )
+        .await;
+        assert_eq!(code, Some(12), "{stderr}");
+        assert!(stderr.contains("Retry command withheld"), "{stderr}");
+        assert!(
+            !stderr.contains(unsafe_reason) && !stderr.contains("prefixdctl --api"),
+            "{stderr}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["details"]["digest"],
+            UNSAFE_DIGEST
+        );
+    }
     let reason = "router $(printf PWNED) 'loop' \"quote\"";
     let (code, _, stderr) = run_cli(
         &api,
@@ -571,6 +622,25 @@ async fn reload_ignores_or_refuses_malformed_protection_loss_answers() {
                 }
             }
         }),
+        json!({
+            "code": "protection_loss_unconfirmed",
+            "error": "protection loss requires confirmation",
+            "details": {
+                "digest": DIGEST,
+                "reason": "whole_prefix",
+                "stale": "yes",
+                "impact": impact()
+            }
+        }),
+        json!({
+            "code": "protection_loss_unconfirmed",
+            "error": "protection loss requires confirmation",
+            "details": {
+                "digest": DIGEST,
+                "stale": false,
+                "impact": impact()
+            }
+        }),
     ] {
         let app = Router::new().fallback(move || {
             let body = body.clone();
@@ -615,6 +685,181 @@ async fn reload_ignores_or_refuses_malformed_protection_loss_answers() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(stderr.contains("parse error"), "{stderr}");
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn status_prints_protection_warnings_escaping_them_and_keeps_null_json() {
+    let cases = [
+        (
+            "warnings",
+            Some(json!([
+                "inventory is empty: no customer addresses are eligible for new bans",
+                "bad \u{1b}[31m warning\nline"
+            ])),
+            vec![
+                "Protection warning: inventory is empty: no customer addresses are eligible for new bans",
+                "Protection warning: bad \\u{1b}[31m warning\\nline",
+            ],
+        ),
+        ("empty", Some(json!([])), Vec::new()),
+        (
+            "null",
+            Some(Value::Null),
+            vec!["Protection warning: unknown"],
+        ),
+        ("omitted", None, vec!["Protection warning: unknown"]),
+    ];
+
+    for (label, field, expected_lines) in cases {
+        let mut health = json!({
+            "status": "healthy",
+            "bgp_sessions": {},
+            "active_mitigations": 0,
+            "database": "connected",
+            "gobgp": { "status": "connected" },
+            "playbook_ttl_warnings": ["playbook test uses a TTL outside the running limits"]
+        });
+        if let Some(field) = &field {
+            health["protection_warnings"] = field.clone();
+        }
+        let health_for_route = health.clone();
+        let app = Router::new()
+            .route(
+                "/v1/health/detail",
+                get(move || {
+                    let health = health_for_route.clone();
+                    async move { Json(health) }
+                }),
+            )
+            .route(
+                "/v1/config/settings",
+                get(|| async { Json(json!({"settings": {"mode": "enforced"}})) }),
+            );
+        let (api, server) = start_server(app).await;
+
+        let (code, stdout, stderr) = run_cli(&api, &["status"], &[]).await;
+        assert_eq!(code, Some(0), "{label}: {stderr}");
+        assert!(stderr.is_empty(), "{label}: {stderr}");
+        assert!(
+            stdout.contains(
+                "Playbook TTL warning: playbook test uses a TTL outside the running limits"
+            ),
+            "{label}: {stdout}"
+        );
+        for line in &expected_lines {
+            assert!(stdout.contains(*line), "{label}: {stdout}");
+        }
+        if expected_lines.is_empty() {
+            assert!(!stdout.contains("Protection warning:"), "{label}: {stdout}");
+        }
+        assert!(!stdout.contains('\u{1b}'), "{label}: {stdout}");
+
+        let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "status"], &[]).await;
+        assert_eq!(code, Some(0), "{label}: {stderr}");
+        let value: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            value.get("protection_warnings"),
+            Some(field.as_ref().unwrap_or(&Value::Null)),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            value["playbook_ttl_warnings"],
+            json!(["playbook test uses a TTL outside the running limits"]),
+            "{label}: {stdout}"
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn protection_loss_reasons_and_stale_flag_are_both_shown_without_override() {
+    let cases = [
+        (
+            "whole_prefix",
+            false,
+            "Reason: the exemption covers a default route, a whole customer prefix or all customer assets in one address family",
+        ),
+        (
+            "empty_inventory",
+            true,
+            "Reason: the previous approval no longer matches; the inventory is now empty",
+        ),
+        (
+            "coverage_loss",
+            false,
+            "Reason: at least 10% of eligible addresses or customers in one address family would lose protection",
+        ),
+        (
+            "customer_loss",
+            true,
+            "Reason: the previous approval no longer matches; the change removes all protected addresses for a customer",
+        ),
+        (
+            "change_no_longer_risky",
+            true,
+            "Reason: the previous approval no longer matches; the proposal now falls below the review thresholds",
+        ),
+    ];
+
+    for (reason, stale, expected) in cases {
+        let body = refusal_with_reason(reason, stale);
+        let body_for_route = body.clone();
+        let app = Router::new().fallback(move || {
+            let body = body_for_route.clone();
+            async move { (StatusCode::CONFLICT, Json(body)) }
+        });
+        let (api, server) = start_server(app).await;
+
+        let (code, stdout, stderr) = run_cli(&api, &["--format", "table", "reload"], &[]).await;
+        assert_eq!(code, Some(12), "{reason}: {stderr}");
+        assert!(stdout.is_empty(), "{reason}: {stdout}");
+        assert!(stderr.contains(expected), "{reason}: {stderr}");
+        assert!(
+            stderr.contains("To apply the other edits instead, restore inventory.yaml and reload."),
+            "{reason}: {stderr}"
+        );
+
+        let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "reload"], &[]).await;
+        assert_eq!(code, Some(12), "{reason}: {stderr}");
+        let refused: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(refused, body, "{reason}: {stdout}");
+        assert_eq!(refused["details"]["reason"], json!(reason), "{reason}");
+        assert!(stderr.contains(expected), "{reason}: {stderr}");
+
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn protection_loss_refusal_escapes_unknown_reason_text_on_stderr() {
+    let body = refusal_with_reason("custom \u{1b}[31m\nreason", false);
+    let body_for_route = body.clone();
+    let app = Router::new().fallback(move || {
+        let body = body_for_route.clone();
+        async move { (StatusCode::CONFLICT, Json(body)) }
+    });
+    let (api, server) = start_server(app).await;
+
+    let (code, stdout, stderr) = run_cli(&api, &["reload"], &[]).await;
+    assert_eq!(code, Some(12), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("Reason: custom \\u{1b}[31m\\nreason"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "reload"], &[]).await;
+    assert_eq!(code, Some(12), "{stderr}");
+    let refused: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(refused, body, "{stdout}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr}");
+
     server.abort();
     let _ = server.await;
 }

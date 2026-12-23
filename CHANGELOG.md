@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Broad safelist additions and large inventory losses now need confirmation.
   Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
   unchanged but does not revert files on disk.
+  Reload scripts must send an empty body, JSON `null` or a JSON object.
+  The reload counter reports protection refusals as `status="refused"`.
 - **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
   Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
 - **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**

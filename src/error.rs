@@ -689,6 +689,9 @@ pub enum PrefixdError {
     #[error("storage unavailable")]
     StorageUnavailable,
 
+    #[error("a stored safelist prefix is invalid; check the controller log for the affected row")]
+    InvalidStoredSafelist,
+
     /// Only an initial withdrawal transaction can leave recording uncertain:
     /// a mitigation withdrawal or the first save of a diversion withdrawal.
     #[error("withdrawal commit outcome unknown")]
@@ -1034,9 +1037,9 @@ impl PrefixdError {
                 ApiErrorCode::LookupUnavailable
             }
             Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
-            Self::StorageUnavailable | Self::ExtensionCommitUnknown(_) => {
-                ApiErrorCode::StorageUnavailable
-            }
+            Self::StorageUnavailable
+            | Self::InvalidStoredSafelist
+            | Self::ExtensionCommitUnknown(_) => ApiErrorCode::StorageUnavailable,
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,

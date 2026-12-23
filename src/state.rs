@@ -656,11 +656,18 @@ impl AppState {
         let optional = |name: &'static str| {
             crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
-        let _mitigation_guard = self.mitigation_lock.lock().await;
-        turn.ensure_request()?;
         let inventory_content = required(inventory_file)?;
         let (inventory, inventory_keys) =
             Inventory::from_yaml(&inventory_content).map_err(|e| invalid(inventory_file, e))?;
+        let _mitigation_guard = self.mitigation_lock.lock().await;
+        turn.ensure_request()?;
+        // Local safelist writers share this lock. Keep the database wait
+        // outside the configuration guards used by admission and alerting.
+        let repo = self
+            .repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))?;
+        let mut snapshot = protection::Snapshot::read(repo.as_ref()).await?;
         let mut playbooks_guard = self.playbooks.write().await;
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
@@ -799,19 +806,14 @@ impl AppState {
             ),
         };
 
-        // Both the reviewed files and the baseline belong to this lifecycle
-        // turn. Never reopen a file to publish what the operator reviewed.
-        let repo = self
-            .repo
-            .clone()
-            .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))?;
-        let mut snapshot = protection::Snapshot::read(repo.as_ref()).await?;
+        // Digest and publish the same buffers, even if files changed on disk.
         let mut inventory_guard = self.inventory.write().await;
         let old = snapshot.coverage(&inventory_guard);
         let new = snapshot.coverage(&inventory);
         let protection = old.delta(&new);
         let emptied = !inventory_guard.customers.is_empty() && inventory.customers.is_empty();
-        if confirmation.is_some() || emptied || old.risky_reload(&new, &protection) {
+        let risky = emptied || old.risky_reload(&new, &protection);
+        if confirmation.is_some() || risky {
             let candidate = (
                 "reload",
                 &main_content,
@@ -825,7 +827,9 @@ impl AppState {
                 &inventory_guard,
                 candidate,
                 confirmation,
-                if new.empty() {
+                if !risky {
+                    "change_no_longer_risky"
+                } else if new.empty() {
                     "empty_inventory"
                 } else {
                     "coverage_loss"

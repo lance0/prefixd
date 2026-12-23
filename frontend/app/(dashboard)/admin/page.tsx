@@ -11,7 +11,7 @@ import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-sessi
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
-import { ProtectionLossSamples, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
+import { ProtectionLossSamples, RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 import { useConfigSettings, useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
 import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -248,6 +248,7 @@ export default function AdminPage() {
       await reloadProtection.run({
         action: (confirmProtectionLoss) => reloadConfig(confirmProtectionLoss !== undefined ? { confirmProtectionLoss } : undefined),
         confirmLabel: "Confirm reload",
+        alternative: RELOAD_ALTERNATIVE,
         onResult: (outcome) => {
           const result = reloadStatus(outcome)
           setReloadResult(result)

@@ -2619,6 +2619,10 @@ only when none of its eligible addresses remain anywhere in that family.
 Count additions in reverse. Renaming customers does not count as loss.
 Moving a /24 to a disjoint /24 loses 256 addresses and adds 256.
 
+Non-host safelist additions also use those thresholds. Removing even one
+customer's last eligible address in a family requires review, as does
+covering a whole declared prefix or all assets of an asset-only customer.
+
 Review [broad safelist additions](api.md#add-to-safelist) and
 [reloads](api.md#reload-configuration) in the dashboard or with `prefixdctl`.
 Scripts must check for refusal. There is no SIGHUP reload. Several small
