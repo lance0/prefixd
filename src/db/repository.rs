@@ -2042,7 +2042,9 @@ impl Repository {
                      SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id, ",
                 open_attack_sql!("$13"),
                 " AS open FROM events e
-                     WHERE e.event_id IN (SELECT event_id FROM over)
+                     -- IS TRUE keeps this a hash lookup. As a join it could compare
+                     -- each attack with each.
+                     WHERE (e.event_id IN (SELECT event_id FROM over)) IS TRUE
                        AND e.outcome IN ('mitigated', 'extended', 'dry_run') AND ",
                 current_attack_sql!(),
                 "), added AS (

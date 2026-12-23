@@ -2303,6 +2303,16 @@ async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
             start.elapsed()
         );
         std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        // One without the ID of a ban ends them all and decides on their rule.
+        let ended = stored_ends(pool).await;
+        let start = Instant::now();
+        let mut unban = ban_for("all", "203.0.113.99");
+        unban["action"] = json!("unban");
+        let (_, answer) = w.event(unban).await;
+        let ended = stored_ends(pool).await - ended;
+        let line = format!("an unban that ends {ended} attacks {:?}\n", start.elapsed());
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        assert!(ended >= 20_000 && answer["status"].is_string(), "{answer}");
         Db::sql(
             pool,
             "ALTER TABLE events RESET (autovacuum_enabled);
