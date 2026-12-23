@@ -928,6 +928,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- IP history and incident reports name the customer of an address from its
+  configured prefix as well as from listed service assets. A report by
+  mitigation ID follows the saved customer and keeps a saved service ID; the
+  service name appears only when the inventory lists that ID under that saved
+  customer.
 - A standby no longer adds its configured safelist to the active controller's
   database at startup. It imports once before accepting bans or reconciling
   on takeover, skipping entries deleted since the standby started. A later

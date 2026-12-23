@@ -226,7 +226,7 @@ function History() {
     >
       <PageHeader
         title={address ? <span className="font-mono">{address}</span> : "One address"}
-        note={address ? about || (data ? "No service lists this address. It can still be in the network of a customer." : null) : "Every report and rule of one address."}
+        note={address ? about || (data ? "No customer prefix or service asset lists this address." : null) : "Every report and rule of one address."}
         meta={address ? (
           <>
             {/* Many reports can stand between the top of the list and a rule that is still there. */}
