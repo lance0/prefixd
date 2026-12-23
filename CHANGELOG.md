@@ -74,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–035 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -1054,6 +1054,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Outgoing unbans no longer mark incoming observations without a stored
+  event.** Observed rules now keep the report direction even when the
+  enforced playbook refused the event before storage.
 - **Unreadable stored events no longer trigger endless webhook retries.**
   Alertmanager and generic webhooks report `internal_error` in the failed
   item and return `200` unless another item needs a retry. Check `failed`

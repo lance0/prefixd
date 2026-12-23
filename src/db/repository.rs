@@ -563,7 +563,11 @@ impl Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
+                   action,
+                   -- Only version 2 reserved _prefixd for controller metadata.
+                   CASE WHEN schema_version <> 2 AND jsonb_typeof(raw_details) = 'object'
+                        THEN raw_details - '_prefixd' ELSE raw_details END AS raw_details,
+                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
             WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
             ORDER BY ingested_at DESC, event_id DESC
@@ -2920,10 +2924,10 @@ impl RepositoryTrait for Repository {
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
                        AND ($6::text IS NULL OR external_event_id = $6)
-                       AND (NOT $7 OR NOT EXISTS (
+                       AND (NOT $7 OR COALESCE(direction <> 'incoming', NOT EXISTS (
                            SELECT 1 FROM events e WHERE e.event_id = observed_rules.event_id
                              AND e.schema_version = 2
-                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'))",
+                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming')))",
                 )
                 .bind(&unban.pop)
                 .bind(&unban.source)

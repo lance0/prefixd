@@ -437,8 +437,10 @@ Rules that stay active still expire at their TTL.
 Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
 An extension between selection and commit invalidates the plan. An exact
 episode resolution uses the episode ID instead of direction. An incoming
-or undirected unban works as before. Each observation uses its own event;
-without that event, the ordinary unban mark applies.
+or undirected unban works as before. An outgoing victim-wide unban skips
+incoming observations even when the ban was refused before event storage.
+An observation without a direction still uses its event's direction, if
+available. Without either, the ordinary unban mark applies.
 
 `GET /v1/events` shows the controller's `raw_details._prefixd` object with
 `direction`, `outgoing_pps` and `outgoing_bps` when direction was supplied.
@@ -1552,6 +1554,7 @@ event, pass its `event_id`.
       "external_event_id": "fnm-1234",
       "source": "fastnetmon",
       "victim_ip": "203.0.113.10",
+      "direction": "incoming",
       "vector": "udp_flood",
       "observed_at": "2026-12-22T14:05:00.123456Z",
       "checked_at": "2026-12-22T14:05:00.131870Z",
@@ -1625,6 +1628,8 @@ event, pass its `event_id`.
   empty, when policy refused before it made a rule.
 - `playbook_hash` changes when the playbook is edited, not when it is renamed or
   switched.
+- `direction` is `incoming`, `outgoing` or null for an older observation or
+  a report without a recognized direction.
 - `unban_reported_at` is when a matching unban report of the same source arrived.
   It does not say that the rule would have ended: a hold keeps it until the hold
   ends, and another report of the same source that extended the rule can have kept

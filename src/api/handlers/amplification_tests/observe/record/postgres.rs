@@ -77,6 +77,84 @@ fn batch(ids: &[&str]) -> Value {
     json!({ "events": events })
 }
 
+async fn check_port_zero_unban(state: &Arc<AppState>) {
+    let ban = json!({"event_id":"zero", "timestamp":chrono::Utc::now(), "source":"a",
+        "victim_ip":VICTIM, "vector":"udp_flood", "top_dst_ports":[0],
+        "direction":"incoming", "bps":5, "confidence":0.9});
+    let (_, refusal) = answer_of(state, "/v1/events", ban).await;
+    assert_eq!(refusal["code"], "destination_ports_required", "{refusal}");
+    assert!(
+        state
+            .repo
+            .find_ban_event_by_external_id("a", "zero")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for (direction, marked) in [("outgoing", false), ("incoming", true)] {
+        let unban = json!({"event_id":direction, "timestamp":chrono::Utc::now(), "source":"a",
+            "victim_ip":VICTIM, "vector":"udp_flood", "action":"unban", "direction":direction});
+        let (_, answer) = answer_of(state, "/v1/events", unban).await;
+        assert_eq!(answer["status"], "no_active_mitigation", "{answer}");
+        drain(state).await;
+        let page = listed(state, "").await;
+        let row = &page["observations"][0];
+        assert_eq!(row["result"], "would_apply", "{page}");
+        assert_eq!(row["direction"], "incoming");
+        assert_eq!(
+            row["unban_reported_at"].is_string(),
+            marked,
+            "{direction}: {row}"
+        );
+    }
+}
+
+fn port_zero_books() -> String {
+    books(&[LOOSE, &REAL.replace("police, rate_bps: 5000000", "discard")])
+}
+
+#[tokio::test]
+async fn mock_port_zero_unban_without_stored_event() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(&port_zero_books());
+    f.state.correlation_config.write().await.value.enabled = false;
+    check_port_zero_unban(&f.state).await;
+}
+
+#[tokio::test]
+async fn postgres_port_zero_unban_without_stored_event() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let (state, _) = on_postgres(&pool, &port_zero_books()).await;
+    check_port_zero_unban(&state).await;
+}
+
+#[tokio::test]
+async fn a_retry_never_takes_observation_direction_from_legacy_payloads() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let (state, repo) = on_postgres(&pool, &books(&[LOOSE])).await;
+    let mut input = sized_event("legacy", "a", Some(5));
+    input.direction = Some(crate::domain::Direction::Incoming);
+    let mut original = crate::domain::AttackEvent::from_input(input);
+    original.ban_admission_pop = Some(state.settings.pop.clone());
+    repo.insert_event(&original).await.unwrap();
+    // Before schema 2 the detector could supply the reserved object itself.
+    sqlx::query("UPDATE events SET schema_version = 1 WHERE event_id = $1")
+        .bind(original.event_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let retry = json!({"event_id":"legacy", "timestamp":chrono::Utc::now(), "source":"a",
+        "victim_ip":VICTIM, "vector":"udp_flood", "direction":"outgoing"});
+    answer_of(&state, "/v1/events", retry).await;
+    drain(&state).await;
+    let page = listed(&state, "").await;
+    let row = &page["observations"][0];
+    assert_eq!(row["event_id"], original.event_id.to_string(), "{page}");
+    assert_eq!(row.get("direction"), Some(&Value::Null), "{row}");
+}
+
 /// PostgreSQL and the mock mark the same rows, for every difference that counts.
 #[tokio::test]
 async fn postgres_marks_the_rows_the_rule_selects() {
@@ -117,6 +195,10 @@ async fn postgres_marks_the_rows_the_rule_selects() {
     repo.insert_event(&event).await.unwrap();
     f.repo.insert_event(&event).await.unwrap();
     rows[0].event_id = event.event_id;
+    // A legacy row still needs its event. A new outgoing observation
+    // takes precedence even if the event says incoming.
+    rows[9].event_id = event.event_id;
+    rows[9].direction = Some(crate::domain::Direction::Outgoing);
     for (vector, episode, outgoing, expected) in [
         (AttackVector::UdpFlood, None, false, 4),
         (AttackVector::UdpFlood, None, true, 3),

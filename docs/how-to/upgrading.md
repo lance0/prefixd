@@ -309,7 +309,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–034 once, schema **34/34**, healthy status, no pending
+Expect migrations 029–035 once, schema **35/35**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -320,7 +320,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 34. A restore can
+to a fresh database.** The old binary refuses schema 35. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
@@ -1156,6 +1156,11 @@ them together. Migration 034 creates the empty `observed_rules` table and its
 indexes. It changes and locks no existing table. The migration is one-way:
 older binaries refuse schema 34. To downgrade, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
+
+Migration 035 adds a nullable `direction` column to `observed_rules` under
+a brief exclusive table lock. It rewrites no rows. Older observations still
+use the stored event, if present, to match outgoing unbans. Upgrade all
+controllers together: older binaries refuse schema 35.
 
 The table stays empty until a playbook observes. Then prefixd
 [keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)

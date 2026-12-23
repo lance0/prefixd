@@ -64,6 +64,7 @@ pub(in crate::api::handlers) struct Observing {
     /// Without the sources and adapters; the default weight is this source's.
     pub(in crate::api::handlers) correlation: CorrelationConfig,
     pub(super) context: Option<crate::config::IpContext>,
+    pub(super) direction: Option<crate::domain::Direction>,
     /// When the ban began to admit rules. A slow real rule must not shorten what
     /// a trial would have had. A ban that ended before that keeps the moment
     /// before policy was applied, not that of the later refusal.
@@ -102,6 +103,13 @@ impl Observing {
                 ..*correlation
             },
             context: context.cloned(),
+            // Keep only normalized metadata before dropping the detector payload.
+            direction: event
+                .raw_details
+                .as_ref()
+                .and_then(|raw| raw.pointer("/_prefixd/direction"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::domain::Direction::parse),
             at,
             evidence: None,
             extended: Vec::new(),
