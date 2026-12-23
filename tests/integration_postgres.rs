@@ -11697,8 +11697,24 @@ async fn begin_atomic_unban(
     event: &prefixd::domain::AttackEvent,
 ) -> prefixd::error::Result<prefixd::domain::UnbanCommit> {
     let clock = prefixd::clock::SystemClock;
-    let mut terms = prefixd::domain::UnbanTerms::fixture(event, "atomic-pop", &clock);
-    terms.actor = "token:original";
+    let terms = prefixd::domain::UnbanTerms {
+        ends: prefixd::domain::ObservedUnban {
+            pop: "atomic-pop".into(),
+            source: event.source.clone(),
+            victim_ip: event.victim_ip.clone(),
+            vector: event.attack_vector(),
+            episode: None,
+            outgoing: false,
+            at: jiff::Timestamp::now(),
+        },
+        actor_type: "detector",
+        actor: "token:original",
+        speaker_delete_required: false,
+        binding: None,
+        attacks: None,
+        clock: &clock,
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    };
     match repo.begin_unban_plan(event, &terms, None).await? {
         prefixd::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit),
         outcome => panic!("the event was stored before: {outcome:?}"),

@@ -478,6 +478,21 @@ fn time_cell(row: &Value, field: &str) -> String {
     cell(row, field).chars().take(19).collect()
 }
 
+/// The reason, or which rules an unban left for another attack.
+fn event_reason(event: &Value) -> String {
+    match event["kept_mitigation_ids"].as_array() {
+        Some(kept) if !kept.is_empty() => {
+            let ids: Vec<_> = kept.iter().filter_map(Value::as_str).collect();
+            let kept = format!("kept {}", human_text(&ids.join(", ")));
+            match cell(event, "outcome_reason") {
+                reason if reason == "-" => kept,
+                reason => format!("{reason}; {kept}"),
+            }
+        }
+        _ => cell(event, "outcome_reason"),
+    }
+}
+
 fn event_row(event: &Value) -> String {
     format!(
         "{:<36}  {:<19}  {:<15}  {:<18}  {:<18}  {:<6}  {:<22}  {}",
@@ -488,7 +503,7 @@ fn event_row(event: &Value) -> String {
         cell(event, "vector"),
         cell(event, "action"),
         cell(event, "outcome"),
-        cell(event, "outcome_reason"),
+        event_reason(event),
     )
 }
 
@@ -715,6 +730,18 @@ mod tests {
     use axum::{body::Body, http::Uri};
     use std::sync::Arc;
     use tokio::sync::Notify;
+
+    #[test]
+    fn an_event_names_the_rules_that_an_unban_kept() {
+        let mut event = serde_json::json!({"outcome": "rule_kept", "outcome_reason": null});
+        assert!(event_row(&event).ends_with(&format!("{:<22}  -", "rule_kept")));
+        event["kept_mitigation_ids"] = serde_json::json!(["one", "two\u{1b}[2J"]);
+        let row = event_row(&event);
+        assert!(row.contains("  kept one, two"), "{row:?}");
+        assert!(!row.contains('\u{1b}'), "{row:?}");
+        event["outcome_reason"] = "409 Conflict".into();
+        assert!(event_row(&event).contains("  409 Conflict; kept one, two"));
+    }
 
     /// Page two stalls, before its headers or partway through its body, until
     /// the test releases it.

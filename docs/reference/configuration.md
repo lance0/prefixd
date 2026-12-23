@@ -1067,6 +1067,11 @@ sources:
   is still missing. Even with this setting off, a matching unban received up
   to 24 hours before the ban prevents it from creating or extending a rule.
   See [late detector reports](../how-to/upgrading.md#late-detector-reports).
+- While any source has the setting on, an unban keeps a rule that another open
+  attack lists and answers
+  [`rule_kept`](api.md#event-outcomes) if it changed no rule. This also spares the
+  rule from the unban of a source with the setting off. A source without it
+  protects no rule. An unban never withdraws a rule that another source created.
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at

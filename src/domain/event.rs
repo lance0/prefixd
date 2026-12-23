@@ -374,6 +374,9 @@ pub enum EventOutcome {
     /// `unban_deferred` after the rule is withdrawn; the mitigation's status
     /// is authoritative.
     UnbanDeferred,
+    /// A detector unban left every rule it found as it was, because another
+    /// attack still needs it (ADR 045).
+    RuleKept,
     /// The detector's matching unban was already stored before admission.
     AttackAlreadyEnded,
     /// Explicit outgoing report with little incoming traffic in both units.
@@ -388,7 +391,7 @@ pub enum EventOutcome {
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::AttackAlreadyEnded,
         Self::OutgoingOnly,
         Self::Mitigated,
@@ -404,6 +407,7 @@ impl EventOutcome {
         Self::Withdrawn,
         Self::NoActiveMitigation,
         Self::UnbanDeferred,
+        Self::RuleKept,
         Self::Paused,
         Self::NotRecorded,
     ];
@@ -423,6 +427,7 @@ impl EventOutcome {
             Self::Withdrawn => "withdrawn",
             Self::NoActiveMitigation => "no_active_mitigation",
             Self::UnbanDeferred => "unban_deferred",
+            Self::RuleKept => "rule_kept",
             Self::Paused => "paused",
             Self::AttackAlreadyEnded => "attack_already_ended",
             Self::OutgoingOnly => "outgoing_only",
@@ -505,6 +510,11 @@ pub struct EventOutcomeRecord {
     /// Mitigations the event created, extended or withdrew.
     #[serde(default)]
     pub outcome_mitigation_ids: Vec<Uuid>,
+    /// Mitigations an unban left as they were, because another attack still
+    /// needs them (ADR 045). Omitted when there are none.
+    #[sqlx(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_mitigation_ids: Vec<Uuid>,
     /// Null if destination admission was not recorded, including historical events.
     #[sqlx(json(nullable))]
     #[serde(default)]
@@ -521,6 +531,7 @@ impl EventOutcomeRecord {
             outcome,
             outcome_reason: reason,
             outcome_mitigation_ids: mitigation_ids,
+            kept_mitigation_ids: Vec::new(),
             port_coverage: None,
             rules_refused: 0,
         }

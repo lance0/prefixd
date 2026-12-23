@@ -531,7 +531,28 @@ Migration 037 adds two nullable columns to `events`, `unban_kept_ids` and
 `unban_deferred_operation_ids`, under a brief exclusive table lock. It reads and
 rewrites no rows: with one million events on PostgreSQL 16 the lock was held for
 under 20 milliseconds. Unbans stored before it keep both columns empty, and a
-resend of one is answered as before. See
+resend of one is answered as before.
+
+Once any source has [`reports_end`](../reference/configuration.md#open-attacks) on,
+which the `correlation.yaml` of a new install sets, a script or detector can see
+this from an unban on every ingest route:
+
+- The status `rule_kept`, also as an event outcome, and the field
+  `kept_mitigation_ids`. Another open attack still needs the rule. The unban is
+  done, so do not retry it. An older dashboard shows the outcome as not recorded.
+- `withdrawn` for a rule that a later report from the same source extended, once
+  all attacks on it have ended. Before, a resolved alert that was not the last one
+  answered `no_active_mitigation` and left the rule to its TTL.
+- The same answer for every resend. Before, a resend of an `unban_deferred` changed
+  to `withdrawn` once the hold was over or a ban had reclaimed the rule, and could
+  answer `409` for a target that is active without a saved withdrawal.
+
+With the setting off everywhere, these answers do not change. In both cases an
+unban now decides on the rules as they are after it has their locks: one that
+another request changed meanwhile no longer answers `409`, and a rule that was
+added meanwhile is decided too.
+
+The migration is one-way, like the others in this release. See
 [PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
 
 ### Observed rules and migration 034

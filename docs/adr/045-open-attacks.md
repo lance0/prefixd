@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted 2026-12-22. Slice 1 is built. Slice 2 is not.
+Accepted 2026-12-22. Slice 1 is built. Of slice 2, the unban of §6 is built, with
+`rule_kept`. Renewal, the stop, `attack.ending` and the refusals that depend on the
+age are not.
 
 ## Amendment 2026-12-23: renewing a shared rule
 

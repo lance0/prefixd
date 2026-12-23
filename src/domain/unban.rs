@@ -1,12 +1,18 @@
 //! One detector unban, decided on rules that the repository has locked.
 
 use jiff::Timestamp;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use uuid::Uuid;
 
 use crate::error::{PrefixdError, Result};
 
+use crate::config::Settings;
+use crate::correlation::CorrelationConfig;
+use crate::state::ConfigVersion;
+
 use super::{
-    Mitigation, ObservedUnban, PreparedDetectorDeferral, VerifiedSpeakerBinding, WithdrawalRequest,
+    AttackPolicy, Mitigation, ObservedUnban, PreparedDetectorDeferral, VerifiedSpeakerBinding,
+    WithdrawalRequest,
 };
 
 /// What one unban asks for. Nothing here depends on stored rules: the repository
@@ -19,6 +25,9 @@ pub struct UnbanTerms<'a> {
     /// False in dry-run mode.
     pub speaker_delete_required: bool,
     pub binding: Option<&'a VerifiedSpeakerBinding>,
+    /// Which open attacks can keep a rule (ADR 045), or `None` for the ADR 036
+    /// decision whatever the sources are.
+    pub attacks: Option<(&'a Settings, &'a RwLock<ConfigVersion<CorrelationConfig>>)>,
     /// Read after the last lock wait, so a hold that ends during the wait is over.
     pub clock: &'a dyn crate::clock::Clock,
     /// Every attempt and every lock wait ends by then.
@@ -37,6 +46,21 @@ pub struct UnbanDecision {
 }
 
 impl UnbanTerms<'_> {
+    /// The open attacks that count now, or `None` with `reports_end` off for every
+    /// source. The caller holds the guard while it reads what the policy selects:
+    /// a source that is turned on in between would be missed.
+    pub(crate) async fn attack_policy(
+        &self,
+    ) -> Option<(
+        RwLockReadGuard<'_, ConfigVersion<CorrelationConfig>>,
+        AttackPolicy,
+    )> {
+        let (settings, correlation) = self.attacks?;
+        let correlation = correlation.read().await;
+        let policy = AttackPolicy::new(settings, &correlation);
+        (!policy.sources.is_empty()).then_some((correlation, policy))
+    }
+
     /// `rules` and `owners`, the POP's active rules, were read under the row locks
     /// of `rules`.
     pub(crate) fn decide<'m>(
@@ -127,6 +151,7 @@ impl<'a> UnbanTerms<'a> {
             actor: &event.source,
             speaker_delete_required: false,
             binding: None,
+            attacks: None,
             clock,
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         }

@@ -2,7 +2,7 @@
 //! the HTTP routes, with a manual clock.
 use super::*;
 use crate::alerting::{Alert, AlertEventType};
-use crate::bgp::MockAnnouncer;
+use crate::bgp::FaultyBlackholes;
 use crate::clock::{Clock as _, ManualClock};
 use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
 use crate::db::turn_tests::{lock_waiter, while_waiting};
@@ -17,6 +17,9 @@ use sqlx::PgPool;
 use std::sync::atomic::Ordering::SeqCst;
 use tower::ServiceExt as _;
 use uuid::Uuid;
+
+mod unban;
+use unban::*;
 
 const VICTIM: &str = "203.0.113.10";
 const FNM: &str = "fastnetmon";
@@ -91,7 +94,7 @@ impl Db {
 struct World {
     state: Arc<AppState>,
     clock: Arc<ManualClock>,
-    speaker: Arc<MockAnnouncer>,
+    speaker: Arc<FaultyBlackholes>,
 }
 
 /// In microseconds, as PostgreSQL stores it.
@@ -140,7 +143,7 @@ impl World {
         tweak(&mut settings);
         let inventory: Inventory =
             crate::config::parse_yaml(include_str!("../../../configs/inventory.yaml")).unwrap();
-        let speaker = Arc::new(MockAnnouncer::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
         let state = AppState::new(
             settings,
             Inventory::new(inventory.customers),
@@ -190,6 +193,10 @@ impl World {
 
     /// The one-second expiry check.
     async fn sweep(&self) {
+        self.try_sweep().await.unwrap();
+    }
+
+    async fn try_sweep(&self) -> anyhow::Result<()> {
         crate::scheduler::ReconciliationLoop::new(
             self.state.repo.clone(),
             self.state.announcer.clone(),
@@ -200,7 +207,6 @@ impl World {
         .with_app_state(self.state.clone())
         .expire_mitigations()
         .await
-        .unwrap();
     }
 
     fn turn(&self) -> Turn {
@@ -550,8 +556,8 @@ async fn day(db: &Db, clock: Timestamp, on: bool) -> (Vec<String>, Vec<Value>) {
         };
         short.push(format!("{name}: {} {detail}", status.as_u16()));
         let mut entry = json!({"step": name, "status": status.as_u16(), "answer": answer,
-            "rules": w.rules().await, "announced": w.speaker.announced_count().await,
-            "calls": w.speaker.mutation_calls()});
+            "rules": w.rules().await, "announced": w.speaker.inner.announced_count().await,
+            "calls": w.speaker.inner.mutation_calls()});
         normalize(&mut entry, &mut seen);
         log.push(entry);
     }
@@ -1722,6 +1728,9 @@ macro_rules! on_both {
             println!("a locked rule");
             reset(&pool).await;
             an_unban_that_cannot_lock_its_rule_stores_nothing(&pool).await;
+            println!("attacks that change during a lock wait");
+            reset(&pool).await;
+            the_decision_sees_what_a_lock_wait_left(&pool).await;
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
@@ -1748,6 +1757,15 @@ on_both!(
     a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,
     a_pass_counts_and_alerts_although_no_end_can_be_stored,
+    an_unban_with_every_source_off_is_as_it_was,
+    an_unban_ends_a_rule_only_with_its_last_attack,
+    a_mixed_decision_is_repeated_as_it_was_stored,
+    the_stored_marker_selects_the_replay,
+    a_failed_delete_is_retried_and_nothing_else,
+    a_pending_withdrawal_is_not_kept,
+    an_unban_never_keeps_a_rule_for_its_own_ban,
+    a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
+    every_route_names_the_kept_rules,
 );
 
 #[tokio::test]
@@ -1866,7 +1884,7 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
             let (status, answer) = w.call("POST", path, body).await;
             assert_eq!(status.is_success(), !repeat, "{context}: {answer}");
             let mut entry = json!({"status": status.as_u16(), "answer": answer,
-                "rules": w.rules().await, "calls": w.speaker.mutation_calls()});
+                "rules": w.rules().await, "calls": w.speaker.inner.mutation_calls()});
             normalize(&mut entry, &mut seen);
             log.push(entry);
         }
@@ -2256,6 +2274,28 @@ async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
         // Past the capture, so that a hosted run shows how far the limits are.
         let line = format!(
             "open attacks, statistics {id:?}: a pass over 20000 and a batch of {batch} ends {pass:?}, 20000 ends of a source {:?}\n",
+            start.elapsed()
+        );
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        // An unban has five seconds. All those attacks are open again and list its rule.
+        w.alert("own", "firing", VICTIM).await;
+        Db::sql(
+            pool,
+            "TRUNCATE attack_ends;
+             UPDATE events SET outcome_mitigation_ids = ARRAY(SELECT mitigation_id FROM mitigations)
+             WHERE attack_mode IS NOT NULL",
+        )
+        .await;
+        let start = Instant::now();
+        let answer = w.alert("own", "resolved", VICTIM).await;
+        assert_eq!(
+            answer["status"],
+            "rule_kept",
+            "{id:?}: {:?}",
+            start.elapsed()
+        );
+        let line = format!(
+            "an unban of a rule that 20000 attacks list {:?}\n",
             start.elapsed()
         );
         std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();

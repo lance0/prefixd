@@ -118,6 +118,56 @@ macro_rules! live_rules_of_source_sql {
     };
 }
 
+/// What an unban like `ObservedUnban` selects from its own source, and the attacks
+/// that it ends: every unended one that matches, whatever its answer was.
+macro_rules! unban_selection_sql {
+    () => {
+        concat!(
+            "WITH selected AS (
+                 SELECT m.mitigation_id, m.created_at ",
+            live_rules_of_source_sql!(),
+            // An unknown stored vector stays selected, so that reading the rule
+            // refuses the unban instead of leaving it out.
+            "      AND m.vector <> ALL($7)
+                   AND ($8::text IS NULL OR m.last_event_id = (
+                       SELECT b.event_id FROM events b
+                       WHERE b.source = $3 AND b.external_event_id = $8 AND b.action = 'ban'
+                       ORDER BY b.ingested_at DESC, b.event_id DESC LIMIT 1))
+             ), ending AS (
+                 -- The index on the address finds them.
+                 SELECT e.event_id FROM events e
+                 WHERE ",
+            unended_sql!("$9"),
+            "      AND e.ban_admission_pop = $2 AND e.source = $3
+                   AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($1)
+                   AND CASE WHEN $8 IS NOT NULL THEN e.external_event_id = $8
+                       ELSE e.vector = ANY($10)
+                            AND (NOT $6 OR (e.raw_details #>> '{_prefixd,direction}')
+                                 IS DISTINCT FROM 'incoming') END
+             )"
+        )
+    };
+}
+
+/// An attack `e` that counts today: of mode $12 and a source in $11, and received
+/// after $13. Test `open_attack_sql` too.
+macro_rules! current_attack_sql {
+    () => {
+        "e.ban_admission_pop = $2 AND e.attack_mode = $12 AND e.source = ANY($11)
+         AND e.ingested_at > $13"
+    };
+}
+
+/// Ban `e` has the source, the victim and the ID ($15) of the unban that is being
+/// decided, so storing that unban ends its attack too. See `own_unban_sql`.
+macro_rules! this_unban_sql {
+    () => {
+        "(e.source = $3 AND e.external_event_id = $15 AND e.ban_admission_pop = $2
+          AND prefixd_victim_inet(e.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet($1))
+         IS TRUE"
+    };
+}
+
 /// `unended_sql`, and without a stored unban of the same ID. OFFSET 0 keeps that a
 /// lookup for each attack: as a join it could read a whole index each time.
 macro_rules! open_attack_sql {
@@ -538,12 +588,14 @@ struct UnbanRecord<'a> {
     decided: Option<(&'a [Uuid], &'a [Uuid])>,
 }
 
-/// The rules and the open attacks that an unban ends.
+/// The rules that an unban decides on and the open attacks that it ends.
 #[derive(sqlx::FromRow)]
 struct UnbanSelection {
-    /// In the order they were created.
+    /// In the order they were created, kept ones included.
     rules: Vec<Uuid>,
     ending: Vec<Uuid>,
+    /// Those of `rules` that stay for another attack. `None` is the ADR 036 way.
+    kept: Option<Vec<Uuid>>,
 }
 
 struct WithdrawalStart {
@@ -1966,47 +2018,110 @@ impl Repository {
     /// after an earlier unban of the same ID; the caller locks the rules.
     async fn unban_selection_on(
         tx: &mut PgConnection,
-        unban: &crate::domain::ObservedUnban,
+        event: &AttackEvent,
+        terms: &crate::domain::UnbanTerms<'_>,
+        now: Timestamp,
     ) -> Result<UnbanSelection> {
-        Ok(sqlx::query_as(concat!(
-            "WITH selected AS (
-                 SELECT m.mitigation_id, m.created_at ",
-            live_rules_of_source_sql!(),
-            // An unknown stored vector stays selected, so that reading the rule
-            // refuses the unban instead of leaving it out.
-            "      AND m.vector <> ALL($7)
-                   AND ($8::text IS NULL OR m.last_event_id = (
-                       SELECT b.event_id FROM events b
-                       WHERE b.source = $3 AND b.external_event_id = $8 AND b.action = 'ban'
-                       ORDER BY b.ingested_at DESC, b.event_id DESC LIMIT 1))
-             ), ending AS (
-                 -- The index on the address finds them.
-                 SELECT e.event_id FROM events e
-                 WHERE ",
-            unended_sql!("$9"),
-            "      AND e.ban_admission_pop = $2 AND e.source = $3
-                   AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($1)
-                   AND CASE WHEN $8 IS NOT NULL THEN e.external_event_id = $8
-                       ELSE e.vector = ANY($10)
-                            AND (NOT $6 OR (e.raw_details #>> '{_prefixd,direction}')
-                                 IS DISTINCT FROM 'incoming') END
-             )
-             SELECT ARRAY(SELECT mitigation_id FROM selected
-                          ORDER BY created_at, mitigation_id) AS rules,
-                    ARRAY(SELECT event_id FROM ending) AS ending"
-        ))
-        .bind(&unban.victim_ip)
-        .bind(&unban.pop)
-        .bind(&unban.source)
-        .bind(crate::domain::victim_lookup_keys(&unban.victim_ip))
-        .bind(false)
-        .bind(unban.outgoing)
-        .bind(unban.vectors(false))
-        .bind(&unban.episode)
-        .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
-        .bind(unban.vectors(true))
-        .fetch_one(tx)
-        .await?)
+        let unban = &terms.ends;
+        let attacks = terms.attack_policy().await;
+        let sql = if attacks.is_none() {
+            concat!(
+                unban_selection_sql!(),
+                " SELECT ARRAY(SELECT mitigation_id FROM selected
+                               ORDER BY created_at, mitigation_id) AS rules,
+                         ARRAY(SELECT event_id FROM ending) AS ending,
+                         NULL::uuid[] AS kept"
+            )
+        } else {
+            concat!(
+                unban_selection_sql!(),
+                ", added AS (
+                     -- Live rules of this source that an ending attack holds and
+                     -- the selection above does not reach.
+                     SELECT m.mitigation_id, m.created_at FROM mitigations m
+                     JOIN events c ON c.event_id = m.triggering_event_id
+                     WHERE m.pop = $2 AND c.source = $3 AND ",
+                live_rule_sql!("$14"),
+                "      AND m.mitigation_id IN (
+                           SELECT unnest(e.outcome_mitigation_ids) FROM events e
+                           WHERE e.event_id IN (SELECT event_id FROM ending)
+                             AND e.outcome IN ('mitigated', 'extended', 'dry_run')
+                             AND ",
+                current_attack_sql!(),
+                " AND ",
+                open_attack_sql!("$13"),
+                ")
+                       AND m.mitigation_id NOT IN (SELECT mitigation_id FROM selected)
+                 ), considered AS (
+                     SELECT mitigation_id, created_at, false AS added FROM selected
+                     UNION ALL SELECT mitigation_id, created_at, true FROM added
+                 ), listing AS MATERIALIZED (
+                     -- First the few that list one of these rules: the end of an
+                     -- attack is a lookup for each.
+                     SELECT e.* FROM events e
+                     WHERE e.attack_mode IS NOT NULL AND ",
+                current_attack_sql!(),
+                "      AND e.outcome_mitigation_ids
+                           && ARRAY(SELECT mitigation_id FROM considered)
+                 ), others AS (
+                     -- Whatever its answer was, an unknown one too.
+                     SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id FROM listing e
+                     WHERE e.event_id NOT IN (SELECT event_id FROM ending)
+                       AND NOT ",
+                this_unban_sql!(),
+                " AND ",
+                open_attack_sql!("$13"),
+                "
+                 ), kept AS (
+                     SELECT r.mitigation_id, r.created_at FROM considered r
+                     JOIN mitigations m ON m.mitigation_id = r.mitigation_id
+                     WHERE NOT EXISTS (
+                             -- A pending withdrawal wins.
+                             SELECT 1 FROM withdrawal_requests w
+                             WHERE w.mitigation_id = r.mitigation_id AND w.completed_at IS NULL)
+                       AND (r.mitigation_id IN (SELECT mitigation_id FROM others)
+                         -- Only a stored end proves that the last writer is done, not
+                         -- its age, its source or that it is gone.
+                         OR (r.added AND NOT (
+                             m.last_event_id IN (SELECT event_id FROM ending)
+                             OR EXISTS (SELECT 1 FROM attack_ends a
+                                        WHERE a.event_id = m.last_event_id)
+                             OR EXISTS (SELECT 1 FROM events e
+                                        WHERE e.event_id = m.last_event_id AND e.action = 'ban'
+                                          AND (",
+                this_unban_sql!(),
+                "                              OR EXISTS (SELECT 1 FROM events u WHERE ",
+                own_unban_sql!(),
+                ")))
+                         )))
+                 )
+                 SELECT ARRAY(SELECT mitigation_id FROM considered
+                              ORDER BY created_at, mitigation_id) AS rules,
+                        ARRAY(SELECT event_id FROM ending) AS ending,
+                        ARRAY(SELECT mitigation_id FROM kept
+                              ORDER BY created_at, mitigation_id) AS kept"
+            )
+        };
+        let mut query = sqlx::query_as(sql)
+            .bind(&unban.victim_ip)
+            .bind(&unban.pop)
+            .bind(&unban.source)
+            .bind(crate::domain::victim_lookup_keys(&unban.victim_ip))
+            .bind(false)
+            .bind(unban.outgoing)
+            .bind(unban.vectors(false))
+            .bind(&unban.episode)
+            .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
+            .bind(unban.vectors(true));
+        if let Some((_, policy)) = &attacks {
+            query = query
+                .bind(policy.sources.iter().cloned().collect::<Vec<_>>())
+                .bind(policy.mode.as_str())
+                .bind((now - policy.max_age).to_sqlx())
+                .bind(now.to_sqlx())
+                .bind(&event.external_event_id);
+        }
+        Ok(query.fetch_one(tx).await?)
     }
 }
 
@@ -2399,7 +2514,7 @@ impl RepositoryTrait for Repository {
     ) -> Result<crate::domain::UnbanPlanOutcome> {
         let db = self.at_deadline(terms.deadline);
         let pop = terms.ends.pop.as_str();
-        let (mut tx, selection) = loop {
+        let (mut tx, now, selection) = loop {
             let mut tx = db.write_transaction(5000, 5000).await?;
             Self::lock_unban_replay(
                 &mut tx,
@@ -2423,9 +2538,10 @@ impl RepositoryTrait for Repository {
                 }
                 return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
             }
-            let selection = Self::unban_selection_on(&mut tx, &terms.ends).await?;
+            let now = terms.clock.now();
+            let selection = Self::unban_selection_on(&mut tx, event, terms, now).await?;
             if selection.rules.is_empty() {
-                break (tx, selection);
+                break (tx, now, selection);
             }
             // One lock order for every rule, whatever its disposition. The wait
             // for the replay lock already spent some of the time.
@@ -2441,15 +2557,15 @@ impl RepositoryTrait for Repository {
             .await?;
             // Every writer of a rule holds its row lock to COMMIT, so this sees
             // what each of them left.
-            let selection = Self::unban_selection_on(&mut tx, &terms.ends).await?;
+            let now = terms.clock.now();
+            let selection = Self::unban_selection_on(&mut tx, event, terms, now).await?;
             let grew = |id: &Uuid| locked.binary_search(id).is_err();
             if !selection.rules.iter().any(grew) {
-                break (tx, selection);
+                break (tx, now, selection);
             }
             // Locking the new rule now could take the locks out of order.
             tx.rollback().await?;
         };
-        let now = terms.clock.now();
         let binding: Option<Uuid> =
             sqlx::query_scalar("SELECT target_id FROM speaker_pop_bindings WHERE pop = $1")
                 .bind(pop)
@@ -2466,7 +2582,10 @@ impl RepositoryTrait for Repository {
                 .map(Mitigation::from_row)
                 .collect::<Result<Vec<_>>>()?
         };
+        // A kept rule is not a target: nothing about it is prepared or written.
+        let kept = selection.kept.as_deref().unwrap_or_default();
         let rules = (selection.rules.iter())
+            .filter(|id| !kept.contains(id))
             .map(|id| {
                 let rule = active.iter().find(|rule| rule.mitigation_id == *id);
                 rule.ok_or(PrefixdError::MitigationNotFound(*id))
@@ -2513,6 +2632,7 @@ impl RepositoryTrait for Repository {
             requests.push(start.request);
         }
         let mut deferred_ids = Vec::with_capacity(deferrals.len());
+        let mut deferred_operations = Vec::with_capacity(deferrals.len());
         let mut updated_rows = Vec::with_capacity(deferrals.len());
         for deferral in &deferrals {
             // Immutable withdrawal intent wins. Deferring the row would move
@@ -2522,8 +2642,9 @@ impl RepositoryTrait for Repository {
                 requests.push(existing);
                 continue;
             }
+            deferred_ids.push(deferral.mitigation_id);
+            deferred_operations.push(deferral.deferred.operation_id);
             if deferral.already_deferred {
-                deferred_ids.push(deferral.mitigation_id);
                 continue;
             }
             let updated = sqlx::query_as::<_, MitigationRow>(
@@ -2566,7 +2687,6 @@ impl RepositoryTrait for Repository {
             );
             entry.timestamp = now;
             Self::insert_audit_on(&mut tx, &entry).await?;
-            deferred_ids.push(deferral.mitigation_id);
             for row in &mut active {
                 if row.mitigation_id == updated.mitigation_id {
                     row.clone_from(&updated);
@@ -2578,7 +2698,7 @@ impl RepositoryTrait for Repository {
             pop,
             targets: &targets,
             deferred: &deferred_ids,
-            decided: None,
+            decided: (selection.kept.as_deref()).map(|kept| (kept, &deferred_operations[..])),
         };
         Self::insert_event_on(&mut tx, event, Some(record)).await?;
         // The attacks that the decision saw, not those that match by now.
@@ -2601,6 +2721,7 @@ impl RepositoryTrait for Repository {
                 requests,
                 targets,
                 deferred_ids,
+                kept_ids: selection.kept.unwrap_or_default(),
                 updated: updated_rows,
                 refusal,
             },
@@ -2962,7 +3083,8 @@ impl RepositoryTrait for Repository {
             concat!(r#"
             SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
+                   COALESCE(unban_kept_ids, '{}') AS kept_mitigation_ids
             FROM events
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR ingested_at >= $3)
@@ -5225,7 +5347,8 @@ impl RepositoryTrait for Repository {
             concat!(r#"
             SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
+                   COALESCE(unban_kept_ids, '{}') AS kept_mitigation_ids
             FROM events WHERE prefixd_victim_inet(victim_ip) = ANY($1::inet[])
             ORDER BY ingested_at DESC LIMIT $2
             "#),

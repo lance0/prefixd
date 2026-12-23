@@ -1030,6 +1030,23 @@ keeps no state.
   whichever event met the group's threshold, so only that event's source
   withdraws the mitigation by unban; the others use their own mitigations, or
   an operator withdraws it.
+- **Other open attacks.** While any source has
+  [`reports_end`](configuration.md#open-attacks) on, an unban keeps a rule that
+  another open attack lists, also if that attack's own answer is still missing or
+  `failed`. The rule is not written: it keeps its deadline, and `kept_mitigation_ids`
+  names it. With nothing withdrawn or deferred the status is `rule_kept`.
+
+  | Attacks end | Result |
+  | --- | --- |
+  | Both from the source that created the rule, in any order | Kept, then withdrawn or deferred |
+  | The creating source last | Not touched, then withdrawn or deferred |
+  | The creating source first | Kept. The other source cannot withdraw it, so it ends at its TTL |
+
+  For this, an unban also decides on the live rules of its own source that the
+  attacks it ends created or extended, even if a later report changed them. Such a
+  rule is withdrawn only if the attack that changed it last has a stored end.
+  An unban that ends all of them at once, as FastNetMon's does, withdraws as
+  before. A pending withdrawal is always finished.
 - **Partial failure.** The unban event, POP, accepted targets and their immutable
   withdrawal intents commit together before any delete. A storage read or write
   failure returns `503` and leaves no partial unban. Definitive refusals, such
@@ -1092,6 +1109,12 @@ Clearing it writes `unban_deferral_cleared` targeting the mitigation, with
 `operation_id`, `unban_event_id` and `cleared_by`; the entry's actor records
 who cleared it.
 
+An unban stores whether any source had `reports_end` on when it was decided. If
+one did, every resend gives the same status and the same IDs, whatever happened to
+the rules or the settings since, and retries only the pending deletes of that
+decision. The rest of this section is about all other unbans, also those stored by
+older versions.
+
 A resend of a deferred unban answers `unban_deferred` while any of its targets
 is still deferred, and `withdrawn` once none is. That includes a target that a
 later ban or an operator extension has reclaimed, so `withdrawn` on a resend
@@ -1100,8 +1123,9 @@ authoritative.
 
 The unban is stored as its own event with `"action": "unban"`, even when
 nothing matched, so a resend finds its empty set; the response's `event_id` is
-that unban event, and `mitigation_ids` lists its targets. With nothing to
-withdraw the answer is the definitive `"no_active_mitigation"`, which is also
+that unban event, and `mitigation_ids` lists its targets. Kept rules are not
+targets; `kept_mitigation_ids` lists them and is omitted when there are none. With
+nothing to withdraw or keep the answer is the definitive `"no_active_mitigation"`, which is also
 the event's [outcome](#event-outcomes). The
 withdrawal's audit actor is the credential, its details carry the bound
 `source` whether the request or reconciliation completes it, its reason is
@@ -1160,7 +1184,9 @@ Common status values:
   created or extended, and its event ID stays used up after resume. A paused POP
   answers `"paused"` even when the event is also below its corroboration
   threshold.
-- Unban path: `"withdrawn"`, `"unban_deferred"` or `"no_active_mitigation"`
+- Unban path: `"withdrawn"`, `"unban_deferred"`, `"rule_kept"` or
+  `"no_active_mitigation"`. One unban can treat its rules differently; the status
+  is the first of `unban_deferred`, `withdrawn` and `rule_kept` that applies
 
 When the matching playbook's step is `action: blackhole`
 ([blackhole steps](configuration.md#blackhole-steps)), the ban creates or
@@ -1414,7 +1440,9 @@ outcome recording or replay. The linked mitigation's current status remains
 authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
-withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
+withdrew (`[]` when none). `kept_mitigation_ids` lists the mitigations an unban
+left as they were for another open attack, and is omitted when there are none.
+`outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
 earned rule, it matches the response `reason`; a renewal's `warning` follows it.
 For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
@@ -1447,6 +1475,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
 | `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
+| `rule_kept` | A detector `unban` changed no rule, because another open attack still needs each one it found; see `kept_mitigation_ids` |
 | `paused` | A ban received while automatic mitigations were [paused](#automation-pause). It created and extended nothing. Final: a resend after resume is a duplicate |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
@@ -3124,7 +3153,9 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event is that
 firing. A later firing or another source's extension supersedes it, so a delayed
-resolve cannot withdraw the extended rule. A resolve without a matching firing
+resolve cannot withdraw the extended rule. With `reports_end` on for
+`alertmanager`, a resolve also decides on the other rules of its firing: see
+[other open attacks](#ingest-attack-event). A resolve without a matching firing
 selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
 
@@ -3169,6 +3200,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
+| `rule_kept` | A resolved alert changed no rule, because another open attack still needs it; `kept_mitigation_ids` names the rules |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `code` and `error`), and it counts in `failed` |
 
@@ -3429,7 +3461,8 @@ nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
-`withdrawn`, `unban_deferred` or `no_active_mitigation`. A failed ban or unban
+`withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`, and names
+kept rules in `kept_mitigation_ids`. A failed ban or unban
 is an `error` counted in `failed`. Only a retryable item triggers `503`.
 For example, `storage_unavailable` asks for a resend, but `internal_error`
 does not. The body includes every item. Configure `fields.source_id`
@@ -3460,7 +3493,8 @@ requests return a single [standard error](#error-responses) on failure.
 An `awaiting_corroboration` item includes its `reason`, counts in `processed`,
 not `failed`, and does not itself trigger a `503` response.
 
-A result reports the first affected `mitigation_id`, not `mitigation_ids`.
+A result reports the first affected `mitigation_id`, not `mitigation_ids`, and
+every rule an unban kept in `kept_mitigation_ids`.
 For a split ban, read the IDs from successful `rules` entries. The array uses
 the [same fields and order as the event response](#ingest-attack-event) and
 is omitted when empty, including when corroboration is unmet. `warning` and

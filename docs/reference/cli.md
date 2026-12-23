@@ -1012,7 +1012,8 @@ prefixdctl events list --limit 2
 
 `--source` and `--vector` match exactly. `--outcome` takes the comma-separated
 [event outcomes](api.md#list-events). `--search` finds part of an IP address or
-event ID.
+event ID. For an unban, `REASON` also names the rules it kept for another open
+attack, as `kept <id>`. With `-f json` they are in `kept_mitigation_ids`.
 
 ### Preview an Event
 

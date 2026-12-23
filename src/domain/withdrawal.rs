@@ -439,6 +439,8 @@ pub struct UnbanCommit {
     /// Every target in selection order, whatever its disposition.
     pub targets: Vec<Uuid>,
     pub deferred_ids: Vec<Uuid>,
+    /// Rules left as they are for another attack (ADR 045). Not targets.
+    pub kept_ids: Vec<Uuid>,
     /// The first target that was refused. The others were stored.
     pub refusal: Option<PrefixdError>,
 }
@@ -528,7 +530,10 @@ pub fn prepare_detector_deferral(
     check_owner_in(&request, owners, now)?;
     Ok(PreparedDetectorDeferral {
         mitigation_id: mitigation.mitigation_id,
-        deferred: DeferredUnban {
+        // A second unban inside the hold keeps the first deferral and records
+        // only its own replay decision.
+        already_deferred: mitigation.deferred_by.is_some(),
+        deferred: mitigation.deferred_by.clone().unwrap_or(DeferredUnban {
             operation_id: request.operation_id,
             event_id: unban_event_id,
             source: source.into(),
@@ -536,11 +541,8 @@ pub fn prepare_detector_deferral(
             actor: actor.into(),
             reason,
             deferred_at: now,
-        },
+        }),
         hold_until,
-        // A second unban inside the hold keeps the first deferral and records
-        // only its own replay decision.
-        already_deferred: mitigation.deferred_by.is_some(),
     })
 }
 

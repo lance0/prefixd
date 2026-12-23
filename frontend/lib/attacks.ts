@@ -217,7 +217,7 @@ const REFUSED: ReadonlySet<string> = new Set(["failed", "guardrail_rejected", "c
  * Outcomes to ask the controller for: those, and those of an unban. Not `safelisted`,
  * since protected addresses can be reported so often that nothing else fits the answer.
  */
-export const REFUSED_OR_OVER = [...REFUSED, "withdrawn", "unban_deferred", "no_active_mitigation"].join(",")
+export const REFUSED_OR_OVER = [...REFUSED, "withdrawn", "unban_deferred", "rule_kept", "no_active_mitigation"].join(",")
 
 /**
  * The loaded reports and the refusals as one list. A report can get another outcome under the same
