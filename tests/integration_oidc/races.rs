@@ -53,7 +53,7 @@ pub async fn blocked(pool: &PgPool, count: i64) {
     let wait = async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
             )
             .fetch_one(pool)
             .await
@@ -131,7 +131,7 @@ async fn waiting_on_a_row(pool: &PgPool) {
     let wait = async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'transactionid'",
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'transactionid' AND datname = current_database()",
             )
             .fetch_one(pool)
             .await

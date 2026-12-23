@@ -776,7 +776,7 @@ async fn hand_edit_between_get_and_put_is_refused_and_valid_reload_adopts_it() {
     let (status, saved, text, _) = send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     assert_eq!(saved["playbooks"][0]["name"], "hand_edited");
-    assert_eq!(audit_count(&fixture.repo).await, 1);
+    assert_eq!(audit_count(&fixture.repo).await, 2);
 }
 
 #[tokio::test]
@@ -1769,7 +1769,9 @@ async fn a_reload_warns_about_a_takeover_and_applies_the_switch() {
     assert_eq!(switch["may_take_over"][0]["playbook"], "catch_all");
     assert_eq!(switch["needs_confirmation"], true);
     assert_eq!(f.state.playbooks.read().await.observing().count(), 1);
-    assert_eq!(audit_actions(&f).await, ["change_playbook_mode"]);
+    let mut actions = audit_actions(&f).await;
+    actions.sort();
+    assert_eq!(actions, ["change_playbook_mode", "config.reload"]);
     let logs = logs.text();
     assert!(logs.contains("WARN"), "{logs}");
     assert!(

@@ -2,7 +2,7 @@
 //! failures and both lost COMMIT outcomes against PostgreSQL.
 use super::*;
 use crate::db::turn_tests::{
-    configure_synchronous_standby, lock_waiter, wait_backend_gone, wait_sync_rep,
+    configure_synchronous_standby, lock_waiter, postgres_own, wait_backend_gone, wait_sync_rep,
 };
 use crate::fence::ControllerFence;
 use crate::observability::{ActorType, AuditEntry};
@@ -255,7 +255,8 @@ async fn delayed_speaker_audit_commit_ack_survives_budget_and_post_dispatch_epoc
 
 #[tokio::test]
 async fn durable_lost_speaker_audit_commit_reply_keeps_row_after_sync_rep_termination() {
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let id = seed_mitigation(&pool, 63).await;
     let single = lifecycle_pool(&pool, APP).await;
     configure_synchronous_standby(

@@ -62,6 +62,7 @@
   "prefix_blackhole_not_allowed": 422,
   "prefix_length_violation": 422,
   "prefix_match_requires_ports": 422,
+  "protection_loss_unconfirmed": 409,
   "quota_exceeded": 422,
   "rate_limited": 429,
   "request_body_timeout": 408,

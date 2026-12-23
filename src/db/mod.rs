@@ -10,6 +10,9 @@ pub mod mock;
 mod operations_incident_tests;
 #[cfg(all(test, feature = "test-utils"))]
 mod policy_decision_tests;
+#[cfg(all(test, feature = "test-utils"))]
+#[path = "../../tests/common/postgres_server.rs"]
+pub(crate) mod postgres_server;
 pub mod repository;
 pub mod traits;
 #[cfg(all(test, feature = "test-utils"))]

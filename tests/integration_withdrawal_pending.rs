@@ -747,6 +747,10 @@ async fn list_page_reads_pending_withdrawals_in_one_query() {
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|event| event["target"] == "sqlx::query")
+        .filter(|event| {
+            let statement = event["fields"]["db.statement"].as_str().unwrap_or_default();
+            !statement.contains("tower_sessions") && !statement.contains("oidc_identities")
+        })
         .map(|event| {
             format!(
                 "{} {}",

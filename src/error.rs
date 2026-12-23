@@ -114,6 +114,7 @@ pub enum ApiErrorCode {
     ConflictResourceExists,
     ConflictConfigRevision,
     TakeoverUnconfirmed,
+    ProtectionLossUnconfirmed,
     ConflictLastAdmin,
     AcknowledgmentRejected,
     ConfigInvalid,
@@ -230,6 +231,7 @@ impl ApiErrorCode {
         Self::ConflictResourceExists,
         Self::ConflictConfigRevision,
         Self::TakeoverUnconfirmed,
+        Self::ProtectionLossUnconfirmed,
         Self::ConflictLastAdmin,
         Self::AcknowledgmentRejected,
         Self::ConfigInvalid,
@@ -436,6 +438,7 @@ impl ApiErrorCode {
             | Self::ConflictResourceExists
             | Self::ConflictConfigRevision
             | Self::TakeoverUnconfirmed
+            | Self::ProtectionLossUnconfirmed
             | Self::ConflictLastAdmin
             | Self::AcknowledgmentRejected => StatusCode::CONFLICT,
         }
@@ -685,6 +688,9 @@ pub enum PrefixdError {
 
     #[error("storage unavailable")]
     StorageUnavailable,
+
+    #[error("a stored safelist prefix is invalid; check the controller log for the affected row")]
+    InvalidStoredSafelist,
 
     /// Only an initial withdrawal transaction can leave recording uncertain:
     /// a mitigation withdrawal or the first save of a diversion withdrawal.
@@ -1031,9 +1037,9 @@ impl PrefixdError {
                 ApiErrorCode::LookupUnavailable
             }
             Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
-            Self::StorageUnavailable | Self::ExtensionCommitUnknown(_) => {
-                ApiErrorCode::StorageUnavailable
-            }
+            Self::StorageUnavailable
+            | Self::InvalidStoredSafelist
+            | Self::ExtensionCommitUnknown(_) => ApiErrorCode::StorageUnavailable,
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,
@@ -1424,6 +1430,9 @@ mod tests {
                     ("conflict_config_revision", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::TakeoverUnconfirmed => ("takeover_unconfirmed", StatusCode::CONFLICT),
+                ApiErrorCode::ProtectionLossUnconfirmed => {
+                    ("protection_loss_unconfirmed", StatusCode::CONFLICT)
+                }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
                 ApiErrorCode::AcknowledgmentRejected => {
                     ("acknowledgment_rejected", StatusCode::CONFLICT)
