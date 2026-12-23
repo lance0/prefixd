@@ -648,7 +648,7 @@ export interface BlackholeRoute {
  * speaker holds it in that peer's Adj-RIB-Out: not receipt, installation or
  * enforcement, which BGP does not report.
  */
-export type ExportDisposition = "committed" | "withheld" | "pending"
+export type ExportDisposition = "committed" | "withheld" | "pending" | "not_established"
 
 export interface PeerExport {
   peer_address: string
@@ -2347,7 +2347,7 @@ export interface ObservedRule {
   code: string | null
   reason: string | null
   /** Null, like the action, when policy refused before it made a rule. */
-  match_criteria: { dst_prefix: string; protocol: number | null; dst_ports: number[]; src_ports?: number[]; fragment?: FragmentMatch | null; packet_length?: PacketLengthRange | null } | null
+  match_criteria: { scope?: VpnScopeSnapshot | null; dst_prefix: string; src_prefix?: string | null; protocol: number | null; dst_ports: number[]; src_ports?: number[]; fragment?: FragmentMatch | null; packet_length?: PacketLengthRange | null; tcp_flags?: TcpFlagsMatch | null } | null
   action_type: Mitigation["action_type"] | null
   rate_bps: number | null
   /** For one that would apply. An extended rule keeps its own action and rate, which are the effective ones. */
@@ -2416,10 +2416,10 @@ export interface AuditEntry {
   timestamp: string
   schema_version: number
   actor_type: "system" | "detector" | "operator"
-  actor_id: string | null
+  actor_id?: string | null
   action: string
-  target_type: string | null
-  target_id: string | null
+  target_type?: string | null
+  target_id?: string | null
   details: AuditDetails
   /** The address it is about, also when only its rule has it. Absent from older controllers. */
   victim_ip?: string | null
@@ -2827,7 +2827,8 @@ export interface ConfigService {
 
 export interface ConfigAsset {
   ip: string
-  role?: string
+  role?: string | null
+  interface?: string | null
 }
 
 export interface ConfigInventoryResponse {
@@ -3115,15 +3116,21 @@ export interface IpHistoryEvent {
 export interface AlertingDestination {
   type: "slack" | "discord" | "teams" | "telegram" | "pagerduty" | "opsgenie" | "generic"
   webhook_url?: string
-  channel?: string
+  webhook_url_env?: string | null
+  channel?: string | null
   chat_id?: string
   bot_token?: string
+  bot_token_env?: string | null
   routing_key?: string
+  routing_key_env?: string | null
   events_url?: string
   api_key?: string
+  api_key_env?: string | null
   region?: string
   url?: string
-  secret?: string
+  url_env?: string | null
+  secret?: string | null
+  secret_env?: string | null
   headers?: Record<string, string>
   events?: string[]
   /** Receives operations.degraded and operations.recovered. Absent means false. */
@@ -3243,12 +3250,10 @@ export interface SignalGroup {
 export interface SignalGroupEvent {
   group_id: string
   event_id: string
-  source: string
+  source: string | null
   confidence: number | null
   source_weight: number
   ingested_at: string | null
-  victim_ip: string
-  vector: string
   is_corroborating?: boolean
 }
 

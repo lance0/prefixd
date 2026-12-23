@@ -64,7 +64,7 @@ describe("where the news goes", () => {
   })
 
   it("names the variable of a secret and keeps its field away", async () => {
-    serve([{ ...slack, webhook_url_env: "SLACK_URL" } as AlertingDestination])
+    serve([{ ...slack, webhook_url_env: "SLACK_URL" }])
     await open("/config?tab=alerting&id=slack-1")
     expect(details()).toHaveTextContent("From a variableSLACK_URL")
     await editDestination("slack-1")

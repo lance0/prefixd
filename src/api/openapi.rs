@@ -1,12 +1,13 @@
 use utoipa::OpenApi;
 
 use super::handlers::{
-    AddSafelistRequest, AddSafelistResponse, AlertmanagerAlert, AlertmanagerAlertResult,
-    AlertmanagerWebhookPayload, AlertmanagerWebhookResponse, AnnouncementOutcome,
-    AuditListResponse, BatchEventRequest, BatchEventResponse, BatchEventResult,
-    BlackholeRouteResponse, BulkAcknowledgeRequest, BulkAcknowledgeResponse, BulkAcknowledgeResult,
-    BulkWithdrawRequest, BulkWithdrawResponse, BulkWithdrawResult, ChangePasswordRequest,
-    ConfigAlertingResponse, ConfigCorrelationResponse, ConfigPlaybooksResponse, CorrelationContext,
+    AddSafelistRequest, AddSafelistResponse, AlertingTestResponse, AlertingTestResult,
+    AlertingTestStatus, AlertmanagerAlert, AlertmanagerAlertResult, AlertmanagerWebhookPayload,
+    AlertmanagerWebhookResponse, AnnouncementOutcome, AuditListResponse, BatchEventRequest,
+    BatchEventResponse, BatchEventResult, BlackholeRouteResponse, BulkAcknowledgeRequest,
+    BulkAcknowledgeResponse, BulkAcknowledgeResult, BulkWithdrawRequest, BulkWithdrawResponse,
+    BulkWithdrawResult, ChangePasswordRequest, ConfigAlertingResponse, ConfigCorrelationResponse,
+    ConfigInventoryResponse, ConfigPlaybooksResponse, ConfigSettingsResponse, CorrelationContext,
     CreateMitigationRequest, CreateOperatorRequest, DiversionWithdrawalError, ErrorResponse,
     EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload, HealthResponse,
     IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
@@ -226,6 +227,16 @@ use crate::error::ApiErrorCode;
             ConfigPlaybooksResponse,
             ConfigAlertingResponse,
             ConfigCorrelationResponse,
+            ConfigSettingsResponse,
+            ConfigInventoryResponse,
+            crate::config::Customer,
+            crate::config::Service,
+            crate::config::Asset,
+            crate::config::AllowedPorts,
+            AlertingTestResponse,
+            AlertingTestResult,
+            AlertingTestStatus,
+            crate::config::PlaybookRuleAction,
             UpdatePlaybooksRequest,
             UpdateAlertingRequest,
             UpdateCorrelationRequest,
@@ -1117,6 +1128,115 @@ mod tests {
         assert_eq!(
             schemas["ReturnTcpFlags"]["enum"],
             serde_json::json!(["syn_ack"])
+        );
+    }
+
+    #[test]
+    fn openapi_enum_values_use_wire_names() {
+        fn walk(value: &serde_json::Value, enums: &mut usize, bad: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    if let Some(values) = map.get("enum").and_then(serde_json::Value::as_array) {
+                        *enums += 1;
+                        for value in values {
+                            if let Some(value) = value.as_str()
+                                && value.chars().next().is_some_and(|c| c.is_uppercase())
+                            {
+                                bad.push(value.to_owned());
+                            }
+                        }
+                    }
+                    map.values().for_each(|value| walk(value, enums, bad));
+                }
+                serde_json::Value::Array(values) => {
+                    values.iter().for_each(|value| walk(value, enums, bad));
+                }
+                _ => {}
+            }
+        }
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let (mut enums, mut bad) = (0, Vec::new());
+        walk(&doc, &mut enums, &mut bad);
+        assert!(enums > 0);
+        assert!(
+            bad.is_empty(),
+            "enum values start with a capital letter: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn vpn_creates_document_202_mitigation_response() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for path in ["/v1/vpn/mitigations", "/v1/vpn/source-rules"] {
+            let body = &doc["paths"][path]["post"]["responses"]["202"]["content"]["application/json"]
+                ["schema"];
+            assert_eq!(
+                body["$ref"], "#/components/schemas/MitigationResponse",
+                "{path}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_answers_have_schemas() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let ref_of = |response: &serde_json::Value| {
+            response["content"]["application/json"]["schema"]["$ref"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("#/components/schemas/")
+                .to_owned()
+        };
+        assert_eq!(
+            ref_of(&doc["paths"]["/v1/config/settings"]["get"]["responses"]["200"]),
+            "ConfigSettingsResponse"
+        );
+        assert_eq!(
+            ref_of(&doc["paths"]["/v1/config/inventory"]["get"]["responses"]["200"]),
+            "ConfigInventoryResponse"
+        );
+        assert_eq!(
+            ref_of(&doc["paths"]["/v1/config/alerting/test"]["post"]["responses"]["200"]),
+            "AlertingTestResponse"
+        );
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["ConfigSettingsResponse"]["properties"]["settings"]["type"],
+            "object"
+        );
+        assert!(
+            schemas["ConfigInventoryResponse"]["properties"]["customers"]
+                .to_string()
+                .contains("#/components/schemas/Customer")
+        );
+        for field in ["destination", "error", "index", "status"] {
+            assert!(
+                schemas["AlertingTestResult"]["properties"][field].is_object(),
+                "AlertingTestResult.{field}"
+            );
+        }
+        assert_eq!(
+            schemas["AlertingTestStatus"]["enum"],
+            serde_json::json!(["ok", "error"])
+        );
+    }
+
+    #[test]
+    fn playbook_rule_action_excludes_blackhole() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let action = &schemas["PlaybookRule"]["properties"]["action"];
+        let name = action["$ref"]
+            .as_str()
+            .expect("a referenced action schema")
+            .rsplit('/')
+            .next()
+            .unwrap();
+        assert_eq!(
+            schemas[name]["enum"],
+            serde_json::json!(["police", "discard"]),
+            "{action}"
         );
     }
 
