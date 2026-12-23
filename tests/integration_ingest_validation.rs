@@ -668,6 +668,41 @@ async fn empty_event_id_is_stored_as_no_id_on_every_route_postgres() {
 }
 
 #[tokio::test]
+async fn prefixed_webhook_source_id_keeps_empty_and_blank_ids_missing_postgres() {
+    let f = Fixture::new().await;
+    f.ctx
+        .state
+        .correlation_config
+        .write()
+        .await
+        .webhook_adapters[0]
+        .source_id_prefix = Some("radware-".into());
+    for (id, n) in [("", 70u8), ("   ", 71u8)] {
+        let body = json!({"events": [mapped(id, n)]});
+        let (status, answer) = f.post(WEBHOOK, &body).await;
+        assert_eq!(status, StatusCode::OK, "{id:?}: {answer}");
+        assert_eq!(answer["processed"], 1, "{id:?}: {answer}");
+        assert!(
+            answer["results"][0]["mitigation_id"].is_string(),
+            "{id:?}: {answer}"
+        );
+    }
+    let ips = vec![victim(70), victim(71)];
+    let (stored, unnamed, rules): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT COUNT(*) FROM events WHERE victim_ip = ANY($1)),
+             (SELECT COUNT(*) FROM events WHERE victim_ip = ANY($1) AND external_event_id IS NULL),
+             (SELECT COUNT(*) FROM mitigations
+              WHERE victim_ip = ANY($1) AND status IN ('active', 'escalated'))",
+    )
+    .bind(&ips)
+    .fetch_one(&f.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!((stored, unnamed, rules), (2, 2, 2));
+}
+
+#[tokio::test]
 async fn empty_event_id_stored_row_does_not_block_postgres() {
     let f = Fixture::new().await;
     sqlx::query(

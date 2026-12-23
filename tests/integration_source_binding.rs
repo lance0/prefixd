@@ -2291,14 +2291,16 @@ async fn an_allowlisted_adapter_refuses_bans_without_an_event_id() {
     let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
     settings.blackhole.detector_sources = vec!["signed".into()];
     let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
-    f.state.correlation_config.write().await.webhook_adapters = vec![webhook_adapter(
+    let mut signed = webhook_adapter(
         "signed",
         WebhookAuth::Hmac {
             secret_env: "PREFIXD_WEBHOOK_TEST_SIGNED".into(),
             header: "X-Signature-SHA256".into(),
             algorithm: "sha256".into(),
         },
-    )];
+    );
+    signed.source_id_prefix = Some("radware-".into());
+    f.state.correlation_config.write().await.webhook_adapters = vec![signed];
     let post = |body: Value| {
         let app = f.app.clone();
         async move {

@@ -605,6 +605,50 @@ async fn empty_event_id_is_no_id_on_every_route_in_memory() {
 }
 
 #[tokio::test]
+async fn prefixed_webhook_source_id_keeps_empty_and_blank_ids_missing_in_memory() {
+    use prefixd::db::ListParams;
+
+    let mut adapter = webhook_adapter("prefixed");
+    adapter.source_id_prefix = Some("radware-".into());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(vec![adapter], speaker, None).await;
+    for (id, n) in [("", 80u8), ("   ", 81u8)] {
+        let (status, answer) =
+            post_json(&app, "/v1/signals/webhook/prefixed", &mapped_event(id, n)).await;
+        assert_eq!(status, StatusCode::OK, "{id:?}: {answer}");
+        assert_eq!(answer["processed"], 1, "{id:?}: {answer}");
+        assert!(
+            answer["results"][0]["mitigation_id"].is_string(),
+            "{id:?}: {answer}"
+        );
+    }
+    let events = repo
+        .list_events(&ListParams {
+            limit: 200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for n in [80u8, 81u8] {
+        let ip = format!("203.0.113.{n}");
+        let rows: Vec<_> = events
+            .iter()
+            .filter(|event| event.victim_ip == ip)
+            .collect();
+        assert_eq!(rows.len(), 1, "{ip}: {rows:?}");
+        assert_eq!(rows[0].external_event_id, None, "{ip}: {rows:?}");
+        assert!(
+            !repo
+                .list_mitigations_by_ip(&ip, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{ip}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn empty_event_id_stored_row_does_not_block_in_memory() {
     use prefixd::domain::{AttackEvent, AttackEventInput};
 
