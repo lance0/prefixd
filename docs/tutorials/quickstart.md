@@ -8,7 +8,11 @@ or JavaScript toolchain is needed. For a production install,
 and pin its image digests before starting. See
 [image publication](../how-to/deployment.md#image-publication-and-selection)
 for the architectures each release publishes. Run commands from the repository
-root.
+root. To follow a released version, check out its tag after cloning
+(`git fetch --tags && git checkout <tag>`); the stack then uses that tag's
+configuration and image pins. A dated cold start on a clean machine reached a
+rule accepted by the speaker in 116 to 125 seconds; see
+[cold start](../reference/qualification/cold-start-2026-12-23.md).
 
 ## Start and log in
 
@@ -27,9 +31,12 @@ Start the stack:
 ```bash
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
-curl http://localhost/v1/health
+for i in $(seq 60); do curl -fsS http://localhost/v1/health && break; sleep 2; done
 scripts/compose-bootstrap.sh rustbgpd
 ```
+
+The wait prints nothing while nginx answers `502` for the controller still
+starting, then the health response.
 
 Then open the dashboard at <http://localhost> in a browser, for example with
 `xdg-open http://localhost` on Linux or `open http://localhost` on macOS.
@@ -123,7 +130,9 @@ To rehearse against a stack that already enforces, follow
 
 Set `mode: dry-run` on line 2 of `configs/prefixd.yaml`, then recreate the
 controller so it reads the edited file, wait up to two minutes for it to answer
-`/v1/health`, and confirm the mode before sending anything:
+`/v1/health`, and confirm the mode before sending anything. The recreate
+command pauses for about 30 seconds while the controller runs its configured
+shutdown drain; the wait starts after it returns.
 
 ```bash
 docker compose --profile rustbgpd up -d --no-build --force-recreate --no-deps prefixd-rustbgpd
@@ -341,12 +350,15 @@ For a **fresh** deployment:
 ```bash
 scripts/compose-bootstrap.sh env gobgp
 docker compose --profile gobgp up -d --pull always --no-build
+for i in $(seq 60); do curl -fsS http://localhost/v1/health && break; sleep 2; done
 scripts/compose-bootstrap.sh gobgp
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl status < .prefixd/cli.token
 ```
 
 The rehearsal works the same way, on a fresh stack only: edit
 `configs/prefixd-gobgp.yaml`, recreate `prefixd-gobgp`, and run the CLI there.
+Use `--profile gobgp` and `prefixd-gobgp` wherever the rustbgpd commands above
+name `--profile rustbgpd` and `prefixd-rustbgpd`.
 
 The controller shares GoBGP's network namespace; management listens only on
 `127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:

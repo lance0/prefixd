@@ -1000,6 +1000,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/compose-bootstrap.sh` waits for the controller's `/v1/health` before
+  reading the database, so a run immediately after `docker compose up` no
+  longer fails with `relation "operators" does not exist` while startup
+  migrations are still running. The quickstart waits for health before
+  bootstrapping, covers the GoBGP start block and the controller drain pause on
+  recreate, and points release readers to the release tag check out. See the
+  [cold start](docs/reference/qualification/cold-start-2026-12-23.md).
 - A locked table can no longer stall a full reconciliation pass indefinitely
   during inventory reads, signal expiry or cache cleanup. Each read or write
   preparation has five seconds. A failed read never counts as an empty inventory.
