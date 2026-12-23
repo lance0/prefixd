@@ -49,6 +49,19 @@ jobs:
             git diff --check "$BASE_SHA...$HEAD_SHA"
           fi
 
+  formal-leases:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    name: Lease bounds
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: "1"
+      - run: just check-leases
+
   # The two feature sets build different artifacts, so each runs in parallel
   # with its own cache. Main pushes also run the all-features suite natively on
   # arm64; pull requests stay amd64 only.

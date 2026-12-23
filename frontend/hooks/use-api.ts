@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from "react"
 import { useSWRConfig, type ScopedMutator } from "swr"
-import useSWRInfinite from "swr/infinite"
 import { useSWR } from "@/hooks/use-swr"
+import { refreshInterval } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { recordControllerTime } from "@/lib/controller-clock"
 
@@ -215,9 +215,14 @@ export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
   const fetcher = () => api.getEvents(params ?? undefined)
 
   return useSWR(key, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
+    refreshInterval: refreshInterval(params?.limit ?? 0),
     revalidateOnFocus: true,
   })
+}
+
+/** It is written with the report, so it is read once. */
+export function useObservedRules(eventId: string) {
+  return useSWR(["observed-rules", eventId], () => api.getObservedRules(eventId), { revalidateOnFocus: false })
 }
 
 /** `null` skips the request, e.g. for a role that cannot read the audit. */
@@ -230,6 +235,11 @@ export function useAuditLog(params?: Parameters<typeof api.getAuditLog>[0] | nul
     refreshInterval: REFRESH_INTERVAL,
     revalidateOnFocus: true,
   })
+}
+
+/** Every action that the log has, for the filter. It reads the whole log, so it is asked for once. */
+export function useAuditActions(enabled: boolean) {
+  return useSWR(enabled ? ["audit", "actions"] : null, async () => (await api.getAuditLog({ limit: 1, include_actions: true })).actions ?? [], { revalidateOnFocus: false })
 }
 
 // Operator management (admin only); `enabled: false` skips the request for other roles.
@@ -334,15 +344,12 @@ export function useDiversions() {
   return useSWR("scrubber-diversions", api.getDiversions, { refreshInterval: REFRESH_INTERVAL })
 }
 
-export function useIpHistory(ip: string | null) {
-  return useSWR(
-    ip ? ["ip-history", ip] : null,
-    ip ? () => api.getIpHistory(ip) : null,
-    {
-      refreshInterval: 0,
-      revalidateOnFocus: true,
-    }
-  )
+/** `limit` is for the reports and for the rules, each. */
+export function useIpHistory(ip: string | null, limit: number) {
+  return useSWR(ip ? ["ip-history", ip, limit] : null, ip ? () => api.getIpHistory(ip, limit) : null, {
+    refreshInterval: refreshInterval(limit),
+    revalidateOnFocus: true,
+  })
 }
 
 export function useNotificationPreferences() {
@@ -371,36 +378,6 @@ export function useSignalGroups(params?: {
 
   return useSWR(key, fetcher, {
     refreshInterval: REFRESH_INTERVAL,
-    revalidateOnFocus: true,
-  })
-}
-
-export function useSignalGroupsPaginated(params?: {
-  status?: string
-  vector?: string
-  limit?: number
-  start?: string
-  end?: string
-}) {
-  const limit = params?.limit ?? 25
-
-  const getKey = (pageIndex: number, previousPageData: api.SignalGroupsResponse | null) => {
-    if (previousPageData && !previousPageData.has_more) return null
-    const cursor = previousPageData?.next_cursor ?? undefined
-
-    return ["signal-groups-page", JSON.stringify({ ...params, limit, cursor })]
-  }
-
-  const fetcher = async (_key: string[]): Promise<api.SignalGroupsResponse> => {
-        // SAFETY: `getKey` wrote it.
-        const parsedParams = JSON.parse(_key[1]) as Parameters<typeof api.getSignalGroups>[0]
-
-        return api.getSignalGroups(parsedParams)
-      }
-
-  return useSWRInfinite<api.SignalGroupsResponse, Error>(getKey, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
-    revalidateAll: true,
     revalidateOnFocus: true,
   })
 }

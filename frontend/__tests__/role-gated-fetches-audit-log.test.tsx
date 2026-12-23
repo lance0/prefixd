@@ -11,7 +11,7 @@ describe("audit log page", () => {
   it("explains the role limit to a viewer instead of a raw API error", async () => {
     await renderAs("viewer", <AuditLogContentLive />, "/audit-log")
 
-    expect(await screen.findByText("The audit log needs the operator role")).toBeInTheDocument()
+    expect(await screen.findByText("This page needs the operator role")).toBeInTheDocument()
     expect(controller.calls("GET", AUDIT)).toHaveLength(0)
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(screen.queryByText(/API error/)).not.toBeInTheDocument()
@@ -20,7 +20,8 @@ describe("audit log page", () => {
   it.each(["operator", "admin"] as const)("loads the audit for %s", async (role) => {
     await renderAs(role, <AuditLogContentLive />, "/audit-log")
 
-    await waitFor(() => expect(controller.calls("GET", AUDIT)).toHaveLength(1))
-    expect(screen.queryByText("The audit log needs the operator role")).not.toBeInTheDocument()
+    // The list, and once the names of all actions.
+    await waitFor(() => expect(controller.calls("GET", AUDIT)).toHaveLength(2))
+    expect(screen.queryByText("This page needs the operator role")).not.toBeInTheDocument()
   })
 })

@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from "react"
+import { useLayoutEffect, useState, type ReactElement, type ReactNode } from "react"
 import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime"
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime"
@@ -201,6 +201,31 @@ export interface AppWrapper {
   handles: AppHandles
 }
 
+/**
+ * The address of the page as Next.js gives it to components, which follows
+ * `history.pushState`, `replaceState` and Back. The test's own address changes too.
+ */
+function useAddress(start: URL): URL {
+  const [address, setAddress] = useState(start)
+
+  useLayoutEffect(() => {
+    const read = () => setAddress(new URL(window.location.href))
+    const { pushState, replaceState } = window.history
+
+    replaceState.call(window.history, null, "", `${start.pathname}${start.search}${start.hash}`)
+    window.history.pushState = (...change) => { pushState.apply(window.history, change); read() }
+    window.history.replaceState = (...change) => { replaceState.apply(window.history, change); read() }
+    window.addEventListener("popstate", read)
+
+    return () => {
+      Object.assign(window.history, { pushState, replaceState })
+      window.removeEventListener("popstate", read)
+    }
+  }, [start])
+
+  return address
+}
+
 /** Wraps a dashboard tree in the providers the app shell supplies: router, SWR cache, auth and toasts. */
 export function appWrapper(options: AppOptions = {}): AppWrapper {
   const url = new URL(options.url ?? "/", "http://dashboard.test")
@@ -228,12 +253,13 @@ export function appWrapper(options: AppOptions = {}): AppWrapper {
   }
 
   function Wrapper({ children }: { children: ReactNode }) {
+    const { pathname, searchParams } = useAddress(url)
     const tree = options.withoutAuth ? children : <AuthProvider>{children}</AuthProvider>
 
     return (
       <AppRouterContext.Provider value={router}>
-        <PathnameContext.Provider value={url.pathname}>
-          <SearchParamsContext.Provider value={url.searchParams}>
+        <PathnameContext.Provider value={pathname}>
+          <SearchParamsContext.Provider value={searchParams}>
             <SWRConfig value={swrConfig}>
               <MutatorProbe onMutator={(m) => { mutator = m }} />
               {tree}

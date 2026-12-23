@@ -18,4 +18,6 @@ if [[ ! -f $jar && -z ${TLA2TOOLS_JAR:-} ]]; then
     mv "$tmp" "$jar"
 fi
 verify "$jar"
-exec java -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup "$@"
+# TLC unpacks its standard modules into the temporary directory under fixed names,
+# so runs at the same time need their own. Callers start this in a private one.
+exec java -Djava.io.tmpdir="$PWD" -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup "$@"

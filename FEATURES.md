@@ -484,9 +484,9 @@ Every correlated mitigation includes a `correlation` field explaining the decisi
 ### Correlation Dashboard
 
 - **Signals tab** - Recent events with source, confidence, and group assignment
-- **Groups tab** - Signal groups with status, source count, confidence, corroboration status
+- **Attacks** - Signal groups with status, detectors, confidence and the time that is left for more reports, filtered by the server
 - **Config tab** - Visual correlation config editor with source weights
-- **Group detail page** - Contributing events, source breakdown, timeline
+- **One attack** - What it still needs or why it got its rule, and what each report adds to the confidence
 - **Mitigation detail integration** - Correlation context section on mitigated IPs
 
 ---
@@ -596,16 +596,16 @@ Real-time visibility into mitigation state:
 - **Mitigations** - List with filtering, sorting, pagination, inline withdraw, bulk withdraw (multi-select), CSV export
 - **Mitigate Now** - Operator shortcut (`n`, command palette action) to the manual FlowSpec rule form, prefilled with the protocol, action, rate and TTL of the first general playbook for a chosen attack vector (playbooks limited to a source, customer, service or attack size are skipped); it creates a manual mitigation audited under the operator's account
 - **Rule** - Operator form for one manual FlowSpec rule, including source prefix, source ports, non-first fragments and packet length, with client checks that name the guardrail
-- **Events** - Attack event history with CSV export
-- **IP History** - Unified timeline per IP (events + mitigations + customer context), with incident report generation
+- **Reports** - Every stored detector report with its outcome and reason, incoming and outgoing rates, filters in the page address and CSV export
+- **One address** - The reports and rules of one address in one list, with customer context and incident report generation
 - **Scrubbers** - Profile readiness and arm state, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
-- **Audit Log** - Recorded operation history with actor attribution, CSV export
-- **Incident Reports** - Generate markdown reports from mitigation detail or IP history pages (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md
+- **Changes** - The audit log in plain words, filtered by the server, with every recorded detail and CSV export (Operator)
+- **Incident Reports** - Generate markdown reports from the pages of a rule or of one address (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md
 - **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged. A save is refused if someone else changed the configuration since you opened it; the newer version is shown beside your draft, which you can copy before loading it. Test a sample attack against the draft or the loaded playbooks before saving
 - **Inventory** - Searchable customer/service/IP browser
 - **Admin** - User management, safelist CRUD, system health (tabbed layout)
 - **Embedded Charts** - 24h area chart on overview (PostgreSQL-backed timeseries with gap-filling)
-- **Clickable IPs** - All victim_ip cells link to IP history page
+- **Linked history** - The details of a report, rule, attack or change link to the history of their address
 - **Light/dark mode** - Theme toggle with system preference detection
 - **Keyboard shortcuts** - `g o/m/e/i/h/a/c` navigation, `n` mitigate, `Cmd+K` palette, `?` help
 - **Command palette** - Quick navigation and search (`Cmd+K`)

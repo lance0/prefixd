@@ -13,7 +13,14 @@ default:
 check-rule-ownership:
     bash formal/rule-ownership/check.sh
 
-check-formal: check-rule-ownership
+# Check owner-wide lease deadlines, including the ADR 036 limits.
+check-leases:
+    bash formal/leases/check.sh
+
+check-leases-deep:
+    bash formal/leases/check.sh deep
+
+check-formal: check-rule-ownership check-leases
 
 # Run substantive code pre-PR checks sequentially; Docker is required.
 gate:

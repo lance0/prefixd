@@ -1,0 +1,129 @@
+"use client"
+
+import { useEffect, useRef, useState } from "react"
+import { unstable_serialize, useSWRConfig } from "swr"
+import { useSWR } from "@/hooks/use-swr"
+import { controllerNow } from "@/lib/controller-clock"
+
+/** Rows that are read at first, and how many more with each "Load more". */
+export const PAGE_ROWS = 100
+
+/** The controller sends no more in one answer, so no list gets longer. */
+export const MOST_ROWS = 1000
+
+/** Between two reads. A long answer costs the controller more, so it is asked for less often. */
+export const refreshInterval = (size: number) => (size > PAGE_ROWS ? 15_000 : 5_000)
+
+export interface ListPage<T> {
+  rows: T[]
+  has_more: boolean
+}
+
+interface Loaded<T> extends ListPage<T> {
+  /** How many of the newest rows were asked for. */
+  size: number
+  /** The serialized key, to tell the rows from those of other filters. */
+  of: string
+  readAt: string
+}
+
+/** A list of the newest rows, as the table shows it. */
+export interface ListState<T> {
+  /** Undefined until the first answer. */
+  rows: T[] | undefined
+  /** The rows still belong to the filters from before; the new ones are on their way. */
+  isOld: boolean
+  /** Whether there are older rows than these. */
+  hasMore: boolean | "maybe"
+  /** The list is as long as it can get. */
+  isFull: boolean
+  /** The last read failed. The rows, if any, are from `readAt`. */
+  error: Error | undefined
+  readAt: string | null
+  retry: () => void
+  /** Makes the list longer. Answers with the ID of the first older row, or null when that is of no use any more. */
+  loadMore: () => Promise<string | null>
+  more: "idle" | "loading" | "failed"
+}
+
+export interface ListSource<T> {
+  /** Of the SWR key. The live feed refreshes what begins with `events`, `mitigations` and `signal-groups`. */
+  name: string
+  /** The newest rows. */
+  read: (limit: number) => Promise<ListPage<T>>
+  idOf: (row: T) => string
+  /** Milliseconds between two reads, for a list that is costly to search. */
+  interval?: number
+}
+
+/** An unchanged row keeps its object, so that it is not drawn again. */
+function keepRows<T extends object>(rows: T[], known: T[], idOf: (row: T) => string): T[] {
+  const before = new Map(known.map((row) => [idOf(row), row]))
+
+  return rows.map((row) => {
+    const last = before.get(idOf(row))
+
+    return last && JSON.stringify(last) === JSON.stringify(row) ? last : row
+  })
+}
+
+/**
+ * The newest rows of the controller, read again while the list is open. Every read
+ * asks for all of them at once, so a row that changed or came late is right the next
+ * time, wherever it stands. `query` is what the filters ask for, or null to ask for nothing.
+ */
+export function useList<T extends object>(source: ListSource<T>, query: object | null): ListState<T> {
+  const { cache } = useSWRConfig()
+  const key = query === null ? null : [source.name, "list", JSON.stringify(query)]
+  const of = unstable_serialize(key)
+  const [more, setMore] = useState<{ of: string; state: "loading" | "failed" } | null>(null)
+  const shownNow = useRef(of)
+
+  useEffect(() => { shownNow.current = of }, [of])
+
+  const read = async (size: number, known: Loaded<T> | undefined): Promise<Loaded<T>> => {
+    const page = await source.read(size)
+
+    return { rows: keepRows(page.rows, known?.rows ?? [], source.idOf), has_more: page.has_more, size, of, readAt: new Date(controllerNow()).toISOString() }
+  }
+
+  // SAFETY: only this hook writes under its key.
+  const loaded = () => cache.get(of)?.data as Loaded<T> | undefined
+  const sizeOf = (known: Loaded<T> | undefined) => known?.size ?? PAGE_ROWS
+
+  const { data, error, mutate } = useSWR(key, () => read(sizeOf(loaded()), loaded()), {
+    // A number, because with a new function SWR would begin to wait again each time that something is drawn.
+    refreshInterval: source.interval ?? refreshInterval(sizeOf(loaded())), revalidateOnFocus: true, keepPreviousData: true,
+  })
+
+  const isOld = data !== undefined && data.of !== of
+  // Rows for other filters are no answer to these ones.
+  const shown = isOld && error ? undefined : data
+  const state = more?.of === of ? more.state : "idle"
+
+  const loadMore = async () => {
+    if (!data || isOld || state === "loading") return null
+    const before = new Set(data.rows.map(source.idOf))
+    // Another list can be loading by now.
+    const settle = (next: typeof more) => setMore((last) => (last?.of === of ? next : last))
+    setMore({ of, state: "loading" })
+
+    try {
+      const longer = await mutate((known) => read(Math.min(MOST_ROWS, sizeOf(known) + PAGE_ROWS), known), { revalidate: false })
+      settle(null)
+      const rows = longer?.rows ?? []
+      const next = rows[rows.findLastIndex((row) => before.has(source.idOf(row))) + 1]
+
+      return next && shownNow.current === of ? source.idOf(next) : null
+    } catch {
+      settle({ of, state: "failed" })
+
+      return null
+    }
+  }
+
+  return {
+    rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: (shown?.size ?? 0) >= MOST_ROWS,
+    error, readAt: shown?.readAt ?? null, retry: () => { void mutate() }, loadMore, more: state,
+  }
+}
