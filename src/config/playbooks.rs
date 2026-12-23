@@ -442,9 +442,9 @@ impl PlaybookLimits {
             .map(running_limit_message)
     }
 
-    /// Whether this set already reports the same issue. A playbook issue
-    /// compares by playbook name and check, without its list position, so
-    /// moving or deleting another playbook does not make an existing issue new.
+    /// Whether this set already reports the same issue. Issues compare by
+    /// playbook name and check, without list positions, so moving or deleting
+    /// another playbook, step or rule does not make an existing issue new.
     /// The check text holds the limit, so equal keys mean the same issue and limit.
     fn reports(&self, issue: &str) -> bool {
         let key = issue_key(issue);
@@ -478,14 +478,18 @@ fn next_start_limit_message(error: &str) -> String {
     format!("after the next restart (prefixd.yaml): {error}")
 }
 
-/// An issue's comparison key. Playbook match issues start with their list
-/// position, `playbook[i] ("name") ...`; the position is dropped and the name
-/// and check remain. Other issues already name the playbook.
-fn issue_key(issue: &str) -> (&str, &str) {
-    issue
-        .strip_prefix("playbook[")
-        .and_then(|rest| rest.split_once("] "))
-        .map_or(("", issue), |(_, after)| ("playbook", after))
+/// An issue's comparison key: its text without list positions such as
+/// `playbook[1]`, `step[0]` or `rule[2]`, which change when a neighbor goes.
+fn issue_key(issue: &str) -> String {
+    let mut parts = issue.split('[');
+    let mut key = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        key.push('[');
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        let is_position = digits > 0 && part[digits..].starts_with(']');
+        key.push_str(if is_position { &part[digits..] } else { part });
+    }
+    key
 }
 
 impl Playbooks {
@@ -1220,6 +1224,36 @@ mod tests {
             "{checks:?}"
         );
         assert!(checks.warnings.is_empty(), "{checks:?}");
+    }
+
+    #[test]
+    fn deleting_a_rule_does_not_make_the_issue_of_its_neighbor_new() {
+        let ports = "          - match: {src_ports: [53]}\n            action: police\n            rate_bps: 1000000\n";
+        let fragment = "          - match: {fragment: non_first}\n            action: police\n            rate_bps: 1000000\n";
+        let books = |rules: &str| {
+            Playbooks::from_yaml(&format!(
+                "playbooks:\n  - name: amp\n    match: {{vector: udp_amplification}}\n    steps:\n      - ttl_seconds: 300\n        rules:\n{rules}"
+            ))
+            .unwrap()
+        };
+        let mut running: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        running.guardrails.allow_fragment_match = true;
+        let mut next = running.clone();
+        next.guardrails.allow_fragment_match = false;
+
+        let checks = books(fragment).check_limits_for(
+            &books(&format!("{ports}{fragment}")),
+            &running,
+            Some(&next),
+            all_capabilities(),
+        );
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("rule[0]: fragment needs"),
+            "{checks:?}"
+        );
     }
 
     #[test]
