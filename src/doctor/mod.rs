@@ -7,7 +7,7 @@ mod tests;
 use crate::{
     AppState,
     bgp::{DaemonHealth, DoctorPeers, GUARDED_RPC_DEADLINE},
-    domain::{LeaseHealth, LeaseState},
+    domain::{LeaseHealth, LeaseState, WatchDetail, WatchLiveness, WatchTraffic},
     error::Result,
 };
 use DoctorState::*;
@@ -59,6 +59,9 @@ pub struct DoctorReport {
     pub leased_flowspec: bool,
     pub result: DoctorState,
     pub checks: Vec<DoctorCheck>,
+    /// Absent on controllers predating detector watches.
+    pub detector_watches: Option<Vec<WatchDetail>>,
+    pub uptime_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -69,6 +72,8 @@ pub struct DoctorCheck {
     pub observed_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Speaker administrative state on individual peer checks only.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<crate::bgp::PeerAdminState>)]
@@ -100,6 +105,7 @@ impl DoctorCheck {
             reason: reason.into(),
             observed_at,
             peer: None,
+            source: None,
             admin_state: None,
             family: None,
             mitigation_id: None,
@@ -110,11 +116,32 @@ impl DoctorCheck {
     }
 }
 
+impl WatchDetail {
+    pub fn doctor_verdict(&self) -> (DoctorState, &'static str) {
+        match self.liveness {
+            WatchLiveness::Unknown => (
+                Unobserved,
+                self.reset_reason
+                    .map_or("detector_unavailable", |r| r.as_str()),
+            ),
+            WatchLiveness::Waiting => (Unobserved, "detector_waiting"),
+            WatchLiveness::Silent => (Fail, "detector_silent"),
+            WatchLiveness::Current => match self.traffic {
+                WatchTraffic::Stale => (Fail, "detector_traffic_stale"),
+                WatchTraffic::Waiting => (Unobserved, "detector_traffic_waiting"),
+                WatchTraffic::Unobserved => (Unobserved, "detector_unavailable"),
+                WatchTraffic::Current | WatchTraffic::NotMonitored => (Pass, "detector_current"),
+            },
+        }
+    }
+}
+
 impl DoctorReport {
     pub fn finish(&mut self) {
         self.checks.sort_by(|a, b| {
-            (&a.check, &a.peer, &a.family, a.mitigation_id).cmp(&(
+            (&a.check, &a.source, &a.peer, &a.family, a.mitigation_id).cmp(&(
                 &b.check,
+                &b.source,
                 &b.peer,
                 &b.family,
                 b.mitigation_id,
@@ -393,7 +420,7 @@ pub(crate) async fn observe(
         }
     }
     let lease_health = state.lease.as_ref().map(|keeper| keeper.health());
-    let active = epoch.is_some_and(|e| state.fence.ensure_epoch(e).is_ok());
+    let (active, watches) = state.detector_watches.inspection(&state.fence, epoch);
     let fence = if epoch.is_none() {
         "standby"
     } else if active {
@@ -416,6 +443,17 @@ pub(crate) async fn observe(
     } else {
         lease(lease_health, active, now)
     });
+    checks.extend(watches.iter().map(|watch| {
+        let (state, reason) = watch.doctor_verdict();
+        let mut check = DoctorCheck::new(
+            "detector_heartbeat",
+            state,
+            reason,
+            watch.reset_reason.is_none().then_some(now),
+        );
+        check.source = Some(watch.source.clone());
+        check
+    }));
     let mut report = DoctorReport {
         schema_version: 1,
         pop: pop.clone(),
@@ -431,6 +469,8 @@ pub(crate) async fn observe(
                 .is_some_and(|s| s.leased_flowspec),
         result: Unobserved,
         checks,
+        detector_watches: Some(watches),
+        uptime_seconds: Some(state.start_time.elapsed().as_secs()),
     };
     report.finish();
     report

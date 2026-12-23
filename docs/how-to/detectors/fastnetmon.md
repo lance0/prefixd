@@ -499,6 +499,116 @@ notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
 sudo systemctl restart fastnetmon
 ```
 
+## Community heartbeats
+
+The notify script runs only on a ban or unban. To notice a stopped collector
+on a quiet day, run the separate [heartbeat sender](../../../scripts/prefixd-fastnetmon-heartbeat.py)
+on the Community host. It needs Linux, systemd and Python 3.9 or later.
+For containers, use the [starter kit companion](../../tutorials/fastnetmon-starter.md#monitor-the-collector).
+
+### Choose what to watch
+
+On a controller with `http.auth.mode: credentials`, add
+`heartbeat_interval_seconds: 90` under the existing `sources.fastnetmon`
+entry in `correlation.yaml`. Run `prefixdctl reload` as Admin. The interval
+is the maximum gap, not the send period. The timer runs about every 30 seconds
+with up to three seconds of jitter. A missed run is not replayed.
+
+Leave `FASTNETMON_COUNTER=off` for a quiet link. For a feed that normally
+advances within the gap, also set `heartbeat_traffic: true` on that source
+and select **one** input on the sender:
+
+| `FASTNETMON_COUNTER` | Community 1.2.9 metric |
+| --- | --- |
+| `netflow` | [`fastnetmon_netflow_ipfix_all_protocols_total_flows`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/netflow_plugin/netflow_collector.cpp#L156-L157) |
+| `sflow` | [`fastnetmon_sflow_flow_samples`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/sflow_plugin/sflow_collector.cpp#L113) |
+
+These are aggregate counters. One exporter can mask another's failure.
+A heartbeat does not prove the ban hook works or a router installed a rule.
+
+In `/etc/fastnetmon.conf`, enable [local metrics](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/fastnetmon_logic.cpp#L3312-L3350)
+even for a liveness-only watch. Replace existing settings rather than adding
+duplicates. Apply them at a planned restart; restarting can lose the ban list.
+
+```ini
+prometheus = on
+prometheus_host = 127.0.0.1
+prometheus_port = 9209
+```
+
+### Install the timer
+
+Mint a separate credential on the controller. Substitute the actual POP.
+This grant also permits attack reports as `fastnetmon`; it is not limited to
+heartbeats. Run only one sender for this POP and source.
+
+```bash
+(set -C; umask 077; prefixdctl tokens create --name fnm-heartbeat --scope ingest --source fastnetmon --pop iad1 > heartbeat.token)
+```
+
+Transfer the file securely to the collector. From the matching prefixd source
+checkout there, install the file and units. Replace the URL with the controller's
+HTTPS origin. If you set `heartbeat_traffic: true`, replace `off` with the
+counter you chose above; otherwise traffic turns stale on a healthy feed. The system trust store must verify the certificate. Plain HTTP
+is for literal loopback addresses and the isolated starter kit only.
+
+```bash
+sudo install -d -o root -g root -m 0700 /etc/prefixd-heartbeat
+sudo install -o root -g root -m 0400 heartbeat.token /etc/prefixd-heartbeat/token
+sudo install -m 0755 scripts/prefixd-fastnetmon-heartbeat.py /usr/local/bin/
+sudo install -m 0644 scripts/prefixd-fastnetmon-heartbeat.{service,timer} /etc/systemd/system/
+sudo tee /etc/prefixd-heartbeat/env >/dev/null <<'EOF'
+PREFIXD_API=https://prefixd.example.com
+FASTNETMON_COUNTER=off
+EOF
+sudo systemctl daemon-reload
+sudo systemctl start prefixd-fastnetmon-heartbeat.service
+sudo systemctl enable --now prefixd-fastnetmon-heartbeat.timer
+```
+
+Remove the transfer copies after installation. Keep these files out of
+`/etc/prefixd`: the timer runs as root, and on a host that also runs prefixd the
+controller's account can write there. The sender reads one token line
+from a root-owned regular file with no group or other access. To choose a
+different path, set `PREFIXD_TOKEN_FILE` in `/etc/prefixd-heartbeat/env`. Never put the
+token itself in that file or on a command line.
+
+### Check results
+
+Run `prefixdctl status` with an operator token. Check for `fastnetmon: current`
+and a heartbeat age that resets on each send. For failures, read
+`journalctl -u prefixd-fastnetmon-heartbeat.service` and the
+[HTTP status table](../../reference/api.md#detector-heartbeat).
+
+- The sender reads `fastnetmon.service`'s main PID, checks the process name
+  and start time, fetches `http://127.0.0.1:9209/metrics`, and checks the
+  identity again. It requires HTTP 200 and a numeric
+  `fastnetmon_total_simple_packets_processed`. A stopped or replaced process,
+  timeout, invalid response or body over 256 KiB means **no POST**.
+- On a traffic watch, the first sample, a lower value, a new process, a
+  reboot or an input change starts a baseline with **unknown** age. A missing
+  or invalid selected counter also sends null and drops the baseline.
+  Only an increase starts the clock. An unchanged value reports whole seconds
+  since the last observed increase, including suspend time. Private state in
+  `/run/prefixd-fastnetmon-heartbeat` advances even when delivery fails.
+  Null does not erase previously received evidence on the controller.
+- Each run makes at most one POST with a two-second deadline. A name lookup
+  that hangs can take longer; systemd ends the whole run after 10 seconds. Only
+  `204` succeeds. No redirects, response body processing or immediate retries,
+  even on `429` or `503`. The next run takes a fresh sample.
+
+In a test environment, stop the feed alone: heartbeats stay current while
+traffic turns stale. Stop Community: after the gap the watch turns silent.
+Restart and send flows to see progress again. These states do not change rules
+or send incident alerts. See [detector heartbeats](../../reference/configuration.md#detector-heartbeats).
+
+To retire the watch, remove both heartbeat settings and reload. Disable the
+timer with `sudo systemctl disable --now prefixd-fastnetmon-heartbeat.timer`,
+stop the service, revoke `fnm-heartbeat` with `prefixdctl tokens revoke
+fnm-heartbeat`, and remove `/etc/prefixd-heartbeat`, the units,
+the script and the runtime directory. Run `sudo systemctl daemon-reload`. Leave the
+notify hook and its token in place.
+
 ## How It Works
 
 ### Ban Flow

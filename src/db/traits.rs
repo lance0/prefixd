@@ -620,7 +620,7 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<()>;
 
     /// Remove observed rules from before `cutoff`, at most
-    /// [`crate::domain::OBSERVED_BATCH`], and return how many went.
+    /// `crate::domain::OBSERVED_BATCH`, and return how many went.
     async fn prune_observed_rules(
         &self,
         pop: &str,

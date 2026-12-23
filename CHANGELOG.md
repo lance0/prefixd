@@ -370,8 +370,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
-  token. Authenticated health detail shows receipt and traffic ages. Missing
-  beats do not trigger alerts or change rules.
+  token. Set the longest gap on Detectors and see the last heartbeat beside
+  the last attack report. Health detail, `prefixdctl status` and `doctor`
+  show receipt and traffic ages. Doctor fails on silent detectors or stale
+  traffic. Prometheus counts watches by state. Missing beats do not trigger
+  alerts or change rules.
+  The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
+  checks the collector and optionally tracks NetFlow or sFlow progress.
+  [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
+  notification path without sending attack reports.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification
@@ -1160,6 +1167,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
+- **Dashboard live views keep updating during a burst of rule messages.**
+  Rule, scrubber and operations messages now share one refresh at a time per
+  feed instead of starting a read for every message, and the last change is
+  read again after the burst. A slow read is replaced after five seconds.
 - **Dashboard search keeps the keyboard focus.** The search field now shows that
   it has the focus. Closing the search returns to where it was opened, and after
   opening a result the focus is on the Search button.

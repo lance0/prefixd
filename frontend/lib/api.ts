@@ -557,12 +557,15 @@ export const withdrawDiversion = (id: string, reason: string) => fetchApi<Scrubb
 // Cache for deduplicating in-flight requests (client-swr-dedup pattern)
 const requestCache = new Map<string, Promise<unknown>>()
 
-/** Drop in-flight mitigation reads so post-mutation revalidation cannot reuse an older response. */
-export function invalidateMitigationRequestCache() {
+/** Forget reads of these paths that are still running, so the next read cannot get an older answer. */
+export function forgetPendingReads(...paths: string[]) {
   for (const key of requestCache.keys()) {
-    if (key.startsWith(`${API_BASE}/v1/mitigations`)) requestCache.delete(key)
+    if (paths.some((path) => key.startsWith(`${API_BASE}${path}`))) requestCache.delete(key)
   }
 }
+
+/** Drop in-flight mitigation reads so post-mutation revalidation cannot reuse an older response. */
+export const invalidateMitigationRequestCache = () => forgetPendingReads("/v1/mitigations")
 
 // Debounce auth-expired events: only dispatch once per 2s window
 let authExpiredTimer: ReturnType<typeof setTimeout> | null = null
@@ -985,6 +988,24 @@ export interface PeerSessionsResponse {
   peers?: PeerSessionEntry[]
 }
 
+export type HeartbeatLiveness = "waiting" | "current" | "silent" | "unknown"
+
+export type HeartbeatTraffic = "not_monitored" | "waiting" | "current" | "stale" | "unobserved"
+
+/** One watched detector source from a fresh health snapshot. */
+export interface DetectorWatch {
+  source: string
+  interval_seconds: number
+  /** Null while the watch is not observed, such as on standby or during a token store outage. */
+  watch_elapsed_seconds: number | null
+  /** Null before the first beat since the watch started. */
+  last_heartbeat_age_seconds: number | null
+  liveness: HeartbeatLiveness
+  traffic: HeartbeatTraffic
+  traffic_age_seconds: number | null
+  reset_reason: "standby" | "credential_store_unavailable" | (string & {}) | null
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
@@ -1079,6 +1100,8 @@ export interface HealthResponse {
   }
   /** Stable degraded causes; empty unless status is degraded. */
   reasons?: HealthReason[]
+  /** Local detector receipts; additive, absent from older controllers. */
+  detector_watches?: DetectorWatch[]
   /** Configured router session summary from the same fresh peer read. */
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */

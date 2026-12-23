@@ -817,6 +817,35 @@ pub(crate) fn gather_controller_metrics(
         .as_deref()
         .map(|lease| lease.metric_state(epoch));
     families.push(lease_state_family(lease_state));
+    if let Some(epoch) = epoch {
+        use crate::domain::{WatchLiveness, WatchTraffic};
+        let counts = state
+            .detector_watches
+            .counts_under_fence(&state.fence, epoch);
+        let mut publish = |name, help, samples: &mut dyn Iterator<Item = (&'static str, usize)>| {
+            let gauge = GaugeVec::new(prometheus::Opts::new(name, help), &["state"])
+                .expect("valid detector state gauge");
+            for (label, count) in samples {
+                gauge.with_label_values(&[label]).set(count as f64);
+            }
+            families.extend(gauge.collect());
+        };
+        publish(
+            "prefixd_detector_watches",
+            "Detector watches by heartbeat state",
+            &mut WatchLiveness::ALL
+                .iter()
+                .map(|s| (s.as_str(), counts.live[*s as usize])),
+        );
+        publish(
+            "prefixd_detector_traffic",
+            "Traffic-enabled detector watches by counter state",
+            &mut WatchTraffic::ALL
+                .iter()
+                .filter(|&&s| s != WatchTraffic::NotMonitored)
+                .map(|s| (s.as_str(), counts.traffic[*s as usize])),
+        );
+    }
     let mut gauge = |name: &str, help: &str, value: f64| {
         let mut sample = Gauge::default();
         sample.set_value(value);
