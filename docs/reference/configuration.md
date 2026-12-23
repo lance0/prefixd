@@ -2099,9 +2099,9 @@ and one for every playbook you moved.
 1. Choose **Your draft**, which is exactly what **Save all** or **Apply** would
    send, or **Loaded playbooks**. Operators can't save playbooks, so they test
    the loaded ones. Viewers don't see the panel.
-2. Enter the address or network, the detector and the attack. Add rates, ports or confidence only if
-   the detector reports them: `0` is a measured value, and an empty field is a
-   missing one.
+2. Enter the address or network, the detector and the attack. Add rates, ports
+   or confidence only if the detector reports them: `0` is a measured value, and
+   an empty field is a missing one.
 3. Press **Test**. The result says which playbooks it tested, and lists any
    sample ports that the service's [allowed ports](#allowed-ports) leave out. It
    goes out of date when you change the draft or the sample, switch views, save
