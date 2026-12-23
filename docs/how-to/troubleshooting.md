@@ -548,9 +548,9 @@ The error names the cause:
 | 401 `invalid API token` | No token has that secret | Check the client's copy; secrets cannot be retrieved later |
 | 401 `API token revoked` or `API token expired` | The token was revoked or reached `expires_at` | Rotate: create a new token and update the client |
 | 403 `API token is bound to POP ...` | The token's `pop` is another controller's | Use a token for this POP, or one with no POP |
-| 403 on a read or a manual rule | An ingest token reaches only the ingest routes | Use an operator token |
+| 403 on a read or a manual rule | An ingest token reaches only the ingest routes | Use an operator token; a blackhole or source-only manual request needs an Admin token or session |
 | 401 `send exactly one Authorization header` | Two `Authorization` headers, such as a proxy's `Basic` beside a client's token, or `user:password` in the URL beside a token | Send only the token; do not add a second header in front of prefixd |
-| 403 on token management, operators, passwords or preferences | These need a signed-in session | Use an Admin session or `prefixdctl` |
+| 403 on token management, operators, passwords or preferences | Token management needs an Admin session; operator create/delete, directory accounts, password changes and preferences need a signed-in session; reading `/v1/operators` needs Admin | Use the required session or `prefixdctl` |
 | 503 `credential store unavailable` | The controller could not read PostgreSQL | Check the database, not the token |
 
 `http.auth.mode` must be `credentials`; `none` ignores tokens and `mtls` does not

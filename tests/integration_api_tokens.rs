@@ -2628,3 +2628,663 @@ async fn rotate_token_preserves_detector_identity_and_independent_deadlines() {
         })
     ));
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteAccess {
+    Public,
+    Logout,
+    SessionAny,
+    SessionViewer,
+    AdminSession,
+    Viewer,
+    Operator,
+    Admin,
+    Ingest,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Credential {
+    None,
+    OperatorToken,
+    AdminToken,
+    ViewerSession,
+    OperatorSession,
+    AdminSession,
+    Mtls,
+    NoneMode,
+    IngestToken,
+}
+
+impl Credential {
+    fn role_rank(self) -> Option<u8> {
+        match self {
+            Credential::ViewerSession => Some(0),
+            Credential::OperatorToken | Credential::OperatorSession => Some(1),
+            Credential::AdminToken | Credential::AdminSession => Some(2),
+            _ => None,
+        }
+    }
+}
+
+const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
+    ("get", "/v1/health", RouteAccess::Public),
+    ("get", "/v1/ready", RouteAccess::Public),
+    ("post", "/v1/auth/login", RouteAccess::Public),
+    ("get", "/v1/auth/oidc/login", RouteAccess::Public),
+    ("get", "/v1/auth/oidc/callback", RouteAccess::Public),
+    ("get", "/v1/auth/me", RouteAccess::SessionAny),
+    ("get", "/v1/preferences", RouteAccess::SessionViewer),
+    ("put", "/v1/preferences", RouteAccess::SessionViewer),
+    ("get", "/v1/tokens", RouteAccess::AdminSession),
+    ("post", "/v1/tokens", RouteAccess::AdminSession),
+    (
+        "post",
+        "/v1/tokens/{name}/rotate",
+        RouteAccess::AdminSession,
+    ),
+    (
+        "post",
+        "/v1/tokens/{name}/revoke",
+        RouteAccess::AdminSession,
+    ),
+    ("get", "/v1/sso-accounts", RouteAccess::AdminSession),
+    ("delete", "/v1/sso-accounts/{id}", RouteAccess::AdminSession),
+    ("get", "/v1/operators", RouteAccess::Admin),
+    ("post", "/v1/operators", RouteAccess::AdminSession),
+    ("delete", "/v1/operators/{id}", RouteAccess::AdminSession),
+    (
+        "put",
+        "/v1/operators/{id}/password",
+        RouteAccess::AdminSession,
+    ),
+    ("post", "/v1/config/reload", RouteAccess::Admin),
+    ("put", "/v1/config/playbooks", RouteAccess::Admin),
+    ("put", "/v1/config/alerting", RouteAccess::Admin),
+    ("post", "/v1/config/alerting/test", RouteAccess::Admin),
+    ("put", "/v1/config/correlation", RouteAccess::Admin),
+    ("post", "/v1/safelist", RouteAccess::Admin),
+    ("delete", "/v1/safelist/{prefix}", RouteAccess::Admin),
+    ("post", "/v1/automation/pause", RouteAccess::Admin),
+    ("post", "/v1/automation/resume", RouteAccess::Admin),
+    ("post", "/v1/scrubbers/{profile}/arm", RouteAccess::Admin),
+    ("post", "/v1/diversions", RouteAccess::Admin),
+    ("post", "/v1/diversions/preview", RouteAccess::Admin),
+    ("post", "/v1/vpn/diversions", RouteAccess::Admin),
+    ("post", "/v1/vpn/diversions/preview", RouteAccess::Admin),
+    ("post", "/v1/diversions/{id}/withdraw", RouteAccess::Admin),
+    ("post", "/v1/vpn/source-rules", RouteAccess::Admin),
+    ("get", "/v1/signals/corroborator/cache", RouteAccess::Admin),
+    ("post", "/v1/mitigations", RouteAccess::Operator),
+    ("post", "/v1/vpn/mitigations", RouteAccess::Operator),
+    ("post", "/v1/mitigations/preview", RouteAccess::Operator),
+    ("post", "/v1/vpn/mitigations/preview", RouteAccess::Operator),
+    (
+        "post",
+        "/v1/vpn/source-rules/preview",
+        RouteAccess::Operator,
+    ),
+    ("post", "/v1/mitigations/{id}/extend", RouteAccess::Operator),
+    (
+        "post",
+        "/v1/mitigations/{id}/withdraw",
+        RouteAccess::Operator,
+    ),
+    ("post", "/v1/mitigations/withdraw", RouteAccess::Operator),
+    ("post", "/v1/mitigations/acknowledge", RouteAccess::Operator),
+    ("post", "/v1/events/preview", RouteAccess::Operator),
+    ("get", "/v1/audit", RouteAccess::Operator),
+    ("get", "/v1/events", RouteAccess::Viewer),
+    ("get", "/v1/events/rates", RouteAccess::Viewer),
+    ("get", "/v1/mitigations", RouteAccess::Viewer),
+    ("get", "/v1/mitigations/{id}", RouteAccess::Viewer),
+    ("get", "/v1/automation", RouteAccess::Viewer),
+    ("get", "/v1/automation/review", RouteAccess::Viewer),
+    ("get", "/v1/safelist", RouteAccess::Viewer),
+    ("get", "/v1/config/settings", RouteAccess::Viewer),
+    ("get", "/v1/config/inventory", RouteAccess::Viewer),
+    ("get", "/v1/config/playbooks", RouteAccess::Viewer),
+    ("get", "/v1/config/alerting", RouteAccess::Viewer),
+    ("get", "/v1/config/correlation", RouteAccess::Viewer),
+    ("get", "/v1/playbooks/observations", RouteAccess::Viewer),
+    (
+        "get",
+        "/v1/playbooks/observations/rules",
+        RouteAccess::Viewer,
+    ),
+    ("get", "/v1/stats", RouteAccess::Viewer),
+    ("get", "/v1/stats/timeseries", RouteAccess::Viewer),
+    ("get", "/v1/ip/{ip}/history", RouteAccess::Viewer),
+    ("get", "/v1/pops", RouteAccess::Viewer),
+    ("get", "/v1/reports/incident", RouteAccess::Viewer),
+    ("get", "/v1/signal-groups", RouteAccess::Viewer),
+    ("get", "/v1/signal-groups/{id}", RouteAccess::Viewer),
+    (
+        "get",
+        "/v1/signals/corroborator/activity",
+        RouteAccess::Viewer,
+    ),
+    ("get", "/v1/speaker/routes", RouteAccess::Viewer),
+    ("get", "/v1/scrubbers", RouteAccess::Viewer),
+    ("get", "/v1/diversions", RouteAccess::Viewer),
+    ("get", "/v1/diversions/{id}", RouteAccess::Viewer),
+    ("get", "/v1/health/detail", RouteAccess::Viewer),
+    ("get", "/v1/health/peers", RouteAccess::Viewer),
+    ("get", "/v1/doctor", RouteAccess::Viewer),
+    ("post", "/v1/events", RouteAccess::Ingest),
+    ("post", "/v1/events/batch", RouteAccess::Ingest),
+    ("post", "/v1/signals/fastnetmon", RouteAccess::Ingest),
+    ("post", "/v1/signals/alertmanager", RouteAccess::Ingest),
+    ("post", "/v1/signals/corroborator", RouteAccess::Ingest),
+    ("post", "/v1/signals/webhook/{name}", RouteAccess::Ingest),
+    // Last: a successful logout ends the shared test sessions.
+    ("post", "/v1/auth/logout", RouteAccess::Logout),
+];
+
+fn concrete_path(path: &str) -> String {
+    match path {
+        "/v1/signals/webhook/{name}" => "/v1/signals/webhook/role-webhook".into(),
+        "/v1/tokens/{name}/rotate" | "/v1/tokens/{name}/revoke" => {
+            path.replace("{name}", "role-missing-token")
+        }
+        _ => path
+            .replace("{id}", "00000000-0000-0000-0000-000000000000")
+            .replace("{prefix}", "203.0.113.1%2F32")
+            .replace("{ip}", "203.0.113.10")
+            .replace("{name}", "fnm-pop1")
+            .replace("{profile}", "a"),
+    }
+}
+
+fn role_request_body(method: &str, path: &str) -> Option<Value> {
+    let rule = json!({
+        "victim_ip": "203.0.113.10",
+        "protocol": "udp",
+        "action": "discard",
+        "ttl_seconds": 60,
+        "reason": "role test"
+    });
+    let vpn_rule = json!({"scope": "TRANSIT", "rule": rule});
+    let source_only = json!({
+        "scope": "TRANSIT",
+        "src_prefix": "192.0.2.0/24",
+        "protocol": "udp",
+        "action": "discard",
+        "ttl_seconds": 30,
+        "reason": "role test"
+    });
+    let diversion = json!({
+        "profile": "a",
+        "scope": {"dst_prefix": "203.0.113.10/32", "protocol": 17, "dst_ports": [53]},
+        "ttl_seconds": 60,
+        "reason": "role test"
+    });
+    let vpn_diversion = json!({"scope": "TRANSIT", "diversion": diversion});
+    match (method, path) {
+        (_, "/v1/health")
+        | (_, "/v1/ready")
+        | ("get", _)
+        | (_, "/v1/auth/logout")
+        | (_, "/v1/config/reload")
+        | (_, "/v1/config/alerting/test")
+        | ("post", "/v1/tokens/{name}/revoke") => None,
+        ("post", "/v1/auth/login") => Some(json!({"username": "", "password": ""})),
+        ("post", "/v1/vpn/mitigations") | ("post", "/v1/vpn/mitigations/preview") => Some(vpn_rule),
+        ("post", "/v1/vpn/source-rules") | ("post", "/v1/vpn/source-rules/preview") => {
+            Some(source_only)
+        }
+        ("post", "/v1/scrubbers/{profile}/arm") => Some(json!({"revision": "role-test"})),
+        ("post", "/v1/diversions") | ("post", "/v1/diversions/preview") => Some(diversion),
+        ("post", "/v1/vpn/diversions") | ("post", "/v1/vpn/diversions/preview") => {
+            Some(vpn_diversion)
+        }
+        ("post", "/v1/diversions/{id}/withdraw") | ("post", "/v1/mitigations/{id}/withdraw") => {
+            Some(json!({"reason": "role test"}))
+        }
+        ("post", "/v1/events") => Some(json!({
+            "timestamp": "2026-12-23T00:00:00Z",
+            "source": "fastnetmon",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_flood",
+            "action": "ban"
+        })),
+        ("post", "/v1/events/batch") => Some(json!({"events": []})),
+        ("post", "/v1/events/preview") => Some(json!({
+            "event": {"source": "fastnetmon", "victim_ip": "203.0.113.10", "vector": "udp_flood"},
+            "policy": {"kind": "loaded"}
+        })),
+        ("post", "/v1/mitigations") | ("post", "/v1/mitigations/preview") => Some(rule),
+        ("post", "/v1/mitigations/{id}/extend") => {
+            Some(json!({"ttl_seconds": 60, "reason": "role test"}))
+        }
+        ("post", "/v1/mitigations/withdraw") => {
+            Some(json!({"mitigation_ids": [], "reason": "role test"}))
+        }
+        ("post", "/v1/mitigations/acknowledge") => Some(json!({"mitigation_ids": []})),
+        ("post", "/v1/automation/pause") | ("post", "/v1/automation/resume") => {
+            Some(json!({"reason": ""}))
+        }
+        ("post", "/v1/safelist") => Some(json!({"prefix": ""})),
+        ("put", "/v1/config/playbooks")
+        | ("put", "/v1/config/alerting")
+        | ("put", "/v1/config/correlation")
+        | ("put", "/v1/preferences")
+        | ("post", "/v1/signals/alertmanager")
+        | ("post", "/v1/signals/fastnetmon")
+        | ("post", "/v1/signals/webhook/{name}") => Some(json!({})),
+        ("post", "/v1/signals/corroborator") => Some(json!({"source": "fastnetmon"})),
+        ("post", "/v1/operators") => Some(json!({
+            "username": "role-target",
+            "password": "longenough",
+            "role": "bogus"
+        })),
+        ("post", "/v1/tokens") => Some(json!({"name": "BAD NAME", "scope": "operator"})),
+        ("post", "/v1/tokens/{name}/rotate") => Some(json!({})),
+        ("put", "/v1/operators/{id}/password") => Some(json!({"new_password": "12345678"})),
+        ("delete", _) => None,
+        _ => panic!("add a role-test request body for {method} {path}"),
+    }
+}
+
+fn ingest_token_for<'a>(
+    path: &str,
+    fastnetmon: &'a str,
+    alertmanager: &'a str,
+    webhook: &'a str,
+) -> &'a str {
+    match path {
+        "/v1/signals/alertmanager" => alertmanager,
+        "/v1/signals/webhook/{name}" => webhook,
+        _ => fastnetmon,
+    }
+}
+
+async fn request_with(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&Value>,
+) -> (StatusCode, String) {
+    let headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let (status, _, body) = send(app, method, path, &headers, body).await;
+    (status, body)
+}
+
+async fn websocket_status(app: &Router, headers: &[(String, String)]) -> StatusCode {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = {
+        let app = app.clone();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let extra: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        stream
+            .write_all(
+                format!(
+                    "GET /v1/ws/feed HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+            assert!(head.len() < 16_384, "bounded handshake");
+        }
+        let text = String::from_utf8_lossy(&head);
+        let code: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        StatusCode::from_u16(code).unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    result
+}
+
+/// Every documented operation has a role decision here, and the HTTP status
+/// for a missing credential, each role, each token scope, mTLS and `none`
+/// matches it. A new route without a table entry fails before any request.
+#[tokio::test]
+async fn every_route_has_a_role_decision() {
+    let doc = serde_json::to_value(prefixd::api::ApiDoc::openapi()).unwrap();
+    let mut documented = std::collections::BTreeSet::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            if ["get", "post", "put", "delete"].contains(&method.as_str()) {
+                documented.insert((method.clone(), path.clone()));
+            }
+        }
+    }
+    let table: std::collections::BTreeSet<_> = ROUTE_ACCESS
+        .iter()
+        .map(|(method, path, _)| ((*method).to_string(), (*path).to_string()))
+        .collect();
+    assert_eq!(
+        table.len(),
+        ROUTE_ACCESS.len(),
+        "duplicate route access entry"
+    );
+    assert_eq!(
+        documented, table,
+        "every OpenAPI operation needs one route access entry"
+    );
+
+    let f = fixture(AuthMode::Credentials);
+    {
+        use prefixd::correlation::{WebhookAdapter, WebhookAuth, WebhookFieldMap};
+        f.state.correlation_config.write().await.webhook_adapters = vec![WebhookAdapter {
+            name: "role-webhook".into(),
+            description: "role table".into(),
+            enabled: true,
+            auth: WebhookAuth::Bearer,
+            root_path: None,
+            fields: WebhookFieldMap {
+                victim_ip: "$.ip".into(),
+                vector: Some("$.vector".into()),
+                timestamp: None,
+                bps: None,
+                pps: None,
+                confidence: None,
+                source_id: None,
+                top_dst_ports: None,
+                top_src_ports: None,
+                action: None,
+            },
+            vector_map: Default::default(),
+            default_vector: None,
+            confidence_scale: None,
+            source_id_prefix: None,
+            transforms: Default::default(),
+        }];
+    }
+    let operator_token = bearer(&f.repo.mint_token_for_test(
+        "role-operator",
+        TokenScope::Operator,
+        None,
+    ));
+    let admin_token = bearer(
+        &f.repo
+            .mint_token_for_test("role-admin", TokenScope::Admin, None),
+    );
+    let fastnetmon_token = bearer(&f.repo.mint_token_for_test(
+        "role-ingest-fnm",
+        TokenScope::Ingest,
+        Some("fastnetmon"),
+    ));
+    let alertmanager_token = bearer(&f.repo.mint_token_for_test(
+        "role-ingest-am",
+        TokenScope::Ingest,
+        Some("alertmanager"),
+    ));
+    let webhook_token = bearer(&f.repo.mint_token_for_test(
+        "role-ingest-wh",
+        TokenScope::Ingest,
+        Some("role-webhook"),
+    ));
+    let viewer_session = login(&f.app, &f.repo, "role-viewer-s", OperatorRole::Viewer).await;
+    let operator_session = login(&f.app, &f.repo, "role-operator-s", OperatorRole::Operator).await;
+    let admin_session = login(&f.app, &f.repo, "role-admin-s", OperatorRole::Admin).await;
+
+    // Token scopes are ingest, operator and admin; Viewer exists only as a session role.
+    let credentials = [
+        Credential::None,
+        Credential::OperatorToken,
+        Credential::AdminToken,
+        Credential::ViewerSession,
+        Credential::OperatorSession,
+        Credential::AdminSession,
+        Credential::Mtls,
+        Credential::NoneMode,
+        Credential::IngestToken,
+    ];
+    let mtls = fixture(AuthMode::Mtls);
+    let none = fixture(AuthMode::None);
+
+    // Both public listener routes outside OpenAPI stay open with any credential.
+    for path in ["/metrics", "/openapi.json"] {
+        for headers in [
+            Vec::new(),
+            vec![("authorization".into(), admin_token.clone())],
+            vec![("authorization".into(), fastnetmon_token.clone())],
+        ] {
+            let (status, body) = request_with(&f.app, "GET", path, &headers, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        }
+    }
+    // The WebSocket feed needs a session in credentials and mTLS, works
+    // without one in none, and refuses every token and mTLS without a session.
+    for (app, headers, expected) in [
+        (&f.app, vec![], StatusCode::UNAUTHORIZED),
+        (
+            &f.app,
+            vec![("cookie".into(), viewer_session.clone())],
+            StatusCode::SWITCHING_PROTOCOLS,
+        ),
+        (
+            &f.app,
+            vec![("cookie".into(), operator_session.clone())],
+            StatusCode::SWITCHING_PROTOCOLS,
+        ),
+        (
+            &f.app,
+            vec![("cookie".into(), admin_session.clone())],
+            StatusCode::SWITCHING_PROTOCOLS,
+        ),
+        (
+            &f.app,
+            vec![("authorization".into(), admin_token.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &f.app,
+            vec![("authorization".into(), fastnetmon_token.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (&mtls.app, vec![], StatusCode::UNAUTHORIZED),
+        (&none.app, vec![], StatusCode::SWITCHING_PROTOCOLS),
+    ] {
+        let status = websocket_status(app, &headers).await;
+        assert_eq!(status, expected, "ws headers={headers:?}");
+    }
+
+    let mut failures = Vec::new();
+    for (method, path, access) in ROUTE_ACCESS {
+        let concrete = concrete_path(path);
+        let body = role_request_body(method, path);
+        for credential in credentials {
+            let mut headers = Vec::new();
+            let app = match credential {
+                Credential::None | Credential::IngestToken => &f.app,
+                Credential::OperatorToken => {
+                    headers.push(("authorization".into(), operator_token.clone()));
+                    &f.app
+                }
+                Credential::AdminToken => {
+                    headers.push(("authorization".into(), admin_token.clone()));
+                    &f.app
+                }
+                Credential::ViewerSession => {
+                    headers.push(("cookie".into(), viewer_session.clone()));
+                    &f.app
+                }
+                Credential::OperatorSession => {
+                    headers.push(("cookie".into(), operator_session.clone()));
+                    &f.app
+                }
+                Credential::AdminSession => {
+                    headers.push(("cookie".into(), admin_session.clone()));
+                    &f.app
+                }
+                Credential::Mtls => &mtls.app,
+                Credential::NoneMode => &none.app,
+            };
+            if matches!(credential, Credential::IngestToken) {
+                let token =
+                    ingest_token_for(path, &fastnetmon_token, &alertmanager_token, &webhook_token);
+                headers.push(("authorization".into(), token.to_string()));
+            }
+            let (status, response) = request_with(
+                app,
+                &method.to_uppercase(),
+                &concrete,
+                &headers,
+                body.as_ref(),
+            )
+            .await;
+            let label = format!("{method} {path} {credential:?}");
+            let mut check = |expected: &str, ok: bool| {
+                if !ok {
+                    failures.push(format!("{label}: {expected}; got {status}: {response}"));
+                }
+            };
+            match access {
+                RouteAccess::Public => {}
+                RouteAccess::Logout => check("200", status == StatusCode::OK),
+                RouteAccess::SessionAny => {
+                    let allowed = matches!(
+                        credential,
+                        Credential::ViewerSession
+                            | Credential::OperatorSession
+                            | Credential::AdminSession
+                    );
+                    if allowed {
+                        check(
+                            "not 401/403",
+                            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                        );
+                    } else {
+                        check("401", status == StatusCode::UNAUTHORIZED);
+                    }
+                }
+                RouteAccess::AdminSession => match credential {
+                    Credential::AdminSession => check(
+                        "not 401/403",
+                        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                    ),
+                    Credential::None => check("401", status == StatusCode::UNAUTHORIZED),
+                    _ => check("403", status == StatusCode::FORBIDDEN),
+                },
+                RouteAccess::SessionViewer => match credential {
+                    Credential::ViewerSession
+                    | Credential::OperatorSession
+                    | Credential::AdminSession => check(
+                        "not 401/403",
+                        status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                    ),
+                    Credential::None => check("401", status == StatusCode::UNAUTHORIZED),
+                    _ => check("403", status == StatusCode::FORBIDDEN),
+                },
+                RouteAccess::Viewer | RouteAccess::Operator | RouteAccess::Admin => {
+                    let required = match access {
+                        RouteAccess::Viewer => 0,
+                        RouteAccess::Operator => 1,
+                        RouteAccess::Admin => 2,
+                        _ => unreachable!(),
+                    };
+                    let allowed = match credential {
+                        Credential::Mtls | Credential::NoneMode => true,
+                        Credential::OperatorToken
+                        | Credential::AdminToken
+                        | Credential::ViewerSession
+                        | Credential::OperatorSession
+                        | Credential::AdminSession => credential.role_rank().unwrap() >= required,
+                        Credential::None | Credential::IngestToken => false,
+                    };
+                    if allowed {
+                        check(
+                            "not 401/403",
+                            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                        );
+                    } else if matches!(credential, Credential::None) {
+                        check("401", status == StatusCode::UNAUTHORIZED);
+                    } else {
+                        check("403", status == StatusCode::FORBIDDEN);
+                    }
+                }
+                RouteAccess::Ingest => {
+                    let allowed = matches!(
+                        credential,
+                        Credential::IngestToken
+                            | Credential::Mtls
+                            | Credential::NoneMode
+                            | Credential::AdminToken
+                            | Credential::AdminSession
+                    );
+                    if allowed {
+                        check(
+                            "not 401/403",
+                            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+                        );
+                    } else if matches!(credential, Credential::None) {
+                        check("401", status == StatusCode::UNAUTHORIZED);
+                    } else {
+                        check("403", status == StatusCode::FORBIDDEN);
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    // Body-dependent minimums: a blackhole needs Admin on both creation routes.
+    for (path, body) in [
+        (
+            "/v1/mitigations",
+            json!({
+                "victim_ip": "203.0.113.10",
+                "action": "blackhole",
+                "confirm_victim_ip": "192.0.2.1",
+                "ttl_seconds": 60,
+                "reason": "role test"
+            }),
+        ),
+        (
+            "/v1/vpn/mitigations",
+            json!({
+                "scope": "TRANSIT",
+                "rule": {
+                    "victim_ip": "203.0.113.10",
+                    "action": "blackhole",
+                    "confirm_victim_ip": "192.0.2.1",
+                    "ttl_seconds": 60,
+                    "reason": "role test"
+                }
+            }),
+        ),
+    ] {
+        let (status, _) = request_with(
+            &f.app,
+            "POST",
+            path,
+            &[("authorization".into(), operator_token.clone())],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "operator blackhole {path}");
+        let (status, response) = request_with(
+            &f.app,
+            "POST",
+            path,
+            &[("authorization".into(), admin_token.clone())],
+            Some(&body),
+        )
+        .await;
+        assert!(
+            status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN,
+            "admin blackhole {path}: {status}: {response}"
+        );
+    }
+}
