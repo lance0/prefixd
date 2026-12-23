@@ -42,9 +42,10 @@ const sourceOf = (values: Values): ListSource<AuditEntry> => ({
   // A search reads a large part of the log, and few of them can run at the same time.
   interval: 15_000,
   read: async (page) => {
-    const { entries, next_cursor, has_more } = await getAuditLog({ ...queryOf(values), ...page })
+    const query = queryOf(values)
+    const { entries, next_cursor, has_more } = await getAuditLog({ ...query, ...page })
 
-    return { rows: entries, next_cursor, has_more }
+    return { rows: entries, next_cursor, has_more, start: query.start }
   },
 })
 
@@ -127,7 +128,7 @@ function ChangePanelById({ id, ...props }: PanelProps & { id: string }) {
 /** Who changed what, and why. It needs the operator role, so nobody else sends a request. */
 export function AuditLogContentLive() {
   const { isOperator } = usePermissions()
-  const { values, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS)
+  const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
   const { data: actions } = useAuditActions(isOperator)
   const list = useList(sourceOf(values), isOperator ? values : null)
   const shown = list.rows?.find((entry) => entry.audit_id === selected)
@@ -153,7 +154,7 @@ export function AuditLogContentLive() {
         actions={<ExportButton name="audit-log" headers={CHANGE_CSV} read={async () => (await getAllAuditEntries(queryOf(values))).map(changeCsvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} />}
       />
       <Filters onClear={isFiltered ? clear : null}>
-        <TextFilter label="Search changes" placeholder="Address, name or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
+        <TextFilter key={cleared} label="Search changes" placeholder="Address, name or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
         <SelectFilter label="Change" value={values.action} options={options} onChange={(action) => change({ action })} />
         <SelectFilter label="By" value={values.actor_type} options={ACTOR_OPTIONS} onChange={(actor_type) => change({ actor_type })} />
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />

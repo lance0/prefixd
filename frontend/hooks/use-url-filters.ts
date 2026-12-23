@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useMemo } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { usePathname, useSearchParams } from "next/navigation"
 
 export interface UrlFilters<K extends string> {
@@ -12,6 +12,8 @@ export interface UrlFilters<K extends string> {
   change: (values: Partial<Record<K, string>>, isStep?: boolean) => void
   /** Every filter as the page opens. */
   clear: () => void
+  /** Another number after each `clear`. As the key of a text filter it also drops what was typed and not sent. */
+  cleared: number
   /** The item whose details are open, or null. */
   selected: string | null
   select: (id: string | null) => void
@@ -53,11 +55,17 @@ export function useUrlFilters<K extends string>(names: readonly K[], defaults: P
     write({ ...Object.fromEntries(entries.map(([name, value]) => [name, value === (usual[name] ?? "") ? null : value])), id: null }, isStep)
   }, [write, defaults])
 
-  const clear = useCallback(() => write({ ...Object.fromEntries(names.map((name) => [name, null])), id: null }, true), [write, names])
+  const [cleared, setCleared] = useState(0)
+
+  const clear = useCallback(() => {
+    write({ ...Object.fromEntries(names.map((name) => [name, null])), id: null }, true)
+    setCleared((times) => times + 1)
+  }, [write, names])
+
   const select = useCallback((id: string | null) => write({ id }, false), [write])
 
   return {
-    values, change, clear, select, selected: params.get("id"),
+    values, change, clear, cleared, select, selected: params.get("id"),
     isFiltered: names.some((name) => values[name] !== (defaults[name] ?? "")),
   }
 }

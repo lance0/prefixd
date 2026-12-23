@@ -18,6 +18,8 @@ export interface ListPage<T> {
   /** Continues after the last row. */
   next_cursor: string | null
   has_more: boolean
+  /** The time filter of this read. It moves on, so rows that were loaded before can fall out of it. */
+  start?: string
 }
 
 interface Loaded<T> extends ListPage<T> {
@@ -78,8 +80,27 @@ export function joinRows<T extends object>(page: ListPage<T>, known: ListPage<T>
   if (!page.has_more || !last || !known.rows.some((row) => ids.has(idOf(row)))) return { ...page, rows }
   const end = Date.parse(timeOf(last))
   const older = known.rows.filter((row) => !ids.has(idOf(row)) && Date.parse(timeOf(row)) <= end)
+  const start = page.start === undefined ? -Infinity : Date.parse(page.start)
+  const left = older.filter((row) => Date.parse(timeOf(row)) >= start)
 
-  return older.length === 0 ? { ...page, rows } : { rows: [...rows, ...older], next_cursor: known.next_cursor, has_more: known.has_more }
+  if (older.length === 0) return { ...page, rows }
+
+  // Everything after a row that fell out of the time is out of it too.
+  return left.length < older.length ? { rows: [...rows, ...left], next_cursor: null, has_more: false } : { rows: [...rows, ...older], next_cursor: known.next_cursor, has_more: known.has_more }
+}
+
+/** As many of the newest rows as were loaded before, all from this read. */
+async function readAgain<T extends object>({ read, idOf }: ListSource<T>, known: T[]): Promise<ListPage<T>> {
+  let page = await read({ limit: Math.min(MOST_ROWS, Math.max(PAGE_ROWS, known.length)) })
+
+  while (page.has_more && page.next_cursor && page.rows.length < known.length) {
+    const next = await read({ limit: Math.min(MOST_ROWS, known.length - page.rows.length), cursor: page.next_cursor })
+
+    if (next.rows.length === 0) break
+    page = { ...next, rows: [...page.rows, ...next.rows] }
+  }
+
+  return { ...page, rows: keepRows(page.rows, known, idOf) }
 }
 
 /**
@@ -95,9 +116,9 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   const { data, error, mutate } = useSWR(key, async (): Promise<Loaded<T>> => {
     // SAFETY: only this hook writes under its key.
     const known = () => cache.get(of)?.data as Loaded<T> | undefined
-    const page = await source.read({ limit: source.isChanging ? Math.min(MOST_ROWS, Math.max(PAGE_ROWS, known()?.rows.length ?? 0)) : PAGE_ROWS })
+    const page = source.isChanging ? await readAgain(source, known()?.rows ?? []) : joinRows(await source.read({ limit: PAGE_ROWS }), known(), source)
 
-    return { ...joinRows(page, known(), source), of, readAt: new Date(controllerNow()).toISOString() }
+    return { ...page, of, readAt: new Date(controllerNow()).toISOString() }
   }, { refreshInterval: source.interval ?? REFRESH_INTERVAL, revalidateOnFocus: true, keepPreviousData: true })
 
   const isOld = data !== undefined && data.of !== of

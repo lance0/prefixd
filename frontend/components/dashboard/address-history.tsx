@@ -1,9 +1,9 @@
 "use client"
 
-import { useState, type FormEvent } from "react"
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { FileText, Radar, Search, Zap } from "lucide-react"
-import { mainContent, WithDetails } from "@/components/dashboard/details"
+import { elementOf, mainContent, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { AddressLinks, EventPanelById } from "@/components/dashboard/event-detail-panel"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
@@ -18,12 +18,12 @@ import { WithdrawProvider } from "@/components/dashboard/withdraw-provider"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
-import { useEvents, useIpHistory } from "@/hooks/use-api"
+import { useEvents, useIpHistory, useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { PAGE_ROWS, type ListState } from "@/hooks/use-list"
 import { useNames } from "@/hooks/use-overview"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse } from "@/lib/api"
+import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
@@ -52,7 +52,7 @@ function wholeSince({ events, mitigations }: Pick<IpHistoryResponse, "events" | 
 }
 
 /** The reports and the rules of one address as one list, newest first. */
-function useHistory(address: string, show: string) {
+function useHistory(address: string, show: string, selected: string | null) {
   /** The address whose longer history was asked for. */
   const [longFor, setLongFor] = useState<string | null>(null)
   const isLong = longFor === address
@@ -72,28 +72,46 @@ function useHistory(address: string, show: string) {
   const asked = data && { events: show === "rules" ? [] : data.events, mitigations: show === "reports" ? [] : data.mitigations }
   const since = asked ? wholeSince(asked, limit) : -Infinity
   let rows: Entry[] | undefined
+  // The live list also knows whether a rule is being removed.
+  const live = new Map(rules.map((rule) => [rule.mitigation.mitigation_id, rule]))
+
+  const rowOf = (listed: Mitigation) => {
+    const { mitigation, state } = live.get(listed.mitigation_id) ?? { mitigation: listed, state: liveMitigationStatus(listed.status) ? ruleState(listed, context) : ENDED }
+
+    return ruleRow(mitigation, state, names)
+  }
 
   if (asked) {
     const results = new Map((reports?.events ?? []).map((event) => [event.event_id, event]))
-    // The live list also knows whether a rule is being removed.
-    const live = new Map(rules.map((rule) => [rule.mitigation.mitigation_id, rule]))
 
     rows = [
       ...asked.events.map((event) => results.get(event.event_id) ?? event),
-      ...asked.mitigations.map((listed) => {
-        const { mitigation, state } = live.get(listed.mitigation_id) ?? { mitigation: listed, state: liveMitigationStatus(listed.status) ? ruleState(listed, context) : ENDED }
-
-        return ruleRow(mitigation, state, names)
-      }),
+      ...asked.mitigations.map(rowOf),
     ].filter((entry) => Date.parse(timeOf(entry)) >= since).toSorted((a, b) => Date.parse(timeOf(b)) - Date.parse(timeOf(a)))
   }
 
   const isCut = Number.isFinite(since)
+  /** The last row when older ones were asked for. */
+  const goOnAfter = useRef<string | null>(null)
+
+  // Goes on where the button was, which can be gone.
+  const goOn = useEffectEvent(() => {
+    const at = goOnAfter.current === null ? -1 : (rows ?? []).findIndex((entry) => idOf(entry) === goOnAfter.current)
+    const next = at < 0 ? undefined : rows?.[at + 1]
+    goOnAfter.current = null
+
+    if (next) elementOf(idOf(next))?.focus({ preventScroll: true })
+  })
+
+  useEffect(() => { if (long.data) goOn() }, [long.data])
 
   const list: ListState<Entry> = {
     rows, isOld: false, hasMore: isCut && limit < MOST_ROWS, error, readAt: read?.at ?? null, retry: () => { void mutate() },
     more: !isLong || long.data ? "idle" : long.error ? "failed" : "loading",
     loadMore: async () => {
+      const last = rows?.at(-1)
+      goOnAfter.current = last ? idOf(last) : null
+
       if (isLong) await long.mutate()
       else setLongFor(address)
 
@@ -101,7 +119,13 @@ function useHistory(address: string, show: string) {
     },
   }
 
-  return { data, list, isCutForGood: isCut && limit === MOST_ROWS }
+  // A link can be to a rule that the list leaves out, or that is older than the answer.
+  const listed = data?.mitigations.find(({ mitigation_id }) => mitigation_id === selected)
+  const isUnknown = data !== undefined && selected !== null && !listed && !data.events.some(({ event_id }) => event_id === selected)
+  const linked = useMitigation(isUnknown ? selected : null)
+  const found = listed ?? (isUnknown ? linked.data : undefined)
+
+  return { data, list, rule: found && rowOf(found), isLooking: selected !== null && !error && (data === undefined || (isUnknown && !linked.data && !linked.error)), isCutForGood: isCut && limit === MOST_ROWS }
 }
 
 function What({ entry }: { entry: Entry }) {
@@ -177,9 +201,8 @@ function IncidentReport({ address }: { address: string }) {
 function History() {
   const { values: { ip: address, show }, change, selected, select } = useUrlFilters(FILTERS)
   const router = useRouter()
-  const { data, list, isCutForGood } = useHistory(address, show)
+  const { data, list, rule, isLooking, isCutForGood } = useHistory(address, show, selected)
   const { attacks } = useAttackRates(HOUR)
-  const rule = list.rows?.find((entry): entry is RuleRow => isRule(entry) && entry.id === selected)
   const about = [data?.service?.name, data?.customer?.name, data?.customer && `Policy ${data.customer.policy_profile}`].filter(Boolean).join(" · ")
   // Many reports can stand between the top of the list and a rule that is still there.
   const live = data?.mitigations.filter(({ status }) => liveMitigationStatus(status)).length ?? 0
@@ -190,7 +213,9 @@ function History() {
       id={selected}
       onSelect={select}
       onOpenPage={rule ? () => router.push(`/mitigations/${rule.id}`) : undefined}
-      panel={selected === null ? null : (props) => (rule ? <RulePanel key={selected} row={rule} attack={attacks.find(({ key }) => key === attackKey(rule.mitigation)) ?? null} {...props} /> : <EventPanelById key={selected} id={selected} {...props} />)}
+      panel={selected === null ? null : (props) => (rule ? <RulePanel key={selected} row={rule} attack={attacks.find(({ key }) => key === attackKey(rule.mitigation)) ?? null} {...props} />
+        : isLooking ? <UnloadedPanel name="entry" id={selected} isMissing={false} missing="" error={undefined} onRetry={list.retry} {...props} />
+          : <EventPanelById key={selected} id={selected} {...props} />)}
     >
       <PageHeader
         title={address ? <span className="font-mono">{address}</span> : "One address"}

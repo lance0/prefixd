@@ -26,12 +26,14 @@ const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, { value
 const idOf = (group: SignalGroup) => group.group_id
 const timeOf = (group: SignalGroup) => group.created_at
 
+// Links from before can have "all" for the attack too.
 const sourceOf = ({ status, vector, since }: Record<(typeof FILTERS)[number], string>): ListSource<SignalGroup> => ({
   name: "signal-groups", idOf, timeOf, isChanging: true,
   read: async (page) => {
-    const { groups, next_cursor, has_more } = await getSignalGroups({ status: status === "all" ? undefined : status, vector: vector || undefined, start: sinceTime(since), ...page })
+    const start = sinceTime(since)
+    const { groups, next_cursor, has_more } = await getSignalGroups({ status: status === "all" ? undefined : status, vector: vector === "all" ? undefined : vector || undefined, start, ...page })
 
-    return { rows: groups, next_cursor, has_more }
+    return { rows: groups, next_cursor, has_more, start }
   },
 })
 

@@ -83,7 +83,7 @@ describe("GroupsTab", () => {
     expect(screen.getByText("Load more")).toBeInTheDocument()
   })
 
-  it("reads every loaded attack again, since an older one can have ended", async () => {
+  it.each([1000, 100])("reads every loaded attack again, since an older one can have ended, %i in one answer", async (most) => {
     let ended = false
 
     const groups = () => Array.from({ length: 150 }, (_, index) => ({
@@ -92,7 +92,7 @@ describe("GroupsTab", () => {
 
     controller.route("GET", "/v1/signal-groups", ({ query }) => {
       const at = Number(query.get("cursor") ?? 0)
-      const page = groups().slice(at, at + Number(query.get("limit") ?? 100))
+      const page = groups().slice(at, at + Math.min(most, Number(query.get("limit") ?? 100)))
       const hasMore = at + page.length < 150
 
       return json({ groups: page, count: page.length, has_more: hasMore, next_cursor: hasMore ? String(at + page.length) : null })
@@ -113,6 +113,35 @@ describe("GroupsTab", () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it("does not keep an attack that new ones push behind the last row, since its state is not read again", async () => {
+    let more = 0
+
+    controller.route("GET", "/v1/signal-groups", ({ query }) => {
+      const all = Array.from({ length: 250 + more }, (_, index) => ({ ...sampleGroups[0], group_id: `grp-${index - more}`, created_at: new Date(Date.UTC(2026, 9, 22) - (index - more) * 60_000).toISOString() }))
+      const at = Number(query.get("cursor") ?? 0)
+      const page = all.slice(at, at + Number(query.get("limit") ?? 100))
+      const hasMore = at + page.length < all.length
+
+      return json({ groups: page, count: page.length, has_more: hasMore, next_cursor: hasMore ? String(at + page.length) : null })
+    })
+    const { mutate } = renderApp(<GroupsTab />, { url: "/correlation/groups" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(200))
+    more = 30
+    await act(async () => { await mutate()((key) => Array.isArray(key) && key[1] === "list") })
+    expect(itemIds()).toHaveLength(200)
+    expect(itemIds().at(-1)).toBe("grp-169")
+    expect(screen.getByRole("button", { name: "Load more" })).toBeEnabled()
+  })
+
+  it("asks for every attack for an old link with vector=all", async () => {
+    serveGroups(sampleGroups)
+    renderApp(<GroupsTab />, { url: "/correlation/groups?status=all&vector=all" })
+    await waitFor(() => expect(itemIds()).toHaveLength(2))
+    expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.has("vector"))).toBe(false)
   })
 
   it("keeps Load more usable while a background poll revalidates loaded pages", async () => {

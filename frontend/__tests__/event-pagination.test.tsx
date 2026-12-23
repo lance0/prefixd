@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import EventsPage from "@/app/(dashboard)/events/page"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { joinRows } from "@/hooks/use-list"
 import { getAllEvents, getEvents, type Event } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, typeAndEnter, windowWidth } from "./support/list-page"
@@ -207,6 +208,27 @@ describe("complete event history", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("The reports could not be loaded")
     expect(itemIds()).toHaveLength(0)
     expect(screen.queryByText(/No reports/)).not.toBeInTheDocument()
+  })
+
+  it("drops a text that was typed and not sent when the filters are cleared", async () => {
+    renderEvents("?source=all")
+    await hasRows(100)
+    const box = screen.getByRole("searchbox", { name: "Search reports" })
+    fireEvent.change(box, { target: { value: "2001:db8::7" } })
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }))
+    await act(() => new Promise((done) => { setTimeout(done, 400) }))
+    expect(screen.getByRole("searchbox", { name: "Search reports" })).toHaveValue("")
+    expect(window.location.search).toBe("")
+    expect(calls().some((call) => call.query.has("q"))).toBe(false)
+  })
+
+  it("takes away loaded rows that fall out of the time filter", () => {
+    const at = (minute: number) => ({ id: String(minute), at: new Date(Date.UTC(2026, 9, 27, 10, minute)).toISOString() })
+    const of = { idOf: (row: { id: string }) => row.id, timeOf: (row: { at: string }) => row.at }
+    const known = { rows: [at(9), at(8), at(3), at(2)], next_cursor: "older", has_more: true }
+    const page = { rows: [at(10), at(9), at(8)], next_cursor: "after-8", has_more: true }
+    expect(joinRows({ ...page, start: at(1).at }, known, of)).toMatchObject({ rows: [at(10), at(9), at(8), at(3), at(2)], next_cursor: "older", has_more: true })
+    expect(joinRows({ ...page, start: at(3).at }, known, of)).toMatchObject({ rows: [at(10), at(9), at(8), at(3)], next_cursor: null, has_more: false })
   })
 
   it("asks for the time from now on each read", async () => {

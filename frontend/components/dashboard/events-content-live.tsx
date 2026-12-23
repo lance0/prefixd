@@ -32,9 +32,10 @@ function sourceOf({ since, ...query }: Record<(typeof FILTERS)[number], string>)
   return {
     name: "events", idOf, timeOf,
     read: async (page) => {
-      const { events, next_cursor, has_more } = await getEvents({ ...queryOf(query), start: sinceTime(since), ...page })
+      const start = sinceTime(since)
+      const { events, next_cursor, has_more } = await getEvents({ ...queryOf(query), start, ...page })
 
-      return { rows: events, next_cursor, has_more }
+      return { rows: events, next_cursor, has_more, start }
     },
   }
 }
@@ -58,7 +59,7 @@ const columnsOf = (names: Names): Column<Event>[] => [
 
 /** Every report that was stored, and what came of it. */
 export function EventsContentLive() {
-  const { values, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS)
+  const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
   const { isOperator } = usePermissions()
   const { data: correlation } = useCorrelationConfig()
   const names = useNames()
@@ -76,7 +77,7 @@ export function EventsContentLive() {
         actions={<ExportButton name="events" headers={REPORT_CSV} read={async () => (await getAllEvents({ ...queryOf(values), start: sinceTime(values.since) })).map(reportCsvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} />}
       />
       <Filters onClear={isFiltered ? clear : null}>
-        <TextFilter label="Search reports" placeholder="Address or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
+        <TextFilter key={cleared} label="Search reports" placeholder="Address or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
         <SelectFilter label="Result" value={values.outcome} options={OUTCOME_OPTIONS} onChange={(outcome) => change({ outcome })} />
         <SelectFilter label="Attack" value={values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />
         <SelectFilter label="Detector" value={values.source} options={[{ value: "", label: "All detectors" }, ...detectors.map((value) => ({ value, label: value }))]} onChange={(source) => change({ source })} />

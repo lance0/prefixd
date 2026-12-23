@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
 import type { IpHistoryEvent, Mitigation } from "@/lib/api"
 import { mitigation as sample } from "./support/diverted-indicator"
-import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, windowWidth } from "./support/list-page"
 import { choose } from "./support/native-select"
 
@@ -48,6 +48,9 @@ describe("One address", () => {
     await waitFor(() => expect(itemIds()).toHaveLength(152))
     expect(calls().at(-1)!.query.get("limit")).toBe("1000")
     expect(screen.getByText("All 152 entries.")).toBeInTheDocument()
+    // "Load more" is gone, so the focus goes to the first row that is new.
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    expect(itemButton(itemIds()[101] ?? "")).toHaveFocus()
   })
 
   it("shows every rule when only rules are asked for, however many reports are newer", async () => {
@@ -81,6 +84,26 @@ describe("One address", () => {
     window.history.back()
     expect(await screen.findByText("Which address?")).toBeInTheDocument()
     expect(screen.getByRole("textbox", { name: "IP address" })).toHaveValue("")
+  })
+
+  it("opens a linked rule that is older than the loaded reports", async () => {
+    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=203.0.113.10&id=rule-120" })
+    await waitFor(() => expect(itemIds()).toHaveLength(101))
+    expect(itemIds()).not.toContain("rule-120")
+    const details = within(screen.getByRole("complementary", { name: "Details" }))
+    expect(details.getByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/mitigations/rule-120")
+    expect(details.queryByText("There is no report with this ID.")).not.toBeInTheDocument()
+  })
+
+  it("opens a linked rule that is in no answer about the address", async () => {
+    const old = deferred<Response>()
+    controller.route("GET", "/v1/mitigations/rule-old", () => old.promise)
+    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=203.0.113.10&id=rule-old" })
+    const details = within(await screen.findByRole("complementary", { name: "Details" }))
+    await waitFor(() => expect(controller.calls("GET", "/v1/mitigations/rule-old")).toHaveLength(1))
+    expect(details.getByRole("status", { name: "Loading the entry" })).toBeInTheDocument()
+    old.resolve(json(rule("rule-old", 9000)))
+    expect(await details.findByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/mitigations/rule-old")
   })
 
   it("opens a rule and a report in the same details", async () => {
