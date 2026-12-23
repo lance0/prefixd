@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -11,9 +11,9 @@ pub struct Operator {
     #[serde(skip_serializing)]
     pub password_hash: SecretString,
     pub role: OperatorRole,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub created_by: Option<String>,
-    pub last_login_at: Option<DateTime<Utc>>,
+    pub last_login_at: Option<Timestamp>,
 }
 
 /// What a session was signed in with when its request loaded it (ADR 035 §12).
@@ -100,8 +100,8 @@ pub struct OperatorResponse {
     pub operator_id: Uuid,
     pub username: String,
     pub role: OperatorRole,
-    pub created_at: DateTime<Utc>,
-    pub last_login_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_login_at: Option<Timestamp>,
 }
 
 impl From<Operator> for OperatorResponse {

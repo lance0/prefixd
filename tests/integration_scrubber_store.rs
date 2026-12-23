@@ -2,7 +2,7 @@ mod common;
 #[cfg(all(feature = "bgp-rustbgpd", feature = "test-utils", target_os = "linux"))]
 #[path = "common/rustbgpd.rs"]
 mod speaker_fixture;
-use chrono::Utc;
+use jiff::Timestamp;
 use prefixd::{
     bgp::{GuardedRule, GuardedStamp},
     config::OperationMode,
@@ -54,8 +54,8 @@ fn diversion(pop: &str, host: u8) -> Diversion {
             revision: 1,
             export_community: None,
         },
-        created_at: Utc::now(),
-        expires_at: Utc::now() + chrono::Duration::seconds(60),
+        created_at: Timestamp::now(),
+        expires_at: Timestamp::now() + jiff::SignedDuration::from_secs(60),
         actor: "fixture-admin".into(),
         reason: "isolated persistence control".into(),
         dry_run: false,
@@ -332,7 +332,7 @@ async fn released_controller_lifecycle_uses_https_postgres_and_independent_guard
             if headers.get("authorization").and_then(|h| h.to_str().ok()) != Some(format!("Bearer {token}").as_str()) {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
-            let mut report = serde_json::json!({"profile":id,"revision":"v1","policy_binding":"fixture-policy","observed_at":Utc::now(),"valid_until":Utc::now()+chrono::Duration::seconds(8),"process_ready":id!="a" || healthy.load(SeqCst),"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true});
+            let mut report = serde_json::json!({"profile":id,"revision":"v1","policy_binding":"fixture-policy","observed_at":Timestamp::now(),"valid_until":Timestamp::now()+jiff::SignedDuration::from_secs(8),"process_ready":id!="a" || healthy.load(SeqCst),"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true});
             // Profile a has a return leg, so its report carries that object.
             if id == "a" {
                 report["return_leg"] = serde_json::json!({"policy_binding":"client-side-v1","export_isolated":true,"canary_passed":true});
@@ -827,7 +827,7 @@ async fn exercise_return_leg_pair_store(
 
     // Return-leg evidence is mutable; the return rule is part of the snapshot.
     first.return_export_observation = Some(DiversionExportObservation {
-        observed_at: Utc::now(),
+        observed_at: Timestamp::now(),
         peers: vec![],
         error: Some("scrubber export observation timed out".into()),
     });

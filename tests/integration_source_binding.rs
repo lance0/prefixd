@@ -218,7 +218,7 @@ fn bearer(token: &str) -> String {
 
 fn event(source: &str, victim: &str, id: &str) -> Value {
     json!({
-        "event_id": id, "timestamp": chrono::Utc::now(), "source": source,
+        "event_id": id, "timestamp": jiff::Timestamp::now(), "source": source,
         "victim_ip": victim, "vector": "udp_flood", "confidence": 0.9,
     })
 }
@@ -1124,7 +1124,7 @@ async fn detector_unban_never_crosses_pops() {
         },
         "admin",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();

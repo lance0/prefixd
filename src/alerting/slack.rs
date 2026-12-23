@@ -112,7 +112,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": format!("prefixd | {}", alert.timestamp.to_rfc3339())
+                "text": format!("prefixd | {}", crate::time::rfc3339(alert.timestamp))
             }]
         }),
     ];

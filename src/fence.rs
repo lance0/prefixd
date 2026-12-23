@@ -256,7 +256,7 @@ pub(crate) mod fixture {
     }
 
     pub(crate) fn auth_in(turn: &Turn) -> AddAuth<'_> {
-        let expires_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
         AddAuth::new(turn, expires_at, &crate::clock::SystemClock)
     }
 }

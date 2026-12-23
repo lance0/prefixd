@@ -5,6 +5,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use jiff_sqlx::ToSqlx;
 use prefixd::{
     AppState,
     api::create_test_router,
@@ -113,7 +114,7 @@ async fn postgres_admission_and_extension_roll_back_with_their_event_association
     assert_eq!(created.outcome.outcome, EventOutcome::Mitigated);
 
     let mut before = ctx.repo.get_mitigation(id).await.unwrap().unwrap();
-    before.expires_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+    before.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30);
     ctx.repo.update_mitigation(&before).await.unwrap();
     let before = ctx.repo.get_mitigation(id).await.unwrap().unwrap();
     install_journal_failure(&ctx).await;
@@ -527,12 +528,12 @@ async fn postgres_extension_waits_for_pending_withdrawal_commit_then_refuses() {
     .bind(&request.pop)
     .bind(&request.nlri_hash)
     .bind(&request.rule_json)
-    .bind(request.mitigation_updated_at)
+    .bind(request.mitigation_updated_at.to_sqlx())
     .bind(&request.terminal_status)
     .bind(&request.actor_type)
     .bind(&request.actor)
     .bind(&request.reason)
-    .bind(request.requested_at)
+    .bind(request.requested_at.to_sqlx())
     .bind(request.speaker_delete_required)
     .bind(request.target_id)
     .bind(&request.rule_kind)
@@ -615,7 +616,7 @@ async fn postgres_extension_checks_complete_snapshot_without_timestamp_change() 
     );
     ctx.repo.insert_event(&attempt).await.unwrap();
     let mut proposed = expected.clone();
-    proposed.extend_ttl(600, attempt.event_id, chrono::Utc::now(), 0);
+    proposed.extend_ttl(600, attempt.event_id, jiff::Timestamp::now(), 0);
     let mut changed = expected.clone();
     changed.action_params.injection_owner = "new-owner".into();
     ctx.repo.update_mitigation(&changed).await.unwrap();

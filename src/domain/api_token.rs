@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -86,11 +86,11 @@ pub struct ApiToken {
     /// The POP whose controllers accept the token; null means every POP that
     /// shares the database
     pub pop: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub created_by: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
+    pub last_used_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
     pub revoked_by: Option<String>,
 }
 
@@ -101,7 +101,7 @@ impl ApiToken {
     }
 
     /// Whether the token has expired at `now`. Expiry is optional.
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         self.expires_at.is_some_and(|expires| expires <= now)
     }
 }
@@ -143,7 +143,7 @@ mod tests {
             scope: TokenScope::Operator,
             source: None,
             pop: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             created_by: "admin".into(),
             expires_at: None,
             last_used_at: None,

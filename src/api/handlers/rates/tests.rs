@@ -6,18 +6,18 @@ use crate::db::turn_tests::{lock_waiter, postgres};
 use crate::db::{MockRepository, Repository, RepositoryTrait};
 use crate::domain::{AccessWriter, OperatorRole, TokenScope};
 use axum::{Router, body::Body, http::Request};
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const G: i64 = 1_000_000_000;
 
-fn at(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+fn at(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap()
 }
 
 /// 30 seconds into the last step of the hour that starts at `at(0)`.
-fn now() -> DateTime<Utc> {
+fn now() -> Timestamp {
     at(59 * 60 + 30)
 }
 
@@ -61,7 +61,7 @@ async fn read(app: &Router, query: &str) -> (u16, Value) {
     send(app, Request::get(format!("/v1/events/rates{query}"))).await
 }
 
-fn event(source: &str, victim: &str, vector: &str, at: DateTime<Utc>) -> AttackEvent {
+fn event(source: &str, victim: &str, vector: &str, at: Timestamp) -> AttackEvent {
     let input = json!({"timestamp": at, "source": source, "victim_ip": victim, "vector": vector});
     AttackEvent {
         ingested_at: at,
@@ -362,7 +362,7 @@ async fn one_answer_serves_its_window_for_five_seconds() {
     assert_eq!(first["series_count"], 0);
     let report = ban("a", "192.0.2.1", "syn_flood", 59 * 60, Some(G));
     repo.insert_event(&report).await.unwrap();
-    clock.advance(TimeDelta::seconds(1));
+    clock.advance(SignedDuration::from_secs(1));
     tokio::time::advance(Duration::from_millis(4_999)).await;
     assert_eq!(read("?window=60m").await, first);
     assert_eq!(
@@ -373,7 +373,10 @@ async fn one_answer_serves_its_window_for_five_seconds() {
     tokio::time::advance(Duration::from_millis(1)).await;
     let next = read("?window=60m").await;
     assert_eq!(next["series_count"], 1);
-    assert_eq!(next["generated_at"], json!(now() + TimeDelta::seconds(1)));
+    assert_eq!(
+        next["generated_at"],
+        json!(now() + SignedDuration::from_secs(1))
+    );
 }
 
 /// 20 readers and a database that does not answer: one read, one limit, no

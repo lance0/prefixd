@@ -79,7 +79,7 @@ async fn not_owned_single_batch_and_signal_adapters_share_the_warning_window() {
     ];
     let report = |id: &str, ip: &str| {
         json!({"source":"sample", "event_id":id,
-        "timestamp":chrono::Utc::now(), "victim_ip":ip, "vector":"udp_flood"})
+        "timestamp":jiff::Timestamp::now(), "victim_ip":ip, "vector":"udp_flood"})
     };
     let ip = "198.51.100.1";
     let mut host: Value = serde_json::from_str(include_str!(

@@ -461,7 +461,7 @@ async fn write_bound_stamp_releases_its_slot_before_unlock() {
     warm(&pool, 2).await;
     let repo = Repository::new(pool.clone());
     let (token, _) = operator_token(&observer).await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut lock = observer.begin().await.unwrap();
     sqlx::query("LOCK TABLE api_tokens IN SHARE MODE")
         .execute(&mut *lock)
@@ -484,16 +484,19 @@ fn refresh<'a>(
     repo: &'a Repository,
     id: &'a str,
 ) -> impl Future<Output = crate::error::Result<Option<i64>>> + 'a {
-    let cap = chrono::Utc::now() + chrono::Duration::days(1);
+    let cap = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24);
     repo.extend_session(id, SESSION_IDLE, REFRESH_STEP, cap)
 }
 
-async fn expiry(observer: &PgPool, id: &str) -> chrono::DateTime<chrono::Utc> {
-    sqlx::query_scalar("SELECT expiry_date FROM tower_sessions.session WHERE id = $1")
-        .bind(id)
-        .fetch_one(observer)
-        .await
-        .unwrap()
+async fn expiry(observer: &PgPool, id: &str) -> jiff::Timestamp {
+    sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
+        "SELECT expiry_date FROM tower_sessions.session WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(observer)
+    .await
+    .unwrap()
+    .to_jiff()
 }
 
 #[tokio::test]
@@ -634,7 +637,11 @@ async fn write_bound_black_holed_release_ends_at_the_deadline() {
     );
     let stamped = timeout(
         Duration::from_secs(30),
-        repo.touch_api_token(Uuid::new_v4(), chrono::Utc::now(), chrono::Utc::now()),
+        repo.touch_api_token(
+            Uuid::new_v4(),
+            jiff::Timestamp::now(),
+            jiff::Timestamp::now(),
+        ),
     )
     .await
     .expect("the release held the stamp past its deadline");
@@ -683,7 +690,7 @@ async fn write_bound_failures_log_sqlstate_without_credentials() {
     let answer = app.oneshot(cookie(id)).await.unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
     assert!(!answer.headers().contains_key(header::SET_COOKIE));
-    token::record_use(&repo, token.token_id, &token.name, chrono::Utc::now()).await;
+    token::record_use(&repo, token.token_id, &token.name, jiff::Timestamp::now()).await;
     drop(subscriber);
 
     let output = logs.text();
@@ -796,7 +803,7 @@ async fn blocked_ingest_and_operator_tokens_return_unavailable() {
             },
             "prefixdctl",
             &AccessWriter::LocalCli,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1154,18 +1161,21 @@ async fn operator_token(observer: &PgPool) -> (crate::domain::ApiToken, String) 
         },
         "prefixdctl",
         &AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap()
 }
 
-async fn last_used(observer: &PgPool, id: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
-    sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE token_id = $1")
-        .bind(id)
-        .fetch_one(observer)
-        .await
-        .unwrap()
+async fn last_used(observer: &PgPool, id: Uuid) -> Option<jiff::Timestamp> {
+    sqlx::query_scalar::<_, Option<jiff_sqlx::Timestamp>>(
+        "SELECT last_used_at FROM api_tokens WHERE token_id = $1",
+    )
+    .bind(id)
+    .fetch_one(observer)
+    .await
+    .unwrap()
+    .map(jiff_sqlx::Timestamp::to_jiff)
 }
 
 /// A corrupt token record, here a timestamp that will not decode, is not an
@@ -1249,7 +1259,7 @@ async fn a_stamp_never_waits_for_or_takes_the_last_slot() {
     warm(&pool, 2).await;
     let repo = Repository::new(pool.clone());
     let (token, _) = operator_token(&observer).await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let stamp = || repo.touch_api_token(token.token_id, now, now);
     let first = pool.acquire().await.unwrap();
     let second = pool.acquire().await.unwrap();

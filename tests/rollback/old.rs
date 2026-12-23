@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use argon2::PasswordHasher;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
 use prefixd::db::migrate::MIGRATIONS;
 use prefixd::domain::{Mitigation, MitigationStatus, WithdrawalRequest, controller_owner};
 use prefixd::fence::fence_lock_key;
@@ -38,19 +39,16 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
-fn now() -> DateTime<Utc> {
-    let raw = Utc::now();
-    DateTime::from_timestamp(raw.timestamp(), raw.timestamp_subsec_micros() * 1000)
-        .expect("valid timestamp")
+fn now() -> Timestamp {
+    Timestamp::from_microsecond(Timestamp::now().as_microsecond()).expect("valid timestamp")
 }
 
-fn parse_instant(value: &Value) -> DateTime<Utc> {
+fn parse_instant(value: &Value) -> Timestamp {
     let text = value
         .as_str()
         .unwrap_or_else(|| panic!("expected RFC3339 time string, got {value}"));
-    DateTime::parse_from_rfc3339(text)
+    text.parse()
         .unwrap_or_else(|error| panic!("invalid RFC3339 time {text}: {error}"))
-        .with_timezone(&Utc)
 }
 
 fn assert_digest(value: &Value, label: &str) {
@@ -83,11 +81,15 @@ fn assert_blocker_message(json: &Value, message: &str) {
 #[derive(sqlx::FromRow)]
 struct MitigationState {
     mitigation_id: Uuid,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    expires_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    updated_at: Timestamp,
     status: String,
-    withdrawn_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "prefixd::time::NullableColumn")]
+    withdrawn_at: Option<Timestamp>,
     reason: Option<String>,
 }
 
@@ -122,8 +124,10 @@ struct WithdrawalState {
     actor_type: String,
     actor: String,
     reason: String,
-    mitigation_updated_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    mitigation_updated_at: Timestamp,
+    #[sqlx(try_from = "prefixd::time::NullableColumn")]
+    completed_at: Option<Timestamp>,
 }
 
 async fn withdrawal_states(pool: &PgPool, mitigation_id: Uuid) -> Vec<WithdrawalState> {
@@ -604,7 +608,7 @@ async fn insert_operator(
     .bind(username)
     .bind(password_hash)
     .bind(role)
-    .bind(super::fixed_time("2026-01-01T00:00:00Z"))
+    .bind(super::fixed_time("2026-01-01T00:00:00Z").to_sqlx())
     .execute(pool)
     .await
     .expect("insert operator");
@@ -615,7 +619,7 @@ async fn insert_token(
     token_id: Uuid,
     name: &str,
     hash: &[u8],
-    revoked_at: Option<DateTime<Utc>>,
+    revoked_at: Option<Timestamp>,
     revoked_by: Option<&str>,
 ) {
     sqlx::query(
@@ -626,8 +630,8 @@ async fn insert_token(
     .bind(token_id)
     .bind(name)
     .bind(hash)
-    .bind(super::fixed_time("2026-01-01T00:00:00Z"))
-    .bind(revoked_at)
+    .bind(super::fixed_time("2026-01-01T00:00:00Z").to_sqlx())
+    .bind(revoked_at.map(ToSqlx::to_sqlx))
     .bind(revoked_by)
     .execute(pool)
     .await
@@ -645,8 +649,8 @@ fn withdrawal_for(
     row: &Mitigation,
     target: Uuid,
     operation: Uuid,
-    requested_at: DateTime<Utc>,
-    completed_at: Option<DateTime<Utc>>,
+    requested_at: Timestamp,
+    completed_at: Option<Timestamp>,
 ) -> WithdrawalRequest {
     let mut request = WithdrawalRequest::new(
         row,
@@ -672,7 +676,7 @@ async fn insert_admin(pool: &PgPool) {
     .bind(super::fixed_uuid(super::ADMIN_ID))
     .bind(super::ADMIN_USERNAME)
     .bind(super::ADMIN_PASSWORD_HASH)
-    .bind(super::fixed_time(super::BASELINE_TIME))
+    .bind(super::fixed_time(super::BASELINE_TIME).to_sqlx())
     .execute(pool)
     .await
     .expect("seed admin");
@@ -694,7 +698,7 @@ async fn install_mock_pair(f: &Fixture) {
              VALUES ($1, 'mock', 'in-process', 'GLOBAL', $2)",
         )
         .bind(MOCK_TARGET_ID)
-        .bind(super::fixed_time(super::BASELINE_TIME))
+        .bind(super::fixed_time(super::BASELINE_TIME).to_sqlx())
         .execute(pool)
         .await
         .expect("insert mock target");
@@ -704,7 +708,7 @@ async fn install_mock_pair(f: &Fixture) {
         )
         .bind(super::EDGE_POP)
         .bind(MOCK_TARGET_ID)
-        .bind(super::fixed_time(super::BASELINE_TIME))
+        .bind(super::fixed_time(super::BASELINE_TIME).to_sqlx())
         .execute(pool)
         .await
         .expect("bind mock target");
@@ -803,8 +807,8 @@ async fn initialize_old_source(f: &Fixture) -> Uuid {
 async fn assert_system_expiry(
     pool: &PgPool,
     mitigation_id: Uuid,
-    expected_updated_at: DateTime<Utc>,
-    expected_deadline: DateTime<Utc>,
+    expected_updated_at: Timestamp,
+    expected_deadline: Timestamp,
 ) {
     let row = mitigation_state(pool, mitigation_id).await;
     assert_eq!(row.status, "expired", "{mitigation_id}");
@@ -864,9 +868,9 @@ fn assert_no_repairs(logs: &[String], mitigation_ids: &[Uuid]) {
 async fn old_tag_restore_and_expiry(f: &Fixture) {
     let mock_target = initialize_old_source(f).await;
     let at = now();
-    let future = at + ChronoDuration::minutes(30);
-    let revision_at = at - ChronoDuration::minutes(60);
-    let completed_at = at - ChronoDuration::minutes(15);
+    let future = at + SignedDuration::from_mins(30);
+    let revision_at = at - SignedDuration::from_mins(60);
+    let completed_at = at - SignedDuration::from_mins(15);
 
     let forced_id = id(0x9001);
     let pending_id = id(0x9002);
@@ -897,13 +901,13 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
     routes::insert_withdrawal(&f.s, &pending).await;
 
     // Escalated row whose deadline S shortened after the backup.
-    let escalated_deadline = at + ChronoDuration::minutes(15);
+    let escalated_deadline = at + SignedDuration::from_mins(15);
     let mut escalated = routes::live(
         escalated_id,
         "edge",
         "203.0.113.33/32",
         at,
-        at + ChronoDuration::minutes(45),
+        at + SignedDuration::from_mins(45),
     );
     escalated.status = MitigationStatus::Escalated;
     routes::insert_target(&f.s, &escalated).await;
@@ -919,7 +923,7 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
         "edge",
         "203.0.113.35/32",
         at,
-        at - ChronoDuration::minutes(5),
+        at - SignedDuration::from_mins(5),
     );
     routes::insert_target(&f.s, &due).await;
 
@@ -935,19 +939,19 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
         "UPDATE public.mitigations SET status='withdrawn',withdrawn_at=$1,updated_at=$1
         WHERE mitigation_id=$2 OR mitigation_id=$3",
     )
-    .bind(completed_at)
+    .bind(completed_at.to_sqlx())
     .bind(forced_id)
     .bind(pending_id)
     .execute(&f.s)
     .await
     .unwrap();
     sqlx::query("UPDATE public.mitigations SET expires_at=$1,unban_hold_until=$1,updated_at=$2 WHERE mitigation_id=$3")
-        .bind(escalated_deadline).bind(at).bind(escalated_id).execute(&f.s).await.unwrap();
+        .bind(escalated_deadline.to_sqlx()).bind(at.to_sqlx()).bind(escalated_id).execute(&f.s).await.unwrap();
     sqlx::query("UPDATE public.mitigations SET deferred_unban_operation_id=gen_random_uuid(),
         deferred_unban_event_id=gen_random_uuid(),deferred_unban_source='alertmanager',
         deferred_unban_actor_type='detector',deferred_unban_actor='alertmanager',
         deferred_unban_reason='resolve',deferred_unban_at=$1 WHERE mitigation_id=$2 OR mitigation_id=$3")
-        .bind(at).bind(escalated_id).bind(forced_id).execute(&f.s).await.unwrap();
+        .bind(at.to_sqlx()).bind(escalated_id).bind(forced_id).execute(&f.s).await.unwrap();
     sqlx::query("UPDATE public.withdrawal_requests SET speaker_delete_required=false WHERE mitigation_id=$1")
         .bind(forced_id).execute(&f.s).await.unwrap();
     let extra = routes::live(id(0x9010), "edge", "203.0.113.36/32", at, future);
@@ -985,7 +989,7 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
     sqlx::query(
         "UPDATE public.withdrawal_requests SET speaker_delete_required=true,completed_at=$1",
     )
-    .bind(completed_at)
+    .bind(completed_at.to_sqlx())
     .execute(&f.s)
     .await
     .unwrap();
@@ -1026,7 +1030,7 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
         let expected = old
             .expires_at
             .min(old.created_at)
-            .min(transaction - ChronoDuration::hours(1));
+            .min(transaction - SignedDuration::from_hours(1));
         let actual = parse_instant(
             deadlines
                 .get(&mitigation_id.to_string())
@@ -1401,15 +1405,15 @@ async fn access_cookie_token_and_receipt(f: &Fixture) {
                 .expect("removed operator count");
         assert_eq!(count, 0, "{removed} must not survive");
     }
-    let (revoked_at_t, revoked_by_t): (Option<DateTime<Utc>>, Option<String>) =
+    let (revoked_at_t, revoked_by_t): (Option<jiff_sqlx::Timestamp>, Option<String>) =
         sqlx::query_as("SELECT revoked_at, revoked_by FROM public.api_tokens WHERE token_id = $1")
             .bind(token_revoked_id)
             .fetch_one(&f.t)
             .await
             .expect("shared revoked token");
-    assert_eq!(revoked_at_t, Some(revoked_at));
+    assert_eq!(revoked_at_t, Some(revoked_at.to_sqlx()));
     assert_eq!(revoked_by_t.as_deref(), Some("prefixdctl"));
-    let (target_revoked_at, target_revoked_by): (Option<DateTime<Utc>>, Option<String>) =
+    let (target_revoked_at, target_revoked_by): (Option<jiff_sqlx::Timestamp>, Option<String>) =
         sqlx::query_as("SELECT revoked_at, revoked_by FROM public.api_tokens WHERE token_id = $1")
             .bind(token_target_only_id)
             .fetch_one(&f.t)
@@ -1417,10 +1421,10 @@ async fn access_cookie_token_and_receipt(f: &Fixture) {
             .expect("target-only token");
     assert_eq!(
         target_revoked_at,
-        Some(parse_instant(&details["transaction_time"]))
+        Some(parse_instant(&details["transaction_time"]).to_sqlx())
     );
     assert_eq!(target_revoked_by.as_deref(), Some("prefixdctl"));
-    let live_revoked: (Option<DateTime<Utc>>,) =
+    let live_revoked: (Option<jiff_sqlx::Timestamp>,) =
         sqlx::query_as("SELECT revoked_at FROM public.api_tokens WHERE token_id = $1")
             .bind(token_live_id)
             .fetch_one(&f.t)

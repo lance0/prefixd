@@ -365,9 +365,9 @@ pub async fn list_operators(
             operator_id: op.operator_id,
             username: op.username,
             role: op.role.to_string(),
-            created_at: op.created_at.to_rfc3339(),
+            created_at: crate::time::rfc3339(op.created_at),
             created_by: op.created_by,
-            last_login_at: op.last_login_at.map(|t| t.to_rfc3339()),
+            last_login_at: op.last_login_at.map(crate::time::rfc3339),
         })
         .collect();
 
@@ -456,7 +456,7 @@ pub async fn create_operator(
             operator_id: operator.operator_id,
             username: operator.username,
             role: operator.role.to_string(),
-            created_at: operator.created_at.to_rfc3339(),
+            created_at: crate::time::rfc3339(operator.created_at),
             created_by: operator.created_by,
             last_login_at: None,
         }),

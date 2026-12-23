@@ -61,7 +61,7 @@ async fn detector(pool: &PgPool) -> Fixture {
 
 async fn ban(f: &Fixture, id: &str, victim: &str, ports: &[u16]) -> Vec<Uuid> {
     let input = serde_json::from_value(json!({
-        "event_id":id, "timestamp":Utc::now(), "source":SOURCE, "victim_ip":victim,
+        "event_id":id, "timestamp":Timestamp::now(), "source":SOURCE, "victim_ip":victim,
         "vector":"udp_amplification", "top_src_ports":ports, "pps":80000, "confidence":0.95
     }))
     .unwrap();
@@ -74,7 +74,7 @@ async fn ban(f: &Fixture, id: &str, victim: &str, ports: &[u16]) -> Vec<Uuid> {
 
 async fn unban(f: &Fixture) -> crate::error::Result<EventResponse> {
     let input = serde_json::from_value(json!({
-        "event_id":"end", "timestamp":Utc::now(), "source":SOURCE, "victim_ip":VICTIM,
+        "event_id":"end", "timestamp":Timestamp::now(), "source":SOURCE, "victim_ip":VICTIM,
         "vector":"unknown", "action":"unban"
     }))
     .unwrap();
@@ -171,8 +171,8 @@ async fn progress(f: &Fixture) {
     .expect("other mutations progress before releasing the unban");
 }
 
-async fn attack_end(pool: &PgPool) -> chrono::DateTime<Utc> {
-    let ends: Vec<chrono::DateTime<Utc>> = sqlx::query_scalar(
+async fn attack_end(pool: &PgPool) -> jiff::Timestamp {
+    let ends: Vec<jiff_sqlx::Timestamp> = sqlx::query_scalar(
         "SELECT ended_at FROM attack_ends JOIN events USING (event_id)
          WHERE external_event_id = 'start' AND ended_by = 'unban'",
     )
@@ -180,7 +180,7 @@ async fn attack_end(pool: &PgPool) -> chrono::DateTime<Utc> {
     .await
     .unwrap();
     assert_eq!(ends.len(), 1);
-    ends[0]
+    ends[0].to_jiff()
 }
 
 async fn blocked_read(table: &'static str, query: &str) {
@@ -385,7 +385,7 @@ async fn refusal_audit_is_bounded_and_does_not_block_other_writers() {
 
 async fn stored_unban_event(f: &Fixture, external_id: &str) -> Uuid {
     let input: AttackEventInput = serde_json::from_value(json!({
-        "event_id": external_id, "timestamp": Utc::now(), "source": SOURCE,
+        "event_id": external_id, "timestamp": Timestamp::now(), "source": SOURCE,
         "victim_ip": VICTIM, "vector": "unknown", "action": "unban"
     }))
     .unwrap();

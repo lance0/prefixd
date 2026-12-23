@@ -4353,7 +4353,7 @@ async fn configured_peers_decode_for_both_export_rpcs_without_session_observatio
         let evidence = crate::domain::BlackholeExportEvidence::from_read(
             &Ok(Some(peers)),
             None,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         let down = evidence.not_established_peers.unwrap();
         assert_eq!(down.len(), 1);
@@ -4397,7 +4397,7 @@ async fn selection_deferred_rows_decode_as_pending_and_are_never_committed() {
     let evidence = crate::domain::BlackholeExportEvidence::from_read(
         &Ok(Some(peers)),
         None,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     );
     assert_eq!(evidence.counts.committed, 0);
     assert_eq!(evidence.counts.pending, 2);

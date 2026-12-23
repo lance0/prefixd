@@ -664,7 +664,7 @@ impl Playbooks {
                 }
             }
             if let Some(cap) = config.max_lifetime_seconds
-                && validate_total_lifetime(chrono::Duration::seconds(ttl.into()), Some(cap))
+                && validate_total_lifetime(jiff::SignedDuration::from_secs(ttl.into()), Some(cap))
                     .is_err()
             {
                 report(format!("exceeds guardrails.max_lifetime_seconds {cap}"));

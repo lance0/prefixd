@@ -154,7 +154,7 @@ async fn late_add_after_missing_delete_is_reported_once_without_mutation() {
                 .is_err()
         );
         if expired {
-            m.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            m.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             repo.update_mitigation(&m).await.unwrap();
         }
         let request = request_withdrawal(
@@ -281,7 +281,7 @@ async fn late_add_rejects_insufficient_proof() {
         let mut request =
             WithdrawalRequest::new(&m, false, "operator", "alice", "test".into(), true).unwrap();
         request.target_id = Some(binding.target_id());
-        request.completed_at = Some(chrono::Utc::now());
+        request.completed_at = Some(jiff::Timestamp::now());
         m.withdraw(None);
         match case {
             "foreign pop" => request.pop = "other".into(),
@@ -367,7 +367,7 @@ async fn seed_history(
     let mut request =
         WithdrawalRequest::new(&old, false, "operator", "alice", "test".into(), true).unwrap();
     request.target_id = Some(binding.target_id());
-    request.completed_at = Some(chrono::Utc::now());
+    request.completed_at = Some(jiff::Timestamp::now());
     old.withdraw(None);
     repo.insert_mitigation(&old).await.unwrap();
     repo.insert_withdrawal_for_test(request);

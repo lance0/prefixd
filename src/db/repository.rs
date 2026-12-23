@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use serde::Serialize;
 use sqlx::{Connection as _, FromRow, PgConnection, PgPool, Row};
 use std::sync::Arc;
@@ -31,6 +32,22 @@ pub(crate) const EXPIRY_BATCH: i64 = 10_000;
 /// The ends of attacks in one transaction. One pass stores this many that reached
 /// their maximum age.
 pub(crate) const ATTACK_END_BATCH: i64 = 1_000;
+
+/// `event_timestamp` of an event, which a detector chooses. PostgreSQL holds later
+/// times than `Timestamp`, and one that does not decode would fail its whole page.
+/// A stored later time, which only an earlier version accepted, reads as this one.
+macro_rules! event_time_sql {
+    () => {
+        concat!("LEAST(event_timestamp, '", latest_event_time!(), "')")
+    };
+}
+
+/// `Timestamp::MAX` in PostgreSQL's microseconds.
+macro_rules! latest_event_time {
+    () => {
+        "9999-12-30T22:00:00.999999Z"
+    };
+}
 
 /// A rule `m` that is active, before its deadline at the bound time and without
 /// a pending withdrawal, whether or not the expiry check has run (ADR 045).
@@ -268,7 +285,7 @@ WHERE m.status IN ('active', 'escalated')
 "#;
 
 /// Window for `max_new_per_minute`: rows created at the POP, whatever their status now.
-pub(super) const NEW_MITIGATION_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+pub(super) const NEW_MITIGATION_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 /// Only an initial withdrawal transaction can leave recording uncertain. Its
 /// COMMIT step checks the fence before dispatch, so a driver error there is a
@@ -308,14 +325,14 @@ struct MitigationWithPendingRow {
 impl<'r> FromRow<'r, sqlx::postgres::PgRow> for MitigationWithPendingRow {
     fn from_row(row: &'r sqlx::postgres::PgRow) -> std::result::Result<Self, sqlx::Error> {
         let mitigation = <MitigationRow as FromRow<'r, sqlx::postgres::PgRow>>::from_row(row)?;
-        let requested_at: Option<DateTime<Utc>> = row.try_get("pending_requested_at")?;
+        let requested_at: Option<jiff_sqlx::Timestamp> = row.try_get("pending_requested_at")?;
         let operation_id: Option<Uuid> = row.try_get("pending_operation_id")?;
         let actor: Option<String> = row.try_get("pending_actor")?;
         let reason: Option<String> = row.try_get("pending_reason")?;
         let withdrawal_pending = match (requested_at, operation_id, actor, reason) {
             (Some(requested_at), Some(operation_id), Some(actor), Some(reason)) => {
                 Some(PendingWithdrawal {
-                    requested_at,
+                    requested_at: requested_at.to_jiff(),
                     operation_id,
                     actor,
                     reason,
@@ -333,7 +350,8 @@ impl<'r> FromRow<'r, sqlx::postgres::PgRow> for MitigationWithPendingRow {
 #[derive(Debug, FromRow)]
 struct AuditRow {
     audit_id: Uuid,
-    timestamp: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    timestamp: Timestamp,
     schema_version: i32,
     actor_type: String,
     actor_id: Option<String>,
@@ -349,9 +367,12 @@ struct OperationsIncidentRow {
     incident_id: Uuid,
     pop: String,
     causes: Vec<String>,
-    opened_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    resolved_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    opened_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    updated_at: Timestamp,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    resolved_at: Option<Timestamp>,
 }
 
 impl From<OperationsIncidentRow> for OperationsIncident {
@@ -617,8 +638,8 @@ impl Repository {
         external_id: &str,
     ) -> Result<Option<AttackEvent>> {
         Ok(sqlx::query_as::<_, AttackEvent>(
-            r#"
-            SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
+            concat!(r#"
+            SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                    action,
                    -- Only version 2 reserved _prefixd for controller metadata.
@@ -630,7 +651,7 @@ impl Repository {
             ORDER BY ingested_at DESC, event_id DESC
             LIMIT 1
             FOR UPDATE
-            "#,
+            "#),
         )
         .bind(source)
         .bind(external_id)
@@ -1080,8 +1101,8 @@ impl Repository {
         .bind(event.event_id)
         .bind(&event.external_event_id)
         .bind(&event.source)
-        .bind(event.event_timestamp)
-        .bind(event.ingested_at)
+        .bind(event.event_timestamp.to_sqlx())
+        .bind(event.ingested_at.to_sqlx())
         .bind(&event.victim_ip)
         .bind(&event.vector)
         .bind(event.protocol)
@@ -1126,12 +1147,12 @@ impl Repository {
         .bind(&request.pop)
         .bind(&request.nlri_hash)
         .bind(&request.rule_json)
-        .bind(request.mitigation_updated_at)
+        .bind(request.mitigation_updated_at.to_sqlx())
         .bind(&request.terminal_status)
         .bind(&request.actor_type)
         .bind(&request.actor)
         .bind(&request.reason)
-        .bind(request.requested_at)
+        .bind(request.requested_at.to_sqlx())
         .bind(request.speaker_delete_required)
         .bind(request.target_id)
         .bind(&request.rule_kind)
@@ -1196,16 +1217,16 @@ impl Repository {
         .bind(m.mitigation_id)
         .bind(&m.scope_hash)
         .bind(m.status.as_str())
-        .bind(m.updated_at)
-        .bind(m.expires_at)
-        .bind(m.withdrawn_at)
+        .bind(m.updated_at.to_sqlx())
+        .bind(m.expires_at.to_sqlx())
+        .bind(m.withdrawn_at.map(ToSqlx::to_sqlx))
         .bind(m.last_event_id)
         .bind(&match_json)
         .bind(m.action_type.as_str())
         .bind(&action_params_json)
         .bind(&m.reason)
         .bind(&m.rejection_reason)
-        .bind(m.unban_hold_until)
+        .bind(m.unban_hold_until.map(ToSqlx::to_sqlx))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.operation_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.event_id))
         .bind(
@@ -1228,7 +1249,11 @@ impl Repository {
                 .as_ref()
                 .map(|deferred| deferred.reason.as_str()),
         )
-        .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at))
+        .bind(
+            m.deferred_by
+                .as_ref()
+                .map(|deferred| deferred.deferred_at.to_sqlx()),
+        )
         .execute(connection)
         .await?;
         Ok(())
@@ -1607,10 +1632,10 @@ impl Repository {
         .bind(m.action_type.as_str())
         .bind(&action_params_json)
         .bind(m.status.as_str())
-        .bind(m.created_at)
-        .bind(m.updated_at)
-        .bind(m.expires_at)
-        .bind(m.withdrawn_at)
+        .bind(m.created_at.to_sqlx())
+        .bind(m.updated_at.to_sqlx())
+        .bind(m.expires_at.to_sqlx())
+        .bind(m.withdrawn_at.map(ToSqlx::to_sqlx))
         .bind(m.triggering_event_id)
         .bind(m.last_event_id)
         .bind(m.escalated_from_id)
@@ -1618,14 +1643,14 @@ impl Repository {
         .bind(&m.rejection_reason)
         .bind(m.signal_group_id)
         .bind(m.origin_mode.map(crate::config::OperationMode::as_str))
-        .bind(m.unban_hold_until)
+        .bind(m.unban_hold_until.map(ToSqlx::to_sqlx))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.operation_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.event_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.source.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.actor_type.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.actor.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.reason.as_str()))
-        .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at))
+        .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at.to_sqlx()))
         .bind(m.policy_decision.as_ref().map(sqlx::types::Json))
         .execute(connection)
         .await?;
@@ -1762,9 +1787,9 @@ impl Repository {
         .bind(token.scope.as_str())
         .bind(token.source.as_deref())
         .bind(token.pop.as_deref())
-        .bind(token.created_at)
+        .bind(token.created_at.to_sqlx())
         .bind(&token.created_by)
-        .bind(token.expires_at)
+        .bind(token.expires_at.map(ToSqlx::to_sqlx))
         .execute(&mut **tx)
         .await?
         .rows_affected()
@@ -1794,7 +1819,7 @@ impl Repository {
             "#,
         )
         .bind(entry.audit_id)
-        .bind(entry.timestamp)
+        .bind(entry.timestamp.to_sqlx())
         .bind(entry.schema_version as i32)
         .bind(format!("{:?}", entry.actor_type).to_lowercase())
         .bind(&entry.actor_id)
@@ -1818,7 +1843,7 @@ impl Repository {
             "SELECT (SELECT COUNT(*) FROM mitigations WHERE pop = $1 AND created_at > $2) + (SELECT COUNT(*) FROM scrubber_diversions WHERE pop=$1 AND created_at>$2)",
         )
         .bind(pop)
-        .bind(Utc::now() - NEW_MITIGATION_WINDOW)
+        .bind((Timestamp::now() - NEW_MITIGATION_WINDOW).to_sqlx())
         .fetch_one(connection)
         .await?;
         check_new_mitigation_rate(u32::try_from(count).unwrap_or(u32::MAX), max)
@@ -1838,7 +1863,7 @@ impl Repository {
             "#,
         )
         .bind(prefix)
-        .bind(Utc::now())
+        .bind(Timestamp::now().to_sqlx())
         .bind(added_by)
         .bind(reason)
         .execute(connection)
@@ -1853,7 +1878,7 @@ impl Repository {
         tx: &mut PgConnection,
         prefixes: &[String],
     ) -> sqlx::Result<()> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         sqlx::query(concat!(
             "INSERT INTO attack_ends (event_id, ended_at, ended_by)
              SELECT e.event_id, $2, 'safelist' FROM events e
@@ -1864,8 +1889,8 @@ impl Repository {
                             AND prefixd_victim_inet(e.victim_ip) && prefix::inet)"
         ))
         .bind(prefixes)
-        .bind(now)
-        .bind(now - MAX_ATTACK_AGE)
+        .bind(now.to_sqlx())
+        .bind((now - MAX_ATTACK_AGE).to_sqlx())
         .execute(tx)
         .await?;
         Ok(())
@@ -1891,8 +1916,8 @@ impl Repository {
         ))
         .bind(&unban.pop)
         .bind(&unban.source)
-        .bind(unban.at)
-        .bind(unban.at - MAX_ATTACK_AGE)
+        .bind(unban.at.to_sqlx())
+        .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
         .bind(&unban.victim_ip)
         .bind(&unban.episode)
         .bind(unban.vectors())
@@ -1996,7 +2021,7 @@ impl RepositoryTrait for Repository {
                 .bind(&intent.pop).bind(&profile.id).fetch_one(&mut *tx).await?;
             check_room("scrubber_profile", u32::try_from(active).unwrap_or(u32::MAX), rules, profile.max_active)?;
             let new: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrubber_diversions WHERE pop=$1 AND profile_id=$2 AND created_at>$3")
-                .bind(&intent.pop).bind(&profile.id).bind(Utc::now()-NEW_MITIGATION_WINDOW).fetch_one(&mut *tx).await?;
+                .bind(&intent.pop).bind(&profile.id).bind((Timestamp::now()-NEW_MITIGATION_WINDOW).to_sqlx()).fetch_one(&mut *tx).await?;
             check_new_mitigation_rate(u32::try_from(new).unwrap_or(u32::MAX), profile.max_new_per_minute)?;
             for (scope, limit) in [("customer",quotas.max_active_per_customer),("pop",quotas.max_active_per_pop),("global",quotas.max_active_global)] {
                 let count: i64 = sqlx::query_scalar(active_flowspec_scope_count_sql!())
@@ -2011,7 +2036,7 @@ impl RepositoryTrait for Repository {
             if let Some(leg) = &mut intent.return_rule { leg.revision = intent.rule.revision; }
             intent.validate()?;
             sqlx::query("INSERT INTO scrubber_diversions(id,pop,victim,customer_id,profile_id,profile_revision,admission_revision,status,created_at,snapshot_json) VALUES($1,$2,$3::inet,$4,$5,$6,$7,$8,$9,$10)")
-                .bind(intent.id).bind(&intent.pop).bind(intent.victim()).bind(&intent.customer_id).bind(&intent.profile.id).bind(&intent.profile.revision).bind(revision).bind(intent.status.as_str()).bind(intent.created_at).bind(serde_json::to_string(&intent)?).execute(&mut *tx).await?;
+                .bind(intent.id).bind(&intent.pop).bind(intent.victim()).bind(&intent.customer_id).bind(&intent.profile.id).bind(&intent.profile.revision).bind(revision).bind(intent.status.as_str()).bind(intent.created_at.to_sqlx()).bind(serde_json::to_string(&intent)?).execute(&mut *tx).await?;
             Self::insert_audit_on(&mut tx,&intent.audit("scrubber_admit")).await?;
             Ok::<_,PrefixdError>((tx,intent))
         }).await?;
@@ -2195,7 +2220,7 @@ impl RepositoryTrait for Repository {
                 serde_json::json!({"pop": pop, "attached_withdrawals": attached}),
             );
             sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, 'system', $3, $4, $5, $6, $7)")
-                .bind(entry.audit_id).bind(entry.timestamp).bind(entry.actor_id).bind(entry.action)
+                .bind(entry.audit_id).bind(entry.timestamp.to_sqlx()).bind(entry.actor_id).bind(entry.action)
                 .bind(entry.target_type).bind(entry.target_id).bind(serde_json::to_string(&entry.details)?)
                 .execute(&mut *tx).await?;
         }
@@ -2227,7 +2252,7 @@ impl RepositoryTrait for Repository {
         if tagged > 0 {
             let entry = unknown_origin_audit(pop, mode, tagged);
             sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, 'system', $3, $4, $5, $6, $7)")
-                .bind(entry.audit_id).bind(entry.timestamp).bind(entry.actor_id).bind(entry.action)
+                .bind(entry.audit_id).bind(entry.timestamp.to_sqlx()).bind(entry.actor_id).bind(entry.action)
                 .bind(entry.target_type).bind(entry.target_id).bind(serde_json::to_string(&entry.details)?)
                 .execute(&mut *tx).await?;
         }
@@ -2292,7 +2317,7 @@ impl RepositoryTrait for Repository {
             .collect();
         // Unfenced fixtures use this helper; the ingest path passes its guard.
         match self
-            .begin_unban_plan(event, pop, targets, &[], &ids, Utc::now(), None, None)
+            .begin_unban_plan(event, pop, targets, &[], &ids, Timestamp::now(), None, None)
             .await?
         {
             crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
@@ -2314,7 +2339,7 @@ impl RepositoryTrait for Repository {
         targets: &[crate::domain::PreparedDetectorWithdrawal],
         deferrals: &[crate::domain::PreparedDetectorDeferral],
         target_ids: &[Uuid],
-        now: DateTime<Utc>,
+        now: Timestamp,
         guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
         ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
@@ -2482,16 +2507,16 @@ impl RepositoryTrait for Repository {
                 RETURNING *"#,
             )
             .bind(deferral.mitigation_id)
-            .bind(deferral.hold_until)
-            .bind(now)
+            .bind(deferral.hold_until.to_sqlx())
+            .bind(now.to_sqlx())
             .bind(deferral.deferred.operation_id)
             .bind(deferral.deferred.event_id)
             .bind(&deferral.deferred.source)
             .bind(&deferral.deferred.actor_type)
             .bind(&deferral.deferred.actor)
             .bind(&deferral.deferred.reason)
-            .bind(deferral.deferred.deferred_at)
-            .bind(deferral.expected.updated_at)
+            .bind(deferral.deferred.deferred_at.to_sqlx())
+            .bind(deferral.expected.updated_at.to_sqlx())
             .bind(&deferral.expected.pop)
             .fetch_optional(&mut *tx)
             .await?
@@ -2632,7 +2657,7 @@ impl RepositoryTrait for Repository {
                     .bind(&event.external_event_id)
                     .bind(pop)
                     .bind(&event.victim_ip)
-                    .bind(event.ingested_at)
+                    .bind(event.ingested_at.to_sqlx())
                     .fetch_optional(&mut *tx)
                     .await?;
                     // A different or absent unban ID can only have ended a
@@ -2880,8 +2905,8 @@ impl RepositoryTrait for Repository {
     ) -> Result<Vec<AttackEvent>> {
         let params = &filters.pagination;
         let events = sqlx::query_as::<_, AttackEvent>(
-            r#"
-            SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
+            concat!(r#"
+            SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                    action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
@@ -2896,12 +2921,12 @@ impl RepositoryTrait for Repository {
                    ELSE 'not_recorded' END = ANY($9))
               AND ($11::uuid[] IS NULL OR event_id = ANY($11))
             ORDER BY ingested_at DESC, event_id DESC LIMIT $1
-            "#,
+            "#),
         )
         .bind(params.limit as i64)
-        .bind(params.cursor.map(|c| c.timestamp))
-        .bind(params.start)
-        .bind(params.end)
+        .bind(params.cursor.map(|c| c.timestamp.to_sqlx()))
+        .bind(params.start.map(ToSqlx::to_sqlx))
+        .bind(params.end.map(ToSqlx::to_sqlx))
         .bind(params.cursor.map(|c| c.id))
         .bind(filters.source.as_deref())
         .bind(filters.vector.as_deref())
@@ -2922,9 +2947,9 @@ impl RepositoryTrait for Repository {
 
     async fn reported_rates(
         &self,
-        first: DateTime<Utc>,
-        now: DateTime<Utc>,
-        step: chrono::TimeDelta,
+        first: Timestamp,
+        now: Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<Vec<crate::domain::StepRates>> {
         let mut connection = self.bounded_read_connection().await?;
         Ok(sqlx::query_as(
@@ -2938,9 +2963,9 @@ impl RepositoryTrait for Repository {
                AND (action = 'unban' OR (action = 'ban' AND coalesce(bps, pps) IS NOT NULL))
              GROUP BY 1, 2, 3, 4",
         )
-        .bind(first)
-        .bind(now)
-        .bind(step)
+        .bind(first.to_sqlx())
+        .bind(now.to_sqlx())
+        .bind(step.unsigned_abs())
         .fetch_all(&mut *connection)
         .await?)
     }
@@ -2994,7 +3019,7 @@ impl RepositoryTrait for Repository {
         &self,
         pop: &str,
         scope: AttackScope<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<crate::domain::AttackRow>> {
         macro_rules! attacks {
             ($end:literal, $join:expr, $filter:expr) => {
@@ -3029,16 +3054,16 @@ impl RepositoryTrait for Repository {
                     open_attack_sql!("$3")
                 ))
                 .bind(pop)
-                .bind(now)
-                .bind(time),
+                .bind(now.to_sqlx())
+                .bind(time.to_sqlx()),
                 AttackScope::OpenOf(time, sources) => sqlx::query_as(attacks!(
                     "NULL::timestamptz AS ended_at, NULL AS ended_by",
                     "",
                     concat!(open_attack_sql!("$3"), " AND e.source = ANY($4)")
                 ))
                 .bind(pop)
-                .bind(now)
-                .bind(time)
+                .bind(now.to_sqlx())
+                .bind(time.to_sqlx())
                 .bind(sources),
                 AttackScope::Events(ids) => sqlx::query_as(attacks!(
                     "ended.at AS ended_at, ended.cause AS ended_by",
@@ -3054,7 +3079,7 @@ impl RepositoryTrait for Repository {
                     "e.attack_mode IS NOT NULL AND e.event_id = ANY($3)"
                 ))
                 .bind(pop)
-                .bind(now)
+                .bind(now.to_sqlx())
                 .bind(ids),
             };
             Ok(query.fetch_all(&mut *connection).await?)
@@ -3081,7 +3106,11 @@ impl RepositoryTrait for Repository {
                         .map(|(_, end, _)| end.as_str())
                         .collect::<Vec<_>>(),
                 )
-                .bind(ends.iter().map(|(_, _, at)| *at).collect::<Vec<_>>())
+                .bind(
+                    ends.iter()
+                        .map(|(_, _, at)| at.to_sqlx())
+                        .collect::<Vec<_>>(),
+                )
                 .execute(tx)
                 .await?;
                 Ok(())
@@ -3094,8 +3123,8 @@ impl RepositoryTrait for Repository {
     async fn end_aged_attacks(
         &self,
         pop: &str,
-        max_age: chrono::TimeDelta,
-        now: DateTime<Utc>,
+        max_age: jiff::SignedDuration,
+        now: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         self.incident_write(fence, None, async |tx| {
@@ -3107,9 +3136,9 @@ impl RepositoryTrait for Repository {
                 " AND e.ban_admission_pop = $1 AND e.ingested_at <= $3 LIMIT $5"
             ))
             .bind(pop)
-            .bind(max_age)
-            .bind(now - max_age)
-            .bind(now - MAX_ATTACK_AGE)
+            .bind(max_age.unsigned_abs())
+            .bind((now - max_age).to_sqlx())
+            .bind((now - MAX_ATTACK_AGE).to_sqlx())
             .bind(ATTACK_END_BATCH)
             .execute(tx)
             .await?;
@@ -3122,8 +3151,8 @@ impl RepositoryTrait for Repository {
         &self,
         pop: &str,
         policy: &crate::domain::AttackPolicy,
-        since: DateTime<Utc>,
-        now: DateTime<Utc>,
+        since: Timestamp,
+        now: Timestamp,
         limit: u32,
     ) -> Result<(u64, Vec<crate::domain::LostRule>)> {
         #[derive(sqlx::FromRow)]
@@ -3131,8 +3160,10 @@ impl RepositoryTrait for Repository {
             attack_event_id: Uuid,
             attack_source: String,
             attack_vector: String,
-            opened_at: DateTime<Utc>,
-            rule_ended_at: DateTime<Utc>,
+            #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+            opened_at: Timestamp,
+            #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+            rule_ended_at: Timestamp,
             total: i64,
             #[sqlx(flatten)]
             rule: MitigationRow,
@@ -3159,9 +3190,9 @@ impl RepositoryTrait for Repository {
             ))
             .bind(pop)
             .bind(policy.mode.as_str())
-            .bind(now - policy.max_age)
-            .bind(since)
-            .bind(now)
+            .bind((now - policy.max_age).to_sqlx())
+            .bind(since.to_sqlx())
+            .bind(now.to_sqlx())
             .bind(i64::from(limit))
             .bind(policy.sources.iter().collect::<Vec<_>>())
             .fetch_all(&mut *connection)
@@ -3247,7 +3278,7 @@ impl RepositoryTrait for Repository {
             self.limit_transaction(&mut tx, 1000, 3000).await?;
             let pop = scope.pop;
             // The first statement takes the snapshot.
-            let read_at = Utc::now();
+            let read_at = Timestamp::now();
             let pending = sqlx::query_as::<_, WithdrawalRequest>(PENDING_WITHDRAWALS)
                 .bind(pop)
                 .fetch_all(&mut *tx)
@@ -3286,7 +3317,7 @@ impl RepositoryTrait for Repository {
                       + (SELECT COUNT(*) FROM scrubber_diversions WHERE pop = $1 AND created_at > $2)",
             )
             .bind(pop)
-            .bind(read_at - NEW_MITIGATION_WINDOW)
+            .bind((read_at - NEW_MITIGATION_WINDOW).to_sqlx())
             .bind(scope.event_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -3395,7 +3426,7 @@ impl RepositoryTrait for Repository {
                 .bind(&unban.pop)
                 .bind(&unban.source)
                 .bind(&unban.victim_ip)
-                .bind(unban.at)
+                .bind(unban.at.to_sqlx())
                 .bind(unban.vectors())
                 .bind(&unban.episode)
                 .bind(unban.outgoing)
@@ -3410,7 +3441,7 @@ impl RepositoryTrait for Repository {
     async fn prune_observed_rules(
         &self,
         pop: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<u64> {
         let (tx, removed) = self
@@ -3423,7 +3454,7 @@ impl RepositoryTrait for Repository {
                 )
                 .bind(pop)
                 .bind(crate::domain::OBSERVED_BATCH)
-                .bind(cutoff)
+                .bind(cutoff.to_sqlx())
                 .execute(&mut *tx)
                 .await?
                 .rows_affected())
@@ -3436,19 +3467,19 @@ impl RepositoryTrait for Repository {
     async fn observed_totals(
         &self,
         pop: &str,
-        start: chrono::DateTime<chrono::Utc>,
-        end: chrono::DateTime<chrono::Utc>,
+        start: jiff::Timestamp,
+        end: jiff::Timestamp,
         playbook: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         observing: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::domain::ObservedTotals> {
         let mut connection = self.bounded_read_connection().await?;
         let totals: sqlx::types::Json<_> = sqlx::query_scalar(include_str!("observed_totals.sql"))
             .bind(pop)
-            .bind(start)
-            .bind(end)
+            .bind(start.to_sqlx())
+            .bind(end.to_sqlx())
             .bind(playbook)
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(sqlx::types::Json(observing))
             .fetch_one(&mut *connection)
             .await?;
@@ -3461,7 +3492,8 @@ impl RepositoryTrait for Repository {
     ) -> Result<super::ObservedPage> {
         let mut connection = self.bounded_read_connection().await?;
         // One statement, so both parts come from one snapshot.
-        let (oldest_kept, rows): (_, sqlx::types::Json<_>) = sqlx::query_as(
+        type Page<T> = (Option<jiff_sqlx::Timestamp>, sqlx::types::Json<T>);
+        let (oldest_kept, rows): Page<_> = sqlx::query_as(
             r#"
             SELECT (SELECT observed_at FROM observed_rules WHERE pop = $1
                     ORDER BY sequence LIMIT 1),
@@ -3480,8 +3512,8 @@ impl RepositoryTrait for Repository {
         .bind(&filters.pop)
         .bind(filters.limit as i64)
         .bind(filters.before)
-        .bind(filters.start)
-        .bind(filters.end)
+        .bind(filters.start.map(ToSqlx::to_sqlx))
+        .bind(filters.end.map(ToSqlx::to_sqlx))
         .bind(&filters.playbook)
         .bind(filters.event_id)
         .bind(filters.result.map(crate::domain::ObservedResult::as_str))
@@ -3489,7 +3521,7 @@ impl RepositoryTrait for Repository {
         .await?;
         Ok(super::ObservedPage {
             rows: rows.0,
-            oldest_kept,
+            oldest_kept: oldest_kept.map(jiff_sqlx::Timestamp::to_jiff),
         })
     }
 
@@ -3527,18 +3559,18 @@ impl RepositoryTrait for Repository {
         };
         if let Some(cursor) = params.cursor {
             condition(&mut query, "(timestamp, audit_id) < (");
-            query.push_bind(cursor.timestamp);
+            query.push_bind(cursor.timestamp.to_sqlx());
             query.push(", ");
             query.push_bind(cursor.id);
             query.push(")");
         }
         if let Some(start) = params.start {
             condition(&mut query, "timestamp >= ");
-            query.push_bind(start);
+            query.push_bind(start.to_sqlx());
         }
         if let Some(end) = params.end {
             condition(&mut query, "timestamp < ");
-            query.push_bind(end);
+            query.push_bind(end.to_sqlx());
         }
         if let Some(target_type) = filters.target_type.as_deref() {
             condition(&mut query, "target_type = ");
@@ -3676,8 +3708,8 @@ impl RepositoryTrait for Repository {
                         ))
                         .bind(&request.pop)
                         .bind(request.mitigation_id)
-                        .bind(request.requested_at)
-                        .bind(request.requested_at - MAX_ATTACK_AGE)
+                        .bind(request.requested_at.to_sqlx())
+                        .bind((request.requested_at - MAX_ATTACK_AGE).to_sqlx())
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -3968,7 +4000,7 @@ impl RepositoryTrait for Repository {
     async fn delete_resolved_operations_incidents(
         &self,
         pop: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         limit: i64,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -3982,7 +4014,7 @@ impl RepositoryTrait for Repository {
                  )",
             )
             .bind(pop)
-            .bind(cutoff)
+            .bind(cutoff.to_sqlx())
             .bind(limit.max(0))
             .execute(&mut *tx)
             .await?
@@ -4020,7 +4052,7 @@ impl RepositoryTrait for Repository {
             let Some(pending) = pending else {
                 return Ok(None);
             };
-            let now = Utc::now();
+            let now = Timestamp::now();
             let row = sqlx::query_as::<_, MitigationRow>(
                 r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
                     reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
@@ -4028,9 +4060,9 @@ impl RepositoryTrait for Repository {
                      AND status IN ('active', 'escalated') RETURNING *"#,
             )
             .bind(pending.mitigation_id)
-            .bind(pending.mitigation_updated_at)
+            .bind(pending.mitigation_updated_at.to_sqlx())
             .bind(&pending.terminal_status)
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(&pending.reason)
             .bind(&pending.pop)
             .fetch_optional(&mut *transaction)
@@ -4039,13 +4071,13 @@ impl RepositoryTrait for Repository {
             let mitigation = Mitigation::from_row(row)?;
             sqlx::query("UPDATE withdrawal_requests SET completed_at = $2 WHERE operation_id = $1")
                 .bind(pending.operation_id)
-                .bind(now)
+                .bind(now.to_sqlx())
                 .execute(&mut *transaction)
                 .await?;
             let entry = pending.audit_entry(&mitigation);
             sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
                 .bind(entry.audit_id)
-                .bind(entry.timestamp)
+                .bind(entry.timestamp.to_sqlx())
                 .bind(&pending.actor_type)
                 .bind(&entry.actor_id)
                 .bind(&entry.action)
@@ -4266,7 +4298,7 @@ impl RepositoryTrait for Repository {
                             "SELECT $1::timestamptz <= clock_timestamp()
                                  OR EXISTS (SELECT 1 FROM safelist WHERE $2::inet && prefix::inet)",
                         )
-                        .bind(current.expires_at)
+                        .bind(current.expires_at.to_sqlx())
                         .bind(&current.match_criteria.dst_prefix)
                         .fetch_one(&mut *tx)
                         .await?;
@@ -4350,8 +4382,9 @@ impl RepositoryTrait for Repository {
             let current = Mitigation::from_row(row)?;
             // now() is the transaction-start clock and would revive a rule that
             // expired while SELECT FOR UPDATE waited. Read the clock afterwards.
-            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            let now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx).await?;
+            let now = now.to_jiff();
             request.validate_current(&current, now)?;
             let protection_prefix = if current.match_criteria.dst_prefix.is_empty() {
                 current.match_criteria.src_prefix.as_deref().ok_or_else(|| PrefixdError::InvalidRequest("source-only rule has no source prefix".into()))?
@@ -4394,7 +4427,7 @@ impl RepositoryTrait for Repository {
                   AND NOT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)
                   AND NOT EXISTS (SELECT 1 FROM safelist WHERE $6::inet && prefix::inet)
                 RETURNING m.*"#,
-            ).bind(current.mitigation_id).bind(current.updated_at).bind(current.expires_at)
+            ).bind(current.mitigation_id).bind(current.updated_at.to_sqlx()).bind(current.expires_at.to_sqlx())
                 .bind(f64::from(request.ttl_seconds)).bind(&current.pop)
                 .bind(&protection_prefix)
                 .fetch_optional(&mut *tx).await?;
@@ -4426,7 +4459,7 @@ impl RepositoryTrait for Repository {
             // original live authorization elapsed or deletion/safety changed.
             let (eligible, safelisted): (bool, bool) = sqlx::query_as(
                 "SELECT $1::timestamptz > clock_timestamp() AND NOT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $2 AND completed_at IS NULL), EXISTS (SELECT 1 FROM safelist WHERE $3::inet && prefix::inet)",
-            ).bind(request.expected.expires_at).bind(updated.mitigation_id)
+            ).bind(request.expected.expires_at.to_sqlx()).bind(updated.mitigation_id)
                 .bind(&protection_prefix).fetch_one(&mut *tx).await?;
             if !eligible {
                 return Err(PrefixdError::conflict(
@@ -4668,9 +4701,9 @@ impl RepositoryTrait for Repository {
         .bind(status_strings.as_deref())  // $1
         .bind(customer_id)                 // $2
         .bind(victim_ip)                   // $3
-        .bind(params.cursor.map(|cursor| cursor.created_at)) // $4
-        .bind(params.start)                // $5
-        .bind(params.end)                  // $6
+        .bind(params.cursor.map(|cursor| cursor.created_at.to_sqlx())) // $4
+        .bind(params.start.map(ToSqlx::to_sqlx))                // $5
+        .bind(params.end.map(ToSqlx::to_sqlx))                  // $6
         .bind(acknowledged)                // $7
         .bind(params.limit as i64)         // $8
         .bind(params.cursor.map(|cursor| cursor.mitigation_id)) // $9
@@ -4697,7 +4730,7 @@ impl RepositoryTrait for Repository {
     }
 
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let rows: Vec<(Uuid,)> = sqlx::query_as(
             r#"
             UPDATE mitigations
@@ -4708,7 +4741,7 @@ impl RepositoryTrait for Repository {
             RETURNING mitigation_id
             "#,
         )
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(operator_id)
         .bind(ids)
         .fetch_all(&self.pool)
@@ -4865,18 +4898,15 @@ impl RepositoryTrait for Repository {
     }
 
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>> {
-        self.expired_mitigation_inventory(None, Utc::now()).await
+        self.expired_mitigation_inventory(None, Timestamp::now())
+            .await
     }
 
-    async fn due_mitigations(
-        &self,
-        pop: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<Mitigation>> {
+    async fn due_mitigations(&self, pop: Option<&str>, now: Timestamp) -> Result<Vec<Mitigation>> {
         self.read_phase("due_mitigations", async |db| {
             let mut connection = db.bounded_read_connection().await?;
             let rows = sqlx::query_as::<_, MitigationRow>(DUE_MITIGATIONS_SQL)
-                .bind(now)
+                .bind(now.to_sqlx())
                 .bind(pop)
                 .fetch_all(&mut *connection)
                 .await?;
@@ -4888,7 +4918,7 @@ impl RepositoryTrait for Repository {
     async fn expired_mitigation_inventory(
         &self,
         pop: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<Mitigation>> {
         self.read_phase("expired_mitigation_inventory", async |db| {
             let rows = sqlx::query_as::<_, MitigationRow>(
@@ -4906,7 +4936,7 @@ impl RepositoryTrait for Repository {
               AND ($2::text IS NULL OR pop = $2)
             "#,
             )
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(pop)
             .fetch_all(&mut *db.bounded_read_connection().await?)
             .await?;
@@ -5158,13 +5188,13 @@ impl RepositoryTrait for Repository {
     // IP history
     async fn list_events_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<AttackEvent>> {
         let events = sqlx::query_as::<_, AttackEvent>(
-            r#"
-            SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
+            concat!(r#"
+            SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                    action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events WHERE prefixd_victim_inet(victim_ip) = ANY($1::inet[])
             ORDER BY ingested_at DESC LIMIT $2
-            "#,
+            "#),
         )
         .bind(crate::domain::victim_lookup_keys(ip))
         .bind(limit as i64)
@@ -5614,7 +5644,7 @@ impl RepositoryTrait for Repository {
         session_id: &str,
         idle: std::time::Duration,
         step: std::time::Duration,
-        cap: DateTime<Utc>,
+        cap: Timestamp,
     ) -> Result<Option<i64>> {
         // An UPDATE never inserts: a session that logout, a sign-in or cleanup
         // deleted stays deleted, and one past its expiry is not revived. It
@@ -5639,7 +5669,7 @@ impl RepositoryTrait for Repository {
                 .bind(session_id)
                 .bind(idle.as_secs_f64())
                 .bind(step.as_secs_f64())
-                .bind(cap)
+                .bind(cap.to_sqlx())
                 .fetch_optional(conn)
                 .await
             })
@@ -5740,7 +5770,7 @@ impl RepositoryTrait for Repository {
     async fn api_token_expiry_counts(
         &self,
         pop: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<super::TokenExpiryCounts> {
         use super::TokenExpiryCounts;
         self.read_phase("api_token_expiry_counts", async |db| {
@@ -5758,9 +5788,9 @@ impl RepositoryTrait for Repository {
                    GROUP BY scope"#,
             )
             .bind(pop)
-            .bind(now)
-            .bind(now - TokenExpiryCounts::WINDOW)
-            .bind(now + TokenExpiryCounts::WINDOW)
+            .bind(now.to_sqlx())
+            .bind((now - TokenExpiryCounts::WINDOW).to_sqlx())
+            .bind((now + TokenExpiryCounts::WINDOW).to_sqlx())
             .fetch_all(&mut *connection)
             .await?;
             let mut counts = TokenExpiryCounts::default();
@@ -5782,7 +5812,7 @@ impl RepositoryTrait for Repository {
         &self,
         name: &str,
         revoked_by: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>> {
         let mut tx = self.begin_startup_or_access_write().await?;
@@ -5793,7 +5823,7 @@ impl RepositoryTrait for Repository {
             api_token_columns!()
         ))
         .bind(name)
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(revoked_by)
         .fetch_optional(&mut *tx)
         .await?;
@@ -5820,8 +5850,8 @@ impl RepositoryTrait for Repository {
     async fn touch_api_token(
         &self,
         token_id: Uuid,
-        now: DateTime<Utc>,
-        stale_before: DateTime<Utc>,
+        now: Timestamp,
+        stale_before: Timestamp,
     ) -> Result<()> {
         // Advisory: skipped when no spare connection exists, and the next due
         // request stamps.
@@ -5838,8 +5868,8 @@ impl RepositoryTrait for Repository {
              )",
             )
             .bind(token_id)
-            .bind(now)
-            .bind(stale_before)
+            .bind(now.to_sqlx())
+            .bind(stale_before.to_sqlx())
             .execute(conn)
             .await?;
             Ok(())
@@ -5951,8 +5981,8 @@ impl RepositoryTrait for Repository {
                         .bind(group.group_id)
                         .bind(&group.victim_ip)
                         .bind(&group.vector)
-                        .bind(group.created_at)
-                        .bind(group.window_expires_at)
+                        .bind(group.created_at.to_sqlx())
+                        .bind(group.window_expires_at.to_sqlx())
                         .bind(group.derived_confidence)
                         .bind(group.source_count)
                         .bind(group.status.as_str())
@@ -6145,9 +6175,9 @@ impl RepositoryTrait for Repository {
         )
         .bind(status_str.as_deref()) // $1
         .bind(filter.vector.as_deref()) // $2
-        .bind(filter.start) // $3
-        .bind(filter.end) // $4
-        .bind(params.cursor.map(|c| c.timestamp)) // $5
+        .bind(filter.start.map(ToSqlx::to_sqlx)) // $3
+        .bind(filter.end.map(ToSqlx::to_sqlx)) // $4
+        .bind(params.cursor.map(|c| c.timestamp.to_sqlx())) // $5
         .bind(params.limit as i64) // $6
         .bind(params.cursor.map(|c| c.id)) // $7
         .fetch_all(&self.pool)
@@ -6290,7 +6320,7 @@ impl RepositoryTrait for Repository {
         .bind(signal.weight)
         .bind(&signal.source)
         .bind(signal.confidence)
-        .bind(signal.ingested_at)
+        .bind(signal.ingested_at.to_sqlx())
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -6306,7 +6336,7 @@ impl RepositoryTrait for Repository {
         let weights: Vec<f32> = signals.iter().map(|s| s.weight).collect();
         let sources: Vec<&str> = signals.iter().map(|s| s.source.as_str()).collect();
         let confidences: Vec<Option<f32>> = signals.iter().map(|s| s.confidence).collect();
-        let ingested: Vec<_> = signals.iter().map(|s| s.ingested_at).collect();
+        let ingested: Vec<_> = signals.iter().map(|s| s.ingested_at.to_sqlx()).collect();
         let (tx, attached) = self
             .prepare_write(
                 "attach_corroborators_to_group",
@@ -6404,8 +6434,8 @@ impl RepositoryTrait for Repository {
         .bind(signal.interface.as_deref())
         .bind(signal.confidence)
         .bind(signal.weight)
-        .bind(signal.ingested_at)
-        .bind(signal.expires_at)
+        .bind(signal.ingested_at.to_sqlx())
+        .bind(signal.expires_at.to_sqlx())
         .bind(signal.raw_details.clone())
         .bind(&signal.attached_group_ids)
         .execute(&self.pool)
@@ -6417,7 +6447,7 @@ impl RepositoryTrait for Repository {
         &self,
         vector: &str,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<CorroboratingSignal>> {
         // Pull all unexpired, unattached-to-this-group candidates matching the
         // vector filter (or with no vector filter), then apply the dimension
@@ -6444,7 +6474,7 @@ impl RepositoryTrait for Repository {
                   )
                 "#,
             )
-            .bind(now)
+            .bind(now.to_sqlx())
             .bind(vector)
             .bind(&customers)
             .bind(&pops)
@@ -6459,7 +6489,7 @@ impl RepositoryTrait for Repository {
 
     async fn delete_expired_corroborating_signals(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<crate::db::traits::CorroboratorSweepStats> {
         // Commit both deletes together. If the attached sweep stalls, the
         // next pass can still count every unattached miss by source.
@@ -6484,7 +6514,7 @@ impl RepositoryTrait for Repository {
             SELECT source, COUNT(*)::BIGINT AS n FROM deleted GROUP BY source
             "#,
                 )
-                .bind(now)
+                .bind(now.to_sqlx())
                 .bind(EXPIRY_BATCH)
                 .fetch_all(&mut *tx)
                 .await?;
@@ -6501,7 +6531,7 @@ impl RepositoryTrait for Repository {
                                WHERE expires_at <= $1 ORDER BY expires_at, signal_id LIMIT $2
                            )",
                     )
-                    .bind(now)
+                    .bind(now.to_sqlx())
                     .bind(remaining)
                     .execute(&mut *tx)
                     .await?
@@ -6523,11 +6553,11 @@ impl RepositoryTrait for Repository {
         })
     }
 
-    async fn count_cached_corroborators(&self, now: chrono::DateTime<chrono::Utc>) -> Result<u64> {
+    async fn count_cached_corroborators(&self, now: jiff::Timestamp) -> Result<u64> {
         let row: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM corroborating_signals WHERE expires_at > $1 AND cardinality(attached_group_ids) = 0",
         )
-        .bind(now)
+        .bind(now.to_sqlx())
         .fetch_one(&self.pool)
         .await?;
         Ok(row.0.max(0) as u64)
@@ -6535,7 +6565,7 @@ impl RepositoryTrait for Repository {
 
     async fn list_cached_corroborators(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         limit: i64,
         source: Option<&str>,
     ) -> Result<Vec<CorroboratingSignal>> {
@@ -6551,7 +6581,7 @@ impl RepositoryTrait for Repository {
             LIMIT $2
             "#,
         )
-        .bind(now)
+        .bind(now.to_sqlx())
         .bind(limit.max(0))
         .bind(source)
         .fetch_all(&self.pool)
@@ -6561,7 +6591,7 @@ impl RepositoryTrait for Repository {
 
     async fn count_cached_corroborators_by_source(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<(String, u64)>> {
         self.read_phase("count_cached_corroborators_by_source", async |db| {
             let rows: Vec<(String, i64)> = sqlx::query_as(
@@ -6573,7 +6603,7 @@ impl RepositoryTrait for Repository {
             GROUP BY source
             "#,
             )
-            .bind(now)
+            .bind(now.to_sqlx())
             .fetch_all(&mut *db.bounded_read_connection().await?)
             .await?;
             Ok(rows
@@ -6586,7 +6616,7 @@ impl RepositoryTrait for Repository {
 
     async fn corroborator_source_activity(
         &self,
-        since: DateTime<Utc>,
+        since: Timestamp,
     ) -> Result<Vec<crate::db::traits::CorroboratorSourceActivity>> {
         // Union the live cache (`corroborating_signals`) with attached
         // corroborator rows on signal groups (`signal_group_events WHERE
@@ -6594,7 +6624,7 @@ impl RepositoryTrait for Repository {
         // the cache for late fan-out is counted once per table; the
         // dashboard treats this as "activity volume" rather than "distinct
         // signals", which is accurate enough for a health indicator.
-        let rows: Vec<(String, Option<DateTime<Utc>>, i64)> = sqlx::query_as(
+        let rows: Vec<(String, Option<jiff_sqlx::Timestamp>, i64)> = sqlx::query_as(
             r#"
             SELECT source,
                    MAX(ingested_at) AS last_seen,
@@ -6615,7 +6645,7 @@ impl RepositoryTrait for Repository {
             GROUP BY source
             "#,
         )
-        .bind(since)
+        .bind(since.to_sqlx())
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
@@ -6623,7 +6653,7 @@ impl RepositoryTrait for Repository {
             .map(
                 |(source, last_seen, n)| crate::db::traits::CorroboratorSourceActivity {
                     source,
-                    last_seen,
+                    last_seen: last_seen.map(jiff_sqlx::Timestamp::to_jiff),
                     count: n.max(0) as u64,
                 },
             )
@@ -6642,8 +6672,10 @@ struct CorroboratingSignalRow {
     interface: Option<String>,
     confidence: Option<f32>,
     weight: f32,
-    ingested_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    ingested_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    expires_at: Timestamp,
     raw_details: Option<serde_json::Value>,
     attached_group_ids: Vec<Uuid>,
 }
@@ -6675,8 +6707,10 @@ struct SignalGroupRow {
     group_id: Uuid,
     victim_ip: String,
     vector: String,
-    created_at: DateTime<Utc>,
-    window_expires_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    window_expires_at: Timestamp,
     derived_confidence: f32,
     source_count: i32,
     status: String,
@@ -6725,7 +6759,8 @@ struct SignalGroupEventRow {
     is_corroborating: bool,
     source: Option<String>,
     confidence: Option<f32>,
-    ingested_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    ingested_at: Option<Timestamp>,
 }
 
 impl From<SignalGroupEventRow> for SignalGroupEvent {
@@ -6752,10 +6787,12 @@ struct NotifPrefRow {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct SafelistEntry {
     pub prefix: String,
-    pub added_at: chrono::DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub added_at: jiff::Timestamp,
     pub added_by: String,
     pub reason: Option<String>,
-    pub expires_at: Option<chrono::DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
@@ -6782,7 +6819,8 @@ pub struct PopStats {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct TimeseriesBucket {
-    pub bucket: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub bucket: Timestamp,
     pub count: i64,
 }
 
@@ -6793,9 +6831,11 @@ struct OperatorRow {
     #[sqlx(try_from = "String")]
     password_hash: crate::domain::SecretString,
     role: String,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
     created_by: Option<String>,
-    last_login_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    last_login_at: Option<Timestamp>,
 }
 
 /// Milliseconds from `SHOW` of a millisecond setting. PostgreSQL prints the
@@ -6836,8 +6876,10 @@ struct OidcGrantRow {
     identity_id: Uuid,
     role: String,
     display_name: Option<String>,
-    created_at: DateTime<Utc>,
-    last_login_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    last_login_at: Timestamp,
     remaining: f64,
 }
 
@@ -6868,9 +6910,12 @@ struct SsoAccountRow {
     issuer: String,
     subject: String,
     display_name: Option<String>,
-    created_at: DateTime<Utc>,
-    last_login_at: DateTime<Utc>,
-    deleted_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    last_login_at: Timestamp,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    deleted_at: Option<Timestamp>,
 }
 
 impl From<SsoAccountRow> for SsoAccount {
@@ -6895,11 +6940,15 @@ struct ApiTokenRow {
     scope: String,
     source: Option<String>,
     pop: Option<String>,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
     created_by: String,
-    expires_at: Option<DateTime<Utc>>,
-    last_used_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    expires_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    last_used_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    revoked_at: Option<Timestamp>,
     revoked_by: Option<String>,
 }
 
@@ -6951,7 +7000,6 @@ impl TryFrom<OperatorRow> for Operator {
 #[cfg(all(test, feature = "test-utils"))]
 mod checked_timestamp_rows {
     use super::*;
-    use chrono::{TimeZone, Timelike};
     use sqlx::AssertSqlSafe;
 
     // Exercise actual FromRow implementations, including rows private to this module.
@@ -6959,13 +7007,9 @@ mod checked_timestamp_rows {
     async fn every_owned_timestamp_row_checks_binary_values_and_preserves_valid_dates() {
         let (_container, pool) = crate::db::turn_tests::postgres().await;
         let valid = [
-            "1969-12-31T23:59:59.123456Z"
-                .parse::<DateTime<Utc>>()
-                .unwrap(),
-            Utc.with_ymd_and_hms(-4000, 1, 1, 0, 0, 0).single().unwrap(),
-            DateTime::<Utc>::MAX_UTC
-                .with_nanosecond(999_999_000)
-                .unwrap(),
+            "1969-12-31T23:59:59.123456Z".parse::<Timestamp>().unwrap(),
+            "-004000-01-01T00:00:00Z".parse().unwrap(),
+            latest_event_time!().parse().unwrap(),
         ];
         macro_rules! check_row {
             ($row:ty, $base:expr, [$($required:ident),*], [$($optional:ident),*]) => {{
@@ -6973,7 +7017,7 @@ mod checked_timestamp_rows {
                 let query = format!("SELECT {}{}", $base,
                     fields.iter().map(|field| format!(", $1::timestamptz AS {field}")).collect::<String>());
                 for expected in valid {
-                    let row = sqlx::query_as::<_, $row>(AssertSqlSafe(query.as_str())).bind(expected).fetch_one(&pool).await.unwrap();
+                    let row = sqlx::query_as::<_, $row>(AssertSqlSafe(query.as_str())).bind(expected.to_sqlx()).fetch_one(&pool).await.unwrap();
                     $(assert_eq!(row.$required, expected);)*
                     $(assert_eq!(row.$optional, Some(expected));)*
                 }
@@ -7086,11 +7130,11 @@ mod checked_timestamp_rows {
             [expires_at, last_used_at, revoked_at]
         );
         // The MAX tuple is a separate Decode surface from the derived rows.
-        let tuple: (String, Option<DateTime<Utc>>, i64) = sqlx::query_as(
+        let tuple: (String, Option<jiff_sqlx::Timestamp>, i64) = sqlx::query_as(
             "SELECT 'source'::text, MAX(ts), 1::bigint FROM (VALUES ($1::timestamptz)) AS input(ts)")
-            .bind(valid[0]).fetch_one(&pool).await.unwrap();
-        assert_eq!(tuple.1, Some(valid[0]));
-        let tuple: (String, Option<DateTime<Utc>>, i64) = sqlx::query_as(
+            .bind(valid[0].to_sqlx()).fetch_one(&pool).await.unwrap();
+        assert_eq!(tuple.1, Some(valid[0].to_sqlx()));
+        let tuple: (String, Option<jiff_sqlx::Timestamp>, i64) = sqlx::query_as(
             "SELECT 'source'::text, MAX(ts), 0::bigint FROM (VALUES (NULL::timestamptz)) AS input(ts)")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(tuple.1, None);
@@ -7099,24 +7143,25 @@ mod checked_timestamp_rows {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let decoded: DateTime<Utc> = sqlx::Row::try_get(&row, "ts").unwrap();
-        assert_eq!(decoded, valid[0]);
+        let decoded: jiff_sqlx::Timestamp = sqlx::Row::try_get(&row, "ts").unwrap();
+        assert_eq!(decoded, valid[0].to_sqlx());
         let row = sqlx::raw_sql("SELECT NULL::timestamptz AS ts")
             .fetch_one(&pool)
             .await
             .unwrap();
-        let result: std::result::Result<DateTime<Utc>, _> = sqlx::Row::try_get(&row, "ts");
+        let result: std::result::Result<jiff_sqlx::Timestamp, _> = sqlx::Row::try_get(&row, "ts");
         assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
         for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
             let row = sqlx::raw_sql(AssertSqlSafe(format!("SELECT TIMESTAMPTZ '{bad}' AS ts")))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            let result: std::result::Result<DateTime<Utc>, _> = sqlx::Row::try_get(&row, "ts");
+            let result: std::result::Result<jiff_sqlx::Timestamp, _> =
+                sqlx::Row::try_get(&row, "ts");
             assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
         }
         for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
-            let result = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i64)>(
+            let result = sqlx::query_as::<_, (String, Option<jiff_sqlx::Timestamp>, i64)>(
                 "SELECT 'source'::text, MAX(ts), 1::bigint FROM (VALUES ($1::text::timestamptz)) AS input(ts)")
                 .bind(bad).fetch_one(&pool).await;
             assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
@@ -7172,7 +7217,7 @@ mod unban_plan_under_lock {
         // Stop polling this connection. The next owner needs the very same
         // key; prove it is waiting on our idle backend, not just a slow query.
         event.event_id = Uuid::new_v4();
-        let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Utc::now(), None, None);
+        let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Timestamp::now(), None, None);
         tokio::pin!(write);
         let blocked = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7236,11 +7281,11 @@ mod unban_plan_under_lock {
         assert_eq!(ids, [event.event_id]);
     }
 
-    fn micros(now: DateTime<Utc>) -> DateTime<Utc> {
-        DateTime::from_timestamp_micros(now.timestamp_micros()).expect("valid timestamp")
+    fn micros(now: Timestamp) -> Timestamp {
+        jiff::Timestamp::from_microsecond(now.as_microsecond()).expect("valid timestamp")
     }
 
-    fn mitigation(now: DateTime<Utc>, victim: &str) -> Mitigation {
+    fn mitigation(now: Timestamp, victim: &str) -> Mitigation {
         let mut mitigation = Mitigation::from_intent_at(
             MitigationIntent {
                 event_id: Uuid::new_v4(),
@@ -7273,7 +7318,7 @@ mod unban_plan_under_lock {
             direction: None,
             outgoing_pps: None,
             outgoing_bps: None,
-            timestamp: micros(Utc::now()),
+            timestamp: micros(Timestamp::now()),
             source: source.into(),
             victim_ip: victim.into(),
             vector: AttackVector::UdpFlood,
@@ -7290,7 +7335,7 @@ mod unban_plan_under_lock {
     fn deferral(
         mitigation: &Mitigation,
         event: &AttackEvent,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> PreparedDetectorDeferral {
         PreparedDetectorDeferral {
             mitigation_id: mitigation.mitigation_id,
@@ -7336,7 +7381,7 @@ mod unban_plan_under_lock {
             .await
             .unwrap();
         let repo = Repository::new(pool.clone());
-        let now = micros(Utc::now());
+        let now = micros(Timestamp::now());
 
         // A new deferral lowers the deadline, moves `updated_at`, and is the
         // only target the replay record stores.

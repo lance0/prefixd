@@ -1,13 +1,13 @@
 use super::*;
-use chrono::Duration;
+use jiff::SignedDuration;
 
 #[test]
 fn clock_gate_is_strict_in_both_directions() {
-    let now = Time::from_timestamp(1_800_000_000, 0).unwrap();
-    let hour = Duration::hours(1);
-    let tick = Duration::microseconds(1);
+    let now = Time::from(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+    let hour = SignedDuration::from_hours(1);
+    let tick = SignedDuration::from_micros(1);
     for (s, t, h, blocked) in [
-        (now, now + Duration::seconds(5), now, false),
+        (now, now + SignedDuration::from_secs(5), now, false),
         (now, now, now - hour + tick, false),
         (now, now, now - hour, true),
         (now + hour, now, now, true),
@@ -19,17 +19,17 @@ fn clock_gate_is_strict_in_both_directions() {
     ] {
         let mut report = Report::default();
         report.check_clocks(s, t, h);
-        assert_eq!(!report.blockers.is_empty(), blocked, "{s} {t} {h}");
+        assert_eq!(!report.blockers.is_empty(), blocked, "{s:?} {t:?} {h:?}");
     }
 }
 
 #[test]
 fn forced_deadlines_never_advance_and_host_must_be_strictly_later() {
-    let now = Time::from_timestamp(1_800_000_000, 0).unwrap();
-    let transaction = now + Duration::seconds(5);
-    let margin = transaction - Duration::hours(1);
-    let early = now - Duration::hours(2);
-    let future = now + Duration::hours(4);
+    let now = Time::from(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+    let transaction = now + SignedDuration::from_secs(5);
+    let margin = transaction - SignedDuration::from_hours(1);
+    let early = now - SignedDuration::from_hours(2);
+    let future = now + SignedDuration::from_hours(4);
     let mut report = Report::default();
     for (expiry, created, expected) in [
         (future, now, margin),
@@ -43,7 +43,7 @@ fn forced_deadlines_never_advance_and_host_must_be_strictly_later() {
     assert_eq!(report.latest, Some(margin));
     for (offset, blocked) in [(-1, true), (0, true), (1, false)] {
         report.blockers.clear();
-        report.check_clocks(now, now, margin + Duration::microseconds(offset));
+        report.check_clocks(now, now, margin + SignedDuration::from_micros(offset));
         assert_eq!(
             report
                 .blockers
@@ -56,9 +56,9 @@ fn forced_deadlines_never_advance_and_host_must_be_strictly_later() {
 
 #[test]
 fn survivor_retired_early_still_fails_after_its_deadline() {
-    let expires = Time::from_timestamp(1_800_000_000, 0).unwrap();
-    let early = expires - Duration::microseconds(1);
-    let later = expires + Duration::hours(1);
+    let expires = Time::from(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+    let early = expires - SignedDuration::from_micros(1);
+    let later = expires + SignedDuration::from_hours(1);
     assert_eq!(
         routes::verify_expiry(false, expires, None, early),
         Ok(false)
@@ -81,9 +81,9 @@ fn survivor_retired_early_still_fails_after_its_deadline() {
 
 #[test]
 fn controller_expiry_does_not_wait_for_the_verifier_clock() {
-    let expires = Time::from_timestamp(1_800_000_000, 0).unwrap();
-    let verifier = expires - Duration::seconds(5);
-    let requested = expires + Duration::microseconds(1);
+    let expires = Time::from(jiff::Timestamp::from_second(1_800_000_000).unwrap());
+    let verifier = expires - SignedDuration::from_secs(5);
+    let requested = expires + SignedDuration::from_micros(1);
     assert_eq!(
         routes::verify_expiry(false, expires, Some(requested), verifier),
         Ok(true)

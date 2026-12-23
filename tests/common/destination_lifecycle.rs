@@ -135,7 +135,7 @@ impl Harness {
                 assert_eq!(response.status(), StatusCode::OK);
             } else {
                 let mut mitigation = self.repo.get_mitigation(*id).await.unwrap().unwrap();
-                mitigation.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+                mitigation.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
                 self.repo.update_mitigation(&mitigation).await.unwrap();
             }
         }

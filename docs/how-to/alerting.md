@@ -367,7 +367,7 @@ prefixd POSTs the alert as JSON with `Content-Type: application/json` and
   "title": "Mitigation Created",
   "message": "discard mitigation for 203.0.113.10 (udp_flood) in iad1",
   "source": "prefixd",
-  "timestamp": "2026-11-15T12:00:00.000000Z",
+  "timestamp": "2026-11-15T12:00:00Z",
   "mitigation_id": "0b7e6a52-6f1e-4a3b-9c1d-2f5a8e4b7c90",
   "victim_ip": "203.0.113.10",
   "customer_id": "cust_example",

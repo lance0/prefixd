@@ -78,11 +78,11 @@ pub(crate) fn check_detector_discard_scope(
 }
 
 pub(crate) fn validate_total_lifetime(
-    lifetime: chrono::Duration,
+    lifetime: jiff::SignedDuration,
     max_seconds: Option<u32>,
 ) -> Result<()> {
     if let Some(max_seconds) = max_seconds
-        && lifetime > chrono::Duration::seconds(max_seconds.into())
+        && lifetime > jiff::SignedDuration::from_secs(max_seconds.into())
     {
         return Err(PrefixdError::GuardrailViolation(
             GuardrailError::LifetimeCapExceeded { max_seconds },
@@ -207,14 +207,14 @@ impl Guardrails {
         self.ttl.validate(ttl)
     }
 
-    pub(crate) fn validate_remaining_ttl(&self, remaining: chrono::Duration) -> Result<()> {
-        if remaining <= chrono::Duration::zero()
-            || remaining < chrono::Duration::seconds(self.ttl.min.into())
-            || remaining > chrono::Duration::seconds(self.ttl.max.into())
+    pub(crate) fn validate_remaining_ttl(&self, remaining: jiff::SignedDuration) -> Result<()> {
+        if remaining <= jiff::SignedDuration::ZERO
+            || remaining < jiff::SignedDuration::from_secs(self.ttl.min.into())
+            || remaining > jiff::SignedDuration::from_secs(self.ttl.max.into())
         {
             return Err(PrefixdError::GuardrailViolation(
                 GuardrailError::TtlOutOfBounds {
-                    ttl: u32::try_from(remaining.num_seconds()).unwrap_or_default(),
+                    ttl: u32::try_from(remaining.as_secs()).unwrap_or_default(),
                     min: self.ttl.min,
                     max: self.ttl.max,
                 },
@@ -747,8 +747,8 @@ mod tests {
             event_id: first.event_id,
             external_event_id: None,
             source: "fastnetmon".into(),
-            event_timestamp: chrono::Utc::now(),
-            ingested_at: chrono::Utc::now(),
+            event_timestamp: jiff::Timestamp::now(),
+            ingested_at: jiff::Timestamp::now(),
             victim_ip: "203.0.113.0/24".into(),
             vector: "udp_flood".into(),
             protocol: Some(17),
@@ -908,17 +908,20 @@ mod tests {
 
     #[test]
     fn remaining_lifetime_respects_precise_ttl_boundaries() {
-        use chrono::Duration;
+        use jiff::SignedDuration;
         let (config, quotas) = test_config();
         let guardrails = test_guardrails(config, quotas);
-        for remaining in [Duration::seconds(30), Duration::seconds(1800)] {
+        for remaining in [
+            SignedDuration::from_secs(30),
+            SignedDuration::from_secs(1800),
+        ] {
             assert!(guardrails.validate_remaining_ttl(remaining).is_ok());
         }
         for remaining in [
-            Duration::seconds(-1),
-            Duration::zero(),
-            Duration::seconds(30) - Duration::nanoseconds(1),
-            Duration::seconds(1800) + Duration::nanoseconds(1),
+            SignedDuration::from_secs(-1),
+            SignedDuration::ZERO,
+            SignedDuration::from_secs(30) - SignedDuration::from_nanos(1),
+            SignedDuration::from_secs(1800) + SignedDuration::from_nanos(1),
         ] {
             assert!(matches!(
                 guardrails.validate_remaining_ttl(remaining),
@@ -931,15 +934,18 @@ mod tests {
 
     #[test]
     fn total_lifetime_cap_is_optional_and_has_a_precise_boundary() {
-        use chrono::Duration;
-        assert!(validate_total_lifetime(Duration::seconds(600), Some(600)).is_ok());
+        use jiff::SignedDuration;
+        assert!(validate_total_lifetime(SignedDuration::from_secs(600), Some(600)).is_ok());
         assert!(matches!(
-            validate_total_lifetime(Duration::seconds(600) + Duration::nanoseconds(1), Some(600)),
+            validate_total_lifetime(
+                SignedDuration::from_secs(600) + SignedDuration::from_nanos(1),
+                Some(600)
+            ),
             Err(PrefixdError::GuardrailViolation(
                 GuardrailError::LifetimeCapExceeded { max_seconds: 600 }
             ))
         ));
-        assert!(validate_total_lifetime(Duration::days(365), None).is_ok());
+        assert!(validate_total_lifetime(SignedDuration::from_hours(24 * 365), None).is_ok());
     }
 
     fn relaxed_config() -> (GuardrailsConfig, QuotasConfig) {

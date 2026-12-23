@@ -7,12 +7,10 @@
 # 0.7.1 release has an incompatible requirement. Revisit when testcontainers
 # accepts 0.7 or replaces the crate.
 # RUSTSEC-2026-0543: chrono is unmaintained and has no patched release, so no
-# update clears it. prefixd, sqlx-core, sqlx-postgres, openidconnect and oauth2
-# compile it. Lockfile only: sqlx-mysql and sqlx-sqlite are never compiled, and
-# serde_with is compiled, but without its optional chrono support. Revisit if a
-# maintained release appears. To remove chrono, prefixd must replace it and drop
-# sqlx's `chrono` feature, which prefixd turns on, so SQLx itself need not
-# change. openidconnect 4.1.0 and oauth2 5.0.0 must also stop requiring it.
+# update clears it. Only openidconnect and oauth2 compile it; prefixd itself uses
+# jiff. serde_with is compiled without its optional chrono support. Revisit when
+# openidconnect and oauth2 have releases, newer than 4.1.0 and 5.0.0, that no
+# longer require it.
 # Any new chrono advisory has its own ID and still fails.
 # RUSTSEC-2023-0071: rsa can leak a private key through operation timing. The fix
 # needs 0.10, but openidconnect 4.1.0 requires 0.9. prefixd has no RSA private

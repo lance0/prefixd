@@ -133,7 +133,7 @@ impl SampleBan {
             top_src_ports: self.top_src_ports,
             top_dst_ports: self.top_dst_ports,
             action: "ban".into(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_id: None,
             raw_details: None,
         };
@@ -146,7 +146,7 @@ struct EventPreview {
     notice: &'static str,
     pop: String,
     mode: &'static str,
-    read_at: DateTime<Utc>,
+    read_at: Timestamp,
     /// Content hash of the playbooks that were tested.
     playbooks_version: String,
     inventory: InventoryMatch,
@@ -391,7 +391,7 @@ async fn explain(
     let settings = &state.settings;
     let destination = validate_event_destination(&event.victim_ip)?;
     let prefix = EventScope::for_destination(&destination) == EventScope::Prefix;
-    let read_at = Utc::now();
+    let read_at = Timestamp::now();
     let (books, correlation, corroborating_only, context, owned) = {
         // Hold the loaded list's guard until correlation and inventory are read too.
         let (books, _loaded) = match draft {

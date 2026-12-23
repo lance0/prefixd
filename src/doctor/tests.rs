@@ -327,7 +327,7 @@ fn peer_admin_state_is_separate_from_verdict_and_scope() {
             &Ok(peers),
             &s.settings.bgp,
             "rustbgpd",
-            Utc::now(),
+            Timestamp::now(),
         );
         let row = find(&checks, "peer");
         assert_eq!((row.state, row.reason.as_str()), (state, reason));
@@ -354,7 +354,7 @@ fn only_intended_established_peers_require_negotiation() {
         &Ok(roster()),
         &s.settings.bgp,
         "rustbgpd",
-        Utc::now(),
+        Timestamp::now(),
     );
     let failures: Vec<_> = checks.iter().filter(|r| r.state == Fail).collect();
     assert_eq!(failures.len(), 1);
@@ -376,7 +376,7 @@ fn only_intended_established_peers_require_negotiation() {
         &Ok(unicast),
         &s.settings.bgp,
         "rustbgpd",
-        Utc::now(),
+        Timestamp::now(),
     );
     assert_eq!(find(&checks, "family").reason, "no_intended_peer");
     let mut config = s.settings.bgp.clone();
@@ -386,14 +386,20 @@ fn only_intended_established_peers_require_negotiation() {
             .unwrap(),
     );
     checks.clear();
-    peers::append(&mut checks, &Ok(roster()), &config, "rustbgpd", Utc::now());
+    peers::append(
+        &mut checks,
+        &Ok(roster()),
+        &config,
+        "rustbgpd",
+        Timestamp::now(),
+    );
     assert_eq!(find(&checks, "vpn_coverage").reason, "no_negotiated_path");
 }
 
 #[cfg(feature = "bgp-rustbgpd")]
 #[test]
 fn version_is_parsed_and_never_echoes_daemon_text() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let row = version(Some("0.88.0+seeded_secret"), now);
     assert_eq!(row.state, Pass);
     assert_eq!(row.version.as_deref(), Some("0.88.0"));
@@ -411,10 +417,10 @@ fn version_is_parsed_and_never_echoes_daemon_text() {
 #[test]
 fn lease_requires_a_live_generation_and_timely_renewal() {
     let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let check = || lease(Some(keeper.health()), true, now);
     assert_eq!(check().state, Unobserved);
-    keeper.observe_intent_expiry(Some(now + chrono::Duration::minutes(5)));
+    keeper.observe_intent_expiry(Some(now + jiff::SignedDuration::from_mins(5)));
     assert_eq!(check().reason, "missing_generation");
     keeper.observe_add(LeaseGeneration {
         incarnation: 1,
@@ -430,7 +436,7 @@ fn lease_requires_a_live_generation_and_timely_renewal() {
 #[tokio::test(start_paused = true)]
 async fn lease_pending_confirmation_does_not_hide_a_stalled_renewal_task() {
     let keeper = LeaseKeeper::new("seeded_owner".into(), 60);
-    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
     keeper.observe_add(LeaseGeneration {
         incarnation: 1,
         sequence: 1,
@@ -439,7 +445,7 @@ async fn lease_pending_confirmation_does_not_hide_a_stalled_renewal_task() {
     let health = keeper.health();
     assert_eq!(health.state, LeaseState::EstimateLapsed);
     assert!(!health.renewal_overdue, "public warning is live-only");
-    let check = lease(Some(health), true, Utc::now());
+    let check = lease(Some(health), true, Timestamp::now());
     assert_eq!(
         (check.state, check.reason.as_str()),
         (Fail, "renewal_overdue")
@@ -449,12 +455,12 @@ async fn lease_pending_confirmation_does_not_hide_a_stalled_renewal_task() {
 #[test]
 fn lease_live_zero_estimate_unknown_and_confirmed_expiry_are_distinct() {
     let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
-    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(5)));
+    keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_mins(5)));
     keeper.observe_add(LeaseGeneration {
         incarnation: 2,
         sequence: 7,
     });
-    let now = Utc::now();
+    let now = Timestamp::now();
     let live = keeper.health();
     assert_eq!(live.state, LeaseState::Live);
     let check = lease(Some(live.clone()), true, now);
@@ -521,9 +527,9 @@ fn lease_live_zero_estimate_unknown_and_confirmed_expiry_are_distinct() {
 
 #[test]
 fn lease_confirmed_expiry_precedes_independent_failures_which_precede_uncertainty() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
-    keeper.observe_intent_expiry(Some(now + chrono::Duration::minutes(5)));
+    keeper.observe_intent_expiry(Some(now + jiff::SignedDuration::from_mins(5)));
     let missing = keeper.health();
     assert_eq!(missing.generation, None);
     for state in [LeaseState::Unknown, LeaseState::EstimateLapsed] {
@@ -915,7 +921,7 @@ async fn committed_fixture() -> (
     Arc<crate::clock::ManualClock>,
 ) {
     let repo = Arc::new(MockRepository::new());
-    let now = Utc::now();
+    let now = Timestamp::now();
     let clock = Arc::new(crate::clock::ManualClock::new(now));
     let s = state(Arc::new(Observed), repo.clone())
         .with_clock(clock.clone())
@@ -924,7 +930,7 @@ async fn committed_fixture() -> (
     crate::db::RepositoryTrait::insert_mitigation(repo.as_ref(), &rule)
         .await
         .unwrap();
-    let at = now - chrono::Duration::seconds(10);
+    let at = now - jiff::SignedDuration::from_secs(10);
     let evidence = BlackholeExportEvidence::from_read(
         &Ok(Some(vec![PeerExport {
             peer_address: "192.0.2.1".into(),
@@ -999,7 +1005,7 @@ async fn slow_database_does_not_age_the_peer_session_sample() {
     );
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
-    clock.advance(chrono::Duration::milliseconds(2500));
+    clock.advance(jiff::SignedDuration::from_millis(2500));
     pause.release.notify_one();
     let report = pending.await;
     assert_eq!(find(&report.checks, "peer").observed_at, Some(at));
@@ -1048,7 +1054,7 @@ async fn standby_and_reacquisition_cannot_attest_to_current_exports() {
     assert_eq!(find(&report.checks, "inventory").count, Some(0));
 }
 
-fn active_rule(s: &AppState, now: DateTime<Utc>) -> Mitigation {
+fn active_rule(s: &AppState, now: Timestamp) -> Mitigation {
     let mut rule = Mitigation::from_intent_at(
         MitigationIntent {
             event_id: Uuid::new_v4(),
@@ -1078,7 +1084,7 @@ fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
     let s = fixture();
     let now = s.clock.now();
     let mut rule = active_rule(&s, now);
-    let at = now - chrono::Duration::seconds(10);
+    let at = now - jiff::SignedDuration::from_secs(10);
     let check =
         |rule: &Mitigation, peers: &DoctorPeers, evidence: BlackholeExportEvidence, epoch, time| {
             s.flowspec_export_evidence.replace(
@@ -1147,7 +1153,7 @@ fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
                 &peers,
                 evidence.clone(),
                 0,
-                now + chrono::Duration::seconds(51)
+                now + jiff::SignedDuration::from_secs(51)
             )
             .reason,
             "stale"

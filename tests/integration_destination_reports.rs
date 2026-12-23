@@ -151,7 +151,7 @@ async fn cidr_incident_reports_use_exact_stored_targets_without_host_aggregation
             "| `{}` | {} | police |",
             same_target.mitigation_id, same_target.status
         )));
-        assert!(report.contains(&selected.expires_at.to_rfc3339()));
+        assert!(report.contains(&prefixd::time::rfc3339(selected.expires_at)));
         assert!(report.contains("router enforcement is unobserved"));
 
         // The public IP selector remains host-only; CIDRs need a mitigation ID.

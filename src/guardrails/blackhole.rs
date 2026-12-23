@@ -822,7 +822,7 @@ pub fn extend_blackhole(
     mitigation: &mut Mitigation,
     ttl_seconds: u32,
     event_id: Uuid,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     unban_hold_seconds: u32,
 ) -> Result<()> {
     if mitigation.action_type != ActionType::Blackhole {
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[test]
     fn extension_is_capped_at_now_plus_max_ttl() {
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         let config = settings().blackhole;
         let mut mitigation = Mitigation::from_intent(
             intent("203.0.113.10/32"),
@@ -1668,22 +1668,29 @@ mod tests {
             &mut mitigation,
             86_400,
             event,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             0,
         )
         .unwrap();
-        let cap = Utc::now() + Duration::seconds(3600);
+        let cap = Timestamp::now() + SignedDuration::from_secs(3600);
         assert!(mitigation.expires_at <= cap);
-        assert!(mitigation.expires_at > cap - Duration::seconds(5));
+        assert!(mitigation.expires_at > cap - SignedDuration::from_secs(5));
         assert_eq!(mitigation.last_event_id, event);
         // Negative control: a TTL inside the cap is honored as asked.
         let mut short = mitigation.clone();
-        short.expires_at = Utc::now();
-        extend_blackhole(&config, &mut short, 60, event, chrono::Utc::now(), 0).unwrap();
-        assert!(short.expires_at <= Utc::now() + Duration::seconds(60));
-        assert!(short.expires_at > Utc::now() + Duration::seconds(55));
+        short.expires_at = Timestamp::now();
+        extend_blackhole(&config, &mut short, 60, event, jiff::Timestamp::now(), 0).unwrap();
+        assert!(short.expires_at <= Timestamp::now() + SignedDuration::from_secs(60));
+        assert!(short.expires_at > Timestamp::now() + SignedDuration::from_secs(55));
         assert!(matches!(
-            extend_blackhole(&config, &mut mitigation, 0, event, chrono::Utc::now(), 0),
+            extend_blackhole(
+                &config,
+                &mut mitigation,
+                0,
+                event,
+                jiff::Timestamp::now(),
+                0
+            ),
             Err(PrefixdError::GuardrailViolation(
                 GuardrailError::TtlRequired
             ))
@@ -1691,7 +1698,8 @@ mod tests {
         let mut flowspec = mitigation.clone();
         flowspec.action_type = ActionType::Discard;
         reason(
-            extend_blackhole(&config, &mut flowspec, 60, event, chrono::Utc::now(), 0).unwrap_err(),
+            extend_blackhole(&config, &mut flowspec, 60, event, jiff::Timestamp::now(), 0)
+                .unwrap_err(),
         );
     }
 
@@ -3163,22 +3171,23 @@ mod tests {
     #[tokio::test]
     async fn admission_times_the_row_at_creation_and_never_adds_an_expired_route() {
         use crate::clock::ManualClock;
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::sync::Arc;
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
         for (last_read, adds) in [(599, 1), (600, 0)] {
-            let start = Utc::now();
+            let start = Timestamp::now();
             let repo = Arc::new(MockRepository::new());
             let speaker = FaultyBlackholes::default();
             let clock = Arc::new(ManualClock::new(start));
             // The first lookup takes 30 s, and the one before the add `last_read`.
             let (hooks, time) = (repo.clone(), clock.clone());
             *repo.on_safelist_read.lock().unwrap() = Some(Box::new(move || {
-                time.advance(Duration::seconds(30));
-                *hooks.on_safelist_read.lock().unwrap() =
-                    Some(Box::new(move || time.advance(Duration::seconds(last_read))));
+                time.advance(SignedDuration::from_secs(30));
+                *hooks.on_safelist_read.lock().unwrap() = Some(Box::new(move || {
+                    time.advance(SignedDuration::from_secs(last_read))
+                }));
             }));
             let admission = admit_blackhole(
                 repo.as_ref(),
@@ -3196,11 +3205,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let created = start + Duration::seconds(30);
+            let created = start + SignedDuration::from_secs(30);
             assert_eq!(admission.mitigation.created_at, created);
             assert_eq!(
                 admission.mitigation.expires_at,
-                created + Duration::seconds(600)
+                created + SignedDuration::from_secs(600)
             );
             assert_eq!(admission.unconfirmed, adds == 0);
             assert_eq!(speaker.adds.load(SeqCst), adds);

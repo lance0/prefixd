@@ -31,7 +31,7 @@ struct ExpiryTick {
 
 struct PassExpiry<'a> {
     turn: &'a Turn,
-    failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+    failed_attempts: &'a mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
     paused: bool,
     failure: Option<anyhow::Error>,
     completed_blackholes: HashSet<uuid::Uuid>,
@@ -41,7 +41,7 @@ struct PassExpiry<'a> {
 impl<'a> PassExpiry<'a> {
     fn new(
         turn: &'a Turn,
-        failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        failed_attempts: &'a mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
     ) -> Self {
         Self {
             turn,
@@ -56,10 +56,10 @@ impl<'a> PassExpiry<'a> {
 
 enum ExpiryRun<'a> {
     FullPass {
-        failed_attempts: Option<&'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+        failed_attempts: Option<&'a mut HashSet<(uuid::Uuid, jiff::Timestamp)>>,
     },
     Tick {
-        failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        failed_attempts: &'a mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
         completed_blackholes: &'a mut HashSet<uuid::Uuid>,
     },
 }
@@ -400,8 +400,7 @@ impl ReconciliationLoop {
                     }
                 }
             }
-            let mut failed_expiry_attempts =
-                HashSet::<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>::new();
+            let mut failed_expiry_attempts = HashSet::<(uuid::Uuid, jiff::Timestamp)>::new();
             let mut expiry_paused = self
                 .record_run_with(Some(&mut failed_expiry_attempts))
                 .await;
@@ -486,7 +485,7 @@ impl ReconciliationLoop {
 
     async fn record_run_with(
         &self,
-        failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+        failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, jiff::Timestamp)>>,
     ) -> bool {
         let Ok(turn) = self.fence.begin_turn() else {
             return false;
@@ -803,7 +802,7 @@ impl ReconciliationLoop {
     async fn expire_mitigations_with(
         &self,
         turn: &Turn,
-        failed_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+        failed_attempts: Option<&mut HashSet<(uuid::Uuid, jiff::Timestamp)>>,
     ) -> anyhow::Result<()> {
         let binding = self.verified_speaker_binding()?;
         let now = self.clock().now();
@@ -856,7 +855,7 @@ impl ReconciliationLoop {
     /// One fixed expiry tick: read every due row of this POP with a bounded read.
     async fn expire_due_now(
         &self,
-        failed_attempts: &mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
     ) -> anyhow::Result<ExpiryTick> {
         let turn = self.fence.begin_turn()?;
         let mut completed_blackholes = HashSet::new();
@@ -867,7 +866,7 @@ impl ReconciliationLoop {
     async fn expire_due_now_in(
         &self,
         turn: &Turn,
-        failed_attempts: &mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
+        failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
         completed_blackholes: &mut HashSet<uuid::Uuid>,
     ) -> anyhow::Result<ExpiryTick> {
         let binding = self.verified_speaker_binding()?;
@@ -926,7 +925,7 @@ impl ReconciliationLoop {
         turn: &Turn,
         binding: Option<&crate::domain::VerifiedSpeakerBinding>,
         pop: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         batch: ExpiryBatch,
         mode: ExpiryRun<'_>,
     ) -> anyhow::Result<ExpiryRunOutcome> {
@@ -1008,7 +1007,7 @@ impl ReconciliationLoop {
                         }
                     };
                     let sent_operation_id = candidate.operation_id;
-                    let sent_requested_micros = candidate.requested_at.timestamp_micros();
+                    let sent_requested_micros = candidate.requested_at.as_microsecond();
                     match crate::domain::persist_withdrawal_at(
                         repo.as_ref(),
                         candidate,
@@ -1026,7 +1025,7 @@ impl ReconciliationLoop {
                             // (PostgreSQL stores microseconds) too.
                             let other_request = is_tick
                                 && (stored.operation_id != sent_operation_id
-                                    || stored.requested_at.timestamp_micros()
+                                    || stored.requested_at.as_microsecond()
                                         != sent_requested_micros);
                             if other_request {
                                 continue;
@@ -1139,7 +1138,7 @@ impl ReconciliationLoop {
         //
         // After the sweep we also refresh `CORROBORATOR_CACHE_SIZE{source}`
         // so operators can alert on caches growing without bound.
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let stats = self
             .pass_repo()?
             .delete_expired_corroborating_signals(now)
@@ -1208,7 +1207,7 @@ impl ReconciliationLoop {
         }
 
         let playbooks = state.playbooks.read().await.clone();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
 
         for group in groups {
             let events = self
@@ -1580,7 +1579,7 @@ impl ReconciliationLoop {
                 let remaining = mitigation.expires_at - self.clock().now();
                 let minimum = state.settings.timers.min_ttl_seconds;
                 // Admission's minimum TTL does not shorten an already-running rule.
-                let ttl_seconds = u32::try_from((remaining.num_milliseconds() + 999) / 1000)
+                let ttl_seconds = u32::try_from((remaining.as_millis() + 999) / 1000)
                     .unwrap_or(u32::MAX)
                     .max(minimum);
                 let intent = crate::domain::MitigationIntent {
@@ -2512,7 +2511,7 @@ mod tests {
             AttackVector::UdpFlood,
         );
         mitigation.activate();
-        mitigation.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        mitigation.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         mitigation
     }
 
@@ -2524,7 +2523,7 @@ mod tests {
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(crate::bgp::MuteFlowSpec::default());
         let mut mitigation = expired_mitigation("192.0.2.9");
-        mitigation.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         repo.insert_mitigation(&mitigation).await.unwrap();
         let request = request_withdrawal(
             repo.as_ref(),
@@ -2677,7 +2676,7 @@ mod tests {
         assert!(!selected.capabilities().peer_observer);
         let expired = expired_mitigation("192.0.2.1");
         let mut active = expired_mitigation("192.0.2.2");
-        active.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        active.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         let mut pending = expired_mitigation("192.0.2.3");
         pending.expires_at = active.expires_at;
         for mitigation in [&expired, &active, &pending] {
@@ -2750,7 +2749,7 @@ mod tests {
         });
         let expired = expired_mitigation("192.0.2.2");
         let mut active = expired_mitigation("192.0.2.3");
-        active.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        active.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         for mitigation in [&expired, &active] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
@@ -2858,7 +2857,7 @@ mod tests {
         }
         let repo = Arc::new(MockRepository::new());
         let mut active = expired_mitigation("192.0.2.1");
-        active.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        active.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         let mut pending = expired_mitigation("192.0.2.2");
         pending.expires_at = active.expires_at;
         pending.status = MitigationStatus::Pending;
@@ -2916,7 +2915,7 @@ mod tests {
     async fn repair_refuses_unencodable_components_before_any_rpc() {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let mut mitigation = expired_mitigation("192.0.2.30");
-        mitigation.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         mitigation.match_criteria.dst_ports.clear();
         mitigation.match_criteria.src_ports = vec![123];
         mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
@@ -2956,7 +2955,7 @@ mod tests {
         );
         for suffix in 1..=10 {
             let mut mitigation = expired_mitigation(&format!("192.0.2.{suffix}"));
-            mitigation.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+            mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
             repo.insert_mitigation(&mitigation).await.unwrap();
             speaker
                 .announce(
@@ -2994,7 +2993,7 @@ mod tests {
         let mut second = first.clone();
         second.mitigation_id = uuid::Uuid::new_v4();
         second.scope_hash = "legacy noncanonical hash".into();
-        second.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        second.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         for mitigation in [&first, &second] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
@@ -3046,12 +3045,12 @@ mod tests {
             let first = expired_mitigation("192.0.2.1");
             let second = expired_mitigation("192.0.2.2");
             let mut unrelated = expired_mitigation("192.0.2.3");
-            unrelated.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+            unrelated.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
             repo.insert_mitigation(&unrelated).await.unwrap();
             let mut group = CorrelationEngine::create_group("192.0.2.8", "udp_flood", 60);
-            group.window_expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            group.window_expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             repo.insert_signal_group(&group, None).await.unwrap();
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             repo.insert_corroborating_signal(&crate::correlation::CorroboratingSignal {
                 signal_id: uuid::Uuid::new_v4(),
                 source: "expired-test".into(),
@@ -3062,8 +3061,8 @@ mod tests {
                 interface: None,
                 confidence: Some(0.5),
                 weight: 1.0,
-                ingested_at: now - chrono::Duration::minutes(2),
-                expires_at: now - chrono::Duration::seconds(1),
+                ingested_at: now - jiff::SignedDuration::from_mins(2),
+                expires_at: now - jiff::SignedDuration::from_secs(1),
                 raw_details: None,
                 attached_group_ids: vec![],
             })
@@ -3175,7 +3174,7 @@ mod tests {
         // The mock lists newest first: force the failing repair before the healthy one.
         for ip in ["192.0.2.2", "192.0.2.1"] {
             let mut mitigation = expired_mitigation(ip);
-            mitigation.expires_at = chrono::Utc::now() + chrono::Duration::seconds(300);
+            mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300);
             repo.insert_mitigation(&mitigation).await.unwrap();
         }
         let metrics = &crate::observability::metrics::RECONCILIATION_REPAIRS;
@@ -3207,7 +3206,7 @@ mod tests {
         mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
         mitigation.action_type = action.action_type;
         mitigation.action_params.rate_bps = action.rate_bps;
-        mitigation.expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5);
         mitigation
     }
 
@@ -3563,7 +3562,7 @@ mod tests {
         mitigation.match_criteria.src_prefix = Some(source.into());
         mitigation.match_criteria.scope = state.settings.bgp.resolve_scope(name).unwrap();
         mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
-        mitigation.expires_at = chrono::Utc::now() + chrono::Duration::seconds(50);
+        mitigation.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(50);
         mitigation
     }
 
@@ -3809,7 +3808,7 @@ mod tests {
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(speaker.announcements.load(SeqCst), 2);
         let mut expired = affected.clone();
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         repo.update_mitigation(&expired).await.unwrap();
         reconciler.expire_mitigations().await.unwrap();
         assert_eq!(status(&repo, &expired).await, MitigationStatus::Expired);
@@ -4184,7 +4183,7 @@ mod tests {
                     other.status = MitigationStatus::Escalated;
                 }
                 if sibling == "expired" {
-                    other.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+                    other.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
                 }
                 repo.insert_mitigation(&other).await.unwrap();
             }
@@ -4623,7 +4622,9 @@ mod tests {
                         .unwrap();
                 }
                 "pending" => owner.status = MitigationStatus::Pending,
-                "expired" => owner.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1),
+                "expired" => {
+                    owner.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1)
+                }
                 "foreign" => owner.pop = "another-target".into(),
                 "key" => owner.match_criteria.dst_prefix = "192.0.2.3/32".into(),
                 "duplicate_term" => owner.match_criteria.dst_ports.push(53),
@@ -4796,7 +4797,7 @@ mod tests {
         };
         let expired = blackhole("192.0.2.1");
         let mut live = blackhole("192.0.2.2");
-        live.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        live.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         let mut flowspec = expired_mitigation("192.0.2.3");
         flowspec.expires_at = live.expires_at;
         for mitigation in [&expired, &live, &flowspec] {
@@ -5016,7 +5017,7 @@ mod tests {
         let guard = state.mitigation_lock.lock().await;
         let mut expiry = Box::pin(reconciler.expire_mitigations());
         assert!(futures_util::poll!(&mut expiry).is_pending());
-        extended.expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+        extended.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5);
         repo.update_mitigation(&extended).await.unwrap();
         drop(guard);
         expiry.await.unwrap();
@@ -5239,7 +5240,7 @@ mod tests {
                 blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
             let withdrawn = blackhole_row("192.0.2.1");
             let mut expired = blackhole_row("192.0.2.2");
-            expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             for mitigation in [&withdrawn, &expired] {
                 repo.insert_mitigation(mitigation).await.unwrap();
                 speaker
@@ -5824,7 +5825,7 @@ mod tests {
                 false,
             ));
             let state = reconciler.state.clone().unwrap();
-            let old_time = chrono::DateTime::from_timestamp(0, 0).unwrap();
+            let old_time = jiff::Timestamp::from_second(0).unwrap();
             let original = BlackholeExportEvidence::from_read(
                 &speaker.inner.blackhole_exports(&route.prefix()).await,
                 Some(&[peer]),
@@ -5971,7 +5972,7 @@ mod tests {
             let state = reconciler.state.clone().unwrap();
             let id = uuid::Uuid::new_v4();
             let prefix: ipnet::IpNet = "192.0.2.1/32".parse().unwrap();
-            let old_time = chrono::DateTime::from_timestamp(0, 0).unwrap();
+            let old_time = jiff::Timestamp::from_second(0).unwrap();
             let old = BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, old_time);
             state
                 .export_evidence
@@ -6217,7 +6218,7 @@ mod tests {
         let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
         let missing = blackhole_row("192.0.2.1");
         let mut expired = blackhole_row("192.0.2.2");
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         let flowspec = action_mitigation("192.0.2.3/32", FlowSpecAction::discard());
         for mitigation in [&missing, &expired, &flowspec] {
             repo.insert_mitigation(mitigation).await.unwrap();
@@ -6283,7 +6284,7 @@ mod tests {
         let foreign_missing = foreign("192.0.2.3");
         let foreign_present = foreign("192.0.2.4");
         let mut foreign_expired = foreign("192.0.2.5");
-        foreign_expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        foreign_expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         for mitigation in [
             &desired,
             &blocked,
@@ -6356,7 +6357,7 @@ mod tests {
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
         let mut overdue = blackhole_row("192.0.2.1");
-        overdue.expires_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        overdue.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
         repo.insert_mitigation(&overdue).await.unwrap();
         speaker
             .inner
@@ -6507,11 +6508,11 @@ mod tests {
         let mut older = admitted.clone();
         older.mitigation_id = uuid::Uuid::new_v4();
         older.status = MitigationStatus::Withdrawn;
-        older.created_at = chrono::Utc::now() - chrono::Duration::hours(2);
+        older.created_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2);
         older.updated_at = older.created_at;
         repo.insert_mitigation(&older).await.unwrap();
         let fence = crate::fence::fixture::fence();
-        let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+        let clock = Arc::new(crate::clock::ManualClock::new(jiff::Timestamp::now()));
         let state =
             blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
         let reconciler = Arc::new(
@@ -6603,15 +6604,15 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let mut admitted = blackhole_row("192.0.2.5");
-        admitted.created_at = start - chrono::Duration::seconds(30);
+        admitted.created_at = start - jiff::SignedDuration::from_secs(30);
         admitted.updated_at = admitted.created_at;
-        admitted.expires_at = start - chrono::Duration::seconds(1);
+        admitted.expires_at = start - jiff::SignedDuration::from_secs(1);
         let mut older = admitted.clone();
         older.mitigation_id = uuid::Uuid::new_v4();
         older.status = MitigationStatus::Withdrawn;
-        older.created_at = start - chrono::Duration::hours(2);
+        older.created_at = start - jiff::SignedDuration::from_hours(2);
         older.updated_at = older.created_at;
         repo.insert_mitigation(&older).await.unwrap();
         let fence = crate::fence::fixture::fence();
@@ -6944,7 +6945,7 @@ mod tests {
         let speaker = Arc::new(FaultyBlackholes::default());
         let orphan = seed_terminal_orphan(&repo, &speaker, "192.0.2.1").await;
         let fence = Arc::new(crate::fence::ControllerFence::new(true));
-        let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+        let clock = Arc::new(crate::clock::ManualClock::new(jiff::Timestamp::now()));
         let state =
             blackhole_expiry_state(repo.clone(), speaker.clone(), clock.clone(), fence.clone());
         let reconciler = Arc::new(
@@ -7401,19 +7402,19 @@ mod tests {
         let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
         let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
         // An empty leased set bounds renewal to the read itself.
-        let before = chrono::Utc::now();
+        let before = jiff::Timestamp::now();
         reconciler.reconcile().await.unwrap();
         let read_at = lease.health().renew_until.expect("the read was successful");
-        assert!(read_at >= before && read_at <= chrono::Utc::now());
+        assert!(read_at >= before && read_at <= jiff::Timestamp::now());
         // Only committed leased intent counts, whichever route kind holds it.
         let mut rule = leased_rule_row("192.0.2.10/32");
-        rule.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+        rule.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
         let mut blackhole = leased_row("192.0.2.1");
-        blackhole.expires_at = chrono::Utc::now() + chrono::Duration::minutes(20);
+        blackhole.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(20);
         let mut unleased = action_mitigation("192.0.2.11/32", FlowSpecAction::discard());
-        unleased.expires_at = chrono::Utc::now() + chrono::Duration::hours(2);
+        unleased.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2);
         let mut pending = leased_rule_row("192.0.2.12/32");
-        pending.expires_at = chrono::Utc::now() + chrono::Duration::hours(3);
+        pending.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(3);
         pending.status = MitigationStatus::Pending;
         for mitigation in [&rule, &blackhole, &unleased, &pending] {
             repo.insert_mitigation(mitigation).await.unwrap();
@@ -7434,7 +7435,7 @@ mod tests {
         let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
         let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
         let mut row = leased_row("192.0.2.1");
-        row.expires_at = chrono::Utc::now() + chrono::Duration::seconds(120);
+        row.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120);
         repo.insert_mitigation(&row).await.unwrap();
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.leased_adds.load(SeqCst), 1);
@@ -7475,9 +7476,9 @@ mod tests {
         let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
         let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
         let mut long = leased_row("192.0.2.1");
-        long.expires_at = chrono::Utc::now() + chrono::Duration::seconds(600);
+        long.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
         let mut short = leased_row("192.0.2.2");
-        short.expires_at = chrono::Utc::now() + chrono::Duration::seconds(60);
+        short.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60);
         for mitigation in [&long, &short] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
@@ -7499,7 +7500,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         repo.update_mitigation(&expired).await.unwrap();
 
         repo.fail_active_reads.store(false, SeqCst);
@@ -7564,7 +7565,7 @@ mod tests {
         .with_app_state(state)
         .with_lease(lease.clone());
         let mut row = leased_row("192.0.2.1");
-        row.expires_at = chrono::Utc::now() + chrono::Duration::seconds(10);
+        row.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(10);
         repo.insert_mitigation(&row).await.unwrap();
         let (shutdown, rx) = broadcast::channel(1);
         let task = tokio::spawn(async move { reconciler.run(rx).await });
@@ -7576,7 +7577,7 @@ mod tests {
         settle().await;
         assert_eq!(lease.health().renew_until, Some(row.expires_at));
         let mut later = leased_row("192.0.2.2");
-        later.expires_at = chrono::Utc::now() + chrono::Duration::seconds(300);
+        later.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300);
         repo.insert_mitigation(&later).await.unwrap();
         tokio::time::advance(Duration::from_secs(30)).await;
         settle().await;
@@ -7622,10 +7623,10 @@ mod tests {
             )
             .with_app_state(state)
             .with_lease(lease.clone());
-            let start = chrono::Utc::now();
+            let start = jiff::Timestamp::now();
             let mut row = leased_rule_row("192.0.2.10/32");
-            let original = start + chrono::Duration::seconds(600);
-            let hold = start + chrono::Duration::seconds(300);
+            let original = start + jiff::SignedDuration::from_secs(600);
+            let hold = start + jiff::SignedDuration::from_secs(300);
             row.expires_at = original;
             row.unban_hold_until = Some(hold);
             // The active controller added the rule; the standby adopted its lease.
@@ -8481,7 +8482,7 @@ mod tests {
             dst_prefix: "192.0.2.1/32".into(),
             ..Default::default()
         };
-        let old_time = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let old_time = jiff::Timestamp::from_second(0).unwrap();
         let old = BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, old_time);
         state.flowspec_export_evidence.replace(
             old_time,
@@ -8590,7 +8591,7 @@ mod tests {
         rows[1].origin_mode = None;
         rows[2].origin_mode = Some(OperationMode::DryRun);
         for (index, row) in rows.iter_mut().enumerate() {
-            row.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+            row.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
             if index < 2 {
                 row.action_params.injection_owner = owner.into();
             }
@@ -8726,7 +8727,7 @@ mod tests {
                 let mut reconciler = reconciler;
                 let state = reconciler.state.take().unwrap();
                 reconciler.state = Some(state.with_clock(clock.clone()).unwrap());
-                let crossed = row.expires_at - chrono::Duration::seconds(early);
+                let crossed = row.expires_at - jiff::SignedDuration::from_secs(early);
                 *repo.on_safelist_read.lock().unwrap() = Some(Box::new(move || clock.set(crossed)));
                 reconciler.reconcile().await.unwrap();
                 assert!(repo.on_safelist_read.lock().unwrap().is_none());
@@ -9338,9 +9339,9 @@ mod tests {
         }
     }
 
-    fn expiry_rule(ip: &str, expires_at: chrono::DateTime<chrono::Utc>) -> Mitigation {
+    fn expiry_rule(ip: &str, expires_at: jiff::Timestamp) -> Mitigation {
         let mut mitigation = expired_mitigation(ip);
-        mitigation.created_at = expires_at - chrono::Duration::seconds(30);
+        mitigation.created_at = expires_at - jiff::SignedDuration::from_secs(30);
         mitigation.updated_at = mitigation.created_at;
         mitigation.expires_at = expires_at;
         mitigation
@@ -9376,7 +9377,7 @@ mod tests {
         }
 
         async fn step(&self) {
-            self.clock.advance(chrono::Duration::seconds(1));
+            self.clock.advance(jiff::SignedDuration::from_secs(1));
             self.advance_tokio().await;
         }
 
@@ -9402,7 +9403,7 @@ mod tests {
         repo: Arc<MockRepository>,
         speaker: Arc<dyn FlowSpecAnnouncer>,
         interval: u32,
-        start: chrono::DateTime<chrono::Utc>,
+        start: jiff::Timestamp,
         fence: Arc<crate::fence::ControllerFence>,
     ) -> ExpiryHarness {
         let clock = Arc::new(crate::clock::ManualClock::new(start));
@@ -9458,8 +9459,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(10));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -9533,8 +9534,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let deadline = start + chrono::Duration::seconds(10);
+        let start = jiff::Timestamp::now();
+        let deadline = start + jiff::SignedDuration::from_secs(10);
         let rules: Vec<_> = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
             .into_iter()
             .map(|ip| expiry_rule(ip, deadline))
@@ -9573,8 +9574,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&rule).await.unwrap();
         *repo.fail_withdrawal_begin.lock().unwrap() = Some(rule.mitigation_id);
         let harness = start_expiry_harness(
@@ -9626,10 +9627,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(true);
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let rules: Vec<_> = ["192.0.2.1", "192.0.2.2"]
             .into_iter()
-            .map(|ip| expiry_rule(ip, start + chrono::Duration::hours(1)))
+            .map(|ip| expiry_rule(ip, start + jiff::SignedDuration::from_hours(1)))
             .collect();
         for rule in &rules {
             repo.insert_mitigation(rule).await.unwrap();
@@ -9675,10 +9676,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let rules: Vec<_> = ["192.0.2.1", "192.0.2.2"]
             .into_iter()
-            .map(|ip| expiry_rule(ip, start + chrono::Duration::hours(1)))
+            .map(|ip| expiry_rule(ip, start + jiff::SignedDuration::from_hours(1)))
             .collect();
         for rule in &rules {
             repo.insert_mitigation(rule).await.unwrap();
@@ -9725,8 +9726,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(true);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&rule).await.unwrap();
         request_withdrawal(
             repo.as_ref(),
@@ -9773,8 +9774,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(5));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -9786,7 +9787,7 @@ mod tests {
         .await;
         harness.seconds(4).await;
         let mut extended = rule.clone();
-        extended.expires_at = start + chrono::Duration::seconds(15);
+        extended.expires_at = start + jiff::SignedDuration::from_secs(15);
         repo.update_mitigation(&extended).await.unwrap();
         harness.step().await;
         assert_eq!(
@@ -9808,7 +9809,7 @@ mod tests {
             MitigationStatus::Expired
         );
         let now = harness.clock.now();
-        let new_rule = expiry_rule("192.0.2.2", now + chrono::Duration::seconds(2));
+        let new_rule = expiry_rule("192.0.2.2", now + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&new_rule).await.unwrap();
         harness.step().await;
         assert_eq!(
@@ -9836,8 +9837,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(10));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -9848,7 +9849,9 @@ mod tests {
         )
         .await;
         harness.seconds(2).await;
-        harness.clock.set(start + chrono::Duration::seconds(32));
+        harness
+            .clock
+            .set(start + jiff::SignedDuration::from_secs(32));
         harness.advance_tokio().await;
         assert_eq!(
             repo.get_mitigation(rule.mitigation_id)
@@ -9864,7 +9867,7 @@ mod tests {
 
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(10));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -9875,7 +9878,9 @@ mod tests {
         )
         .await;
         harness.seconds(2).await;
-        harness.clock.set(start - chrono::Duration::seconds(100));
+        harness
+            .clock
+            .set(start - jiff::SignedDuration::from_secs(100));
         harness.advance_tokio().await;
         assert_eq!(
             repo.get_mitigation(rule.mitigation_id)
@@ -9886,7 +9891,9 @@ mod tests {
             MitigationStatus::Active,
             "backward clock expired a future rule"
         );
-        harness.clock.set(start + chrono::Duration::seconds(10));
+        harness
+            .clock
+            .set(start + jiff::SignedDuration::from_secs(10));
         harness.advance_tokio().await;
         assert_eq!(
             repo.get_mitigation(rule.mitigation_id)
@@ -9906,8 +9913,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(5));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -9954,7 +9961,7 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let harness = start_expiry_harness(
             repo.clone(),
             speaker.clone(),
@@ -9980,7 +9987,7 @@ mod tests {
         .await;
         let rule = expiry_rule(
             "192.0.2.1",
-            harness.clock.now() + chrono::Duration::seconds(2),
+            harness.clock.now() + jiff::SignedDuration::from_secs(2),
         );
         repo.insert_mitigation(&rule).await.unwrap();
         harness.seconds(2).await;
@@ -10002,8 +10009,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(1));
         repo.insert_mitigation(&rule).await.unwrap();
         *repo.fail_withdrawal_begin.lock().unwrap() = Some(rule.mitigation_id);
         let logs = CapturedLogs::default();
@@ -10034,9 +10041,13 @@ mod tests {
         assert!(logs.text().contains(&rule.mitigation_id.to_string()));
         assert!(logs.text().contains("seeded intent write failure"));
         assert_eq!(status(&repo, &rule).await, MitigationStatus::Active);
-        harness.clock.set(start - chrono::Duration::seconds(100));
+        harness
+            .clock
+            .set(start - jiff::SignedDuration::from_secs(100));
         harness.advance_tokio().await;
-        harness.clock.set(start + chrono::Duration::seconds(100));
+        harness
+            .clock
+            .set(start + jiff::SignedDuration::from_secs(100));
         harness.advance_tokio().await;
         assert_eq!(
             repo.withdrawal_begin_attempts.load(SeqCst),
@@ -10051,8 +10062,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(100));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(100));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -10064,7 +10075,7 @@ mod tests {
         .await;
         harness.step().await;
         let mut lowered = rule.clone();
-        lowered.expires_at = start + chrono::Duration::seconds(1);
+        lowered.expires_at = start + jiff::SignedDuration::from_secs(1);
         lowered.updated_at = start;
         repo.update_mitigation(&lowered).await.unwrap();
         harness.step().await;
@@ -10082,8 +10093,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(true);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(1));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -10095,7 +10106,7 @@ mod tests {
         .await;
         let guard = harness.state.mitigation_lock.lock().await;
         let reads = repo.expiry_reads.load(SeqCst);
-        harness.clock.advance(chrono::Duration::seconds(1));
+        harness.clock.advance(jiff::SignedDuration::from_secs(1));
         tokio::time::advance(Duration::from_secs(1)).await;
         wait_for(
             || repo.expiry_reads.load(SeqCst) > reads,
@@ -10144,9 +10155,9 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let operation_id = uuid::Uuid::new_v4();
-        let mut rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        let mut rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(1));
         rule.deferred_by = Some(crate::domain::DeferredUnban {
             operation_id,
             event_id: uuid::Uuid::new_v4(),
@@ -10167,7 +10178,7 @@ mod tests {
         .await;
         let guard = harness.state.mitigation_lock.lock().await;
         let reads = repo.expiry_reads.load(SeqCst);
-        harness.clock.advance(chrono::Duration::seconds(1));
+        harness.clock.advance(jiff::SignedDuration::from_secs(1));
         tokio::time::advance(Duration::from_secs(1)).await;
         wait_for(
             || repo.expiry_reads.load(SeqCst) > reads,
@@ -10175,7 +10186,7 @@ mod tests {
         )
         .await;
         let mut saved = crate::domain::deferred_withdrawal_request(&rule, true).unwrap();
-        saved.requested_at = start - chrono::Duration::seconds(2);
+        saved.requested_at = start - jiff::SignedDuration::from_secs(2);
         crate::domain::persist_withdrawal_at(repo.as_ref(), saved, Some(&rule), None, start, None)
             .await
             .unwrap();
@@ -10192,8 +10203,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&rule).await.unwrap();
         *repo.fail_withdrawal_begin.lock().unwrap() = Some(rule.mitigation_id);
         let harness = start_expiry_harness(
@@ -10208,7 +10219,7 @@ mod tests {
         assert_eq!(repo.withdrawal_begin_attempts.load(SeqCst), 1);
         *repo.fail_withdrawal_begin.lock().unwrap() = None;
         let mut extended = rule.clone();
-        extended.expires_at = start + chrono::Duration::seconds(10);
+        extended.expires_at = start + jiff::SignedDuration::from_secs(10);
         repo.update_mitigation(&extended).await.unwrap();
         harness.seconds(8).await;
         assert_eq!(
@@ -10226,10 +10237,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(true);
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let rules: Vec<_> = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
             .into_iter()
-            .map(|ip| expiry_rule(ip, start + chrono::Duration::seconds(1)))
+            .map(|ip| expiry_rule(ip, start + jiff::SignedDuration::from_secs(1)))
             .collect();
         for rule in &rules {
             repo.insert_mitigation(rule).await.unwrap();
@@ -10289,8 +10300,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&rule).await.unwrap();
         let fence = Arc::new(crate::fence::ControllerFence::new(false));
         let harness = start_expiry_harness(repo.clone(), speaker.clone(), 30, start, fence).await;
@@ -10316,8 +10327,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(2));
         repo.insert_mitigation(&rule).await.unwrap();
         let harness = start_expiry_harness(
             repo.clone(),
@@ -10336,7 +10347,7 @@ mod tests {
         *repo.on_expiry_read.lock().unwrap() = Some(Box::new(move || {
             expiry_order.lock().unwrap().push("expiry");
         }));
-        harness.clock.advance(chrono::Duration::seconds(2));
+        harness.clock.advance(jiff::SignedDuration::from_secs(2));
         tokio::time::advance(Duration::from_secs(2)).await;
         wait_for(
             || order.lock().unwrap().len() >= 2,
@@ -10352,8 +10363,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(1));
         repo.insert_mitigation(&rule).await.unwrap();
         let fence = Arc::new(crate::fence::ControllerFence::new(true));
         let harness =
@@ -10397,8 +10408,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = CountingSpeaker::new(false);
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(1));
         repo.insert_mitigation(&rule).await.unwrap();
         let fence = Arc::new(crate::fence::ControllerFence::new(true));
         *speaker.fence_flicker.lock().unwrap() = Some(fence.clone());
@@ -10429,12 +10440,12 @@ mod tests {
         let (_container, pool) = crate::db::turn_tests::postgres().await;
         let repo: Arc<dyn RepositoryTrait> = Arc::new(crate::db::Repository::new(pool));
         let speaker = Arc::new(MockAnnouncer::new());
-        let start = chrono::Utc::now();
-        let rule = expiry_rule("203.0.113.10", start - chrono::Duration::seconds(1));
-        let pending_rule = expiry_rule("203.0.113.11", start - chrono::Duration::seconds(1));
-        let mut foreign = expiry_rule("203.0.113.12", start - chrono::Duration::seconds(1));
+        let start = jiff::Timestamp::now();
+        let rule = expiry_rule("203.0.113.10", start - jiff::SignedDuration::from_secs(1));
+        let pending_rule = expiry_rule("203.0.113.11", start - jiff::SignedDuration::from_secs(1));
+        let mut foreign = expiry_rule("203.0.113.12", start - jiff::SignedDuration::from_secs(1));
         foreign.pop = "other".into();
-        let outside = expiry_rule("203.0.113.13", start + chrono::Duration::seconds(10));
+        let outside = expiry_rule("203.0.113.13", start + jiff::SignedDuration::from_secs(10));
         for mitigation in [&rule, &pending_rule, &foreign, &outside] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
@@ -10546,12 +10557,12 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)\n{}",
             crate::db::repository::DUE_MITIGATIONS_SQL
         )))
-        .bind(now)
+        .bind(jiff_sqlx::Timestamp::from(now))
         .bind("test-pop")
         .fetch_all(&pool)
         .await
@@ -10571,11 +10582,11 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let start = jiff::Timestamp::now();
+        let expiring = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(5));
         repo.insert_mitigation(&expiring).await.unwrap();
         for ip in ["192.0.2.2", "192.0.2.3"] {
-            let future = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            let future = expiry_rule(ip, start + jiff::SignedDuration::from_secs(300));
             repo.insert_mitigation(&future).await.unwrap();
         }
         speaker.block_flowspec_adds.store(true, SeqCst);
@@ -10595,7 +10606,7 @@ mod tests {
             "first slow FlowSpec add",
         )
         .await;
-        harness.clock.advance(chrono::Duration::seconds(10));
+        harness.clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         settle_expiry_loop().await;
         assert_eq!(speaker.all_deletes(), 0);
@@ -10637,17 +10648,17 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let mut expiring = blackhole_row("192.0.2.1");
-        expiring.created_at = start - chrono::Duration::seconds(30);
+        expiring.created_at = start - jiff::SignedDuration::from_secs(30);
         expiring.updated_at = expiring.created_at;
-        expiring.expires_at = start + chrono::Duration::seconds(5);
+        expiring.expires_at = start + jiff::SignedDuration::from_secs(5);
         repo.insert_mitigation(&expiring).await.unwrap();
         for ip in ["192.0.2.2", "192.0.2.3"] {
             let mut future = blackhole_row(ip);
-            future.created_at = start - chrono::Duration::seconds(30);
+            future.created_at = start - jiff::SignedDuration::from_secs(30);
             future.updated_at = future.created_at;
-            future.expires_at = start + chrono::Duration::seconds(300);
+            future.expires_at = start + jiff::SignedDuration::from_secs(300);
             repo.insert_mitigation(&future).await.unwrap();
         }
         speaker.block_adds.store(true, SeqCst);
@@ -10692,7 +10703,7 @@ mod tests {
             "first slow blackhole add",
         )
         .await;
-        harness.clock.advance(chrono::Duration::seconds(10));
+        harness.clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         settle_expiry_loop().await;
         assert_eq!(speaker.all_deletes(), 0);
@@ -10730,8 +10741,8 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let pending = expiry_rule("192.0.2.9", start + chrono::Duration::seconds(300));
+        let start = jiff::Timestamp::now();
+        let pending = expiry_rule("192.0.2.9", start + jiff::SignedDuration::from_secs(300));
         repo.insert_mitigation(&pending).await.unwrap();
         request_withdrawal(
             repo.as_ref(),
@@ -10746,7 +10757,7 @@ mod tests {
         .await
         .unwrap();
         for ip in ["192.0.2.1", "192.0.2.2"] {
-            let future = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            let future = expiry_rule(ip, start + jiff::SignedDuration::from_secs(300));
             repo.insert_mitigation(&future).await.unwrap();
         }
         speaker.fail_flowspec_deletes.store(true, SeqCst);
@@ -10775,7 +10786,7 @@ mod tests {
             1,
             "the full sweep tried its pending row once"
         );
-        harness.clock.advance(chrono::Duration::seconds(10));
+        harness.clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         settle_expiry_loop().await;
         speaker.release_flowspec_add.notify_one();
@@ -10794,7 +10805,7 @@ mod tests {
             0,
             "the failed full sweep stops inline checks for the pass"
         );
-        harness.clock.advance(chrono::Duration::seconds(2));
+        harness.clock.advance(jiff::SignedDuration::from_secs(2));
         tokio::time::advance(Duration::from_secs(2)).await;
         settle_expiry_loop().await;
         assert_eq!(
@@ -10810,16 +10821,16 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let due: Vec<_> = ["192.0.2.1", "192.0.2.2"]
             .into_iter()
-            .map(|ip| expiry_rule(ip, start + chrono::Duration::seconds(5)))
+            .map(|ip| expiry_rule(ip, start + jiff::SignedDuration::from_secs(5)))
             .collect();
         for expiring in &due {
             repo.insert_mitigation(expiring).await.unwrap();
         }
         for ip in ["192.0.2.3", "192.0.2.4"] {
-            let future = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            let future = expiry_rule(ip, start + jiff::SignedDuration::from_secs(300));
             repo.insert_mitigation(&future).await.unwrap();
         }
         let errors = || {
@@ -10853,7 +10864,7 @@ mod tests {
             "first slow FlowSpec add",
         )
         .await;
-        harness.clock.advance(chrono::Duration::seconds(10));
+        harness.clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         settle_expiry_loop().await;
         speaker.release_flowspec_add.notify_one();
@@ -10864,7 +10875,7 @@ mod tests {
             1,
             "the failed check runs before the next repair add"
         );
-        harness.clock.advance(chrono::Duration::seconds(30));
+        harness.clock.advance(jiff::SignedDuration::from_secs(30));
         tokio::time::advance(Duration::from_secs(30)).await;
         settle_expiry_loop().await;
         speaker.block_deletes.store(true, SeqCst);
@@ -10899,7 +10910,7 @@ mod tests {
             1
         );
         let reads = repo.expiry_reads.load(std::sync::atomic::Ordering::Relaxed);
-        harness.clock.advance(chrono::Duration::seconds(2));
+        harness.clock.advance(jiff::SignedDuration::from_secs(2));
         tokio::time::advance(Duration::from_secs(2)).await;
         settle_expiry_loop().await;
         assert_eq!(
@@ -10920,11 +10931,11 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
-        let operator_rule = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
-        let future1 = expiry_rule("192.0.2.3", start + chrono::Duration::seconds(300));
-        let future2 = expiry_rule("192.0.2.4", start + chrono::Duration::seconds(300));
+        let start = jiff::Timestamp::now();
+        let expiring = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(5));
+        let operator_rule = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(300));
+        let future1 = expiry_rule("192.0.2.3", start + jiff::SignedDuration::from_secs(300));
+        let future2 = expiry_rule("192.0.2.4", start + jiff::SignedDuration::from_secs(300));
         for rule in [&expiring, &operator_rule, &future1, &future2] {
             repo.insert_mitigation(rule).await.unwrap();
         }
@@ -10943,7 +10954,7 @@ mod tests {
             "slow FlowSpec add",
         )
         .await;
-        harness.clock.advance(chrono::Duration::seconds(10));
+        harness.clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         let started = Arc::new(tokio::sync::Notify::new());
         let operator = {
@@ -11034,12 +11045,12 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let flow = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
+        let start = jiff::Timestamp::now();
+        let flow = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(300));
         let mut blackhole = blackhole_row("192.0.2.2");
-        blackhole.created_at = start - chrono::Duration::seconds(30);
+        blackhole.created_at = start - jiff::SignedDuration::from_secs(30);
         blackhole.updated_at = blackhole.created_at;
-        blackhole.expires_at = start + chrono::Duration::seconds(300);
+        blackhole.expires_at = start + jiff::SignedDuration::from_secs(300);
         for rule in [&flow, &blackhole] {
             repo.insert_mitigation(rule).await.unwrap();
         }
@@ -11065,13 +11076,13 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let flow1 = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
-        let flow2 = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        let start = jiff::Timestamp::now();
+        let flow1 = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(300));
+        let flow2 = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(300));
         let mut blackhole = blackhole_row("192.0.2.3");
-        blackhole.created_at = start - chrono::Duration::seconds(30);
+        blackhole.created_at = start - jiff::SignedDuration::from_secs(30);
         blackhole.updated_at = blackhole.created_at;
-        blackhole.expires_at = start + chrono::Duration::seconds(300);
+        blackhole.expires_at = start + jiff::SignedDuration::from_secs(300);
         for rule in [&flow1, &flow2, &blackhole] {
             repo.insert_mitigation(rule).await.unwrap();
         }
@@ -11089,7 +11100,7 @@ mod tests {
             "first slow FlowSpec add",
         )
         .await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         let flap = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_fence = fence.clone();
@@ -11116,9 +11127,9 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let live = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
-        let due = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(5));
+        let start = jiff::Timestamp::now();
+        let live = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(300));
+        let due = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(5));
         for rule in [&live, &due] {
             repo.insert_mitigation(rule).await.unwrap();
         }
@@ -11134,7 +11145,7 @@ mod tests {
         speaker.flowspec_read_entered.notified().await;
         fence.set(false);
         fence.set(true);
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         speaker.release_flowspec_read.notify_one();
         assert!(task.await.unwrap().is_err());
@@ -11154,10 +11165,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let slow = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(300));
-        let checked = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
-        let later = expiry_rule("192.0.2.3", start + chrono::Duration::seconds(300));
+        let start = jiff::Timestamp::now();
+        let slow = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(300));
+        let checked = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(300));
+        let later = expiry_rule("192.0.2.3", start + jiff::SignedDuration::from_secs(300));
         // Active inventory is newest-first, so insert the last candidate first.
         for rule in [&later, &checked, &slow] {
             repo.insert_mitigation(rule).await.unwrap();
@@ -11186,7 +11197,7 @@ mod tests {
             "first slow FlowSpec add",
         )
         .await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         let flap = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let hook_fence = fence.clone();
@@ -11212,9 +11223,9 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         for ip in ["192.0.2.1", "192.0.2.2"] {
-            let rule = expiry_rule(ip, start + chrono::Duration::seconds(300));
+            let rule = expiry_rule(ip, start + jiff::SignedDuration::from_secs(300));
             repo.insert_mitigation(&rule).await.unwrap();
         }
         speaker.block_flowspec_adds.store(true, SeqCst);
@@ -11234,7 +11245,7 @@ mod tests {
         )
         .await;
         tokio::time::advance(Duration::from_secs(2)).await;
-        clock.set(start - chrono::Duration::seconds(10));
+        clock.set(start - jiff::SignedDuration::from_secs(10));
         speaker.release_flowspec_add.notify_one();
         task.await.unwrap().unwrap();
         assert_eq!(speaker.flowspec_adds.load(SeqCst), 2);
@@ -11250,7 +11261,7 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let earlier = blackhole_row("192.0.2.9");
         speaker
             .inner
@@ -11258,9 +11269,9 @@ mod tests {
             .await
             .unwrap();
         let mut admitted = blackhole_row("192.0.2.2");
-        admitted.created_at = start - chrono::Duration::seconds(30);
+        admitted.created_at = start - jiff::SignedDuration::from_secs(30);
         admitted.updated_at = admitted.created_at;
-        admitted.expires_at = start + chrono::Duration::seconds(5);
+        admitted.expires_at = start + jiff::SignedDuration::from_secs(5);
         let fence = crate::fence::fixture::fence();
         let clock = Arc::new(crate::clock::ManualClock::new(start));
         let state =
@@ -11310,7 +11321,7 @@ mod tests {
             }
         });
         hook_done.notified().await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         drop(guard);
         assert!(pass.await.unwrap());
@@ -11353,15 +11364,15 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let mut expiring = blackhole_row("192.0.2.1");
-        expiring.created_at = start - chrono::Duration::seconds(30);
+        expiring.created_at = start - jiff::SignedDuration::from_secs(30);
         expiring.updated_at = expiring.created_at;
-        expiring.expires_at = start + chrono::Duration::seconds(5);
+        expiring.expires_at = start + jiff::SignedDuration::from_secs(5);
         let mut future = blackhole_row("192.0.2.2");
-        future.created_at = start - chrono::Duration::seconds(30);
+        future.created_at = start - jiff::SignedDuration::from_secs(30);
         future.updated_at = future.created_at;
-        future.expires_at = start + chrono::Duration::seconds(300);
+        future.expires_at = start + jiff::SignedDuration::from_secs(300);
         repo.insert_mitigation(&expiring).await.unwrap();
         repo.insert_mitigation(&future).await.unwrap();
         speaker.block_adds.store(true, SeqCst);
@@ -11378,7 +11389,7 @@ mod tests {
             "first slow blackhole add",
         )
         .await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         speaker.release_add.notify_one();
         task.await.unwrap().unwrap();
@@ -11399,26 +11410,26 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         let completed = {
             let mut row = blackhole_row("192.0.2.1");
-            row.created_at = start - chrono::Duration::seconds(30);
+            row.created_at = start - jiff::SignedDuration::from_secs(30);
             row.updated_at = row.created_at;
-            row.expires_at = start + chrono::Duration::seconds(5);
+            row.expires_at = start + jiff::SignedDuration::from_secs(5);
             row
         };
         let failed = {
             let mut row = blackhole_row("192.0.2.2");
-            row.created_at = start - chrono::Duration::seconds(30);
+            row.created_at = start - jiff::SignedDuration::from_secs(30);
             row.updated_at = row.created_at;
-            row.expires_at = start + chrono::Duration::seconds(5);
+            row.expires_at = start + jiff::SignedDuration::from_secs(5);
             row
         };
         let survivor = {
             let mut row = blackhole_row("192.0.2.3");
-            row.created_at = start - chrono::Duration::seconds(30);
+            row.created_at = start - jiff::SignedDuration::from_secs(30);
             row.updated_at = row.created_at;
-            row.expires_at = start + chrono::Duration::seconds(300);
+            row.expires_at = start + jiff::SignedDuration::from_secs(300);
             row
         };
         for row in [&completed, &failed, &survivor] {
@@ -11456,7 +11467,7 @@ mod tests {
             "first slow blackhole add",
         )
         .await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         *repo.fail_mitigation_read.lock().unwrap() = Some(failed.mitigation_id);
         speaker.release_add.notify_one();
@@ -11486,10 +11497,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
-        let mut expiring = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        let start = jiff::Timestamp::now();
+        let mut expiring = expiry_rule("192.0.2.1", start + jiff::SignedDuration::from_secs(5));
         expiring.action_params.injection_owner = LEASE_OWNER.into();
-        let mut future = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(300));
+        let mut future = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(300));
         future.action_params.injection_owner = LEASE_OWNER.into();
         repo.insert_mitigation(&expiring).await.unwrap();
         repo.insert_mitigation(&future).await.unwrap();
@@ -11528,7 +11539,7 @@ mod tests {
             "first forced leased add",
         )
         .await;
-        clock.advance(chrono::Duration::seconds(10));
+        clock.advance(jiff::SignedDuration::from_secs(10));
         tokio::time::advance(Duration::from_secs(10)).await;
         settle_expiry_loop().await;
         speaker.release_flowspec_add.notify_one();
@@ -11548,10 +11559,10 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(FaultyBlackholes::default());
-        let start = chrono::Utc::now();
+        let start = jiff::Timestamp::now();
         for index in 0..1000 {
             let ip = format!("10.0.{}.{}", index / 256, index % 256);
-            let mitigation = expiry_rule(&ip, start + chrono::Duration::seconds(300));
+            let mitigation = expiry_rule(&ip, start + jiff::SignedDuration::from_secs(300));
             repo.insert_mitigation(&mitigation).await.unwrap();
         }
         let clock = Arc::new(crate::clock::ManualClock::new(start));
@@ -11577,7 +11588,7 @@ mod tests {
             0,
             "fast repairs inside one second do not probe due expiry"
         );
-        let extra = expiry_rule("10.0.4.0", start + chrono::Duration::seconds(300));
+        let extra = expiry_rule("10.0.4.0", start + jiff::SignedDuration::from_secs(300));
         repo.insert_mitigation(&extra).await.unwrap();
         tokio::time::advance(Duration::from_secs(1)).await;
         reconciler

@@ -101,7 +101,7 @@ fn synthetic(username: &str) -> Operator {
         username: username.to_string(),
         password_hash: Default::default(),
         role: OperatorRole::Admin,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         created_by: None,
         last_login_at: None,
     }
@@ -177,7 +177,7 @@ impl AuthPrincipal {
                     ));
                 }
                 Some(Some(presented)) => {
-                    let now = chrono::Utc::now();
+                    let now = jiff::Timestamp::now();
                     let token = crate::auth::token::verify(
                         state.repo.as_ref(),
                         presented,

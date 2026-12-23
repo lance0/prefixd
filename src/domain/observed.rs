@@ -1,5 +1,5 @@
 //! What an observing playbook would have done (ADR 044). A record, never intent.
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -87,10 +87,10 @@ pub struct ObservedRule {
     pub vector: AttackVector,
     /// When prefixd began to admit the event's rules. For an event that ended
     /// before that, the moment before policy was applied, not the later refusal.
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
     /// When live rules, quotas and the safelist were read, which is later. Null
     /// when they were not read.
-    pub checked_at: Option<DateTime<Utc>>,
+    pub checked_at: Option<Timestamp>,
     pub playbook: String,
     /// Changes when the playbook is edited, not when it is renamed or switched.
     pub playbook_hash: String,
@@ -116,9 +116,9 @@ pub struct ObservedRule {
     pub live_mitigation_id: Option<Uuid>,
     pub effective_action_type: Option<ActionType>,
     pub effective_rate_bps: Option<u64>,
-    pub effective_expires_at: Option<DateTime<Utc>>,
+    pub effective_expires_at: Option<Timestamp>,
     /// Null without a hold.
-    pub effective_unban_hold_until: Option<DateTime<Utc>>,
+    pub effective_unban_hold_until: Option<Timestamp>,
     /// What prefixd really decided about the event, also when it was refused
     /// before storage. The detector can still have received a `503`.
     pub event_outcome: EventOutcome,
@@ -126,12 +126,12 @@ pub struct ObservedRule {
     pub event_mitigation_ids: Vec<Uuid>,
     /// When a matching unban report of the same source arrived. Not proof that the
     /// rule would have ended: a hold, or another report, can have kept it.
-    pub unban_reported_at: Option<DateTime<Utc>>,
+    pub unban_reported_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 pub struct ObservedTotals {
-    pub oldest_kept: Option<DateTime<Utc>>,
+    pub oldest_kept: Option<Timestamp>,
     pub playbooks: Vec<PlaybookTotals>,
     pub has_more: bool,
     pub observing_without_records: Vec<String>,
@@ -142,8 +142,8 @@ pub struct PlaybookTotals {
     pub playbook: String,
     pub playbook_hash: String,
     pub observing: bool,
-    pub first_observed_at: DateTime<Utc>,
-    pub last_observed_at: DateTime<Utc>,
+    pub first_observed_at: Timestamp,
+    pub last_observed_at: Timestamp,
     pub events: u64,
     pub results: ObservedCounts,
     pub refusals: std::collections::BTreeMap<String, u64>,
@@ -172,7 +172,7 @@ pub struct ObservedUnban {
     pub episode: Option<String>,
     /// Victim-wide outgoing release, never an exact episode resolution.
     pub outgoing: bool,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 impl ObservedUnban {
@@ -208,7 +208,7 @@ impl ObservedUnban {
 #[derive(Clone, Debug)]
 pub struct ObservationSnapshot {
     /// When the snapshot was taken, after any wait for a connection.
-    pub read_at: DateTime<Utc>,
+    pub read_at: Timestamp,
     pub pending: Vec<WithdrawalRequest>,
     pub active: Vec<Mitigation>,
     pub safelisted: bool,

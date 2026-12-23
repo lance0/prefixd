@@ -8,8 +8,8 @@ use crate::{
     },
     error::{PrefixdError, Result},
 };
-use chrono::{DateTime, Utc};
 use ipnet::IpNet;
+use jiff::Timestamp;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Mutex, PoisonError, atomic::Ordering::Relaxed},
@@ -189,7 +189,7 @@ struct Snapshot {
 
 struct Pass<'a> {
     epoch: u64,
-    at: DateTime<Utc>,
+    at: Timestamp,
     sessions: Option<&'a [PeerStatus]>,
     deadline: Instant,
     cutoff: Option<usize>,
@@ -351,7 +351,7 @@ impl ReconciliationLoop {
             .peekable();
         let mut pass = Pass {
             epoch,
-            at: Utc::now(),
+            at: Timestamp::now(),
             sessions: sessions.and_then(|s| s.as_deref().ok()),
             deadline: Instant::now() + EXPORT_OBSERVATION_BUDGET,
             cutoff: None,

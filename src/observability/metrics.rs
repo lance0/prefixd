@@ -1204,7 +1204,9 @@ mod tests {
             incarnation: 1,
             sequence: 1,
         });
-        lease.observe_intent_expiry(Some(chrono::Utc::now() + chrono::Duration::hours(1)));
+        lease.observe_intent_expiry(Some(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        ));
         let epoch = Some(0);
 
         // Scrape A samples before the transition and keeps its own vector.

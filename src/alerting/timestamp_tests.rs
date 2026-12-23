@@ -1,8 +1,8 @@
-//! The time text that each alert destination receives today.
+//! The time text that each alert destination receives.
 use super::{Alert, discord, opsgenie, pagerduty, slack, teams, telegram};
 
-/// Input, then today's text without its offset: no fraction, or three, six or
-/// nine digits, so trailing zeros stay.
+/// Input, then the text without its offset: no fraction, or three, six or nine
+/// digits, so trailing zeros stay.
 const TIMES: [(&str, &str); 6] = [
     ("2026-12-22T10:00:00Z", "2026-12-22T10:00:00"),
     ("2026-12-22T10:00:00.1Z", "2026-12-22T10:00:00.100"),
@@ -28,13 +28,18 @@ fn alert(time: &str) -> Alert {
     .unwrap()
 }
 
-/// The body that the generic webhook signs.
+/// The body that the generic webhook signs. Trailing zeros are left out here.
 #[test]
 fn the_generic_webhook_ends_times_with_z() {
     for (time, text) in TIMES {
         let body = serde_json::to_value(alert(time)).unwrap();
+        let short = if text.contains('.') {
+            text.trim_end_matches('0')
+        } else {
+            text
+        };
         for field in ["timestamp", "opened_at", "resolved_at"] {
-            assert_eq!(body[field], format!("{text}Z"), "{field}");
+            assert_eq!(body[field], format!("{short}Z"), "{field}");
         }
     }
 }

@@ -263,7 +263,7 @@ async fn every_automatic_route_records_paused_and_a_resend_after_resume_is_a_dup
     }
 }
 
-async fn expiries(ban: &Ban) -> Vec<(Uuid, chrono::DateTime<chrono::Utc>)> {
+async fn expiries(ban: &Ban) -> Vec<(Uuid, jiff_sqlx::Timestamp)> {
     sqlx::query_as("SELECT mitigation_id, expires_at FROM mitigations ORDER BY mitigation_id")
         .fetch_all(&ban.pool)
         .await
@@ -537,7 +537,7 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
         .await
         .unwrap();
     assert_eq!(failed["unknown"], json!([53]));
-    let first: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+    let first: (String, jiff_sqlx::Timestamp) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
     .fetch_one(&ban.pool)
@@ -545,7 +545,7 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
     .unwrap();
 
     let control = set(&ban, true).await;
-    assert!(first.1 < control.paused_at.unwrap());
+    assert!(first.1.to_jiff() < control.paused_at.unwrap());
     let changed = udp_event("older", "203.0.113.74");
     let (status, answer) = post(&ban.app, "/v1/events", changed).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
@@ -556,7 +556,7 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
         .await
         .unwrap();
     assert_eq!(paused, None, "paused retry retained stale admission gaps");
-    let kept: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+    let kept: (String, jiff_sqlx::Timestamp) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
     .fetch_one(&ban.pool)

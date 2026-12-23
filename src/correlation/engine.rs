@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -6,7 +6,7 @@ use super::config::{CorrelationConfig, MatchDimension, PlaybookCorrelationOverri
 
 /// A confidence-weight-age triple used by the decay-aware compute path.
 /// (confidence, source_weight, ingested_at)
-pub type ConfidenceTriple = (Option<f32>, f32, Option<DateTime<Utc>>);
+pub type ConfidenceTriple = (Option<f32>, f32, Option<Timestamp>);
 
 /// Step and rule order matter, but policy treats static source ports as a set.
 fn canonical_steps(
@@ -106,8 +106,8 @@ pub struct SignalGroup {
     pub group_id: Uuid,
     pub victim_ip: String,
     pub vector: String,
-    pub created_at: DateTime<Utc>,
-    pub window_expires_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub window_expires_at: Timestamp,
     pub derived_confidence: f32,
     pub source_count: i32,
     pub status: SignalGroupStatus,
@@ -244,7 +244,7 @@ pub struct SignalGroupEvent {
     // Denormalized fields from the event (for API responses)
     pub source: Option<String>,
     pub confidence: Option<f32>,
-    pub ingested_at: Option<DateTime<Utc>>,
+    pub ingested_at: Option<Timestamp>,
 }
 
 /// Filter parameters for listing signal groups.
@@ -252,8 +252,8 @@ pub struct SignalGroupEvent {
 pub struct SignalGroupFilter {
     pub status: Option<SignalGroupStatus>,
     pub vector: Option<String>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
 }
 
 /// A corroborating signal produced by a source in `mode: corroborating`.
@@ -281,8 +281,8 @@ pub struct CorroboratingSignal {
     pub confidence: Option<f32>,
     /// Frozen at ingest from the source's configured weight.
     pub weight: f32,
-    pub ingested_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub ingested_at: Timestamp,
+    pub expires_at: Timestamp,
     #[serde(default)]
     pub raw_details: Option<serde_json::Value>,
     /// Groups this signal has been attached to. Populated when the signal
@@ -367,13 +367,13 @@ impl CorrelationEngine {
 
     /// Create a new signal group for the given (victim_ip, vector).
     pub fn create_group(victim_ip: &str, vector: &str, window_seconds: u32) -> SignalGroup {
-        let now = Utc::now();
+        let now = Timestamp::now();
         SignalGroup {
             group_id: Uuid::new_v4(),
             victim_ip: victim_ip.to_string(),
             vector: vector.to_string(),
             created_at: now,
-            window_expires_at: now + Duration::seconds(window_seconds as i64),
+            window_expires_at: now + SignedDuration::from_secs(window_seconds as i64),
             derived_confidence: 0.0,
             source_count: 0,
             status: SignalGroupStatus::Open,
@@ -430,7 +430,7 @@ impl CorrelationEngine {
     /// See ADR 022.
     pub fn compute_derived_confidence_decayed(
         events_with_age: &[ConfidenceTriple],
-        now: DateTime<Utc>,
+        now: Timestamp,
         half_life_seconds: u32,
     ) -> f32 {
         if events_with_age.is_empty() {
@@ -452,7 +452,7 @@ impl CorrelationEngine {
             let base_weight = weight as f64;
             let age_secs = match ingested_at {
                 Some(t) => {
-                    let dt = (now - t).num_milliseconds() as f64 / 1000.0;
+                    let dt = (now - t).as_millis() as f64 / 1000.0;
                     dt.max(0.0)
                 }
                 None => 0.0,
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(group.source_count, 0);
         // window_expires_at should be ~300 seconds from now
         let diff = group.window_expires_at - group.created_at;
-        assert_eq!(diff.num_seconds(), 300);
+        assert_eq!(diff.as_secs(), 300);
     }
 
     #[test]
@@ -726,10 +726,18 @@ mod tests {
     fn test_decay_disabled_matches_undecayed() {
         // half_life=0 ⇒ identical result to the unadorned helper, ignoring
         // ingested_at entirely.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![
-            (Some(0.9), 2.0, Some(now - chrono::Duration::seconds(300))),
-            (Some(0.3), 1.0, Some(now - chrono::Duration::seconds(900))),
+            (
+                Some(0.9),
+                2.0,
+                Some(now - jiff::SignedDuration::from_secs(300)),
+            ),
+            (
+                Some(0.3),
+                1.0,
+                Some(now - jiff::SignedDuration::from_secs(900)),
+            ),
         ];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 0);
         let pairs = vec![(Some(0.9), 2.0), (Some(0.3), 1.0)];
@@ -741,8 +749,12 @@ mod tests {
     fn test_decay_single_event_at_half_life_halves_weight() {
         // One event at age=half_life ⇒ effective weight halves but it's
         // the only event, so derived confidence is unchanged.
-        let now = Utc::now();
-        let events = vec![(Some(0.8), 1.0, Some(now - chrono::Duration::seconds(60)))];
+        let now = Timestamp::now();
+        let events = vec![(
+            Some(0.8),
+            1.0,
+            Some(now - jiff::SignedDuration::from_secs(60)),
+        )];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert!((decayed - 0.8).abs() < 1e-3);
     }
@@ -750,8 +762,12 @@ mod tests {
     #[test]
     fn test_decay_clamps_negative_age() {
         // Future-dated ingested_at (clock skew) is treated as age=0.
-        let now = Utc::now();
-        let events = vec![(Some(0.6), 1.0, Some(now + chrono::Duration::seconds(120)))];
+        let now = Timestamp::now();
+        let events = vec![(
+            Some(0.6),
+            1.0,
+            Some(now + jiff::SignedDuration::from_secs(120)),
+        )];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert!((decayed - 0.6).abs() < 1e-3);
     }
@@ -760,7 +776,7 @@ mod tests {
     fn test_decay_none_ingested_at_full_weight() {
         // Rows that pre-date denormalization (ingested_at=None) contribute
         // at full weight rather than being silently dropped.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![(Some(1.0), 1.0, None)];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert!((decayed - 1.0).abs() < 1e-3);
@@ -771,10 +787,14 @@ mod tests {
         // Fresh confidence=0.9, weight=1.0, age=0 ⇒ effective weight = 1.0
         // Stale confidence=0.1, weight=1.0, age=2*HL ⇒ effective weight = 0.25
         // Expected: (0.9*1.0 + 0.1*0.25) / (1.0 + 0.25) = 0.925 / 1.25 = 0.74
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![
             (Some(0.9), 1.0, Some(now)),
-            (Some(0.1), 1.0, Some(now - chrono::Duration::seconds(120))),
+            (
+                Some(0.1),
+                1.0,
+                Some(now - jiff::SignedDuration::from_secs(120)),
+            ),
         ];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert!((decayed - 0.74).abs() < 1e-3);
@@ -782,7 +802,7 @@ mod tests {
 
     #[test]
     fn test_decay_empty_events_returns_zero() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events: Vec<ConfidenceTriple> = vec![];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert_eq!(decayed, 0.0);
@@ -792,11 +812,11 @@ mod tests {
     fn test_decay_extreme_age_does_not_panic() {
         // Very old event with reasonable half-life ⇒ contribution rounds to ~0
         // but math is finite and non-NaN.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![(
             Some(0.7),
             1.0,
-            Some(now - chrono::Duration::seconds(10_000_000)),
+            Some(now - jiff::SignedDuration::from_secs(10_000_000)),
         )];
         let decayed = CorrelationEngine::compute_derived_confidence_decayed(&events, now, 60);
         assert!(decayed.is_finite());
@@ -950,8 +970,8 @@ mod tests {
             group_id: Uuid::new_v4(),
             victim_ip: "10.0.0.1".to_string(),
             vector: "udp_flood".to_string(),
-            created_at: Utc::now(),
-            window_expires_at: Utc::now() + Duration::seconds(300),
+            created_at: Timestamp::now(),
+            window_expires_at: Timestamp::now() + SignedDuration::from_secs(300),
             derived_confidence: 0.75,
             source_count: 2,
             status: SignalGroupStatus::Open,
@@ -993,8 +1013,8 @@ mod tests {
             group_id: Uuid::new_v4(),
             victim_ip: "10.0.0.1".to_string(),
             vector: "udp_flood".to_string(),
-            created_at: Utc::now(),
-            window_expires_at: Utc::now() + Duration::seconds(300),
+            created_at: Timestamp::now(),
+            window_expires_at: Timestamp::now() + SignedDuration::from_secs(300),
             derived_confidence: 0.3,
             source_count: 1,
             status: SignalGroupStatus::Open,
@@ -1057,8 +1077,8 @@ mod tests {
             group_id: Uuid::new_v4(),
             victim_ip: "203.0.113.5".to_string(),
             vector: vector.to_string(),
-            created_at: Utc::now(),
-            window_expires_at: Utc::now() + Duration::seconds(300),
+            created_at: Timestamp::now(),
+            window_expires_at: Timestamp::now() + SignedDuration::from_secs(300),
             derived_confidence: 0.0,
             source_count: 0,
             status: SignalGroupStatus::Open,
@@ -1080,8 +1100,8 @@ mod tests {
             interface: None,
             confidence: Some(0.6),
             weight: 0.5,
-            ingested_at: Utc::now(),
-            expires_at: Utc::now() + Duration::seconds(300),
+            ingested_at: Timestamp::now(),
+            expires_at: Timestamp::now() + SignedDuration::from_secs(300),
             raw_details: None,
             attached_group_ids: vec![],
         }
