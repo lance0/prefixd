@@ -1,11 +1,12 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it } from "vitest"
-import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import { failure, json, renderApp, useFakeController } from "./support/fake-controller"
 import {
   amplificationTools, ampStep, createdAt, installAmplificationEnvironment, loaded, savePlaybooks, yamlText,
 } from "./support/amplification-surfaces"
+import { itemButton } from "./support/list-page"
+import { editPlaybook, openPlaybook, renderEditor } from "./support/playbook-editor"
 
 const controller = useFakeController()
 
@@ -19,15 +20,16 @@ describe("playbook editors with rules and blackhole steps", () => {
   })
 
   it("form: loads, edits the step TTL, and sends every rule field and unknown key", async () => {
-    renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-    expect(screen.getByText("UDP src from event → discard")).toBeInTheDocument()
-    expect(screen.getByText("UDP non-first fragments → police 20 Mbps")).toBeInTheDocument()
-    expect(screen.getByText("UDP src 11211 length 1000–65535 B → discard")).toBeInTheDocument()
-    expect(screen.getByText("blackhole")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+    renderEditor({ playbooks: loaded, onSave: savePlaybooks })
+    expect(itemButton("volumetric_blackhole")).toHaveAccessibleName(/Blackhole the address for/)
+    openPlaybook("amp_reflection")
+    expect(screen.getByText("UDP from the reported reflector ports: drop")).toBeVisible()
+    expect(screen.getByText(/^UDP, later fragments: limit to 20.Mbps$/)).toBeVisible()
+    expect(screen.getByText("UDP from port 11211, packets of 1000 to 65535 bytes: drop")).toBeVisible()
+    expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook amp_reflection" }))
-    expect(screen.getByText("Edit rules in the YAML view. This form keeps them unchanged.")).toBeInTheDocument()
+    editPlaybook("amp_reflection")
+    expect(screen.getByText("Change them in the YAML view. This form keeps them as they are.")).toBeInTheDocument()
     expect(screen.queryByRole("combobox", { name: "Step 1 action" })).not.toBeInTheDocument()
     fireEvent.change(screen.getByLabelText("Step 1 TTL (seconds)"), { target: { value: "240" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
@@ -60,8 +62,9 @@ describe("playbook editors with rules and blackhole steps", () => {
     controller.route("PUT", "/v1/config/playbooks", () => json({ code: "validation_failed", error: "invalid playbook config", details: { errors: [refusal] } }, 400))
 
     if (view === "form") {
-      renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
-      fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
+      renderEditor({ playbooks: loaded, onSave: savePlaybooks })
+      openPlaybook("volumetric_blackhole")
+    fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
       fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     } else {
       renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
@@ -86,7 +89,8 @@ describe("playbook editors with rules and blackhole steps", () => {
 describe("controller failure text", () => {
   it("shows only the status when a non-JSON failure body could carry arbitrary text", async () => {
     controller.route("PUT", "/v1/config/playbooks", () => failure(502, "submitted value 203.0.113.10"))
-    renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
+    renderEditor({ playbooks: loaded, onSave: savePlaybooks })
+    openPlaybook("volumetric_blackhole")
     fireEvent.click(screen.getByRole("button", { name: "Remove playbook volumetric_blackhole" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const alert = await screen.findByRole("alert")

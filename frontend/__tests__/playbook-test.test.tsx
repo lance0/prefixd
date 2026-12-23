@@ -4,6 +4,8 @@ import ConfigPage from "@/app/(dashboard)/config/page"
 import { RequireAuth } from "@/components/require-auth"
 import type { ConfigPlaybook, EventPreview } from "@/lib/api"
 import { confirmSaveReview, deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { windowWidth } from "./support/list-page"
+import { editPlaybook, openPlaybook } from "./support/playbook-editor"
 
 const controller = useFakeController()
 
@@ -87,22 +89,28 @@ beforeEach(() => {
 })
 
 const button = (name: string | RegExp) => screen.getByRole("button", { name })
-const status = () => within(screen.getByRole("form", { name: "Sample attack", hidden: true }).parentElement!).getByRole("status", { hidden: true })
+const status = () => within(screen.getByRole("form", { name: "Sample report", hidden: true }).closest<HTMLElement>("[data-panel]")!).getByRole("status", { hidden: true })
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
+const openTest = () => fireEvent.click(button("Test a report"))
 const press = () => fireEvent.click(button("Test"))
 
 const open = async () => {
+  windowWidth(1440)
   const app = renderApp(<RequireAuth><ConfigPage /></RequireAuth>, { url: "/config?tab=playbooks" })
-  fireEvent.click(await screen.findByText("Test a sample attack"))
-  await screen.findByRole("form", { name: "Sample attack" })
-  type("Source", "fastnetmon")
-  type("Victim IP or prefix", "203.0.113.10")
+  fireEvent.click(await screen.findByRole("button", { name: "Test a report" }))
+  await screen.findByRole("form", { name: "Sample report" })
+  type("Detector", "fastnetmon")
+  type("Address or network", "203.0.113.10")
 
   return app
 }
 
 const editName = (value: string) => {
-  if (!screen.queryByLabelText("Name")) fireEvent.click(button("Edit playbook edge"))
+  if (!screen.queryByLabelText("Name")) {
+    editPlaybook("edge")
+    fireEvent.click(button("Test this draft"))
+  }
+
   type("Name", value)
 }
 
@@ -111,7 +119,7 @@ describe("testing a sample attack", () => {
     await open()
     type("Bits/s (bps)", "0")
     type("Confidence (0–1)", "0.5")
-    type("Top destination ports", "53, 123")
+    type("Destination ports", "53, 123")
     press()
     expect(await screen.findByText("Tested your draft")).toBeVisible()
     expect(tests()[0].event).toEqual({
@@ -119,20 +127,20 @@ describe("testing a sample attack", () => {
     })
     expect(status()).toHaveTextContent("edge wins with 1 rule.")
     const rule = within(screen.getByRole("list", { name: "Rules" })).getByRole("listitem")
-    expect(rule).toHaveTextContent("203.0.113.10/32 UDP dst 53, 123")
-    expect(rule).toHaveTextContent("8,333,332 bps · TTL 120 s")
-    const reasons = screen.getByRole("region", { name: "Playbooks tried for udp_flood" })
+    expect(rule).toHaveTextContent("Limit to 8.3 Mbps for 2 min203.0.113.10/32 UDP dst 53, 123")
+    expect(rule).toHaveTextContent("8,333,332 bps")
+    const reasons = screen.getByRole("region", { name: "Playbooks tried for UDP flood" })
     expect(reasons).toHaveTextContent("needs a bit rate, and the sample has none")
     expect(reasons).toHaveTextContent("Would match, but #2 comes first")
     expect(rule.compareDocumentPosition(reasons)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
     expect(screen.getByText("Not checked: quotas, existing rules.")).toBeVisible()
-    expect(screen.getByText("This is only a test. Nothing is saved or sent.")).toBeVisible()
+    expect(screen.getByText("A made-up one, to see what would answer it. Nothing is saved or sent.")).toBeVisible()
   })
 
   it.each([
-    ["Victim IP or prefix", ""],
+    ["Address or network", ""],
     ["Bits/s (bps)", "5 Mbps"],
-    ["Top source ports", "53; 123"],
+    ["Source ports", "53; 123"],
   ])("does not send %s as %o", async (label, value) => {
     await open()
     type(label, value)
@@ -206,7 +214,7 @@ describe("an amplification playbook without reflector ports", () => {
     controller.route("POST", PREVIEW, () => answer({ status: "no_match", rules: [], code: "no_playbook" }, "failed"))
     await open()
     press()
-    await waitFor(() => expect(status()).toHaveTextContent("No rule. amp matches, but the sample has no known reflector ports, and no udp_flood playbook matches."))
+    await waitFor(() => expect(status()).toHaveTextContent("No rule. amp matches, but the sample has no known reflector ports, and no UDP flood playbook matches."))
   })
 
   it("names only the fallback as the winner", async () => {
@@ -266,7 +274,7 @@ describe("which playbooks were tested", () => {
 
   it.each([
     ["form", () => editName(""), /name is required/],
-    ["form minimum", () => { fireEvent.click(button("Edit playbook edge")); type("Minimum packets/s (pps)", "1k") }, /minimum rate must be digits only/],
+    ["form minimum", () => { editPlaybook("edge"); openTest(); type("Minimum packets/s (pps)", "1k") }, /minimum rate must be digits only/],
     ["YAML", () => { fireEvent.click(button("YAML")); type("Playbooks YAML", "playbooks: [") }, /YAML parse error/],
     ["empty YAML", () => { fireEvent.click(button("YAML")); type("Playbooks YAML", "playbooks: []") }, /At least one playbook is required/],
   ])("shows the errors of an invalid draft (%s) and tests nothing", async (_name, breakDraft, message) => {
@@ -293,14 +301,14 @@ describe("which playbooks were tested", () => {
 describe("a result belongs to one draft and one sample", () => {
   it.each<[string, () => void]>([
     ["an edit", () => editName("mine")],
-    ["a reorder", () => { fireEvent.click(button("Move edge down")) }],
+    ["a reorder", () => { openPlaybook("edge"); fireEvent.click(button("Move edge down")); openTest() }],
     ["a view change", () => { fireEvent.click(button("YAML")) }],
     ["a reload", () => { fireEvent.click(button("Reload")) }],
     ["a reload whose playbooks cannot be read", () => {
       controller.route("GET", PLAYBOOKS, () => failure(500))
       fireEvent.click(button("Reload"))
     }],
-    ["a sample edit", () => type("Source", "other")],
+    ["a sample edit", () => type("Detector", "other")],
     ["a change of playbooks to test", () => { fireEvent.click(screen.getByRole("radio", { name: "Loaded playbooks" })) }],
   ])("goes out of date after %s", async (_name, change) => {
     await open()
@@ -334,8 +342,8 @@ describe("a result belongs to one draft and one sample", () => {
     controller.route("GET", "/v1/auth/me", () => json(operator))
     fireEvent.focus(window)
     await waitFor(() => expect(screen.queryByText("Tested your draft")).toBeNull())
-    fireEvent.click(await screen.findByText("Test a sample attack"))
-    expect(await screen.findByLabelText("Source")).toHaveDisplayValue("")
+    fireEvent.click(await screen.findByRole("button", { name: "Test a report" }))
+    expect(await screen.findByLabelText("Detector")).toHaveDisplayValue("")
   })
 
   it("drops a late reply, even when the draft is back to what was tested", async () => {
@@ -436,8 +444,8 @@ describe("who can test", () => {
   it("does not offer the test to viewers", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     renderApp(<RequireAuth><ConfigPage /></RequireAuth>, { url: "/config?tab=playbooks" })
-    expect(await screen.findByText("First enforced match wins. All specified fields must match.")).toBeVisible()
+    expect(await screen.findByRole("list", { name: /^Playbooks/ })).toBeVisible()
     await settle()
-    expect(screen.queryByText("Test a sample attack")).toBeNull()
+    expect(screen.queryByRole("button", { name: "Test a report" })).toBeNull()
   })
 })
