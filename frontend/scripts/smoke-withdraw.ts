@@ -222,13 +222,17 @@ async function run() {
 
   stage = "verify rendered audit row"
   await page.goto(`${origin}/audit-log`)
-  await main.getByPlaceholder("Search target or details…", { exact: true }).fill(mitigationId)
-  const row = main.locator("tr").filter({ has: page.locator(`a[href="${detailPath}"]`) }).filter({ has: page.getByText("withdraw", { exact: true }) })
+  await main.getByRole("searchbox", { name: "Search changes" }).fill(mitigationId)
+  await page.waitForURL((url) => url.searchParams.get("q") === mitigationId)
+  await main.getByText(/^(Only this one|All \d+ changes that match)\.$/).waitFor()
+  const row = main.locator("tbody tr").filter({ has: page.getByRole("button", { name: "Rule withdrawn", exact: true }) })
   await row.waitFor()
   assert.equal(await row.count(), 1)
-  await row.getByText(username, { exact: true }).waitFor()
-  await row.locator("td").first().click()
-  const details = row.locator("xpath=following-sibling::tr[1]").locator("pre")
+  await row.getByText(username, { exact: true }).filter({ visible: true }).waitFor()
+  await row.getByRole("button", { name: "Rule withdrawn", exact: true }).click()
+  const panel = page.getByRole("complementary", { name: "Details" })
+  await panel.locator(`a[href="${detailPath}"]`).waitFor()
+  const details = panel.locator("pre")
   await details.waitFor()
   // SAFETY: the audit log renders entry.details as JSON; both fields read are asserted below.
   const rendered = JSON.parse(await details.innerText()) as AuditDetails
