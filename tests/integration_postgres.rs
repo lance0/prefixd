@@ -1132,9 +1132,13 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         let timestamp =
             chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str().unwrap()).unwrap();
         assert!(timestamp >= started_at && timestamp <= chrono::Utc::now());
-        let (operation_id,): (uuid::Uuid,) = sqlx::query_as("SELECT operation_id FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NOT NULL")
+        let (operation_id, requested_at): (uuid::Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as("SELECT operation_id, requested_at FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NOT NULL")
             .bind(target.mitigation_id).fetch_one(&context.pool).await.unwrap();
         assert_eq!(entry["details"]["operation_id"], operation_id.to_string());
+        assert_eq!(
+            entry["details"]["requested_at"],
+            serde_json::to_value(requested_at).unwrap()
+        );
         let finished = context
             .repo
             .get_mitigation(target.mitigation_id)
@@ -1183,6 +1187,18 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         assert_eq!(
             entry["details"]["operation_id"],
             request.operation_id.to_string()
+        );
+        // Completed by a later retry or reconciliation, but the entry keeps
+        // all four fields of the original request.
+        assert_eq!(
+            entry["details"]["requested_at"],
+            serde_json::to_value(request.requested_at).unwrap()
+        );
+        assert_eq!(entry["details"]["reason"], request.reason);
+        assert_eq!(entry["actor_id"], request.actor);
+        assert_ne!(
+            entry["details"]["requested_at"],
+            entry["details"]["ended_at"]
         );
     }
     assert_eq!(speaker.inner.announced_count().await, 0);

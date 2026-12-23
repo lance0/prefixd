@@ -6131,10 +6131,13 @@ as `actor_id` (the adapter name for a generic webhook) and the triggering
 A completed withdrawal writes one `withdraw` entry, or `expire` for a TTL
 expiry, in the transaction that records the terminal status. This covers
 operator, bulk, safelist and scheduler-completed withdrawals. `details` holds the
-retained `reason` and `operation_id`, `previous_expires_at` (the scheduled
-expiry the operation cut short) and `ended_at` (when the lifetime ended, equal
-to the mitigation's `withdrawn_at`). Entries written before
-`previous_expires_at` and `ended_at` were added omit them.
+retained `reason` and `operation_id`, `requested_at` (when the request was
+recorded), `previous_expires_at` (the scheduled expiry the operation cut short)
+and `ended_at` (when the lifetime ended, equal to the mitigation's
+`withdrawn_at`). The actor, reason and operation ID are always those of the
+request, even when reconciliation or a retry completes it later. Entries
+written before `requested_at`, `previous_expires_at` and `ended_at` were added
+omit them.
 
 ```json
 {
@@ -6146,6 +6149,7 @@ to the mitigation's `withdrawn_at`). Entries written before
   "details": {
     "reason": "jsmith: false positive",
     "operation_id": "3c2d9a51-0f7e-4b8e-9a6d-2f1c0b7e4d93",
+    "requested_at": "2026-01-18T10:30:00Z",
     "previous_expires_at": "2026-01-18T10:33:00Z",
     "ended_at": "2026-01-18T10:31:00Z"
   }
@@ -6191,6 +6195,14 @@ against its previous local route at the key: `created`, `replaced`, or
 speaker still held, changed nothing and is logged without an entry. It is
 local acceptance only, not export or router enforcement. A failed add writes
 no entry, and a failed audit write is logged without failing the add.
+
+Orphan cleanup of a blackhole route left after controller downtime writes a
+`withdraw` entry targeting the mitigation, with `actor_type: "system"`,
+`actor_id: "reconciler"` and `details` `reason` (`orphaned after controller
+downtime`), `operation_id: null` (there is no withdrawal request),
+`pop`, `prefix`, `next_hop`, `owner`, `communities` and `large_communities`.
+Communities appear as `ASN:value` and `global:local1:local2` strings. An
+absent, changed, foreign, expired or ambiguous route writes no entry.
 
 #### Account actions
 

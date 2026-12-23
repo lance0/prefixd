@@ -379,6 +379,59 @@ async fn blocked_receipts_distinguish_orphan_delete_from_accepted_add() {
 }
 
 #[tokio::test]
+async fn orphan_cleanup_audit_in_postgres_names_the_route() {
+    let (_container, pool) = postgres().await;
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(Repository::new(pool.clone()));
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let mut orphan = blackhole_row("192.0.2.7");
+    orphan.status = MitigationStatus::Withdrawn;
+    repo.insert_mitigation(&orphan).await.unwrap();
+    speaker
+        .inner
+        .announce_blackhole(&frozen(&orphan), crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    // Negative control: a terminal row with no leftover route gets no audit.
+    let mut gone = blackhole_row("192.0.2.8");
+    gone.status = MitigationStatus::Withdrawn;
+    repo.insert_mitigation(&gone).await.unwrap();
+    let scheduler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+    scheduler.reconcile().await.unwrap();
+    assert!(speaker.routes().await.is_empty());
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT target_id, details_json FROM audit_log WHERE action = 'withdraw' ORDER BY target_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, orphan.mitigation_id.to_string());
+    let details: serde_json::Value = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(details["reason"], ORPHANED_AFTER_DOWNTIME);
+    assert!(details["operation_id"].is_null());
+    assert_eq!(details["pop"], "test");
+    assert_eq!(details["prefix"], "192.0.2.7/32");
+    assert_eq!(details["next_hop"], "192.0.2.66");
+    assert_eq!(details["owner"], "");
+    assert_eq!(
+        details["communities"],
+        serde_json::json!(["64512:1", "65535:666"])
+    );
+    assert_eq!(details["large_communities"], serde_json::json!([]));
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log WHERE action = 'withdraw' AND target_id = $1"
+        )
+        .bind(gone.mitigation_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            == 0
+    );
+}
+
+#[tokio::test]
 async fn corrupt_last_history_row_prevents_orphan_verdict() {
     let (_container, pool) = postgres().await;
     let _metrics = RECONCILIATION_TEST_LOCK.lock().await;

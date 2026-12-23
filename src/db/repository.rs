@@ -3041,50 +3041,101 @@ impl RepositoryTrait for Repository {
     ) -> Result<Vec<super::AuditListEntry>> {
         let params = &filters.pagination;
         let db = self.at_deadline(Instant::now() + Duration::from_secs(5));
-        let rows = sqlx::query_as::<_, AuditRow>(
+        // Add only the conditions that are set, so the planner can use the
+        // matching index instead of scanning for an `($n IS NULL OR ...)` plan.
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             r#"
             SELECT audit_id, timestamp, schema_version, actor_type, actor_id, action, target_type, target_id, details_json,
                    CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
                         THEN (SELECT victim_ip FROM mitigations WHERE mitigation_id = audit_log.target_id::uuid)
                    END AS mitigation_ip
             FROM audit_log
-            WHERE ($2::timestamptz IS NULL OR (timestamp, audit_id) < ($2, $5))
-              AND ($3::timestamptz IS NULL OR timestamp >= $3)
-              AND ($4::timestamptz IS NULL OR timestamp < $4)
-              AND ($6::text IS NULL OR target_type = $6)
-              AND ($7::text IS NULL OR target_id = $7)
-              AND ($8::text IS NULL OR action = $8)
-              AND ($9::text IS NULL OR actor_type = $9)
-              AND ($10::text IS NULL OR actor_id = $10)
-              AND ($11::text IS NULL OR details_json::json ->> 'operation_id' = $11)
-              AND ($12::inet[] IS NULL OR prefixd_victim_inet(details_json::json ->> 'victim_ip') = ANY($12::inet[])
-                   OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
-                           THEN target_id::uuid END IN
-                       (SELECT mitigation_id FROM mitigations WHERE prefixd_victim_inet(victim_ip) = ANY($12::inet[])))
-              AND ($13::text IS NULL OR strpos(audit_id::text, $13) > 0
-                   OR strpos(lower(action COLLATE "C"), $13) > 0
-                   OR strpos(actor_type, $13) > 0
-                   OR strpos(lower(actor_id COLLATE "C"), $13) > 0
-                   OR strpos(lower(target_type COLLATE "C"), $13) > 0
-                   OR strpos(lower(target_id COLLATE "C"), $13) > 0)
-            ORDER BY timestamp DESC, audit_id DESC LIMIT $1
             "#,
-        )
-        .bind(params.limit as i64)
-        .bind(params.cursor.map(|c| c.timestamp))
-        .bind(params.start)
-        .bind(params.end)
-        .bind(params.cursor.map(|c| c.id))
-        .bind(filters.target_type.as_deref())
-        .bind(filters.target_id.as_deref())
-        .bind(filters.action.as_deref())
-        .bind(filters.actor_type.as_deref())
-        .bind(filters.actor_id.as_deref())
-        .bind(filters.operation_id.as_deref())
-        .bind(filters.victim_ip.as_deref().map(crate::domain::victim_lookup_keys))
-        .bind(filters.query.as_ref().map(|q| q.to_ascii_lowercase()))
-        .fetch_all(&mut *db.bounded_read_connection().await?)
-        .await?;
+        );
+        let mut has_condition = false;
+        let mut condition = |query: &mut sqlx::QueryBuilder<sqlx::Postgres>, sql: &str| {
+            query.push(if has_condition { " AND " } else { " WHERE " });
+            has_condition = true;
+            query.push(sql);
+        };
+        if let Some(cursor) = params.cursor {
+            condition(&mut query, "(timestamp, audit_id) < (");
+            query.push_bind(cursor.timestamp);
+            query.push(", ");
+            query.push_bind(cursor.id);
+            query.push(")");
+        }
+        if let Some(start) = params.start {
+            condition(&mut query, "timestamp >= ");
+            query.push_bind(start);
+        }
+        if let Some(end) = params.end {
+            condition(&mut query, "timestamp < ");
+            query.push_bind(end);
+        }
+        if let Some(target_type) = filters.target_type.as_deref() {
+            condition(&mut query, "target_type = ");
+            query.push_bind(target_type);
+        }
+        if let Some(target_id) = filters.target_id.as_deref() {
+            condition(&mut query, "target_id = ");
+            query.push_bind(target_id);
+        }
+        if let Some(action) = filters.action.as_deref() {
+            condition(&mut query, "action = ");
+            query.push_bind(action);
+        }
+        if let Some(actor_type) = filters.actor_type.as_deref() {
+            condition(&mut query, "actor_type = ");
+            query.push_bind(actor_type);
+        }
+        if let Some(actor_id) = filters.actor_id.as_deref() {
+            condition(&mut query, "actor_id = ");
+            query.push_bind(actor_id);
+        }
+        if let Some(operation_id) = filters.operation_id.as_deref() {
+            condition(&mut query, "details_json::json ->> 'operation_id' = ");
+            query.push_bind(operation_id);
+        }
+        if let Some(victim_ip) = filters.victim_ip.as_deref() {
+            let keys = crate::domain::victim_lookup_keys(victim_ip);
+            condition(
+                &mut query,
+                "(prefixd_victim_inet(details_json::json ->> 'victim_ip') = ANY(",
+            );
+            query.push_bind(keys.clone());
+            query.push(
+                r#"::inet[])
+                OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
+                        THEN target_id::uuid END IN
+                    (SELECT mitigation_id FROM mitigations WHERE prefixd_victim_inet(victim_ip) = ANY("#,
+            );
+            query.push_bind(keys);
+            query.push("::inet[])))");
+        }
+        if let Some(search) = filters.query.as_deref() {
+            let needle = search.to_ascii_lowercase();
+            condition(&mut query, "(");
+            query.push("strpos(audit_id::text, ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(action COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(actor_type, ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(actor_id COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(target_type COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(target_id COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0)");
+        }
+        query.push(" ORDER BY timestamp DESC, audit_id DESC LIMIT ");
+        query.push_bind(params.limit as i64);
+        let rows = query
+            .build_query_as::<AuditRow>()
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
 
         rows.into_iter()
             .map(|mut row| {
