@@ -48,8 +48,15 @@ pub(crate) fn parse_rfc3339(text: &str) -> Option<Timestamp> {
 /// 3339, and a refused time would refuse its ban, so text that does not parse
 /// is tidied and tried once more.
 pub fn parse_report(text: &str) -> Result<Timestamp, jiff::Error> {
-    text.parse()
-        .or_else(|error| tidy(text).parse().map_err(|_| error))
+    let time: Timestamp = text
+        .parse()
+        .or_else(|error| tidy(text).parse().map_err(|_| error))?;
+    if time < YEAR_ZERO {
+        return Err(jiff::Error::from_args(format_args!(
+            "report time precedes year zero in UTC"
+        )));
+    }
+    Ok(time)
 }
 
 /// Trims, writes `UTC` as `Z`, drops the space before an offset and cuts

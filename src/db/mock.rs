@@ -1896,14 +1896,10 @@ impl RepositoryTrait for MockRepository {
             )
             .await?;
         let ends: Vec<_> = (old.iter())
-            .map(|row| {
-                (
-                    row.event_id,
-                    crate::domain::AttackEnd::MaxAge,
-                    row.ingested_at + max_age,
-                )
+            .filter_map(|row| {
+                let end = row.ingested_at.checked_add(max_age).ok()?;
+                (end <= now).then_some((row.event_id, crate::domain::AttackEnd::MaxAge, end))
             })
-            .filter(|(_, _, limit)| *limit <= now)
             .collect();
         self.end_attacks(&ends, fence).await
     }
@@ -5034,6 +5030,31 @@ mod unban_plan_tests {
             hold_until: target.unban_hold_until.expect("the ban records the hold"),
             already_deferred: false,
         }
+    }
+
+    #[tokio::test]
+    async fn age_sweep_skips_an_unrepresentable_end_but_closes_due_attacks() {
+        let repo = MockRepository::new();
+        let now: Timestamp = "9999-12-30T21:59:59Z".parse().unwrap();
+        let age = jiff::SignedDuration::from_hours(1);
+        for (id, at) in [("open", now), ("due", now - age)] {
+            let mut event = AttackEvent::from_input(
+                serde_json::from_value(serde_json::json!({
+                    "event_id": id, "timestamp": at, "source": "detector",
+                    "victim_ip": VICTIM, "vector": "udp_flood", "action": "ban"
+                }))
+                .unwrap(),
+            );
+            event.ingested_at = at;
+            event.ban_admission_pop = Some(POP.into());
+            event.attack_mode = Some(crate::config::OperationMode::Enforced);
+            repo.insert_event(&event).await.unwrap();
+        }
+        repo.end_aged_attacks(POP, age, now, None).await.unwrap();
+        let scope = crate::domain::AttackScope::OpenAfter(Timestamp::UNIX_EPOCH);
+        let open = repo.attacks(POP, scope, now).await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].ingested_at, now);
     }
 
     #[tokio::test]

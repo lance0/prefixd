@@ -390,6 +390,7 @@ space before the offset, ` UTC` and more than nine fraction digits. An event,
 batch entry, Alertmanager alert or webhook with one of these times is now
 refused:
 
+- a time before year 0 in UTC, such as `0000-01-01T00:00:00+01:00`
 - a later time, such as `9999-12-31T23:59:59Z`
 - any other text outside RFC 3339 that the old parser happened to read:
   one-digit parts (`2026-1-2T3:04:05Z`), a sign before a four-digit year

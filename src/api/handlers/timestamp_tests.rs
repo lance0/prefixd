@@ -230,8 +230,28 @@ fn far_years_are_refused_where_no_time_can_hold_them() {
     ] {
         assert_eq!(read(time), [None, None], "{time}");
     }
-    let before = "-000001-12-31T23:59:59Z";
-    assert_eq!(read(before), [some(before), None]);
+}
+
+#[test]
+fn report_year_floor_applies_after_offset_and_cleanup() {
+    let first = "0000-01-01T00:00:00Z";
+    let go_zero = "0001-01-01T00:00:00Z";
+    for time in [first, go_zero] {
+        assert_eq!(read(time), [Some(time.into()), Some(time.into())]);
+    }
+    assert_eq!(
+        read("0000-01-01 01:00:00 +01:00"),
+        [Some(first.into()), None]
+    );
+    for time in [
+        "-000001-12-31T23:59:59Z",
+        "-000001-12-31T23:59:59.999999999Z",
+        "-005000-01-01T00:00:00Z",
+        "0000-01-01T00:00:00+01:00",
+        "0000-01-01 00:00:00 +01:00",
+    ] {
+        assert_eq!(read(time), [None, None], "{time}");
+    }
 }
 
 /// The longest lifetime a rule can ask for.

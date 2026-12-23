@@ -212,7 +212,25 @@ async fn fastnetmon_host_outgoing_mixed_ban_withdraws_on_outgoing_unban() {
         common::test_playbooks(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon").await;
+    let unban = serde_json::from_str(HOST_UNBAN).unwrap();
+    withdraw_mixed_host_ban(&f, &unban).await;
+}
+
+#[tokio::test]
+async fn fastnetmon_unban_before_year_zero_still_withdraws_postgres() {
+    let ctx = common::TestContext::new().await;
+    let f = app_with(
+        fastnetmon_settings(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+    );
+    let mut unban: Value = serde_json::from_str(HOST_UNBAN).unwrap();
+    unban["attack_details"]["attack_start"] = json!("-005000-01-01T00:00:00Z");
+    withdraw_mixed_host_ban(&f, &unban).await;
+}
+
+async fn withdraw_mixed_host_ban(f: &Fixture, unban: &Value) {
+    let auth = token(f, "fastnetmon").await;
     let mut ban: Value = serde_json::from_str(HOST_BAN).unwrap();
     ban["attack_details"]["total_outgoing_pps"] = json!(2_000);
     ban["attack_details"]["total_outgoing_traffic_bits"] = json!(100_000);
@@ -221,19 +239,18 @@ async fn fastnetmon_host_outgoing_mixed_ban_withdraws_on_outgoing_unban() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["status"], "accepted", "{body}");
     assert!(body["mitigation_id"].is_string(), "{body}");
-    let stored = events(&f).await;
+    let stored = events(f).await;
     let raw = stored[0].raw_details.as_ref().unwrap();
     assert_eq!(raw["_prefixd"]["direction"], "outgoing");
     assert_eq!(raw["_prefixd"]["outgoing_pps"], 2_000);
     assert_eq!(raw["_prefixd"]["outgoing_bps"], 100_000);
-    assert_eq!(mitigations(&f).await.len(), 1);
+    assert_eq!(mitigations(f).await.len(), 1);
     assert_eq!(f.speaker.announced_count().await, 1);
 
-    let unban: Value = serde_json::from_str(HOST_UNBAN).unwrap();
-    let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &unban).await;
+    let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), unban).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["status"], "withdrawn", "{body}");
-    assert_eq!(mitigations(&f).await[0].status, MitigationStatus::Withdrawn);
+    assert_eq!(mitigations(f).await[0].status, MitigationStatus::Withdrawn);
     assert!(f.speaker.list_active().await.unwrap().is_empty());
 }
 
@@ -487,6 +504,7 @@ webhook_adapters:
     fields:
       victim_ip: "$.victim_ip"
       vector: "$.vector"
+      timestamp: "$.timestamp"
       bps: "$.bps"
       pps: "$.pps"
       confidence: "$.confidence"
@@ -506,6 +524,35 @@ webhook_adapters:
         .validate(&settings.ingest_authorization());
     assert!(errors.is_empty(), "{errors:?}");
     settings
+}
+
+#[tokio::test]
+async fn generic_webhook_unban_before_year_zero_still_withdraws_postgres() {
+    let ctx = common::TestContext::new().await;
+    let f = app_with(
+        generic_settings(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+    );
+    let path = "/v1/signals/webhook/generic";
+    let ban = json!({
+        "id": "start", "victim_ip": "203.0.113.10", "vector": "udp_flood",
+        "action": "ban", "confidence": 0.95, "bps": 10_000, "pps": 300
+    });
+    let (status, body) = post_json(&f.app, path, None, &ban).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    assert_eq!(f.speaker.list_active().await.unwrap().len(), 1);
+
+    let unban = json!({
+        "id": "end", "victim_ip": "203.0.113.10", "vector": "udp_flood",
+        "action": "unban", "timestamp": "-005000-01-01T00:00:00Z"
+    });
+    let (status, body) = post_json(&f.app, path, None, &unban).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["status"], "withdrawn", "{body}");
+    assert_eq!(mitigations(&f).await[0].status, MitigationStatus::Withdrawn);
+    assert!(f.speaker.list_active().await.unwrap().is_empty());
 }
 
 #[tokio::test]
