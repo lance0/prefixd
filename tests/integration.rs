@@ -11096,6 +11096,8 @@ async fn setup_app_with_corroborating_source(
             mode: SourceMode::Corroborating,
             match_dimensions: dims,
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -11209,6 +11211,8 @@ async fn test_corroborator_attaches_to_matching_primary_group() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -11290,6 +11294,8 @@ async fn test_primary_event_rejects_corroborating_source_before_write() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -11356,6 +11362,8 @@ fn setup_corroborating_ban_paths() -> (axum::Router, Arc<dyn RepositoryTrait>, A
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
     }
@@ -11526,6 +11534,8 @@ async fn test_corroborator_does_not_match_via_undeclared_dimension() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -11591,6 +11601,8 @@ async fn test_corroborator_attaches_on_interface_dimension() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Interface],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
     let inventory = Inventory::new(vec![Customer {
@@ -11969,6 +11981,8 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -12136,6 +12150,8 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
     }
@@ -12609,6 +12625,8 @@ async fn test_cache_listing_endpoint_returns_unattached_signals() {
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         },
     );
 
@@ -12704,6 +12722,8 @@ async fn test_cache_listing_endpoint_source_filter_scopes_aggregates() {
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
     }
