@@ -5,6 +5,7 @@ use crate::alerting::{Alert, AlertEventType};
 use crate::bgp::MockAnnouncer;
 use crate::clock::{Clock as _, ManualClock};
 use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
+use crate::db::turn_tests::{lock_waiter, while_waiting};
 use crate::db::{ListParams, MitigationListParams, MockRepository, Repository, RepositoryTrait};
 use crate::domain::EventOutcome;
 use axum::body::Body;
@@ -799,6 +800,30 @@ async fn each_end_survives_its_undo(db: Db) {
     w.event(late("late-3-end", "unban", 0)).await;
     assert_eq!(w.ended_by("late-2").await.as_deref(), Some("unban"));
 
+    // FastNetMon host JSON ends every attack on the victim, and its ban and unban
+    // share the attack_uuid. The end of B, before B, ends A and stores B as ended.
+    let mut host: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fastnetmon/outgoing-host-ban.json"
+    ))
+    .unwrap();
+    host["ip"] = json!("203.0.113.61");
+    host["attack_details"]["attack_detection_threshold_direction"] = json!("incoming");
+    for (id, action) in [("json-a", "ban"), ("json-b", "unban"), ("json-b", "ban")] {
+        host["action"] = json!(action);
+        host["attack_details"]["attack_uuid"] = json!(id);
+        if action == "unban" {
+            assert_eq!(w.ended_by("json-a").await, None);
+        }
+        let (status, answer) = w.call("POST", "/v1/signals/fastnetmon", host.clone()).await;
+        assert!(status.is_success(), "{id} {action}: {answer}");
+    }
+    for id in ["json-a", "json-b"] {
+        let attack = w.attack(id).await.unwrap();
+        assert_eq!(attack.ended_by.as_deref(), Some("unban"), "{id}");
+    }
+    // B still gets its rule, as before.
+    assert_eq!(w.attack("json-b").await.unwrap().rules_live, 1);
+
     // Alertmanager ends by its exact ID only, also before the ban.
     let manager = "/v1/signals/alertmanager";
     for (id, status) in [("m1", "firing"), ("m2", "firing"), ("m1", "resolved")] {
@@ -886,6 +911,95 @@ async fn each_end_survives_its_undo(db: Db) {
     assert_eq!(ended.ended_by.as_deref(), Some("max_age"));
     assert_eq!(ended.ended_at, Some(w.clock.now()));
     assert_eq!(w.open().await, []);
+}
+
+/// Every end also covers a ban whose answer is missing or `failed`. An answer
+/// that is recorded after the undo does not open the attack again.
+async fn each_end_covers_a_ban_without_an_answer(db: Db) {
+    let w = World::new(&db, |settings| {
+        settings.quotas.max_active_per_customer = 100
+    });
+    let set = async |on: bool| {
+        let mut guard = w.state.correlation_config.write().await;
+        let mut new = guard.value.clone();
+        new.sources.get_mut(FNM).unwrap().reports_end = Some(on);
+        end_attacks_of_changed_sources(&w.state, &w.turn(), &guard.value, &new)
+            .await
+            .unwrap();
+        guard.value = new;
+    };
+    for (index, end) in ["safelist", "setting", "mode", "withdrawal"]
+        .iter()
+        .enumerate()
+    {
+        let victim = format!("203.0.113.{}", 100 + index);
+        let id = |kind: &str| format!("{end}-{kind}");
+        // With a rule but no answer, with neither, and with `failed`.
+        db.fail_answers(true).await;
+        w.event(ban_for(&id("linked"), &victim)).await;
+        db.fail_bans(true).await;
+        w.event(ban_for(&id("missing"), &victim)).await;
+        db.fail_answers(false).await;
+        w.event(ban_for(&id("failed"), &victim)).await;
+        db.fail_bans(false).await;
+        for (kind, outcome) in [
+            ("linked", EventOutcome::NotRecorded),
+            ("missing", EventOutcome::NotRecorded),
+            ("failed", EventOutcome::Failed),
+        ] {
+            let attack = w.attack(&id(kind)).await.unwrap();
+            assert_eq!(
+                (attack.outcome, attack.ended_at),
+                (outcome, None),
+                "{end} {kind}"
+            );
+        }
+
+        // The end and its undo.
+        match *end {
+            "safelist" => {
+                let entry = json!({"prefix": format!("{victim}/32")});
+                let (status, answer) = w.call("POST", "/v1/safelist", entry).await;
+                assert!(status.is_success(), "{answer}");
+                let path = format!("/v1/safelist/{victim}/32");
+                let (status, answer) = w.call("DELETE", &path, Value::Null).await;
+                assert!(status.is_success(), "{answer}");
+            }
+            "setting" => {
+                set(false).await;
+                set(true).await;
+            }
+            "mode" => {
+                let other = World::at(&db, w.clock.clone(), |s| s.mode = OperationMode::DryRun);
+                open_attacks(&other.state, &other.turn()).await.unwrap();
+            }
+            _ => {
+                let rules = w.rules().await;
+                let rule = (rules.iter())
+                    .find(|rule| rule.is_active() && rule.victim_ip == victim)
+                    .unwrap();
+                let path = format!("/v1/mitigations/{}/withdraw", rule.mitigation_id);
+                let (status, answer) = w.call("POST", &path, json!({"reason": "test"})).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+            }
+        }
+
+        w.event(ban_for(&id("missing"), &victim)).await;
+        w.event(ban_for(&id("failed"), &victim)).await;
+        for kind in ["linked", "missing", "failed"] {
+            let attack = w.attack(&id(kind)).await.unwrap();
+            if kind != "linked" {
+                assert!(attack.answered(), "{end} {kind}: {attack:?}");
+            }
+            // A person's withdrawal ends the attacks that list the rule.
+            let ends = *end != "withdrawal" || kind == "linked";
+            assert_eq!(
+                attack.ended_by.as_deref(),
+                ends.then_some(*end),
+                "{end} {kind}"
+            );
+        }
+    }
 }
 
 /// Bar 4, and the API and metric of each state.
@@ -1307,6 +1421,14 @@ macro_rules! on_both {
             println!("a failed or blocked end");
             reset(&pool).await;
             a_failed_end_never_stops_its_decision(&pool).await;
+            println!("a safelist entry during a ban");
+            reset(&pool).await;
+            an_entry_during_a_ban_ends_its_attack(&pool).await;
+            println!("a commit in flight");
+            a_commit_in_flight_still_orders_a_ban_and_its_end(&pool).await;
+            println!("the lock of an end stays held");
+            reset(&pool).await;
+            a_blocked_ban_stores_nothing_and_other_sources_never_wait(&pool).await;
         }
     };
 }
@@ -1314,6 +1436,7 @@ macro_rules! on_both {
 on_both!(
     every_route_opens_an_attack_once_and_none_without_an_id,
     each_end_survives_its_undo,
+    each_end_covers_a_ban_without_an_answer,
     the_stored_answer_decides_the_state,
     an_unknown_attack_alerts_before_its_rule_ends,
     an_expired_or_withdrawing_rule_is_not_live,
@@ -1382,6 +1505,143 @@ async fn a_failed_end_never_stops_its_decision(pool: &PgPool) {
             })
         );
     }
+}
+
+/// Another POP adds and removes a safelist entry after a ban stored its event
+/// and before it has an answer.
+async fn an_entry_during_a_ban_ends_its_attack(pool: &PgPool) {
+    let db = Db::Postgres(pool.clone());
+    let w = World::new(&db, |_| {});
+    let other = World::at(&db, w.clock.clone(), |s| s.pop = "ams1".into());
+    let mut admission = pool.begin().await.unwrap();
+    let lock = "SELECT pg_advisory_xact_lock(1886545528, 1903522164)";
+    sqlx::query(lock).execute(&mut *admission).await.unwrap();
+    let (status, answer) = while_waiting(pool, lock, w.event(ban("run")), async {
+        let attack = w.attack("run").await.unwrap();
+        assert_eq!(attack.outcome, EventOutcome::NotRecorded);
+        let entry = json!({"prefix": format!("{VICTIM}/32")});
+        let (status, answer) = other.call("POST", "/v1/safelist", entry).await;
+        assert!(status.is_success(), "{answer}");
+        let path = format!("/v1/safelist/{VICTIM}/32");
+        let (status, answer) = other.call("DELETE", &path, Value::Null).await;
+        assert!(status.is_success(), "{answer}");
+        admission.rollback().await.unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let attack = w.attack("run").await.unwrap();
+    assert_eq!(
+        (attack.outcome, attack.rules_live),
+        (EventOutcome::Mitigated, 1)
+    );
+    assert_eq!(attack.ended_by.as_deref(), Some("safelist"));
+}
+
+/// A request that gives up on its COMMIT lets the lifecycle lock go. The ban and
+/// its end still see each other, whichever came first. The second request goes
+/// to a successor of the controller, whose lifecycle lock is free at once.
+async fn a_commit_in_flight_still_orders_a_ban_and_its_end(pool: &PgPool) {
+    for (first, second) in [("unban", "ban"), ("ban", "unban")] {
+        reset(pool).await;
+        let db = Db::Postgres(pool.clone());
+        let w = World::new(&db, |_| {});
+        Db::sql(
+            pool,
+            "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN PERFORM pg_advisory_xact_lock(743, 45); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON events
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()",
+        )
+        .await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(743, 45)")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        {
+            let gave_up = w.event(report("same", first));
+            tokio::pin!(gave_up);
+            tokio::select! {
+                answer = &mut gave_up => panic!("{first} did not wait in COMMIT: {answer:?}"),
+                _ = lock_waiter(pool, "COMMIT%") => {}
+            }
+        }
+        let successor = World::at(&db, w.clock.clone(), |_| {});
+        let next = successor.event(report("same", second));
+        tokio::pin!(next);
+        let mut early = None;
+        tokio::select! {
+            // Both commits wait, so also this one can only be at its COMMIT.
+            answer = &mut next => early = Some(answer),
+            _ = lock_waiter(pool, "SELECT pg_advisory_xact_lock(hashtextextended(%") => {}
+            _ = second_commit(pool) => {}
+        }
+        holder.rollback().await.unwrap();
+        let (status, answer) = match early {
+            Some(answer) => answer,
+            None => next.await,
+        };
+        assert!(status.is_success(), "{second}: {answer}");
+        // This waits for the whole unban.
+        let unban = (w.state.repo).find_unban_replay("iad1", FNM, "same");
+        assert!(unban.await.unwrap().is_some());
+        Db::sql(
+            pool,
+            "DROP TRIGGER hold_commit ON events; DROP FUNCTION hold_commit()",
+        )
+        .await;
+        let ended = w.ended_by("same").await;
+        assert_eq!(ended.as_deref(), Some("unban"), "{first} first");
+    }
+}
+
+/// Two writers are in COMMIT: the second did not wait for the first.
+async fn second_commit(pool: &PgPool) {
+    loop {
+        let commits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'COMMIT%'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if commits > 1 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// While an end of the same ID holds its lock, a ban gives up after five seconds
+/// with a retryable answer. A source without the setting takes no lock.
+async fn a_blocked_ban_stores_nothing_and_other_sources_never_wait(pool: &PgPool) {
+    let db = Db::Postgres(pool.clone());
+    let on = World::new(&db, |_| {});
+    let off = World::at(&db, on.clock.clone(), |s| s.correlation = correlation(&[]));
+    let mut holder = pool.begin().await.unwrap();
+    for id in ["on", "off"] {
+        let key = serde_json::to_string(&("prefixd:unban", "iad1", FNM, id)).unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+    }
+    let (status, answer) = off.event(ban("off")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (status, answer) = on.event(ban("on")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["code"], "storage_unavailable", "{answer}");
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE external_event_id = 'on'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 0);
+    holder.rollback().await.unwrap();
+    let (status, answer) = on.event(ban("on")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(on.ended_by("on").await, None);
 }
 
 /// Bar 8. Tokio's clock is paused, so the five minutes pass at once.

@@ -1061,6 +1061,12 @@ sources:
   its last live rule, when a safelist entry covers the address, when the setting
   is turned off, at the maximum age, or when the controller restarts in the
   other operation mode. An ended attack never opens again.
+- An end covers every stored ban it applies to, also one whose answer is still
+  missing. An end with the same event ID as a ban that arrives later closes that
+  attack from the start. A ban that meets such an end while it is being stored
+  waits up to five seconds, then answers `503` with nothing stored.
+- A safelist entry does not end an attack whose ban another POP is storing at
+  the same moment.
 - Turning the setting on or off stores these ends first. If they cannot be
   stored, the save or reload is refused and nothing changes.
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse

@@ -965,6 +965,7 @@ impl Repository {
             ) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21,
                      $22, ended.at, CASE WHEN ended.at IS NOT NULL THEN 'unban' END
               -- An end stored before its ban: the attack opens already ended.
+              -- The caller holds `lock_unban_replay` for a ban that opens one.
               FROM (SELECT min(ingested_at) AS at FROM events
                     WHERE $22::text IS NOT NULL AND source = $3 AND external_event_id = $2
                       AND action = 'unban' AND unban_pop = $19 AND unban_target_ids IS NOT NULL) AS ended
@@ -2141,6 +2142,16 @@ impl RepositoryTrait for Repository {
                 "event insert timed out",
                 async |db| {
                     let mut tx = db.write_transaction(5000, 5000).await?;
+                    // ADR 045: the end of this attack can still be committing
+                    // after its request timed out. With the lock of that unban,
+                    // the insert sees the end, or the unban sees this ban. It is
+                    // the first lock here, as in every transaction that takes it.
+                    if event.attack_mode.is_some()
+                        && let Some(pop) = event.ban_admission_pop.as_deref()
+                    {
+                        let id = event.external_event_id.as_deref();
+                        Self::lock_unban_replay(&mut tx, pop, &event.source, id).await?;
+                    }
                     Self::insert_event_on(&mut tx, event, None).await?;
                     Ok(tx)
                 },
