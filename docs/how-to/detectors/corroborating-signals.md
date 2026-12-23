@@ -15,6 +15,9 @@ See [ADR 021](../../adr/021-corroborating-signals.md) for the full design. To
 connect a primary detector first, see the [Kentik](kentik.md) custom webhook
 recipe or the [Wanguard 9](wanguard.md) signed webhook recipe.
 
+**Example only:** the payloads below are API examples exercised against a
+dry-run controller; no third-party telemetry product or delivery was tested.
+
 ---
 
 ## 1. Declare the source
@@ -43,10 +46,12 @@ sources:
 
 Apply the change under **Settings → Detectors → Configuration** in the dashboard, or
 through the API, which takes JSON. The API needs an admin API token in
-`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Fetch the
+`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Export the
+token and controller URL for `prefixdctl` and the Python example. Fetch the
 running configuration with its `revision`:
 
 ```bash
+export PREFIXD_API=https://prefixd.example.com PREFIXD_TOKEN
 file=prefixd-correlation.json
 if [ -e "$file" ]; then
   echo "$file is left from an earlier edit; send it or delete it first." >&2
@@ -78,6 +83,8 @@ The validator rejects:
 
 - `mode: corroborating` with an empty `match_dimensions`.
 - `mode: primary` (or omitted) with a non-empty `match_dimensions`.
+- `reports_end: true` on a corroborating source. A corroborator has no end action;
+  leave it out.
 
 ---
 
@@ -87,11 +94,16 @@ Corroborators POST to a different endpoint from primary events, with an
 ingest token bound to the corroborating source:
 
 ```bash
-prefixdctl tokens create --name router-cpu-iad1 --scope ingest --source router-cpu
+(set -C; umask 077; prefixdctl tokens create --name router-cpu-iad1 --scope ingest --source router-cpu > router-cpu.token)
 ```
 
+`set -C` keeps an existing file, which may hold a working token. If the command
+fails, remove the file only if it is empty, then retry. Use that token for the
+corroborator route; an Operator token or an Operator session gets `403`.
+
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+export ROUTER_CPU_TOKEN="$(cat router-cpu.token)"
+printf 'header = "Authorization: Bearer %s"\n' "$ROUTER_CPU_TOKEN" |
 curl -K - -X POST https://prefixd.example.com/v1/signals/corroborator \
      -H 'Content-Type: application/json' \
      -d '{
@@ -130,8 +142,11 @@ Response:
 
 ## 3. From the CLI
 
+Use the `router-cpu` token file; an Operator token or Operator session gets `403`.
+
 ```bash
-prefixdctl send-corroborator \
+env -u PREFIXD_TOKEN -u PREFIXD_SESSION_COOKIE PREFIXD_TOKEN_FILE=router-cpu.token \
+  prefixdctl send-corroborator \
   --source router-cpu \
   --pop iad1 \
   --customer-id cust_42 \
@@ -148,7 +163,7 @@ SNMP/Prometheus source and forwards high-signal samples):
 import os, requests, datetime
 
 API   = os.environ["PREFIXD_API"]
-TOKEN = os.environ["PREFIXD_TOKEN"]  # ingest token bound to router-cpu
+TOKEN = os.environ["ROUTER_CPU_TOKEN"]  # ingest token bound to router-cpu
 
 def post_cpu_alert(pop: str, utilization: float):
     if utilization < 0.85:
@@ -196,7 +211,21 @@ def post_cpu_alert(pop: str, utilization: float):
   only: a source declaring `[pop, customer_id]` matches any group
   sharing its `pop` **or** its `customer_id`, not just both.
 - **Vector is optional.** Omitting `vector` lets the signal corroborate
-  groups for any attack type in the matching dimensions.
+  groups for any attack type in the matching dimensions. A value restricts it
+  to that vector:
+
+  | Signal `vector` | Matches |
+  |---|---|
+  | omitted or null | any open group in the declared dimensions |
+  | `udp_flood`, `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood` or `unknown` | groups with that vector |
+  | any other string | no group; primary events only carry prefixd vectors |
+
+- **No end action.** A corroborator only strengthens an open group; it cannot
+  ban, unban or report an attack end, and `reports_end: true` is refused for
+  it. Cached signals expire after `window_seconds`; a group still needs a
+  primary event. If the primary source stops reporting without an end, its
+  rule ends at its playbook TTL and any open-attack state follows that
+  source's own `reports_end` setting.
 - **Per-source weight still governs derived confidence.** Set a
   conservative weight (e.g. 0.3–0.5) so a single corroborator can't
   single-handedly cross a threshold that should require a targeted

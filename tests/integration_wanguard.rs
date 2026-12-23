@@ -59,12 +59,18 @@ fn message_template_from_page() -> String {
     PAGE[start..end].to_string()
 }
 
-fn expand_message_template(template: &str, direction: &str, duration: &str) -> Vec<u8> {
+fn expand_message_template(
+    template: &str,
+    direction: &str,
+    duration: &str,
+    decoder: &str,
+) -> Vec<u8> {
     let expanded = template
         .replace("{anomaly_id}", "4711")
         .replace("{duration}", duration)
         .replace("{prefix}", "203.0.113.10")
         .replace("{direction}", direction)
+        .replace("{decoder}", decoder)
         .replace("{latest_anomaly_bps}", "1200000000")
         .replace("{latest_anomaly_pps}", "900000");
     serde_json::from_str::<Value>(&expanded)
@@ -335,7 +341,7 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
 
     // The page's Message as body template, after Wanguard expands its tokens.
     let template = message_template_from_page();
-    let incoming = expand_message_template(&template, "incoming", "10");
+    let incoming = expand_message_template(&template, "incoming", "10", "NTP");
     let (status, body) = post_signed(&app, &incoming, &signature(SECRET, &incoming)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["processed"], 1, "{body}");
@@ -347,6 +353,7 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
         .find(|event| event.external_event_id.as_deref() == Some("wanguard-4711:10"))
         .expect("the refresh event ID includes the duration");
     assert_eq!(refresh.confidence, Some(0.8));
+    assert_eq!(refresh.vector, "unknown");
     let mitigations = repo
         .list_mitigations(None, None, None, None, &list_params)
         .await
@@ -356,7 +363,7 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
     assert!(refreshed_expiry > initial_expiry);
 
     // The same page template with an outgoing direction selects no root_path node.
-    let outgoing = expand_message_template(&template, "outgoing", "20");
+    let outgoing = expand_message_template(&template, "outgoing", "20", "NTP");
     let (status, body) = post_signed(&app, &outgoing, &signature(SECRET, &outgoing)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "validation_failed", "{body}");
@@ -450,6 +457,30 @@ async fn wanguard_published_sample_builds_a_dry_run_rule() {
         .find(|row| row.victim_ip == "203.0.113.11")
         .unwrap();
     assert_eq!(checked.status, MitigationStatus::Withdrawn);
+    assert!(speaker.list_active().await.unwrap().is_empty());
+
+    // A confirmed SYN-flood decoder maps to syn_flood through the page config
+    // and selects the shipped syn_flood playbook.
+    let syn = expand_message_template(&template, "incoming", "30", "TCP+SYN");
+    let (status, body) = post_signed(&app, &syn, &signature(SECRET, &syn)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    let events = repo.list_events(&list_events()).await.unwrap();
+    let syn_event = events
+        .iter()
+        .find(|event| event.external_event_id.as_deref() == Some("wanguard-4711:30"))
+        .expect("the SYN-flood refresh event");
+    assert_eq!(syn_event.vector, "syn_flood");
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    let syn_rule = mitigations
+        .iter()
+        .find(|row| row.victim_ip == "203.0.113.10" && row.vector == AttackVector::SynFlood)
+        .expect("a syn_flood mitigation");
+    assert_eq!(syn_rule.action_params.rate_bps, Some(10_000_000));
     assert!(speaker.list_active().await.unwrap().is_empty());
 
     println!("\n{COMPLETION}");
