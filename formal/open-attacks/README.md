@@ -17,27 +17,27 @@ ends in a timeout, a parse error or another failure.
 
 ## What the model found
 
-The design holds with two sentences that the ADR does not have yet. The model
-includes both; the switch in parentheses removes one.
+Three rules in the ADR come from this model, and its results rest on them. The
+switch in parentheses removes one. Without the first or the second, `NotAfterEnd`
+fails; without the third, `SameAnswer` fails.
 
 1. **A ban can miss its own end (`id lock`).** A resolve arrives before its ban.
    Its COMMIT takes too long, so the request ends and frees the lifecycle lock.
    The ban arrives, finds no stored end, creates its rule and opens. Then the
    resolve commits. It saw no ban, so it ended nothing, and a resend is only a
-   replay. The rule is renewed up to the maximum age. The insert of a ban must
-   therefore take the lock that an unban with the same ID already takes, and
-   look for the end after that.
-2. **Every end must also end a stored ban without an answer (`unknown end`).** The
-   ADR says so for an unban only. A ban stores its event. A safelist entry from
+   replay. The rule is renewed up to the maximum age. The insert of a ban
+   therefore takes the lock that an unban with the same ID already takes, and
+   looks for the end after that (section 3).
+2. **Every end also ends a stored ban without an answer (`unknown end`,
+   section 3).** Without this rule, a ban stores its event. A safelist entry from
    another POP is added and removed. The ban goes on, opens, and is renewed. The
    same happens to a ban that fails without a rule, when its setting is turned off
    and on before the detector sends it again.
-
-The model also answers a replay from the three stored sets alone. The replay of
-[ADR 036](../../docs/adr/036-unban-hold.md#4-repeats-and-replays) reads the
-present rule: an unban first answers `unban_deferred`, and its replay answers
-`withdrawn` once the rule has ended or a new ban has reclaimed it. The switch
-`replay sets` shows this. ADR 045 promises the same answer.
+3. **A replay answers from the three stored sets alone (`replay sets`,
+   section 6).** The replay of
+   [ADR 036](../../docs/adr/036-unban-hold.md#4-repeats-and-replays) reads the
+   present rule: an unban first answers `unban_deferred`, and its replay answers
+   `withdrawn` once the rule has ended or a new ban has reclaimed it.
 
 ### Limits that no guard removes
 
