@@ -4891,14 +4891,20 @@ impl RepositoryTrait for Repository {
 
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>> {
         let now = Timestamp::now();
+        // Every writer of several rules locks them by ID first.
         let rows: Vec<(Uuid,)> = sqlx::query_as(
             r#"
-            UPDATE mitigations
+            WITH locked AS MATERIALIZED (
+                SELECT mitigation_id FROM mitigations
+                WHERE mitigation_id = ANY($3)
+                  AND acknowledged_at IS NULL
+                  AND status != 'rejected'
+                ORDER BY mitigation_id FOR UPDATE
+            )
+            UPDATE mitigations m
             SET acknowledged_at = $1, acknowledged_by = $2
-            WHERE mitigation_id = ANY($3)
-              AND acknowledged_at IS NULL
-              AND status != 'rejected'
-            RETURNING mitigation_id
+            FROM locked WHERE m.mitigation_id = locked.mitigation_id
+            RETURNING m.mitigation_id
             "#,
         )
         .bind(now.to_sqlx())
@@ -7702,6 +7708,42 @@ mod unban_plan_under_lock {
                 .unwrap();
             assert_eq!(replay.target_ids, commit.targets, "{change}");
         }
+    }
+
+    /// It waits for the rule with the lowest ID without holding another one, whatever
+    /// the order of the request or of the table is. Holding one could deadlock with an
+    /// unban, which locks rules by ID.
+    #[tokio::test]
+    async fn an_acknowledgment_locks_rules_by_id() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        let [high, low] = [u128::MAX, 1].map(Uuid::from_u128);
+        for (id, port) in [(high, 53), (low, 123)] {
+            let mut rule = mitigation(now, "203.0.113.10");
+            rule.mitigation_id = id;
+            rule.match_criteria.dst_ports = vec![port];
+            rule.scope_hash = rule.match_criteria.scope_hash_for(rule.action_type);
+            repo.insert_mitigation(&rule).await.unwrap();
+        }
+        let mut other = hold_rule(&pool, low).await;
+        let ids = [high, low];
+        let acknowledge = repo.acknowledge_mitigations(&ids, "alice");
+        let mut done = while_waiting(&pool, "%acknowledged_at%", acknowledge, async {
+            sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE NOWAIT")
+                .bind(high)
+                .execute(&mut *other)
+                .await
+                .expect("the acknowledgment holds no later rule");
+            other.commit().await.unwrap();
+        })
+        .await
+        .unwrap();
+        done.sort_unstable();
+        assert_eq!(done, [low, high]);
+        // Already acknowledged.
+        let again = repo.acknowledge_mitigations(&ids, "bob").await.unwrap();
+        assert!(again.is_empty());
     }
 
     /// The caller's timeout polls the plan first, so an answer that is ready when

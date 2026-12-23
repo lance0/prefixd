@@ -1158,6 +1158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
+  lock the rules in the same order.
 - **Dashboard search keeps the keyboard focus.** The search field now shows that
   it has the focus. Closing the search returns to where it was opened, and after
   opening a result the focus is on the Search button.
