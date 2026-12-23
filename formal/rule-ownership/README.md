@@ -57,6 +57,13 @@ These are experiments, not a claim that ordinary routes use the
   be delayed, and both route kinds converge exactly. This assumes the
   [pending-mutation barrier](../../docs/project/scrubber-diversion-contract.md#finalize-withdrawal-behind-a-pending-mutation-barrier)
   survives restart. A client timeout is not that barrier.
+- [ADR 048](../../docs/adr/048-guarded-rule-calls.md) (`epoch`) lets the delete
+  run with an add outstanding. `Rotate` marks that request stale in the
+  same step as a matching or absent delete. `Restart` preserves the mark;
+  `LandAdd` consumes the call without installing it. With one key and one
+  outstanding add, current versus stale suffices. The model assumes fresh
+  authorization after sampling a token and no token reuse. It does not check
+  the token allocator, cache, or interference between keys.
 
 ## Steps and their counterparts
 
@@ -87,6 +94,8 @@ These are experiments, not a claim that ordinary routes use the
 | `ignore owner`, `rewrite` | `KeepsForeign`, `KeepsRequest`: delete another writer's rule, or replace the original withdrawal on retry. |
 | `failed`, `partial`, `blind cleanup` | `CompleteRead`: act on an unsuccessful inventory. |
 | `no repair` | `Converges`: disable recovery specifically after a delayed delete undid a repair. |
+| `skip absent` | `NoReturn`: a delete that finds nothing leaves an outstanding add valid. |
+| `skip revision` | `KeepsReplacement`: a delayed delete rotates the epoch but removes the next admission. |
 
 The first three controls correspond to `9582c2a4`, the next two to `98d7da63`
 and `9381b351`. The controls for stale turns leave both late-call exceptions

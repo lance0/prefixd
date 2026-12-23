@@ -50,6 +50,7 @@ done
 for kind in flowspec blackhole; do
     run "$kind" 2 'delete only' none
     run "$kind" 2 barrier none
+    run "$kind" 2 epoch none
 done
 
 # Every action in Input and Work plus StopInputs must generate a successor.
@@ -63,6 +64,8 @@ for kind in flowspec blackhole; do
     run "$kind" 1 owner none NoReturn
     run "$kind" 1 owner none KeepsReplacement
     run "$kind" 1 owner none AfterRepair
+    run "$kind" 1 epoch 'skip absent' NoReturn
+    run "$kind" 1 epoch 'skip revision' KeepsReplacement
 done
 run flowspec 1 owner none StrictConvergence
 run flowspec 1 window none NoReturn

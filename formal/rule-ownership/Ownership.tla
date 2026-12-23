@@ -7,6 +7,7 @@ VARIABLE s
 \* wrote them, not the shared owner lease. Only revision checks can see them.
 Mine == {1, 2}
 Foreign == 3
+Stale == 4
 BH == Kind = "blackhole"
 Active == s.phase = "live"
 Pending == s.phase = "withdrawing"
@@ -118,7 +119,7 @@ DelayAdd ==
     /\ s' = [s EXCEPT !.add = s.gen, !.job = "idle", !.expiredSend = s.ttl = 0]
 LandAdd ==
     /\ s.add # 0
-    /\ LET accept == s.rib # Foreign /\ (Guard = "owner" \/ s.rib \in {0, s.add})
+    /\ LET accept == s.add # Stale /\ s.rib # Foreign /\ (Guard = "owner" \/ s.rib \in {0, s.add})
        IN s' = [s EXCEPT !.add = 0, !.rib = IF accept THEN s.add ELSE @,
                 !.late = IF accept THEN s.add ELSE @, !.repaired = ~accept /\ @,
                 !.installed = @ \/ (accept /\ s.add = s.gen)]
@@ -128,6 +129,11 @@ WindowEnds ==
 
 \* A timed-out caller cannot recall a sent delete. Losing its reply or the
 \* final database commit leaves the original request available to retry.
+\* ADR 048: one key, one outstanding add. A rotation marks its token stale
+\* even on NOT_PRESENT. The request can still arrive, including after Restart.
+Rotate ==
+    IF Guard = "epoch" /\ s.add \in Mine /\ ~(Fault = "skip absent" /\ s.rib = 0)
+    THEN Stale ELSE s.add
 SelectDelete ==
     /\ Idle /\ Pending /\ (Guard # "barrier" \/ s.add = 0)
     /\ ~s.quiet \/ s.rib # Foreign
@@ -137,8 +143,9 @@ DelayDelete ==
     /\ s' = [s EXCEPT !.del = s.gen, !.job = "idle"]
 LandDelete ==
     /\ s.del # 0
-    /\ LET hit == s.rib \in Mine /\ (Guard = "owner" \/ s.rib = s.del)
+    /\ LET hit == s.rib \in Mine /\ (Guard = "owner" \/ Fault = "skip revision" \/ s.rib = s.del)
        IN s' = [s EXCEPT !.del = 0, !.rib = IF hit THEN 0 ELSE @,
+                !.add = IF hit \/ s.rib = 0 THEN Rotate ELSE @,
                 !.late = IF hit THEN 0 ELSE @,
                 !.removed = IF hit /\ s.rib > s.del THEN
                               IF s.repaired THEN "after repair" ELSE "in flight"
@@ -148,6 +155,7 @@ Delete ==
     /\ LET allowed == s.rib \in {0, s.gen} \/ (Guard = "owner" /\ s.rib \in Mine)
                       \/ Fault = "ignore owner"
        IN s' = [s EXCEPT !.job = IF allowed THEN "ack" ELSE "idle",
+                !.add = IF allowed THEN Rotate ELSE @,
                 !.rib = IF allowed THEN 0 ELSE @, !.late = 0,
                 !.foreignDelete = allowed /\ s.rib = Foreign]
 LostReply ==
