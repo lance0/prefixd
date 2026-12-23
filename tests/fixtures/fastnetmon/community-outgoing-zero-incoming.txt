@@ -1,0 +1,22 @@
+IP: 203.0.113.10
+Attack type: udp_flood
+Initial attack power: 200000 packets per second
+Peak attack power: 200000 packets per second
+Attack direction: outgoing
+Attack protocol: udp
+Total incoming traffic: 0 mbps
+Total outgoing traffic: 100 mbps
+Total incoming pps: 0 packets per second
+Total outgoing pps: 200000 packets per second
+Total incoming flows: 0 flows per second
+Total outgoing flows: 200000 flows per second
+Incoming udp traffic: 0 mbps
+Outgoing udp traffic: 100 mbps
+Incoming udp pps: 0 packets per second
+Outgoing udp pps: 200000 packets per second
+
+Attack traffic dump
+
+2026-10-19 14:02:00.000000 203.0.113.10:40000 > 198.51.100.7:9001 protocol: udp frag: 0  packets: 1 size: 60 bytes ttl: 54 sample ratio: 1024
+
+Flow dump

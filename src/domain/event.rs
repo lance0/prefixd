@@ -84,6 +84,49 @@ fn default_action() -> String {
     "ban".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Incoming,
+    Outgoing,
+}
+
+impl Direction {
+    /// Parse a report direction in any case. Anything else is no direction.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("incoming") {
+            Some(Self::Incoming)
+        } else if value.eq_ignore_ascii_case("outgoing") {
+            Some(Self::Outgoing)
+        } else {
+            None
+        }
+    }
+}
+
+/// A report's direction. Missing, unrecognized and wrongly typed values mean
+/// no direction, so the report keeps its ordinary handling.
+pub(crate) fn deserialize_direction<'de, D>(deserializer: D) -> Result<Option<Direction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => Direction::parse(&value),
+        _ => None,
+    })
+}
+
+/// An outgoing size. Missing, wrongly typed and negative values are stored as
+/// missing instead of refusing the report.
+pub(crate) fn deserialize_outgoing_size<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .filter(|size| *size >= 0))
+}
+
 /// API input for attack events
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AttackEventInput {
@@ -100,6 +143,17 @@ pub struct AttackEventInput {
     /// As for `bps`.
     #[serde(default)]
     pub pps: Option<i64>,
+    /// With direction present, pps and bps still measure incoming traffic.
+    /// Unclear or wrongly typed values mean no direction.
+    #[serde(default, deserialize_with = "deserialize_direction")]
+    pub direction: Option<Direction>,
+    /// Outgoing packets per second. Outgoing sizes never select a rule, so a
+    /// wrongly typed or negative value is stored as missing.
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_pps: Option<i64>,
+    /// As for `outgoing_pps`.
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_bps: Option<i64>,
     /// Destination ports, stored as sent. Destination-based steps filter by service,
     /// take the first eight distinct eligible ports in report order and split the sorted result
     /// into rules of at most `guardrails.max_ports` ports (default five).
@@ -216,6 +270,10 @@ impl AttackEventInput {
             validate_string_len(id, "event_id", MAX_STRING_LEN)?;
             refuse_nul("event_id", Some(id))?;
         }
+        // Outgoing sizes never select a rule or a direction: an unclear or
+        // negative one is missing rather than a reason to refuse the report.
+        self.outgoing_pps = self.outgoing_pps.filter(|size| *size >= 0);
+        self.outgoing_bps = self.outgoing_bps.filter(|size| *size >= 0);
         if self.action == "unban" {
             self.bps = self.bps.filter(|bps| *bps >= 0);
             self.pps = self.pps.filter(|pps| *pps >= 0);
@@ -308,6 +366,8 @@ pub enum EventOutcome {
     /// `unban_deferred` after the rule is withdrawn; the mitigation's status
     /// is authoritative.
     UnbanDeferred,
+    /// Explicit outgoing report with little incoming traffic in both units.
+    OutgoingOnly,
     /// A ban received while automatic mitigations were paused at this POP
     /// (ADR 039). It created and extended nothing. Final: a resend after resume
     /// is a duplicate.
@@ -318,7 +378,8 @@ pub enum EventOutcome {
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
+        Self::OutgoingOnly,
         Self::Mitigated,
         Self::Extended,
         Self::DryRun,
@@ -352,6 +413,7 @@ impl EventOutcome {
             Self::NoActiveMitigation => "no_active_mitigation",
             Self::UnbanDeferred => "unban_deferred",
             Self::Paused => "paused",
+            Self::OutgoingOnly => "outgoing_only",
             Self::NotRecorded => "not_recorded",
         }
     }
@@ -474,6 +536,23 @@ impl AttackEvent {
             .map(i32::from);
         // As sent: policy sorts and deduplicates the ports of the rule.
         let ports = input.top_dst_ports.unwrap_or_default();
+        // Never trust detector metadata for a later unban, even on legacy inputs.
+        let mut raw = input.raw_details;
+        if let Some(serde_json::Value::Object(fields)) = &mut raw {
+            fields.remove("_prefixd");
+        }
+        if let Some(direction) = input.direction {
+            let mut details = match raw {
+                Some(value @ serde_json::Value::Object(_)) => value,
+                value => serde_json::json!({"payload": value}),
+            };
+            details["_prefixd"] = serde_json::json!({
+                "direction": direction,
+                "outgoing_pps": input.outgoing_pps,
+                "outgoing_bps": input.outgoing_bps,
+            });
+            raw = Some(details);
+        }
 
         Self {
             event_id: Uuid::new_v4(),
@@ -493,10 +572,30 @@ impl AttackEvent {
                 .map(|ports| serde_json::to_string(ports).unwrap_or_default()),
             confidence: input.confidence,
             action: input.action,
-            raw_details: input.raw_details,
+            raw_details: raw,
             outcome: EventOutcomeRecord::default(),
             ban_admission_pop: None,
         }
+    }
+
+    /// Only for a fresh, normalized ban. Never reclassify a stored retry.
+    pub(crate) fn outgoing_only(&self) -> Option<String> {
+        let report = self.raw_details.as_ref()?.get("_prefixd")?;
+        if report.get("direction")? != "outgoing" {
+            return None;
+        }
+        let (pps, bps) = (self.pps?, self.bps?);
+        let out_pps = report["outgoing_pps"].as_i64()?;
+        let out_bps = report["outgoing_bps"].as_i64()?;
+        if (pps == 0) != (bps == 0)
+            || i128::from(pps) * 10 >= i128::from(out_pps)
+            || i128::from(bps) * 10 >= i128::from(out_bps)
+        {
+            return None;
+        }
+        Some(format!(
+            "incoming {pps} pps, {bps} bps; outgoing {out_pps} pps, {out_bps} bps"
+        ))
     }
 
     pub fn top_dst_ports(&self) -> Vec<u16> {
@@ -538,6 +637,50 @@ mod tests {
             ));
             assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
         }
+    }
+
+    #[test]
+    fn outgoing_only_needs_two_complete_strict_comparisons() {
+        use serde_json::json;
+        let sample = json!({"timestamp":"2026-12-22T00:00:00Z","source":"test",
+            "victim_ip":"203.0.113.10","vector":"syn_flood","direction":"outgoing",
+            "pps":99,"bps":999,"outgoing_pps":1000,"outgoing_bps":10000});
+        let check = |v| {
+            AttackEvent::from_input(serde_json::from_value(v).unwrap())
+                .outgoing_only()
+                .is_some()
+        };
+        assert!(check(sample.clone()));
+        for field in ["direction", "pps", "bps", "outgoing_pps", "outgoing_bps"] {
+            let mut v = sample.clone();
+            v.as_object_mut().unwrap().remove(field);
+            assert!(!check(v), "{field}");
+        }
+        for (field, n) in [
+            ("pps", 100),
+            ("bps", 1000),
+            ("pps", 0),
+            ("bps", 0),
+            ("outgoing_pps", 0),
+            ("outgoing_bps", 0),
+            ("pps", i64::MAX),
+            ("bps", i64::MAX),
+        ] {
+            let mut v = sample.clone();
+            v[field] = json!(n);
+            assert!(!check(v), "{field}={n}");
+        }
+        let mut v = sample;
+        v["pps"] = json!(0);
+        v["bps"] = json!(0);
+        assert!(check(v.clone()));
+        v["outgoing_pps"] = json!(i64::MAX);
+        v["outgoing_bps"] = json!(i64::MAX);
+        v["pps"] = json!(i64::MAX / 10);
+        v["bps"] = json!(i64::MAX / 10);
+        assert!(check(v.clone()));
+        v["direction"] = json!("incoming");
+        assert!(!check(v));
     }
 
     #[test]

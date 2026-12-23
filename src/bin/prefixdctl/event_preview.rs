@@ -47,6 +47,7 @@ struct Policy {
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
+    OutgoingOnly,
     NotReached,
     NoMatch,
     Refused,
@@ -160,6 +161,7 @@ impl Report {
     fn verdict(&self) -> Result<(), CliError> {
         let refused = |rule: &Rule| rule.check != Check::Passed;
         let reason = match self.policy.status {
+            Status::OutgoingOnly => "outgoing only: no destination rule",
             Status::NoMatch => "no playbook matches the sample",
             Status::NotReached | Status::Refused => "the sample is refused",
             Status::Selected if self.policy.rules.is_empty() => {
@@ -214,6 +216,7 @@ impl Report {
         );
         let result = match policy.status {
             Status::NotReached => "refused before any playbook was tried",
+            Status::OutgoingOnly => "outgoing only: no destination rule",
             Status::NoMatch => "no playbook matches",
             Status::Refused => "refused",
             Status::Selected => "a playbook was selected",

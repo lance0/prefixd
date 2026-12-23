@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
+  Check `min_bps` and `min_pps` against the new Community rates.
+  Add `event.outgoing_only` to explicit alert filters. Before downgrading,
+  remove it from filters and saved mutes and stop retries of skipped reports.
 - **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
   18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
   the base file. The first full `up` recreates the database container. The move
@@ -611,6 +615,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The prefixd bat is the logo of the dashboard** and its browser icon.
 - **The dashboard has a new look, menu and main page.** The menu at the side
   has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
   **Settings**. A click on an empty part of it, or the button in the top bar,
@@ -864,6 +869,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
+  the sender** when incoming traffic is below a tenth of outgoing traffic in
+  both packets and bits. Check the warning: FastNetMon Community may not
+  report another attack on the host until its ban ends.
 - **The blackhole dialog asks for the address again after Cancel.** It kept both
   entries, so the next blackhole could be sent without typing the address twice.
 - **Aborted rustbgpd reads report a changed speaker view** instead of blaming

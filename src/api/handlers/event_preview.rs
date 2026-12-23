@@ -4,7 +4,7 @@ use super::*;
 use crate::api::error::decode_unique;
 use crate::config::{Playbook, Playbooks, present};
 use crate::correlation::PlaybookCorrelationOverride;
-use crate::domain::{AttackVector, OperatorRole};
+use crate::domain::{AttackVector, OperatorRole, deserialize_direction, deserialize_outgoing_size};
 use crate::policy::{self, Attempt};
 use axum::{
     extract::{FromRequest, Request},
@@ -78,6 +78,12 @@ struct SampleBan {
     pps: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     bps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_direction")]
+    direction: Option<crate::domain::Direction>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    outgoing_pps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    outgoing_bps: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     #[schema(max_items = 256)]
     top_dst_ports: Option<Vec<u16>>,
@@ -120,6 +126,9 @@ impl SampleBan {
             vector: self.vector,
             bps: self.bps,
             pps: self.pps,
+            direction: self.direction,
+            outgoing_pps: self.outgoing_pps,
+            outgoing_bps: self.outgoing_bps,
             confidence: self.confidence,
             top_src_ports: self.top_src_ports,
             top_dst_ports: self.top_dst_ports,
@@ -451,6 +460,10 @@ async fn explain(
             crate::guardrails::check_detector_prefix(&settings.guardrails, &event.source)
     {
         policy.code = Some(error.code());
+        return Ok(report);
+    }
+    if (!prefix || owned) && event.outgoing_only().is_some() {
+        policy.status = "outgoing_only";
         return Ok(report);
     }
     if !owned {

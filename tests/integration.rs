@@ -16842,6 +16842,9 @@ async fn test_public_list_cursor_mock_tuple_order_and_filters() {
         };
         if id <= 11 {
             let mut event = AttackEvent::from_input(AttackEventInput {
+                direction: None,
+                outgoing_pps: None,
+                outgoing_bps: None,
                 event_id: None,
                 timestamp: position,
                 source: "cursor".into(),
@@ -17035,6 +17038,9 @@ mod list_filter_validation {
         for (id, delta) in [(1, -1), (2, 0), (3, 1)] {
             let at = timestamp + Duration::seconds(delta);
             let mut event = AttackEvent::from_input(AttackEventInput {
+                direction: None,
+                outgoing_pps: None,
+                outgoing_bps: None,
                 event_id: None,
                 timestamp: at,
                 source: "filters".into(),
@@ -18290,6 +18296,9 @@ mod query_router_validator_boundaries {
         let now = Utc::now();
         for id in 1_u128..=1001 {
             let mut event = AttackEvent::from_input(AttackEventInput {
+                direction: None,
+                outgoing_pps: None,
+                outgoing_bps: None,
                 event_id: None,
                 timestamp: now,
                 source: "query-boundary".into(),

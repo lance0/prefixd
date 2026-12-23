@@ -168,6 +168,8 @@ pub struct ObservedUnban {
     pub vector: AttackVector,
     /// Set when only the ban with this event ID ends.
     pub episode: Option<String>,
+    /// Victim-wide outgoing release, never an exact episode resolution.
+    pub outgoing: bool,
     pub at: DateTime<Utc>,
 }
 

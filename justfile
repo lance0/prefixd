@@ -9,6 +9,12 @@ prometheus_image := "prom/prometheus:v3.15.0"
 default:
     just --list
 
+# Check one key across withdrawals, retries and controller handoffs.
+check-rule-ownership:
+    bash formal/rule-ownership/check.sh
+
+check-formal: check-rule-ownership
+
 # Run substantive code pre-PR checks sequentially; Docker is required.
 gate:
     just fmt
