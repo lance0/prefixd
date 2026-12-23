@@ -2,7 +2,7 @@
 
 import { useRef, type ReactNode } from "react"
 import Link from "next/link"
-import { ArrowUpRight, BookOpen, CircleDashed, FileText, Flag, Gauge, KeyRound, ListFilter, Radar, Send, Users, Waypoints } from "lucide-react"
+import { ArrowUpRight, BookOpen, CircleDashed, FileText, Flag, Gauge, KeyRound, ListFilter, Radar, Send, Timer, Users, Waypoints } from "lucide-react"
 import { Fact, Heading, MoreLink, PanelFrame, Path, Statement, type PanelProps } from "@/components/dashboard/details"
 import { ReportRate, ReportState } from "@/components/dashboard/report-parts"
 import { Ago, StatusIcon } from "@/components/dashboard/rule-parts"
@@ -15,8 +15,9 @@ import { useCachedCorroborators, useConfigPlaybooks, useEvents } from "@/hooks/u
 import { usePermissions } from "@/hooks/use-permissions"
 import type { CachedCorroboratorSignal, CorrelationConfig, WebhookAuth } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
-import { aloneWords, connectionOf, countWords, DIMENSIONS, isConfirming, isSetUp, kindWords, shownNumber, weightWords, type Activity } from "@/lib/detectors"
-import { playbookHref } from "@/lib/playbook-words"
+import { aloneWords, connectionOf, countWords, DIMENSIONS, heartbeatWords, isConfirming, isSetUp, kindWords, shownNumber, trafficWords, weightWords, type Activity } from "@/lib/detectors"
+import { formatControllerUptime } from "@/lib/format"
+import { playbookHref, secondsWords } from "@/lib/playbook-words"
 import { vectorName } from "@/lib/rule-row"
 import type { DetectorEditor } from "./use-detector-editor"
 import type { DetectorRow } from "./use-detectors"
@@ -27,7 +28,7 @@ const AUTH: Record<WebhookAuth["type"], string> = { hmac: "Signs each message", 
 
 function hintOf(kind: Activity["last"]["kind"]): string {
   return kind === "none" ? "It may never have reported, or its reports were too old and are gone. If it should report, check how it is connected."
-    : "A detector is silent while there is no attack, so this alone is no fault."
+    : "A quiet link can have no attack reports. Check the last heartbeat separately."
 }
 
 /** What the last read proves about its reports, and no more. */
@@ -63,6 +64,34 @@ function Warnings({ row, config }: { row: DetectorRow; config: CorrelationConfig
 }
 
 const quiet = (text: ReactNode) => <span className="block text-muted-foreground">{text}</span>
+
+/** When it last called in and whether its traffic counters still advance. */
+function Heartbeat({ row }: { row: DetectorRow }) {
+  const { heartbeat } = row
+  const words = heartbeatWords(heartbeat)
+  const traffic = trafficWords(heartbeat)
+  const watchTime = heartbeat.watch?.watch_elapsed_seconds ?? null
+  const startsOver = heartbeat.reason === "standby" || heartbeat.reason === "credential_store_unavailable" || heartbeat.reason === "reset"
+  const hasDetails = !heartbeat.isLoading && heartbeat.state !== "off" && heartbeat.state !== "unavailable"
+
+  return (
+    <section aria-label="Heartbeat">
+      <Heading>Heartbeat</Heading>
+      {heartbeat.isLoading ? <div role="status" aria-label="Loading its heartbeat"><Skeleton className="h-10" /></div>
+        : <Statement icon={<StatusIcon tone={words.tone} className="mt-0.5" />} lead={words.lead} rest={words.rest} />}
+      {hasDetails ? (
+        <dl className="-mt-1">
+          <Fact icon={Gauge} label="Limit">{heartbeat.interval !== null ? <>A beat at least every {secondsWords(heartbeat.interval)}{quiet("At the limit a missing beat is overdue.")}</> : "Not known"}</Fact>
+          {traffic ? <Fact icon={Waypoints} label="Traffic"><span className={traffic.tone === "warn" ? "font-medium text-warning" : undefined}>{traffic.lead}</span>{quiet(traffic.rest)}</Fact> : null}
+          {watchTime !== null
+            ? <Fact icon={Timer} label="Watch time">{secondsWords(watchTime)}{quiet("Since the watch started or last reset.")}</Fact>
+            : startsOver ? <Fact icon={Timer} label="Watch time">Starts over after reset{quiet("No beat before the reset counts.")}</Fact> : null}
+          {heartbeat.uptimeSeconds !== null ? <Fact icon={Timer} label="Controller uptime">{formatControllerUptime(heartbeat.uptimeSeconds)}</Fact> : null}
+        </dl>
+      ) : null}
+    </section>
+  )
+}
 
 function Trust({ row, config }: { row: DetectorRow; config: CorrelationConfig }) {
   const { settings, activity: { direction } } = row
@@ -220,6 +249,7 @@ export function DetectorPanel({ row, config, isLoading, editor, ...props }: Dete
   return (
     <PanelFrame {...props} title={<bdi>{name}</bdi>} isAddress={false} note={kindWords(row)} actions={editor ? <Actions row={row} editor={editor} /> : null}>
       <Reporting row={row} isLoading={isLoading} />
+      <Heartbeat row={row} />
       <Warnings row={row} config={config} />
       <Trust row={row} config={config} />
       {isConfirming(row) ? (isAdmin ? <Waiting name={name} /> : null) : <LastReports key={name} name={name} />}

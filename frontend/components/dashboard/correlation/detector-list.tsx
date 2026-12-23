@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import type { CorrelationConfig } from "@/lib/api"
 import { MISSING } from "@/lib/format"
-import { countWords, isConfirming, isSetUp, kindWords, weightWords } from "@/lib/detectors"
+import { countWords, heartbeatShortWords, isConfirming, isSetUp, kindWords, trafficShortWords, weightWords } from "@/lib/detectors"
 import { cn } from "@/lib/utils"
 import type { DetectorRow, Detectors } from "./use-detectors"
 
@@ -40,7 +40,29 @@ function LastReport({ row, isLoading }: { row: DetectorRow; isLoading: boolean }
   return <span className="flex min-w-0 items-center gap-2"><StatusDot tone="muted" /><span className="truncate">{last.kind === "none" ? "No report stored" : "No signal kept"}</span></span>
 }
 
-const COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)] @4xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)_minmax(0,.8fr)]"
+const COLUMNS = "@2xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)] @4xl:grid-cols-[minmax(0,1.4fr)_minmax(0,.9fr)_minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,.7fr)_minmax(0,.7fr)]"
+
+/** What the list says about the heartbeat of one detector. */
+function LastHeartbeat({ row }: { row: DetectorRow }) {
+  const { heartbeat } = row
+
+  if (heartbeat.isLoading) return <Skeleton className="h-4 w-20" />
+
+  const tone = heartbeat.state === "silent" ? "warn" : heartbeat.state === "current" ? "ok" : "muted"
+  const traffic = trafficShortWords(heartbeat)
+  const stale = heartbeat.watch?.traffic === "stale"
+
+  return (
+    <span className="col-span-2 min-w-0 text-[13px] @2xl:col-span-1 @2xl:flex @2xl:flex-col @2xl:gap-0.5 @2xl:text-sm">
+      <span className="min-w-0 @2xl:flex @2xl:items-center @2xl:gap-2">
+        <span className="hidden @2xl:flex"><StatusDot tone={tone} /></span>
+        <span className="text-muted-foreground @2xl:sr-only">Last heartbeat: </span>
+        <span className={cn(tone === "warn" && "font-medium text-warning")}>{heartbeatShortWords(heartbeat)}</span>
+      </span>
+      {traffic ? <span className={cn("block @2xl:text-xs", stale ? "font-medium text-warning" : "text-muted-foreground")}>{traffic}</span> : null}
+    </span>
+  )
+}
 
 interface DetectorListProps {
   config: CorrelationConfig
@@ -78,7 +100,7 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
       ) : (
         <div className="@container">
           <div aria-hidden="true" className={cn("hidden gap-x-4 px-4 pt-2.5 pb-1 text-xs text-muted-foreground @2xl:grid", COLUMNS)}>
-            <span>Detector</span><span>Last report</span><span>In 24 hours</span><span>Counts</span><span className="@max-4xl:hidden">Outgoing attacks</span>
+            <span>Detector</span><span>Last report</span><span>Last heartbeat</span><span>In 24 hours</span><span>Counts</span><span className="@max-4xl:hidden">Outgoing attacks</span>
           </div>
           <ul aria-label="Detectors">
             {rows.map((row) => {
@@ -92,7 +114,10 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
                   below={<>{mark === "Not set up" ? null : <span className="truncate">{kindWords(row)}</span>}{mark ? <span className="shrink-0 font-medium text-warning">{mark}</span> : null}</>}
                 >
                   <LastReport row={row} isLoading={isLoading} />
-                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
+                  <LastHeartbeat row={row} />
+                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">
+                    <span className="block">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
+                  </span>
                   <span className="truncate tabular-nums @max-2xl:hidden"><span className="sr-only">In 24 hours: </span>{count}</span>
                   <span className="truncate @max-2xl:hidden"><span className="sr-only">Counts: </span>{trust}</span>
                   <span className="truncate text-muted-foreground @max-4xl:hidden"><span className="sr-only">Outgoing attacks: </span>{outgoingWords(row)}</span>
@@ -103,7 +128,7 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
         </div>
       )}
       <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
-        A detector is silent while there is no attack, so silence alone is no fault.
+        No attack reports can mean a quiet link. A missed heartbeat means the detector has not checked in on time.
         {isCut ? <> Counted from the newest {reports?.length.toLocaleString("en-US")} reports{oldest ? <>, since <time dateTime={oldest}>{formatMoment(oldest)}</time></> : null}. A detector that is not set up can be missing here.</> : null}
       </p>
     </Card>

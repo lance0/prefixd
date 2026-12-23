@@ -1,11 +1,14 @@
 "use client"
 
 import { useMemo } from "react"
-import { useCorroboratorActivity, useDayOfReports, useNewestReports } from "@/hooks/use-api"
+import { useCorroboratorActivity, useDayOfReports, useHealthDetail, useNewestReports } from "@/hooks/use-api"
 import type { CorrelationConfig, Event } from "@/lib/api"
-import { activityOf, detectorsOf, isConfirming, type Activity, type Detector } from "@/lib/detectors"
+import { activityOf, detectorsOf, heartbeatOf, isConfirming, watchEvidenceOf, type Activity, type Detector, type Heartbeat } from "@/lib/detectors"
 
-export interface DetectorRow extends Detector { activity: Activity }
+export interface DetectorRow extends Detector {
+  activity: Activity
+  heartbeat: Heartbeat
+}
 
 export interface Detectors {
   rows: DetectorRow[]
@@ -22,17 +25,26 @@ export interface Detectors {
 
 const NONE: string[] = []
 
-/** The detectors, with what each of them reported. An answer that could not be read again is no answer. */
+/** The detectors, with what each of them reported and when it last called in. */
 export function useDetectors(config: CorrelationConfig): Detectors {
   const day = useDayOfReports()
   const confirming = useCorroboratorActivity()
+  // One shared health read for every row: the page adds no request per detector.
+  const health = useHealthDetail()
   const today = day.isOld ? undefined : day.data
   const signals = confirming.isOld ? undefined : confirming.data
+  const isHealthCurrent = health.data !== undefined && !health.error && !health.isStale
+  const loading = health.data === undefined && !health.error
+  const evidence = useMemo(() => watchEvidenceOf(health.data, isHealthCurrent, loading), [health.data, isHealthCurrent, loading])
 
-  const detectors = useMemo(
-    () => detectorsOf(config, [...(today?.events ?? []).map(({ source }) => source), ...(signals ?? []).map(({ source }) => source)]),
-    [config, today, signals],
-  )
+  const detectors = useMemo(() => {
+    const watched = health.data && Array.isArray(health.data.detector_watches)
+      ? health.data.detector_watches.flatMap((watch) => (typeof watch?.source === "string" ? [watch.source] : []))
+      : []
+    const reporting = [...(today?.events ?? []).map(({ source }) => source), ...(signals ?? []).map(({ source }) => source)]
+
+    return detectorsOf(config, reporting, watched)
+  }, [config, today, signals, health.data])
 
   const seen = new Set(today?.events.map(({ source }) => source))
   const silent = today ? detectors.filter((detector) => !isConfirming(detector) && !seen.has(detector.name)).map(({ name }) => name) : NONE
@@ -41,11 +53,15 @@ export function useDetectors(config: CorrelationConfig): Detectors {
   const reads = { day: today, confirming: signals, newest: today && !newest.isOld ? newest.data : undefined }
 
   return {
-    rows: detectors.map((detector) => ({ ...detector, activity: activityOf(detector, reads, today?.start ?? 0) })),
+    rows: detectors.map((detector) => ({
+      ...detector,
+      activity: activityOf(detector, reads, today?.start ?? 0),
+      heartbeat: heartbeatOf(detector, evidence),
+    })),
     reports: today?.events,
     isCut: today?.has_more ?? false,
     isLoading: day.isLoading || confirming.isLoading || newest.isLoading,
     isOld: day.isOld || confirming.isOld || newest.isOld,
-    retry: () => { void Promise.all([day.mutate(), confirming.mutate(), newest.mutate()]) },
+    retry: () => { void Promise.all([day.mutate(), confirming.mutate(), newest.mutate(), health.mutate()]) },
   }
 }
