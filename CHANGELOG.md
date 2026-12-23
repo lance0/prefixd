@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
+  Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
 - **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
   Add `event.not_owned` to explicit alert filters. Unfiltered destinations
   receive it automatically. Remove it from filters and mutes before downgrading.
@@ -887,6 +889,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- FastNetMon Community retries bans and unbans through controller restarts
+  and gateway failures. An unban cancels a waiting ban for the same address.
 - **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
   the sender** when incoming traffic is below a tenth of outgoing traffic in
   both packets and bits. Check the warning: FastNetMon Community may not
