@@ -761,6 +761,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     more**. The buttons of a single rule moved from its row to its details, and
     the five states of evidence are there under **What is proven**.
   - Links from a customer, a playbook or a report open the rules of any status.
+- **A filter in the address that a list cannot use shows no rows.** An invalid
+  search in a link to Rules showed and exported every active rule. An unknown time
+  or **Show** choice did the same on Reports, Attacks, Changes, Customers, Access
+  and the history of an address. The page now says why it is empty.
 - **Playbooks has the new look.** The list shows the playbooks in the order they
   are tried, each with the attack it answers and what it does, in one line.
   - The details of a playbook open beside the list and have their own address.

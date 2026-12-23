@@ -27,7 +27,6 @@ import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations,
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { isSearchable } from "@/lib/search-text"
 
 const FILTERS = ["q", "status", "customer", "pop"] as const
 const DEFAULTS = { status: "active" }
@@ -46,8 +45,7 @@ const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, ...Arra
 type Values = Record<(typeof FILTERS)[number], string>
 
 const queryOf = ({ q, status, customer, pop }: Values) => ({
-  // Text from a link that no search takes is only in the box, which says so.
-  q: q && isSearchable(q) ? q : undefined, status: status === "all" ? undefined : STATUS.get(status)?.statuses ?? [status], customer_id: customer || undefined, pop: pop || undefined,
+  q: q || undefined, status: status === "all" ? undefined : STATUS.get(status)?.statuses ?? [status], customer_id: customer || undefined, pop: pop || undefined,
 })
 
 const idOf = ({ id }: RuleRow) => id
@@ -118,7 +116,7 @@ function AddByHand({ canBlackhole }: { canBlackhole: boolean }) {
 }
 
 function Rules() {
-  const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
+  const { values, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
   const router = useRouter()
   const { canWithdraw, isAdmin } = usePermissions()
   const { context } = useNowView()
@@ -126,7 +124,7 @@ function Rules() {
   const { attacks } = useAttackRates(HOUR)
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popRows, error: popsError } = usePops()
-  const list = useList(sourceOf(values), values)
+  const list = useList(sourceOf(values), refusal === null ? values : null)
   const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
   // Of these rows, not of the live rules that the rest of the page reads. A longer list is read less often, which alone does not make it old.
   const rowsAgeMs = list.readAt === null ? null : controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0))
@@ -134,7 +132,7 @@ function Rules() {
   const rows = useSteady((list.rows ?? NOTHING).map(rowOf))
 
   const listed = rows.find(({ id }) => id === selected)
-  const linked = useMitigation((list.rows || list.error) && !listed ? selected : null)
+  const linked = useMitigation((list.rows || list.error || refusal !== null) && !listed ? selected : null)
   const open = listed ?? (linked.data && rowOf(linked.data))
   const onRuleKey = useRuleKeys(open)
   const isMissing = linked.error !== undefined && isNotFound(linked.error)
@@ -174,7 +172,7 @@ function Rules() {
       {canWithdraw ? bulk.above : null}
       <DiversionsUnknownNotice className="text-warning" />
       <List
-        name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
+        name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         picking={canWithdraw ? picking : undefined}
         empty={{ title: "No active rules", detail: "Playbooks add a rule when a detector reports an attack.", action: <Button variant="outline" size="sm" onClick={() => change({ status: "all" })}>Show all rules</Button> }}
         failure={(error) => apiErrorMessage(error, "Rules can still be active.")}

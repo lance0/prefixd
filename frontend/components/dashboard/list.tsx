@@ -16,7 +16,7 @@ import type { ListState } from "@/hooks/use-list"
 import { apiErrorMessage } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { downloadCsv } from "@/lib/csv"
-import { isSearchable, SEARCH_MAX_BYTES } from "@/lib/search-text"
+import { SEARCH_MAX_BYTES, searchProblem } from "@/lib/search-text"
 import { cn } from "@/lib/utils"
 
 // How every list page looks: one row of filters, and one card with the rows.
@@ -52,7 +52,8 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
   const isTyping = useRef(false)
   const note = useId()
   const wanted = text.trim()
-  const isValid = isSearchable(wanted)
+  const problem = searchProblem(wanted)
+  const isValid = problem === null
 
   // Changed from elsewhere, such as by Back; an answer to what was typed here changes nothing.
   if (last.value !== value) {
@@ -96,7 +97,7 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
           className="pl-9 [&::-webkit-search-cancel-button]:hidden"
         />
       </div>
-      {isValid ? null : <p id={note} role="alert" className="pt-1.5 text-destructive">This text is too long to search for. The list shows the search before it.</p>}
+      {isValid ? null : <p id={note} role="alert" className="pt-1.5 text-destructive">{problem} {text === value ? "So nothing is shown." : "The list shows the search before it."}</p>}
     </div>
   )
 }
@@ -133,7 +134,7 @@ export function sinceTime(since: string): string | undefined {
 }
 
 export function SinceFilter({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  return <SelectFilter label="Time" value={SINCE_OPTIONS.some((option) => option.value === value) ? value : ""} options={SINCE_OPTIONS} onChange={onChange} />
+  return <SelectFilter label="Time" value={value} options={SINCE_OPTIONS} onChange={onChange} />
 }
 
 /** A filter that comes from a link or from the details, and can only be taken away. */
@@ -317,6 +318,11 @@ function Message({ icon: Icon, isFailure = false, title, children, action }: { i
   )
 }
 
+/** In the place of the rows when the address asks for something that no list can show. */
+export function Refusal({ children, onClear }: { children: string; onClear: () => void }) {
+  return <Message icon={SearchX} title="Nothing is shown for these filters" action={<Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button>}>{children}</Message>
+}
+
 export interface ListProps<T extends object> {
   /** "reports": what the rows are, in the plural. */
   name: string
@@ -326,6 +332,8 @@ export interface ListProps<T extends object> {
   timeOf: (row: T) => string
   selected: string | null
   onSelect: (id: string) => void
+  /** Of the filters in the address. */
+  refusal: string | null
   /** Clears the filters, or null when none is set. */
   onClear: (() => void) | null
   /** Nothing exists and no filter is set. */
@@ -350,7 +358,7 @@ function extentWords(name: string, count: number, { hasMore, isFull }: Pick<List
  * The columns that are given, and the time as the last one. The rows, and what stands in their place: loading, nothing there, nothing for
  * these filters, not readable. Rows that could not be read again stay, and say so.
  */
-export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
+export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, refusal, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
   const { isOld, hasMore, isFull, error, readAt, retry, loadMore, more } = list
   // That there was nothing for the filters from before says nothing about these ones.
   const rows = isOld && list.rows?.length === 0 ? undefined : list.rows
@@ -366,6 +374,8 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
     // Goes on where the button was, which is gone after the last rows, but not when somebody already went elsewhere.
     if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
   }
+
+  if (refusal !== null && onClear) return <Card className="gap-0 py-0"><Refusal onClear={onClear}>{refusal}</Refusal></Card>
 
   return (
     <Card role="region" aria-label={name[0].toUpperCase() + name.slice(1)} aria-busy={isOld || undefined} className="@container gap-0 py-0">

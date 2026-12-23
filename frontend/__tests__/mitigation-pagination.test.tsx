@@ -306,12 +306,25 @@ describe("review regressions", () => {
     expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("all")
   })
 
-  it.each(["β".repeat(129), "x".repeat(257), "bad\0query"])("does not submit an invalid search from a link (%#)", async (query) => {
+  it.each([["β".repeat(129), "too long"], ["x".repeat(257), "too long"], ["bad\0query", "a character"]])("shows and exports nothing for an invalid search from a link (%#)", async (query, reason) => {
     renderApp(<RulesView />, { url: `/mitigations?q=${encodeURIComponent(query)}` })
-    await waitFor(() => expect(itemIds()).toHaveLength(100))
-    expect(controller.calls("GET", "/v1/mitigations").every((call) => call.query.get("q") === null)).toBe(true)
+    expect(await screen.findByText("Nothing is shown for these filters")).toBeInTheDocument()
     expect(search()).toHaveValue(query)
-    expect(screen.getByRole("alert")).toHaveTextContent("too long to search for")
+    expect(search()).toHaveAccessibleDescription(new RegExp(`${reason}.*So nothing is shown\\.$`))
+    expect(itemIds()).toHaveLength(0)
+    expect(screen.getByRole("button", { name: "Export CSV" })).toBeDisabled()
+    // Not even while the question before it had an answer.
+    expect(controller.calls("GET", "/v1/mitigations").filter((call) => call.query.get("limit") === "100")).toHaveLength(0)
+    fireEvent.click(screen.getAllByRole("button", { name: "Clear filters" })[0])
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(screen.getByRole("button", { name: "Export CSV" })).toBeEnabled()
+  })
+
+  it("takes an empty filter in a link as one that is not set", async () => {
+    renderApp(<RulesView />, { url: "/mitigations?status=" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("status")).toBe("active,escalated,withdrawing")
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("active")
   })
 
   it("omits empty and reserved lowercase all POP choices while preserving exact identifiers", async () => {

@@ -100,7 +100,7 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
   const isOld = data !== undefined && data.of !== of
   // Rows for other filters are no answer to these ones.
-  const shown = isOld && error ? undefined : data
+  const shown = key === null || (isOld && error) ? undefined : data
   const state = more?.of === of ? more.state : "idle"
 
   const loadMore = async () => {
