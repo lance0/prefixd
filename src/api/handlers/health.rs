@@ -72,7 +72,7 @@ pub struct HealthResponse {
     router_sessions: RouterSessionsHealth,
     /// Playbooks that only observe and install no rules (ADR 044).
     observing_playbooks: Vec<String>,
-    /// Loaded FlowSpec steps outside the running TTL or total lifetime limits.
+    /// Playbooks whose FlowSpec first step is outside the running TTL limits.
     playbook_ttl_warnings: Vec<String>,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).

@@ -606,6 +606,14 @@ impl AppState {
         matches!(self.settings.mode, crate::config::OperationMode::DryRun)
     }
 
+    /// TTL conflicts with the running limits. The message says so because
+    /// `prefixd.yaml` on disk may already hold other ones.
+    pub(crate) fn running_ttl_errors(&self, books: &Playbooks) -> impl Iterator<Item = String> {
+        books.ttl_errors(&self.settings).map(|error| {
+            format!("{error} (running limit; a change in prefixd.yaml needs a restart)")
+        })
+    }
+
     pub fn playbooks_path(&self) -> PathBuf {
         self.config_dir.join("playbooks.yaml")
     }
@@ -660,7 +668,7 @@ impl AppState {
         let playbooks =
             Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
         let mut errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
-        errors.extend(playbooks.ttl_errors(&self.settings));
+        errors.extend(self.running_ttl_errors(&playbooks));
         if !errors.is_empty() {
             return Err(invalid(playbooks_file, errors.join("; ")));
         }

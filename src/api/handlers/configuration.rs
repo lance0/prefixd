@@ -359,7 +359,7 @@ pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks
     }
     let mut errors = books.validate();
     errors.extend(books.check_settings(&state.settings, state.announcer.capabilities()));
-    errors.extend(books.ttl_errors(&state.settings));
+    errors.extend(state.running_ttl_errors(books));
     errors
 }
 

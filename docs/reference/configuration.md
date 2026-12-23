@@ -2146,12 +2146,13 @@ accepted without a warning.
 Startup, reload, `prefixd --check` and `PUT /v1/config/playbooks` all refuse
 an unreachable playbook.
 
-For FlowSpec, every `police` or `discard` step must fit the inclusive
+For FlowSpec, the TTL of a playbook's first step must fit the inclusive
 `timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. The matching
 `guardrails` key overrides each bound independently. If set,
-`guardrails.max_lifetime_seconds` also caps the initial TTL. The check
-includes later steps and the TTL shared by all rules of a `rules` step.
-Blackholes have a separate `blackhole.max_ttl_seconds` cap.
+`guardrails.max_lifetime_seconds` also caps the initial TTL. All rules of a
+`rules` step share its TTL. Later steps [never run](#step-selection), so
+their FlowSpec TTLs are not held to these limits. Blackholes have a separate
+`blackhole.max_ttl_seconds` cap.
 
 `--check`, reload and save refuse a conflicting enforced step, even in
 dry-run mode. An observing playbook only warns. Startup warns about these

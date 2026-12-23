@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
-  Run the new `prefixd --check` before upgrading. An enforced step outside
-  admission limits now blocks reload and save. Startup warns instead.
+  Run the new `prefixd --check` before upgrading. An enforced playbook whose
+  first step is outside admission limits now blocks reload and save. Startup
+  warns instead.
 - **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
   Add `event.not_owned` to explicit alert filters. Unfiltered destinations
   receive it automatically. Remove it from filters and mutes before downgrading.

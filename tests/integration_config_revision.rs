@@ -243,11 +243,22 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         body["check_only"] = json!(check);
         let (status, _, text, _) = send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-        assert!(text.contains("guardrails.max_ttl_seconds"), "{text}");
+        assert!(text.contains("guardrails.max_ttl_seconds 1800 (running limit; a change in prefixd.yaml needs a restart)"), "{text}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
     }
-    for (cap, books) in [(2100, draft), (100, base_value(PLAYBOOKS))] {
+    for (cap, books, source) in [
+        (
+            2100,
+            draft,
+            "1800 (running limit; a change in prefixd.yaml needs a restart)",
+        ),
+        (
+            100,
+            base_value(PLAYBOOKS),
+            "with limits from prefixd.yaml on disk",
+        ),
+    ] {
         settings.guardrails.max_ttl_seconds = Some(cap);
         std::fs::write(
             dir.path().join("prefixd.yaml"),
@@ -258,6 +269,8 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
         assert!(text.contains("guardrails.max_ttl_seconds"), "{text}");
+        assert!(text.contains(source), "{text}");
+        assert_eq!(text.contains("running limit;"), cap == 2100, "{text}");
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
         assert_eq!(
             fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
@@ -273,6 +286,34 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
         100
     );
+}
+
+#[tokio::test]
+async fn an_unused_step_ttl_blocks_neither_save_nor_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("playbooks.yaml");
+    let mut books = common::test_playbooks();
+    std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
+    let settings = settings(AuthMode::None);
+    common::reload::complete(dir.path(), &settings);
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings);
+    let mut later = books.playbooks[0].steps[0].clone();
+    later.ttl_seconds = 3600;
+    books.playbooks[0].steps.push(later);
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let mut draft = base_value(PLAYBOOKS);
+    draft["playbooks"] = serde_json::to_value(&books.playbooks).unwrap();
+    for (method, uri, body) in [
+        ("PUT", PLAYBOOKS, Some(put_value(PLAYBOOKS, draft, &rev))),
+        ("POST", "/v1/config/reload", None),
+    ] {
+        let (status, _, text, _) = send(&fixture.app, method, uri, &[], body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+        let running = fixture.state.playbooks.read().await.playbooks[0].clone();
+        assert_eq!(running.steps[1].ttl_seconds, 3600, "{uri}");
+        let (_, detail, _) = get(&fixture.app, "/v1/health/detail", &[]).await;
+        assert_eq!(detail["playbook_ttl_warnings"], json!([]), "{uri}");
+    }
 }
 
 #[cfg(feature = "bgp-rustbgpd")]

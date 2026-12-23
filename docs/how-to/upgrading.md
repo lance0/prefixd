@@ -3,9 +3,11 @@
 ## Check FlowSpec playbook TTLs
 
 Before upgrading, run the new binary's `prefixd --check --config /etc/prefixd`
-against the files for each POP. A FlowSpec TTL outside the admission limits
-now names the playbook, step, value and setting. Shorten or lengthen the step
-to fit, or review capacity before raising the limit. For FastNetMon Community,
+against the files for each POP. A first step with a FlowSpec TTL outside the
+admission limits now fails, naming the playbook, step, value and setting.
+Later steps never run, so their TTLs are not checked against these limits.
+Shorten or lengthen the step to fit, or review capacity before raising the
+limit. For FastNetMon Community,
 [check the ban window and quotas](detectors/fastnetmon.md#cover-the-community-ban-window).
 
 An enforced conflict blocks reload and dashboard saves. Reload checks the

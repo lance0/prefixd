@@ -465,7 +465,8 @@ impl Playbooks {
         errors
     }
 
-    /// Each narrowed rule inherits its step's TTL. Report the step once.
+    /// Checks the step admission selects; later steps never run. Each narrowed
+    /// rule inherits its step's TTL, so the step is reported once.
     pub(crate) fn ttl_issues(&self, settings: &crate::config::Settings) -> Vec<(bool, String)> {
         use crate::guardrails::{TtlBounds, validate_total_lifetime};
         let config = &settings.guardrails;
@@ -474,49 +475,50 @@ impl Playbooks {
         for book in &self.playbooks {
             let observing = book.is_observing();
             let mode = if observing { "observe" } else { "enforce" };
-            for (index, step) in book.steps.iter().enumerate() {
-                if step.action == Some(PlaybookAction::Blackhole) {
-                    continue;
-                }
-                let ttl = step.ttl_seconds;
-                let mut report = |reason: String| {
-                    issues.push((
-                        observing,
-                        format!(
-                            "playbook {:?} ({mode}) step[{index}]: ttl_seconds {ttl} {reason}",
-                            book.name
-                        ),
-                    ));
-                };
-                if let Err(crate::error::PrefixdError::GuardrailViolation(
-                    crate::error::GuardrailError::TtlOutOfBounds { min, max, .. },
-                )) = bounds.validate(ttl)
-                {
-                    let source = |value: Option<u32>| {
-                        if value.is_some() {
-                            "guardrails"
-                        } else {
-                            "timers"
-                        }
-                    };
-                    if ttl < min {
-                        report(format!(
-                            "is below {}.min_ttl_seconds {min}",
-                            source(config.min_ttl_seconds)
-                        ));
+            let Some(step) = self.get_initial_step(book) else {
+                continue;
+            };
+            if step.action == Some(PlaybookAction::Blackhole) {
+                continue;
+            }
+            let ttl = step.ttl_seconds;
+            let mut report = |reason: String| {
+                issues.push((
+                    observing,
+                    format!(
+                        "playbook {:?} ({mode}) step[0]: ttl_seconds {ttl} {reason}",
+                        book.name
+                    ),
+                ));
+            };
+            if let Err(crate::error::PrefixdError::GuardrailViolation(
+                crate::error::GuardrailError::TtlOutOfBounds { min, max, .. },
+            )) = bounds.validate(ttl)
+            {
+                let source = |value: Option<u32>| {
+                    if value.is_some() {
+                        "guardrails"
                     } else {
-                        report(format!(
-                            "exceeds {}.max_ttl_seconds {max}",
-                            source(config.max_ttl_seconds)
-                        ));
+                        "timers"
                     }
+                };
+                if ttl < min {
+                    report(format!(
+                        "is below {}.min_ttl_seconds {min}",
+                        source(config.min_ttl_seconds)
+                    ));
+                } else {
+                    report(format!(
+                        "exceeds {}.max_ttl_seconds {max}",
+                        source(config.max_ttl_seconds)
+                    ));
                 }
-                if let Some(cap) = config.max_lifetime_seconds
-                    && validate_total_lifetime(chrono::Duration::seconds(ttl.into()), Some(cap))
-                        .is_err()
-                {
-                    report(format!("exceeds guardrails.max_lifetime_seconds {cap}"));
-                }
+            }
+            if let Some(cap) = config.max_lifetime_seconds
+                && validate_total_lifetime(chrono::Duration::seconds(ttl.into()), Some(cap))
+                    .is_err()
+            {
+                report(format!("exceeds guardrails.max_lifetime_seconds {cap}"));
             }
         }
         issues
