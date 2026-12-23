@@ -892,6 +892,9 @@ A failed local route read before an unleased detector blackhole returns
 The native batch still returns `207`. Alertmanager and generic webhooks count
 `internal_error` in `failed` but return `200` unless another item needs a retry.
 Inspect failed items even on `200`; repair unreadable data before resending.
+An unban whose rule or withdrawal cannot be read, an unreadable automation pause
+state and an unavailable blackhole inventory keep asking for a resend: the rule is
+still active, or a report could be lost, until the cause is repaired.
 
 A sender without an `event_id` can resend after `503` too. Each attempt is a new
 event, which can be stored again and counts again in correlation, but it never
