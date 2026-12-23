@@ -7,9 +7,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
-use tokio::sync::Mutex;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -30,6 +29,14 @@ const LOGIN_MAX_TRACKED_USERS: usize = 10_000;
 static LOGIN_ATTEMPTS: std::sync::LazyLock<Mutex<HashMap<String, (u32, Instant)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Never held across an await. With an async lock, a test with a paused clock
+/// would jump to its next timer while another test holds this one.
+fn login_attempts() -> MutexGuard<'static, HashMap<String, (u32, Instant)>> {
+    LOGIN_ATTEMPTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 fn prune_login_attempts_locked(attempts: &mut HashMap<String, (u32, Instant)>, now: Instant) {
     attempts.retain(|_, (_, started)| {
         now.saturating_duration_since(*started).as_secs() < LOGIN_WINDOW_SECS
@@ -49,9 +56,8 @@ fn prune_login_attempts_locked(attempts: &mut HashMap<String, (u32, Instant)>, n
     }
 }
 
-async fn check_and_record_login_attempt(key: &str) -> Result<(), StatusCode> {
-    let mut attempts = LOGIN_ATTEMPTS.lock().await;
-    record_login_attempt(&mut attempts, key, Instant::now())
+fn check_and_record_login_attempt(key: &str) -> Result<(), StatusCode> {
+    record_login_attempt(&mut login_attempts(), key, Instant::now())
 }
 
 /// Count one attempt for `key` at `now`. Tests pass their own map and clock.
@@ -77,9 +83,8 @@ fn record_login_attempt(
     Ok(())
 }
 
-async fn clear_login_attempts(key: &str) {
-    let mut attempts = LOGIN_ATTEMPTS.lock().await;
-    attempts.remove(key);
+fn clear_login_attempts(key: &str) {
+    login_attempts().remove(key);
 }
 
 const MAX_PASSWORD_LEN: usize = 256;
@@ -180,13 +185,11 @@ pub async fn login(
     }
 
     // Per-username brute-force throttle
-    check_and_record_login_attempt(&req.username)
-        .await
-        .map_err(|_| {
-            AppError(PrefixdError::RateLimited {
-                retry_after_seconds: LOGIN_WINDOW_SECS as u32,
-            })
-        })?;
+    check_and_record_login_attempt(&req.username).map_err(|_| {
+        AppError(PrefixdError::RateLimited {
+            retry_after_seconds: LOGIN_WINDOW_SECS as u32,
+        })
+    })?;
 
     let username = req.username.clone();
 
@@ -235,7 +238,7 @@ pub async fn login(
             })
         })?;
 
-    clear_login_attempts(&user.operator.username).await;
+    clear_login_attempts(&user.operator.username);
 
     Ok(Json(user.into()))
 }
@@ -728,19 +731,19 @@ pub async fn update_notification_preferences(
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test]
-    async fn test_login_throttle_blocks_after_limit() {
+    #[test]
+    fn test_login_throttle_blocks_after_limit() {
         let user = "throttle_test_user";
-        super::clear_login_attempts(user).await;
+        super::clear_login_attempts(user);
 
         for _ in 0..super::LOGIN_MAX_ATTEMPTS {
-            assert!(super::check_and_record_login_attempt(user).await.is_ok());
+            assert!(super::check_and_record_login_attempt(user).is_ok());
         }
 
-        let blocked = super::check_and_record_login_attempt(user).await;
+        let blocked = super::check_and_record_login_attempt(user);
         assert_eq!(blocked, Err(axum::http::StatusCode::TOO_MANY_REQUESTS));
 
-        super::clear_login_attempts(user).await;
+        super::clear_login_attempts(user);
     }
 
     /// Failed password sign-ins leave one sampled line at the default level,

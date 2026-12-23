@@ -34,6 +34,7 @@ pub use configuration::{
     get_correlation_config, reload_config, test_alerting, update_alerting_config,
     update_correlation_config, update_playbooks,
 };
+pub(crate) use configuration::{AlertingTestResponse, AlertingTestResult, AlertingTestStatus};
 
 mod observations;
 pub use observations::{

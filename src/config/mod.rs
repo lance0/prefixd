@@ -8,6 +8,7 @@ mod vpn_scope;
 
 pub use inventory::*;
 pub use observe::*;
+pub(crate) use playbooks::PlaybookRuleAction;
 pub use playbooks::*;
 pub(crate) use revision::{
     ConfigReadFailure, ConfigRevisionKey, ConfigSourceKind, open_config_file, read_config_bytes,
