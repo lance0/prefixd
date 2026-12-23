@@ -37,7 +37,8 @@ impl TokenExpiryCounts {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LiveRules {
     All,
-    /// Skip rules whose last report from this source was explicitly incoming.
+    /// Skip rules whose last event was explicitly incoming. When another source
+    /// wrote that event, the triggering event decides.
     OutgoingUnban,
     /// Only rules that a resolution of the last event could still end.
     Resolvable,
