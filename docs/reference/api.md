@@ -553,8 +553,8 @@ different POPs. A failed attempt with no admitted mitigation can retry;
 a final refusal cannot. If the selected mitigation changes or starts withdrawal
 while extension waits on storage, or ownership is still pending withdrawal, the
 response is `503` and the unapplied event can retry after cleanup. If no rule
-was admitted, the ranked error applies (the first `503`, else the first other
-5xx, else the first 4xx, in admission order), so a server error takes precedence
+was admitted, the ranked error applies (the first retryable failure, else the
+first server error, else the first refusal, in admission order). A server error takes precedence
 over an earlier rule's permanent refusal and recovery remains possible. Once
 any rule commits, a partial multi-rule admission is terminal for that ID, and
 retries neither extend those rules nor create remaining ones. Unconfirmed
@@ -885,6 +885,9 @@ Check the active mitigations. `POST /v1/events/batch` answers `207` instead and
 marks the item `rejected`; send that item again. A controller that loses its
 fence also returns `503`. A stored row that cannot be decoded returns `500` from
 `POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
+The native batch still returns `207`. Alertmanager and generic webhooks count
+`internal_error` in `failed` but return `200` unless another item needs a retry.
+Inspect failed items even on `200`; repair unreadable data before resending.
 
 A sender without an `event_id` can resend after `503` too. Each attempt is a new
 event, which can be stored again and counts again in correlation, but it never
@@ -3098,7 +3101,7 @@ produces `503`.
 | 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
-| 503 | A ban or unban encountered a server error, including pending withdrawal; the body still lists every alert. A resend retries unapplied events and deduplicates admitted ones |
+| 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
 
 > **Note:** Alertmanager will not retry 4xx errors, so malformed payloads return 400 to prevent infinite retry loops.
 
@@ -3344,9 +3347,10 @@ nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
-`withdrawn`, `unban_deferred` or `no_active_mitigation`. Any ban or unban that encounters a
-server error is an `error` counted in `failed`, and the response is `503` so
-the sender resends. The body includes every item. Configure `fields.source_id`
+`withdrawn`, `unban_deferred` or `no_active_mitigation`. A failed ban or unban
+is an `error` counted in `failed`. Only a retryable item triggers `503`.
+For example, `storage_unavailable` asks for a resend, but `internal_error`
+does not. The body includes every item. Configure `fields.source_id`
 to supply a stable event ID: resending then deduplicates admitted bans and
 retries unapplied ones. A ban without an ID has no replay identity and is
 evaluated as a new event on every resend. Client and policy refusals keep the
@@ -3355,7 +3359,7 @@ items with `status: "error"` include `code`, for example `validation_failed`,
 `safelisted`, `storage_unavailable` or `withdrawal_incomplete`. A mapping
 configuration error uses `config_invalid`. An item code carries no HTTP status
 of its own: a `config_invalid` item sits inside the `200` envelope (or `503`
-when another item hit a server error), not a `422`. FastNetMon and corroborator
+when another item needs a retry), not a `422`. FastNetMon and corroborator
 requests return a single [standard error](#error-responses) on failure.
 
 **Response:**

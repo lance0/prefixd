@@ -1107,7 +1107,7 @@ Fix the sender, because none of the documented senders resends these:
 - The bundled FastNetMon script logs the `400` and exits 1.
 - Alertmanager and generic webhook senders get HTTP 200 with the error in
   `results[]`, so alert on `failed`. If another item in the same request has a
-  server error, the whole request gets `503` and a resend includes the bad item
+  retryable error, the whole request gets `503` and a resend includes the bad item
   again. That item fails the same way each time and stores nothing.
 - `/v1/events` clients get `400`, and batch clients get `207` with the item
   marked `rejected`. Don't resend either.
@@ -1934,8 +1934,10 @@ an outcome or replay historical events. Completed outcomes retain ordinary
 deduplication.
 
 A current ban with no admitted IDs remains retryable while an earlier withdrawal is
-pending. Alertmanager and generic webhook notifications now return `503` for
-ban-side server failures too; they still include every item's result. A resend
+pending. Alertmanager and generic webhook notifications return `503` for
+retryable failures such as unavailable storage. An `internal_error` item
+alone now returns `200`: alert on `failed` and check the controller log.
+Resending cannot repair an unreadable stored event. A resend
 deduplicates successful items and retries unapplied ones when event IDs are
 stable. Configure `fields.source_id` on generic webhooks for that guarantee;
 a ban without an ID is evaluated as a new event on every resend.

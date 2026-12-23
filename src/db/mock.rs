@@ -3636,9 +3636,7 @@ impl RepositoryTrait for MockRepository {
         run_once(&self.on_safelist_read);
         #[cfg(test)]
         if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(crate::error::PrefixdError::Internal(
-                "safelist unavailable".into(),
-            ));
+            return Err(PrefixdError::StorageUnavailable);
         }
         Ok(self.safelist.lock().unwrap().clone())
     }
@@ -3652,9 +3650,7 @@ impl RepositoryTrait for MockRepository {
         run_once(&self.on_safelist_read);
         #[cfg(test)]
         if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(crate::error::PrefixdError::Internal(
-                "safelist unavailable".into(),
-            ));
+            return Err(PrefixdError::StorageUnavailable);
         }
 
         let parse = |text: &str| -> Result<IpNet> {

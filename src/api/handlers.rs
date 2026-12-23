@@ -2414,13 +2414,81 @@ fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
     }
 }
 
+/// Only suppress resends for known terminal item errors. A new code must
+/// not silently drop a report. Transient database failures have their own
+/// codes; replaying `internal_error` cannot repair a stored row.
+fn retry_ingest(code: ApiErrorCode) -> bool {
+    use ApiErrorCode::*;
+    !matches!(
+        code,
+        InternalError
+            | InvalidReason
+            | MitigationNotActive
+            | NotFound
+            | Forbidden
+            | ValidationFailed
+            | InvalidBody
+            | ConfigInvalid
+            | SourceNotBound
+            | DuplicateEvent
+            | AutomationPaused
+            | RetiredAtAdmission
+            | Conflict
+            | ConflictActiveMitigation
+            | ConflictPendingWithdrawal
+            | ConflictUntrackedRoute
+            | ConflictDryRunOwner
+            | ConflictManualMarking
+            | ConflictWrongPop
+            | ConflictBanAdmissionUnknown
+            | ConflictOwnershipChanged
+            | ConflictSpeakerTarget
+            | ConflictUnbanState
+            | ConflictWithdrawalState
+            | ConflictLifetimeState
+            | ConflictSourceScope
+            | ConflictPairOverlap
+            | ConflictScrubberState
+            | InvalidAction
+            | TtlRequired
+            | TtlOutOfBounds
+            | LifetimeCapExceeded
+            | PrefixLengthViolation
+            | Safelisted
+            | NotOwned
+            | TooManyPorts
+            | TooManySourcePorts
+            | InvalidMatch
+            | FragmentMatchNotAllowed
+            | PacketLengthMatchNotAllowed
+            | TcpFlagsMatchNotAllowed
+            | QuotaExceeded
+            | NewMitigationRateExceeded
+            | SrcPrefixNotAllowed
+            | DetectorPrefixNotAllowed
+            | DetectorPrefixSourceNotAllowed
+            | PrefixMatchRequiresPorts
+            | PrefixBlackholeNotAllowed
+            | NoAllowedPorts
+            | DestinationPortsRequired
+            | BlackholeDisabled
+            | InvalidBlackhole
+            | BlackholeSourceNotAllowed
+            | UnsupportedFlowspecScope
+            | NoPlaybookFound
+    )
+}
+
 /// The error a ban without an admitted rule answers: the first one that a resend
 /// can overcome, then the first server error, then the first refusal.
 fn ban_failure_rank(error: &PrefixdError) -> u8 {
-    match error.status_code() {
-        StatusCode::SERVICE_UNAVAILABLE => 0,
-        status if status.is_server_error() => 1,
-        _ => 2,
+    let code = error.code();
+    if retry_ingest(code) {
+        0
+    } else if code.status().is_server_error() {
+        1
+    } else {
+        2
     }
 }
 
@@ -9071,9 +9139,17 @@ playbooks:
                     )
                 }
             };
+            f.repo.fail_ban_reads.store(true, SeqCst);
+            let (status, body) = post().await;
+            assert_eq!(body["results"][0]["code"], "internal_error", "{body}");
+            assert_eq!(body["failed"], 1, "{body}");
+            assert_eq!(status, StatusCode::OK, "{body}");
+            f.repo.fail_ban_reads.store(false, SeqCst);
+
             f.repo.fail_safelist.store(true, SeqCst);
             let (status, body) = post().await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["results"][0]["code"], "storage_unavailable", "{body}");
             assert_eq!(body["failed"], 1, "{body}");
             let events = f
                 .repo
