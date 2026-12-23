@@ -10,9 +10,15 @@ applies; the optional `Message as body` decoder mapping is under
 
 Wanguard does not retry a missed webhook: it times out after 30 seconds and logs an
 HTTP status of 400 or higher as an ERROR event. That covers prefixd's `4xx` and `5xx`
-responses, including `401`, `403`, `408`, `422`, `429` and `503`; an HTTP `200` can
-still carry `failed: 1`. After a controller error or restart, compare active anomalies
-with prefixd rules. The FastNetMon script's retry window does not cover Wanguard.
+responses, including `401`, `403`, `408`, `422`, `429` and `503`. A `503` means at least
+one item needs a retry, such as `storage_unavailable` or `ban_admission_changed`;
+`internal_error` alone answers `200` and counts in `failed`, and any `200` can still
+carry `failed: 1`. Inspect `failed` and each `results[].code` even on `200`; do not
+retry `internal_error`, repair the stored data first. After a controller error or
+restart, compare active anomalies with prefixd rules. A ban whose matching detector end
+was already stored answers `attack_already_ended`, a success that creates no rule; use a
+fresh anomaly ID for each attack. The FastNetMon script's retry window does not cover
+Wanguard.
 
 **Fixture-qualified:** tested with the page's configuration against the vendor's
 published JSON object sample and locally expanded `Message as body` template,

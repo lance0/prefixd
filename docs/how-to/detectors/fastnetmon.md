@@ -543,6 +543,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `outgoing_only` without `mitigation_id` | Explicit outgoing report with incoming below one tenth of outgoing in both packets and bits. The event is stored with both rate pairs and `reason`; no rule, group or speaker call was made, and an `event.outgoing_only` alert is sent | [outgoing reports](#outgoing-reports); check the host and its egress. A resend returns `202` and sends no second alert |
+| 202 | `attack_already_ended` without `mitigation_id` | A matching detector end was already stored; no rule was created or extended. A success | check the audit entry naming the ban and, for a matching ID, the unban. Use a fresh event ID for each attack; a resend returns the same answer |
 | 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `validation_failed`, `malformed_json` | invalid event | error text; final |
@@ -562,8 +563,9 @@ installed it. Check `announcement_outcome` and the speaker export state.
 produce `confidence not sent, counts as 0.0;`. A repeat with the same source
 and event ID gets `409` if prefixd saved the outcome, except a stored
 `outgoing_only` report, which answers `202` again with the same status and
-sends no second alert. If the outcome write failed, the ban can be evaluated
-again. Down peers do not prevent prefixd from recording intent; check the
+sends no second alert. An `attack_already_ended` resend also answers `202`
+with the same status and creates no rule. If the outcome write failed, the
+ban can be evaluated again. Down peers do not prevent prefixd from recording intent; check the
 announcement and export separately.
 
 The shipped safelist covers `10.0.0.0/8` and `192.168.0.0/16`; an owned victim
@@ -1057,8 +1059,10 @@ tail -f /var/log/prefixd-fastnetmon.log
    script log and map its `status` with the table under [Ban Flow](#ban-flow).
    `awaiting_corroboration` means the group is below its thresholds and its
    `reason` names which comparison failed; update older scripts that omit
-   confidence. `accepted_no_mitigation` means the victim is unowned and
-   `accepted_no_playbook` means no playbook matched.
+   confidence. `accepted_no_mitigation` means the victim is unowned,
+   `accepted_no_playbook` means no playbook matched, and
+   `attack_already_ended` means a matching detector end was already stored;
+   use a fresh event ID for each attack.
 5. **Unban says `NO_MITIGATION`**: nothing that `fastnetmon` created for the
    victim is live on this POP; it may have expired, been withdrawn, or been
    created by another source.

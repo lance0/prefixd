@@ -185,11 +185,17 @@ a new alarm ID can extend the rule.
 
 The KB does not document whether Kentik retries a failed Custom Webhook delivery or how
 it treats repeated `400` responses. Check the channel's delivery results: `400`, `401`,
-`403` and `422` from prefixd are final refusals; `408`, `429` and `503` are retryable
-with the same active alarm (the same `AlarmID` gives the same event ID). A `200` response
-can still contain `failed: 1` with a per-item error. A source-keyed or outgoing alarm
-has no `IP_dst` and stores nothing; keep the channel only on the destination-IP host
-policy.
+`403` and `422` from prefixd are final refusals; `408`, `429` and a `503` that names a
+retryable item (`storage_unavailable`, `ban_admission_changed` and the other retryable
+codes in the [API reference](../../reference/api.md#error-codes)) are retryable with the
+same active alarm (the same `AlarmID` gives the same event ID). A `503` is returned only
+when an item needs a retry; `internal_error` alone answers `200` and counts in `failed`,
+and any `200` response can still contain `failed: 1` with a per-item error. Inspect
+`failed` and each `results[].code` even on `200`; do not retry `internal_error`, repair
+the stored data first. A ban whose matching detector end was already stored answers
+`attack_already_ended`, a success that creates no rule; use a fresh `AlarmID` for each
+attack. A source-keyed or outgoing alarm has no `IP_dst` and stores nothing; keep the
+channel only on the destination-IP host policy.
 
 ## 4. Preview and send the sample
 

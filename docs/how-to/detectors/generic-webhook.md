@@ -304,7 +304,9 @@ victim and vector:
 Signing and sending that block returns `processed: 1`, `status: "withdrawn"` and the
 withdrawn `mitigation_id`; a resend with the same event ID reuses its original targets.
 A generic unban selects by source, victim and vector, not by one alarm episode, so do
-not send a delayed clear that could withdraw a newer rule.
+not send a delayed clear that could withdraw a newer rule. A ban whose matching detector
+end was already stored answers `202` with status `attack_already_ended`, a success that
+creates no rule; use a fresh event ID for each attack.
 
 With `reports_end: true`, prefixd shows each ban as open until its unban and sends
 `attack.unprotected` when an open attack has no rule. It keeps no rule alive: a rule
@@ -316,19 +318,28 @@ reporting without an end, the last rule expires at its playbook TTL.
 ## Delivery and retries
 
 - A `200` response means the payload was processed, not that every item succeeded.
-  Inspect each `results[]` entry: `accepted`, `extended` and `withdrawn` completed;
-  `duplicate` means the event ID was already recorded; `paused`, `outgoing_only`,
-  `awaiting_corroboration`, `accepted_no_mitigation` and `accepted_no_playbook` are
-  final; an `error` with a `4xx` code is final.
-- A `503` means at least one ban or unban hit a server error; the body lists every
-  item. Resend the same payload with the same event ID (map `fields.source_id`; a
-  payload without one has no replay identity). Admitted bans deduplicate, unapplied
-  bans and unbans retry, and a stored unban reuses its targets. Retry transport errors,
-  `408 request_body_timeout`, `429 rate_limited` after its `retry_after_seconds`, and
-  gateway `502`/`504` the same way, with bounded attempts and per-address order.
-- Do not retry a `4xx` response or a `409 conflict`; fix the credential, mapping or
-  configuration first. An HMAC adapter's unban needs `fields.source_id` or that item is
-  refused with `validation_failed`.
+  Inspect each `results[]` entry: `accepted`, `extended`, `withdrawn` and
+  `unban_deferred` completed; `attack_already_ended` is a success where a matching
+  detector end was already stored and no rule was created or extended (use a fresh
+  event ID for each attack); `duplicate` means the event ID was already recorded;
+  `paused`, `outgoing_only`, `awaiting_corroboration`, `accepted_no_mitigation`,
+  `accepted_no_playbook` and `no_active_mitigation` are final; an `error` with a `4xx`
+  code is final. `internal_error` (`500`) counts in `failed` but alone leaves the
+  response at `200`; inspect failed items even on `200` and repair unreadable stored
+  data before resending.
+- A `503` means at least one item needs a retry, for example `storage_unavailable`,
+  `ban_admission_changed`, a pending withdrawal (`withdrawal_incomplete`,
+  `withdrawal_unknown`), a standby or draining controller, an unavailable lookup or a
+  changed automation state; the body lists every item. Resend the same payload with the
+  same event ID (map `fields.source_id`; a payload without one has no replay identity).
+  Admitted bans deduplicate, unapplied bans and unbans retry, and a stored unban reuses
+  its targets. Retry transport errors, `408 request_body_timeout`, `429 rate_limited`
+  after its `retry_after_seconds`, and gateway `502`/`504` the same way, with bounded
+  attempts and per-address order. Retry only `503` answers and items whose `code` is
+  retryable; an item with `internal_error` or a `4xx` code is not.
+- Do not retry a `4xx` response, a `409 conflict` or `internal_error`; fix the
+  credential, mapping, stored data or configuration first. An HMAC adapter's unban
+  needs `fields.source_id` or that item is refused with `validation_failed`.
 
 ## Schema reference
 
@@ -356,7 +367,7 @@ The adapter uses RFC 9535 JSONPath (`serde_json_path`):
 - **Path validation.** The adapter name is validated against `[a-z0-9-]{1,64}` on every request, so path traversal and injection are not possible via the URL.
 - **Names are sources.** The adapter name must match `^[a-z0-9][a-z0-9-]{0,63}$`, so a token can be bound to it.
 - **A pause answers `paused`.** While an administrator has [paused automatic mitigations](../troubleshooting.md#automatic-mitigations-are-paused), a ban result is `paused` with HTTP 200. prefixd stored the event and created nothing. Do not retry it: a mapped event ID stays a duplicate after resume.
-- **Unbans report their outcome.** An unban result is `withdrawn`, `unban_deferred` or `no_active_mitigation`. `unban_deferred` means the ban's hold was still open: the rule stays installed until the hold deadline, so the detector should treat it as accepted rather than retry. One that failed on the controller's side is an `error` counted in `failed`, and the response is `503` so the sender resends; the withdrawal intent is pending, and a resend reuses it.
+- **Unbans report their outcome.** An unban result is `withdrawn`, `unban_deferred` or `no_active_mitigation`. `unban_deferred` means the ban's hold was still open: the rule stays installed until the hold deadline, so the detector should treat it as accepted rather than retry. A failed ban or unban is an `error` counted in `failed`. Only a retryable item triggers `503`, such as `storage_unavailable`, `ban_admission_changed` or `withdrawal_incomplete`; `internal_error` alone leaves the response at `200`. A pending withdrawal intent is reused on resend.
 - **No unauthenticated adapters.** `auth.type: none` would let anyone who reaches the controller claim the adapter's source, so it is refused unless `http.auth.mode` is `none`.
 
 ## Troubleshooting
@@ -376,7 +387,7 @@ The adapter uses RFC 9535 JSONPath (`serde_json_path`):
 | HTTP 200 with per-event `results[].status="error"` and `"field 'top_dst_ports' has wrong type"` or `"field 'top_src_ports' has wrong type"` | Check for multiple JSONPath matches, nonintegers, negative numbers or entries above 65535; port 0 is accepted but never becomes a rule port. Correct the array and resend that event. |
 | Confidence always 1.0 | `confidence_scale` missing or mis-set; detectors that emit 0–100 need `confidence_scale: 100` |
 
-Mapping failures never fail the whole batch — they produce per-event `status: "error"` entries with the error message inline. The overall HTTP status stays `200` so the sender doesn't retry valid events in the same payload, unless an item hit a server error, which makes the response `503` so the sender resends the payload.
+Mapping failures never fail the whole batch — they produce per-event `status: "error"` entries with the error message inline. The overall HTTP status stays `200` so the sender doesn't retry valid events in the same payload, unless an item needs a retry (a retryable `503` code such as `storage_unavailable` or `ban_admission_changed`), which makes the response `503` so the sender resends the payload. `internal_error` alone answers `200` and counts in `failed`.
 
 ## Promoting to a native adapter
 
