@@ -96,6 +96,8 @@ impl std::str::FromStr for AttackCoverage {
 pub enum AttackScope<'a> {
     /// Those without a stored end that were received after this time.
     OpenAfter(DateTime<Utc>),
+    /// The same, of these sources only.
+    OpenOf(DateTime<Utc>, &'a [String]),
     /// Those that these events opened, ended or not.
     Events(&'a [Uuid]),
 }
@@ -381,6 +383,12 @@ mod tests {
         assert_eq!(
             dry.due_end(&open, before),
             Some((open.event_id, AttackEnd::Mode, before))
+        );
+        // The age comes first: its time does not depend on when it is noticed.
+        let late = limit + TimeDelta::hours(1);
+        assert_eq!(
+            dry.due_end(&open, late),
+            Some((open.event_id, AttackEnd::MaxAge, limit))
         );
         let ended = AttackRow {
             ended_at: Some(before),

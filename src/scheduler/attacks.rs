@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::operations::publish;
@@ -21,6 +22,8 @@ const PERIOD: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a setting change waits for its ends, COMMIT included.
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a pass waits for a running ban.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the read under the lifecycle lock, and so how long it can hold up a
 /// ban or an unban.
 const LOCKED_READ_TIMEOUT: Duration = Duration::from_millis(800);
@@ -44,13 +47,17 @@ pub(crate) async fn read_attacks(
     state: &AppState,
     events: Option<&[uuid::Uuid]>,
 ) -> Result<(Vec<AttackRow>, AttackPolicy)> {
-    let scope = events.map_or_else(|| within_max_age(state), AttackScope::Events);
+    let scope = events.map_or_else(
+        || AttackScope::OpenAfter(opened_after(state)),
+        AttackScope::Events,
+    );
     let rows = read(state, scope, READ_TIMEOUT).await?;
     Ok((rows, policy(state).await))
 }
 
-fn within_max_age(state: &AppState) -> AttackScope<'static> {
-    AttackScope::OpenAfter(state.clock.now() - AttackPolicy::max_age(&state.settings))
+/// What was received before this time has reached its maximum age.
+fn opened_after(state: &AppState) -> DateTime<Utc> {
+    state.clock.now() - AttackPolicy::max_age(&state.settings)
 }
 
 async fn policy(state: &AppState) -> AttackPolicy {
@@ -59,7 +66,14 @@ async fn policy(state: &AppState) -> AttackPolicy {
 
 /// This POP's open attacks, and the ends that its mode and settings reached and
 /// no transaction has stored.
-async fn open_attacks(state: &AppState) -> Result<(Vec<AttackRow>, Vec<AttackEnding>)> {
+struct Open {
+    rows: Vec<AttackRow>,
+    ends: Vec<AttackEnding>,
+    /// `rows` lacks the attacks without an answer: a ban may still be writing one.
+    unanswered_left_out: bool,
+}
+
+async fn open_attacks(state: &AppState) -> Result<Open> {
     let (mut rows, policy) = loop {
         let sources = policy(state).await.sources;
         let (rows, policy) = read_attacks(state, None).await?;
@@ -73,13 +87,24 @@ async fn open_attacks(state: &AppState) -> Result<(Vec<AttackRow>, Vec<AttackEnd
         .filter(|row| !row.answered())
         .map(|row| row.event_id)
         .collect();
+    let mut unanswered_left_out = false;
     if !unanswered.is_empty() {
+        rows.retain(AttackRow::answered);
         // A ban holds this lock until its answer is written, so an attack
         // without one here has no ban that still runs.
-        let _lifecycle = state.mitigation_lock.lock().await;
-        let again = read(state, AttackScope::Events(&unanswered), LOCKED_READ_TIMEOUT).await?;
-        rows.retain(AttackRow::answered);
-        rows.extend(again.into_iter().filter(|row| row.ended_at.is_none()));
+        let again = async {
+            let _lifecycle = tokio::time::timeout(LOCK_TIMEOUT, state.mitigation_lock.lock())
+                .await
+                .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?;
+            read(state, AttackScope::Events(&unanswered), LOCKED_READ_TIMEOUT).await
+        };
+        match again.await {
+            Ok(again) => rows.extend(again.into_iter().filter(|row| row.ended_at.is_none())),
+            Err(error) => {
+                tracing::warn!(%error, count = unanswered.len(), "open attacks without an answer could not be read; whether they are unknown is not known yet");
+                unanswered_left_out = true;
+            }
+        }
     }
     let now = state.clock.now();
     let mut ends = Vec::new();
@@ -90,7 +115,11 @@ async fn open_attacks(state: &AppState) -> Result<(Vec<AttackRow>, Vec<AttackEnd
         }
         None => true,
     });
-    Ok((rows, ends))
+    Ok(Open {
+        rows,
+        ends,
+        unanswered_left_out,
+    })
 }
 
 /// The sources that report the end of their attacks under `new` but not `old`.
@@ -108,20 +137,19 @@ pub(crate) fn sources_turned_on(
 /// Before these sources are turned on, end what is still open from the last time
 /// they were on. The caller refuses the change on an error, or it would revive
 /// these attacks. The sources are off, so the ends are right even if the change
-/// does not follow. A reload holds the configuration, so this must not read it.
+/// does not follow. Call it without the lifecycle lock and the configuration: bans
+/// need both.
 pub(crate) async fn end_attacks_of_sources(
     state: &AppState,
     turn: &Turn,
     sources: &HashSet<String>,
 ) -> Result<()> {
-    if sources.is_empty() {
-        return Ok(());
-    }
-    let rows = read(state, within_max_age(state), READ_TIMEOUT).await?;
+    let sources: Vec<_> = sources.iter().cloned().collect();
+    let scope = AttackScope::OpenOf(opened_after(state), &sources);
+    let rows = read(state, scope, READ_TIMEOUT).await?;
     let now = state.clock.now();
     let ends: Vec<_> = rows
         .into_iter()
-        .filter(|row| sources.contains(&row.source))
         .map(|row| (row.event_id, AttackEnd::Setting, now))
         .collect();
     // An unknown COMMIT refuses the change too: the next try finds the ends.
@@ -133,7 +161,11 @@ pub(crate) async fn end_attacks_of_sources(
 
 /// Count and alert. Returns the ends to store.
 async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> Vec<AttackEnding> {
-    let (rows, ends) = match open_attacks(state).await {
+    let Open {
+        rows,
+        ends,
+        unanswered_left_out,
+    } = match open_attacks(state).await {
         Ok(read) => read,
         Err(error) => {
             tracing::warn!(%error, "open attacks could not be read");
@@ -142,13 +174,14 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
             return Vec::new();
         }
     };
-    let mut counts = AttackCoverage::ALL.map(|coverage| (coverage, 0));
-    for (coverage, count) in &mut counts {
-        *count = rows
-            .iter()
-            .filter(|row| row.coverage() == *coverage)
-            .count();
-    }
+    let counts = (AttackCoverage::ALL.into_iter())
+        // Neither zero nor a count that has bans still running.
+        .filter(|coverage| !(unanswered_left_out && *coverage == AttackCoverage::Unknown))
+        .map(|coverage| {
+            let count = rows.iter().filter(|row| row.coverage() == coverage).count();
+            (coverage, count)
+        })
+        .collect();
     let unanswered = rows
         .iter()
         .filter(|row| !row.answered())
@@ -156,7 +189,9 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
         .collect();
     publish(state, turn, |snapshot, _| {
         snapshot.attacks = Some(counts);
-        snapshot.unanswered_attacks = Arc::new(unanswered);
+        if !unanswered_left_out {
+            snapshot.unanswered_attacks = Arc::new(unanswered);
+        }
     });
 
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();

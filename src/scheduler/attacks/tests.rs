@@ -909,7 +909,7 @@ async fn each_end_survives_its_undo(db: Db) {
         let other = World::at(&db, w.clock.clone(), tweak);
         assert!(other.listed("?limit=1").await[0].1.contains(end));
         assert_eq!(w.ended_by(end).await, None);
-        assert_eq!(open_attacks(&other.state).await.unwrap().0, []);
+        assert_eq!(open_attacks(&other.state).await.unwrap().rows, []);
         other.settle().await;
         assert_eq!(w.ended_by(end).await.as_deref(), Some(end));
     }
@@ -928,6 +928,50 @@ async fn each_end_survives_its_undo(db: Db) {
     assert_eq!(ended.ended_by.as_deref(), Some("max_age"));
     assert_eq!(ended.ended_at, Some(w.clock.now()));
     assert_eq!(w.open().await, []);
+}
+
+/// An unban and a ban of one ID belong together only for the same address, and
+/// only if the unban is not older than the ban by more than a day.
+async fn an_unban_pairs_only_with_its_own_ban(db: Db) {
+    let w = World::new(&db, |_| {});
+    w.event(report("moved", "unban")).await;
+    w.event(ban_for("moved", "203.0.113.20")).await;
+    assert_eq!(w.ended_by("moved").await, None);
+    // Received shortly before its ban, almost a day before, and over a day before.
+    for (id, seconds, end) in [
+        ("early", 0, Some("unban")),
+        ("old", 86_390, Some("unban")),
+        ("older", 86_401, None),
+    ] {
+        w.event(report(id, "unban")).await;
+        match &db {
+            Db::Mock(repo) => repo.age_events(seconds),
+            Db::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE events SET ingested_at = ingested_at - make_interval(secs => $1)",
+                )
+                .bind(seconds as f64)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+        w.event(ban(id)).await;
+        assert_eq!(w.ended_by(id).await.as_deref(), end, "{id}");
+    }
+
+    // A resolve of the same alert for another address selects no rule either.
+    let manager = "/v1/signals/alertmanager";
+    let resolve = async |victim: &str| {
+        w.call("POST", manager, alertmanager("m", "resolved", victim))
+            .await;
+        let id = "m:2026-12-22T00:00:00.000000000Z";
+        let attack = w.attack_from("alertmanager", id).await.unwrap();
+        (attack.ended_at.is_some(), attack.rules_live)
+    };
+    w.call("POST", manager, alertmanager("m", "firing", "203.0.113.70"))
+        .await;
+    assert_eq!(resolve("203.0.113.71").await, (false, 1));
 }
 
 /// Every end also covers a ban whose answer is missing or `failed`. An answer
@@ -1269,14 +1313,9 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
     assert_eq!(w.ended_by("same").await.as_deref(), Some("safelist"));
 }
 
-/// Bar 9, and a source turned on while the ends cannot be stored.
-async fn a_source_turned_on_ends_its_earlier_attacks_first(db: Db) {
+/// Configuration files for a reload, without `correlation.yaml`.
+fn config_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let write = |sources: &[&str]| {
-        // JSON is YAML.
-        let text = serde_json::to_string(&correlation(sources)).unwrap();
-        std::fs::write(dir.path().join("correlation.yaml"), text).unwrap();
-    };
     for (name, text) in [
         ("prefixd.yaml", serde_yaml_text(&settings())),
         (
@@ -1287,6 +1326,118 @@ async fn a_source_turned_on_ends_its_earlier_attacks_first(db: Db) {
     ] {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
+    dir
+}
+
+/// The sources that `correlation.yaml` turns on. JSON is YAML.
+fn write_sources(dir: &tempfile::TempDir, sources: &[&str]) {
+    let text = serde_json::to_string(&correlation(sources)).unwrap();
+    std::fs::write(dir.path().join("correlation.yaml"), text).unwrap();
+}
+
+/// A reload that turns a source on reads its open attacks, and that read is stuck.
+async fn a_reload_that_stores_ends_delays_no_ban(db: Db) {
+    let dir = config_dir();
+    let clock = Arc::new(ManualClock::new(now()));
+    let w = World::in_dir(&db, clock, dir.path().into(), |_| {});
+    let reload = async || w.call("POST", "/v1/config/reload", json!({})).await;
+    w.event(ban("before")).await;
+    write_sources(&dir, &["alertmanager"]);
+    assert_eq!(reload().await.0, StatusCode::OK);
+    write_sources(&dir, &[FNM, "alertmanager"]);
+    let during = async {
+        let ban = w.event(ban_for("during", "203.0.113.11"));
+        let answer = tokio::time::timeout(Duration::from_secs(30), ban).await;
+        assert_eq!(answer.expect("the ban waited").0, StatusCode::ACCEPTED);
+    };
+    let (status, answer) = match &db {
+        Db::Mock(repo) => {
+            let pause = Arc::new(crate::db::MockPause::default());
+            *repo.after_attack_read.lock().unwrap() = Some(pause.clone());
+            let meanwhile = async {
+                pause.entered.notified().await;
+                during.await;
+                pause.release.notify_one();
+            };
+            tokio::join!(reload(), meanwhile).0
+        }
+        Db::Postgres(pool) => {
+            let mut holder = pool.begin().await.unwrap();
+            sqlx::raw_sql("LOCK TABLE attack_ends IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            while_waiting(pool, "SELECT e.event_id, e.source%", reload(), async {
+                during.await;
+                holder.rollback().await.unwrap();
+            })
+            .await
+        }
+    };
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(w.ended_by("before").await.as_deref(), Some("setting"));
+    assert!(w.attack("during").await.is_none(), "the source was off");
+    w.event(ban_for("after", "203.0.113.12")).await;
+    assert_eq!(w.ended_by("after").await, None);
+}
+
+/// While a reload stores the ends of a source, another turns it on and off again.
+/// Then the attacks of that time need their ends too.
+#[tokio::test]
+async fn a_change_that_was_undone_starts_the_reload_over() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let db = Db::mock();
+    let Db::Mock(repo) = &db else { unreachable!() };
+    for by_api in [false, true] {
+        let dir = config_dir();
+        write_sources(&dir, &["alertmanager"]);
+        let clock = Arc::new(ManualClock::new(now()));
+        let w = World::in_dir(&db, clock, dir.path().into(), |settings| {
+            settings.correlation = correlation(&["alertmanager"]);
+        });
+        let reload = async || w.call("POST", "/v1/config/reload", json!({})).await;
+        assert_eq!(reload().await.0, StatusCode::OK);
+        let path = "/v1/config/correlation";
+        let (_, shown) = w.call("GET", path, Value::Null).await;
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.after_attack_read.lock().unwrap() = Some(pause.clone());
+        let change = async {
+            if by_api {
+                let config = correlation(&[FNM, "alertmanager"]);
+                let body = json!({"config": config, "revision": shown["revision"]});
+                w.call("PUT", path, body).await
+            } else {
+                write_sources(&dir, &[FNM, "alertmanager"]);
+                reload().await
+            }
+        };
+        let id = format!("between-{by_api}");
+        let meanwhile = async {
+            pause.entered.notified().await;
+            for on in [&[FNM, "alertmanager"][..], &["alertmanager"]] {
+                write_sources(&dir, on);
+                assert_eq!(reload().await.0, StatusCode::OK);
+                if on.len() == 2 {
+                    w.event(ban(&id)).await;
+                }
+            }
+            if !by_api {
+                write_sources(&dir, &[FNM, "alertmanager"]);
+            }
+            pause.release.notify_one();
+        };
+        let ((status, answer), ()) = tokio::join!(change, meanwhile);
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(w.ended_by(&id).await.as_deref(), Some("setting"));
+    }
+}
+
+/// Bar 9, and a source turned on while the ends cannot be stored.
+async fn a_source_turned_on_ends_its_earlier_attacks_first(db: Db) {
+    let dir = config_dir();
+    let write = |sources: &[&str]| write_sources(&dir, sources);
     write(&[FNM, "alertmanager"]);
     let clock = Arc::new(ManualClock::new(now()));
     let w = World::in_dir(&db, clock, dir.path().into(), |_| {});
@@ -1463,6 +1614,9 @@ macro_rules! on_both {
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
+            println!("a later batch fails");
+            reset(&pool).await;
+            the_ends_of_a_source_are_stored_in_batches(&pool).await;
         }
     };
 }
@@ -1470,12 +1624,14 @@ macro_rules! on_both {
 on_both!(
     every_route_opens_an_attack_once_and_none_without_an_id,
     each_end_survives_its_undo,
+    an_unban_pairs_only_with_its_own_ban,
     each_end_covers_a_ban_without_an_answer,
     the_stored_answer_decides_the_state,
     an_unknown_attack_alerts_before_its_rule_ends,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,
     a_source_turned_on_ends_its_earlier_attacks_first,
+    a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,
     a_pass_counts_and_alerts_although_no_end_can_be_stored,
 );
@@ -1493,8 +1649,9 @@ enum Held {
     Nothing,
     /// Another transaction holds every event row.
     Events,
-    /// The write of a pass is stuck in COMMIT.
+    /// The write of a pass is stuck in COMMIT: of ends it computed, or by age.
     Pass,
+    Aged,
 }
 
 /// Whatever is held, each decision gives the answer, the rules and the deadlines
@@ -1508,6 +1665,7 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
         (true, Held::Nothing),
         (true, Held::Events),
         (true, Held::Pass),
+        (true, Held::Aged),
     ] {
         let context = format!("on: {on}, held: {held:?}");
         reset(pool).await;
@@ -1541,7 +1699,7 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
                     .await
                     .unwrap();
             }
-            Held::Pass => {
+            Held::Pass | Held::Aged => {
                 // The server's limits would end this wait, as they cannot end a
                 // wait for a standby.
                 Db::sql(
@@ -1560,8 +1718,13 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
                     .await
                     .unwrap();
                 let (state, turn) = (w.state.clone(), w.turn());
+                let mut ends = Vec::new();
+                if held == Held::Pass {
+                    let id = w.attack(&aged).await.unwrap().event_id;
+                    ends.push((id, AttackEnd::MaxAge, w.clock.now()));
+                }
                 storing = Some(tokio::spawn(async move {
-                    store_ends(&state, &turn, Vec::new()).await;
+                    store_ends(&state, &turn, ends).await;
                 }));
                 lock_waiter(pool, "COMMIT%").await;
             }
@@ -1798,6 +1961,65 @@ async fn a_ban_never_waits_for_an_unban_of_its_id(pool: &PgPool) {
     assert_eq!(answers[0], answers[1]);
 }
 
+/// `count` stored attacks of FastNetMon.
+async fn store_attacks(pool: &PgPool, name: &str, at: DateTime<Utc>, count: i64) {
+    sqlx::query(
+        "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip,
+                             vector, action, attack_mode, ban_admission_pop, outcome,
+                             external_event_id)
+         SELECT gen_random_uuid(), 'fastnetmon', $1, $1, '203.0.113.99', 'udp_flood', 'ban',
+                'enforced', 'iad1', 'mitigated', $3 || '-' || n
+         FROM generate_series(1, $2) n",
+    )
+    .bind(at)
+    .bind(count)
+    .bind(name)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn stored_ends(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM attack_ends")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A source with more open attacks than one batch is turned on. The second batch
+/// fails: the first stays, the change is refused, and the next try does the rest.
+async fn the_ends_of_a_source_are_stored_in_batches(pool: &PgPool) {
+    let db = Db::Postgres(pool.clone());
+    let w = World::new(&db, |settings| {
+        settings.correlation = correlation(&["alertmanager"]);
+    });
+    let batch = crate::db::repository::ATTACK_END_BATCH;
+    store_attacks(pool, "many", w.clock.now(), batch + 5).await;
+    let mut other = ban("other");
+    other["source"] = json!("alertmanager");
+    w.event(other).await;
+    Db::sql(
+        pool,
+        "CREATE FUNCTION refuse_later() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 IF EXISTS (SELECT 1 FROM attack_ends) THEN
+                     RAISE EXCEPTION 'seeded'; END IF; RETURN NULL; END $$;
+             CREATE TRIGGER later BEFORE INSERT ON attack_ends FOR EACH STATEMENT
+                 EXECUTE FUNCTION refuse_later()",
+    )
+    .await;
+    let sources = [FNM.to_string()].into();
+    let refused = end_attacks_of_sources(&w.state, &w.turn(), &sources).await;
+    assert!(refused.is_err());
+    assert_eq!(stored_ends(pool).await, batch);
+    Db::sql(pool, "DROP TRIGGER later ON attack_ends").await;
+    end_attacks_of_sources(&w.state, &w.turn(), &sources)
+        .await
+        .unwrap();
+    assert_eq!(stored_ends(pool).await, batch + 5);
+    let attack = w.attack_from("alertmanager", "other").await.unwrap();
+    assert_eq!(attack.ended_by, None);
+}
+
 /// More attacks past their maximum age than one batch: each pass stores a batch
 /// and counts the current ones. What is over a day old is over without a row.
 async fn a_backlog_shrinks_and_hides_no_current_attack(pool: &PgPool) {
@@ -1805,30 +2027,14 @@ async fn a_backlog_shrinks_and_hides_no_current_attack(pool: &PgPool) {
     let w = World::new(&db, |_| {});
     let batch = crate::db::repository::ATTACK_END_BATCH;
     for (name, hours, count) in [("old", 6, batch + 5), ("older", 24, 3)] {
-        sqlx::query(
-            "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip,
-                                 vector, action, attack_mode, ban_admission_pop, outcome,
-                                 external_event_id)
-             SELECT gen_random_uuid(), 'fastnetmon', $1, $1, '203.0.113.99', 'udp_flood', 'ban',
-                    'enforced', 'iad1', 'mitigated', $3 || '-' || n
-             FROM generate_series(1, $2) n",
-        )
-        .bind(w.clock.now() - TimeDelta::hours(hours))
-        .bind(count)
-        .bind(name)
-        .execute(pool)
-        .await
-        .unwrap();
+        let at = w.clock.now() - TimeDelta::hours(hours);
+        store_attacks(pool, name, at, count).await;
     }
     w.event(ban("current")).await;
     for stored in [batch, batch + 5, batch + 5] {
         w.settle().await;
         assert_eq!(w.metrics(), ["all 1", "none 0", "some 0", "unknown 0"]);
-        let ends: i64 = sqlx::query_scalar("SELECT count(*) FROM attack_ends")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert_eq!(ends, stored);
+        assert_eq!(stored_ends(pool).await, stored);
     }
     let stored: Vec<(String, DateTime<Utc>)> =
         sqlx::query_as("SELECT DISTINCT ended_by, ended_at FROM attack_ends")
@@ -2085,6 +2291,53 @@ async fn a_pass_needs_no_lock_for_answered_bans() {
         .await
         .expect("the pass waited for the lifecycle lock");
     assert_eq!(w.metrics(), ["all 1", "none 0", "some 0", "unknown 0"]);
+}
+
+/// A ban holds the lifecycle lock for longer than a pass waits. The pass counts and
+/// alerts what has an answer. The rest is not known yet: no count, alert or end.
+#[tokio::test(start_paused = true)]
+async fn a_held_lock_hides_only_the_attacks_without_an_answer() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let db = Db::mock();
+    let w = World::new(&db, |settings| {
+        alerting(settings);
+        settings.quotas.max_active_per_customer = 0;
+    });
+    let mut other = ban_for("off", "203.0.113.11");
+    other["source"] = json!("alertmanager");
+    db.fail_answers(true).await;
+    w.event(ban("no answer")).await;
+    w.event(other).await;
+    db.fail_answers(false).await;
+    w.event(ban_for("refused", "203.0.113.12")).await;
+    w.state.correlation_config.write().await.value = correlation(&[FNM]);
+    let mut window = UnprotectedWindow::default();
+    let running = w.state.mitigation_lock.lock().await;
+    w.pass(&mut window).await;
+    drop(running);
+    assert_eq!(w.metrics(), ["all 0", "none 1", "some 0"]);
+    let alerts = w.alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].message.starts_with("1 open attack at iad1"));
+    let ended = async || w.attack_from("alertmanager", "off").await.unwrap().ended_by;
+    assert_eq!(ended().await, None);
+    let listed = async || w.listed("").await;
+    assert!(
+        listed()
+            .await
+            .contains(&("no answer".into(), "null".into()))
+    );
+
+    w.pass(&mut window).await;
+    assert_eq!(w.metrics(), ["all 0", "none 1", "some 0", "unknown 1"]);
+    assert_eq!(ended().await.as_deref(), Some("setting"));
+    assert!(
+        listed()
+            .await
+            .contains(&("no answer".into(), "unknown/unknown".into()))
+    );
 }
 
 /// A write stuck in COMMIT delays no later pass, and no second write joins it.

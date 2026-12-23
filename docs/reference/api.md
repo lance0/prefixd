@@ -6397,7 +6397,7 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
 | `prefixd_automation_paused{pop}` | Automatic mitigations are [paused](#automation-pause) (`1`) or were read as active (`0`). Absent on a standby controller, before the first read and after a failed read: no series is unknown, not active. |
-| `prefixd_open_attacks{pop,coverage}` | [Open attacks](#open-attacks) by `coverage`: `all`, `some`, `none` or `unknown`. Read every five seconds. Absent on a standby controller, before the first read and after a failed read, so zero always means none. |
+| `prefixd_open_attacks{pop,coverage}` | [Open attacks](#open-attacks) by `coverage`: `all`, `some`, `none` or `unknown`. Read every five seconds. Absent on a standby controller, before the first read and after a failed read, so zero always means none. Only `unknown` is absent while a long-running ban or a slow read hides whether attacks without an answer are unknown. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |

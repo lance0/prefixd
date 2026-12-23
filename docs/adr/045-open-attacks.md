@@ -81,8 +81,8 @@ cleanup of events also removes the ends of deleted events; a leftover row does n
 harm.
 
 **Open attacks are found by time.** None is open for more than 24 hours, the highest
-maximum age, so each search reads only the newest part of a partial index on
-`attack_mode`.
+maximum age, so each search reads only the newest part of a partial index on the
+receipt time. A safelist entry has no POP, so the index has none either.
 
 **No link table.** `outcome_mitigation_ids` already lists each rule that the ban
 created or extended, written in the transaction that wrote the rule. No rule is
@@ -98,7 +98,10 @@ After a lost commit reply, prefixd reads the row again and the stored row decide
 If it cannot be read, nothing is renewed, counted or alerted. A ban still being
 processed is not `unknown`: it has the lifecycle lock until its answer is written.
 The pass reads without that lock, then takes it only to read the bans without a final
-answer again. The list uses what the last pass saw.
+answer again. If that fails or takes too long, those attacks are not known yet: the
+pass logs a warning and leaves out the count of `unknown`, and they get no alert and
+no end. All others are counted and alerted as usual. The list uses what the last pass
+saw.
 
 **Coverage is computed.** A rule is live if it is active, its deadline has not
 passed and it has no pending withdrawal, whether or not the expiry check has run.
@@ -125,11 +128,11 @@ and the pass stores them later.
 | Unban or resolve | The unban event. It uses the selection of today: source, victim, vector family and direction, or the exact ID for Alertmanager. It also ends attacks without a rule and those shown as `unknown`. A replayed unban ends nothing new |
 | A person withdraws a rule | The withdrawal request, for each attack that has no other live rule |
 | Safelist entry | The entry. The safelist has no POP, so this ends attacks at all POPs |
-| Setting turned off | Nothing to store: every read applies it. Turning the setting **on** first stores an end for each attack still open from before, or it would revive them. If that fails, the change is refused. No other save waits for this or can fail because of it |
+| Setting turned off | Nothing to store: every read applies it. Turning the setting **on** first stores an end for each attack still open from before, or it would revive them. That holds no lock that a ban needs; the change then checks the configuration again and starts over if it moved. If an end cannot be stored, the change is refused. No other save waits for this or can fail because of it |
 | Maximum age | Nothing to store: age counts from `ingested_at`, the controller's own receipt time |
 
 After its count and its alerts, the pass inserts the ends that no row holds yet, in
-batches. A failed or stuck insert delays neither: the next pass does it again, and
+transactions of at most 10,000. A failed or stuck insert delays neither: the next pass does it again, and
 only one runs at a time. **One gap remains.** An attack can reappear if the
 controller changed its mode or setting or lowered the maximum age, stored no end in
 that run, and was restarted with the old value.
@@ -140,7 +143,9 @@ is not renewed while that lasts, and an expired rule never comes back.
 **An end before its ban.** Alertmanager and host JSON store the end under the same
 ID. A ban that arrives later still creates its rule, as today, but its attack is
 ended from the start and is never renewed. Reads pair the two rows, so the order of
-the commits does not matter and the ban takes no lock for it. The script uses two
+the commits does not matter and the ban takes no lock for it. They pair an unban and
+a ban of the same source, ID and POP only for the same address, and only if the unban
+was received at most 24 hours before the ban: a detector can use an ID again. The script uses two
 IDs, so prefixd cannot order them; the attack then runs until the next unban for that
 victim or its maximum age. A hostgroup unban without a known ban is not stored at
 all. `fastnetmon-hostgroup` therefore cannot have the setting until that is fixed and

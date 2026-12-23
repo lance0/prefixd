@@ -56,13 +56,16 @@ macro_rules! unended_sql {
     };
 }
 
-/// A stored unban `u` with the ID of ban `e`. It ends the attack also when it was
-/// stored first, or in a transaction that did not see the ban (ADR 045).
+/// A stored unban `u` with the ID and the victim of ban `e`. It ends the attack also
+/// when it was stored first, up to `MAX_ATTACK_AGE` earlier, or in a transaction
+/// that did not see the ban (ADR 045).
 macro_rules! own_unban_sql {
     () => {
         "u.source = e.source AND u.external_event_id = e.external_event_id
          AND u.action = 'unban' AND u.unban_pop = e.ban_admission_pop
-         AND u.unban_target_ids IS NOT NULL"
+         AND u.unban_target_ids IS NOT NULL
+         AND prefixd_victim_inet(u.victim_ip) = prefixd_victim_inet(e.victim_ip)
+         AND u.ingested_at >= e.ingested_at - interval '24 hours'"
     };
 }
 
@@ -1813,46 +1816,33 @@ impl Repository {
     }
 
     /// End the open attacks (ADR 045) that a detector's new unban selects, in the
-    /// transaction that stores the unban. An exact episode is found by its ID, any
-    /// other by its address, each in an index of its own, so neither reads the
-    /// source's other attacks.
+    /// transaction that stores the unban. The index on the address finds them.
     async fn end_unbanned_attacks_on(
         tx: &mut PgConnection,
         unban: &crate::domain::ObservedUnban,
     ) -> sqlx::Result<()> {
-        let query = match &unban.episode {
-            Some(id) => sqlx::query(concat!(
-                "INSERT INTO attack_ends (event_id, ended_at, ended_by)
-                 SELECT e.event_id, $3, 'unban' FROM events e
-                 WHERE ",
-                unended_sql!("$4"),
-                " AND e.ban_admission_pop = $1 AND e.source = $2 AND e.external_event_id = $5"
-            ))
-            .bind(&unban.pop)
-            .bind(&unban.source)
-            .bind(unban.at)
-            .bind(unban.at - MAX_ATTACK_AGE)
-            .bind(id),
-            None => sqlx::query(concat!(
-                "INSERT INTO attack_ends (event_id, ended_at, ended_by)
-                 SELECT e.event_id, $3, 'unban' FROM events e
-                 WHERE ",
-                unended_sql!("$4"),
-                " AND e.ban_admission_pop = $1 AND e.source = $2
-                  AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($5)
-                  AND e.vector = ANY($6)
-                  AND (NOT $7 OR (e.raw_details #>> '{_prefixd,direction}')
-                       IS DISTINCT FROM 'incoming')"
-            ))
-            .bind(&unban.pop)
-            .bind(&unban.source)
-            .bind(unban.at)
-            .bind(unban.at - MAX_ATTACK_AGE)
-            .bind(&unban.victim_ip)
-            .bind(unban.vectors())
-            .bind(unban.outgoing),
-        };
-        query.execute(tx).await?;
+        sqlx::query(concat!(
+            "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+             SELECT e.event_id, $3, 'unban' FROM events e
+             WHERE ",
+            unended_sql!("$4"),
+            " AND e.ban_admission_pop = $1 AND e.source = $2
+              AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($5)
+              AND CASE WHEN $6::text IS NOT NULL THEN e.external_event_id = $6
+                  ELSE e.vector = ANY($7)
+                       AND (NOT $8 OR (e.raw_details #>> '{_prefixd,direction}')
+                            IS DISTINCT FROM 'incoming') END"
+        ))
+        .bind(&unban.pop)
+        .bind(&unban.source)
+        .bind(unban.at)
+        .bind(unban.at - MAX_ATTACK_AGE)
+        .bind(&unban.victim_ip)
+        .bind(&unban.episode)
+        .bind(unban.vectors())
+        .bind(unban.outgoing)
+        .execute(tx)
+        .await?;
         Ok(())
     }
 }
@@ -2879,6 +2869,15 @@ impl RepositoryTrait for Repository {
                 .bind(pop)
                 .bind(now)
                 .bind(time),
+                AttackScope::OpenOf(time, sources) => sqlx::query_as(attacks!(
+                    "NULL::timestamptz AS ended_at, NULL AS ended_by",
+                    "",
+                    concat!(open_attack_sql!("$3"), " AND e.source = ANY($4)")
+                ))
+                .bind(pop)
+                .bind(now)
+                .bind(time)
+                .bind(sources),
                 AttackScope::Events(ids) => sqlx::query_as(attacks!(
                     "ended.at AS ended_at, ended.cause AS ended_by",
                     concat!(
@@ -2906,28 +2905,28 @@ impl RepositoryTrait for Repository {
         ends: &[crate::domain::AttackEnding],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        if ends.is_empty() {
-            return Ok(());
-        }
         // Not a ban's or an unban's connection: this one takes a spare slot or
-        // fails at once.
-        self.incident_write(fence, None, async |tx| {
-            sqlx::query(
-                "INSERT INTO attack_ends (event_id, ended_by, ended_at)
-                 SELECT * FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])",
-            )
-            .bind(ends.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
-            .bind(
-                ends.iter()
-                    .map(|(_, end, _)| end.as_str())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(ends.iter().map(|(_, _, at)| *at).collect::<Vec<_>>())
-            .execute(tx)
+        // fails at once. What is stored before a later batch fails stays.
+        for ends in ends.chunks(ATTACK_END_BATCH as usize) {
+            self.incident_write(fence, None, async |tx| {
+                sqlx::query(
+                    "INSERT INTO attack_ends (event_id, ended_by, ended_at)
+                     SELECT * FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])",
+                )
+                .bind(ends.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
+                .bind(
+                    ends.iter()
+                        .map(|(_, end, _)| end.as_str())
+                        .collect::<Vec<_>>(),
+                )
+                .bind(ends.iter().map(|(_, _, at)| *at).collect::<Vec<_>>())
+                .execute(tx)
+                .await?;
+                Ok(())
+            })
             .await?;
-            Ok(())
-        })
-        .await
+        }
+        Ok(())
     }
 
     async fn end_aged_attacks(

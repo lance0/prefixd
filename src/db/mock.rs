@@ -394,6 +394,8 @@ impl MockRepository {
                 .filter(|unban| {
                     unban.source == ban.source
                         && unban.external_event_id == ban.external_event_id
+                        && unban.victim_ip == ban.victim_ip
+                        && unban.ingested_at >= ban.ingested_at - crate::domain::MAX_ATTACK_AGE
                         && (unbans.get(&unban.event_id)).is_some_and(|stored| {
                             Some(&stored.pop) == ban.ban_admission_pop.as_ref()
                         })
@@ -1667,6 +1669,7 @@ impl RepositoryTrait for MockRepository {
                 self.end_matching(crate::domain::AttackEnd::Unban, unban.at, |event| {
                     event.ban_admission_pop.as_deref() == Some(&unban.pop)
                         && event.source == unban.source
+                        && event.victim_ip == unban.victim_ip
                         && match &unban.episode {
                             Some(id) => event.external_event_id.as_ref() == Some(id),
                             None => {
@@ -1802,6 +1805,11 @@ impl RepositoryTrait for MockRepository {
                 .filter(|(event, _, ended)| match scope {
                     crate::domain::AttackScope::OpenAfter(time) => {
                         ended.is_none() && event.ingested_at > time
+                    }
+                    crate::domain::AttackScope::OpenOf(time, sources) => {
+                        ended.is_none()
+                            && event.ingested_at > time
+                            && sources.contains(&event.source)
                     }
                     crate::domain::AttackScope::Events(ids) => ids.contains(&event.event_id),
                 })

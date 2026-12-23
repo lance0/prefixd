@@ -1005,7 +1005,7 @@ pub async fn update_correlation_config(
     // Hold the write guard across save and publish, as reload does, so a
     // concurrent reload cannot publish the file this edit replaced.
     let correlation_path = state.correlation_path();
-    let mut ended = false;
+    let mut ended = None;
     let mut correlation_guard = loop {
         let guard = state.correlation_config.write().await;
         if let Err(error) =
@@ -1024,7 +1024,9 @@ pub async fn update_correlation_config(
             return Ok(AppError(error).into_response());
         }
         let turned_on = crate::scheduler::sources_turned_on(&state, &guard.value, &new_config);
-        if ended || turned_on.is_empty() {
+        let loaded_at = *state.correlation_loaded_at.read().await;
+        // A change since then can have opened attacks, also if it was undone.
+        if ended == Some(loaded_at) || turned_on.is_empty() {
             break guard;
         }
         // Not under the guard: every ban reads this configuration. The checks
@@ -1036,7 +1038,7 @@ pub async fn update_correlation_config(
             tracing::warn!(target: "prefixd::api::handlers", %error, "the earlier attacks of a source to be turned on were not ended");
             return Ok(AppError(error).into_response());
         }
-        ended = true;
+        ended = Some(loaded_at);
     };
 
     // Atomic save to correlation.yaml

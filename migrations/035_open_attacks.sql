@@ -5,13 +5,14 @@
 -- the ban and attack_rules_refused with its final answer. Nullable columns
 -- without a default rewrite no rows. The index build reads events once while the
 -- lock is held; until the setting is on it holds no row. An attack is open for a
--- day at most, so every search for open ones reads only the newest part of it.
+-- day at most, so every search for open ones reads only the newest part of it. A
+-- safelist entry ends attacks at every POP, so the time alone is the key.
 ALTER TABLE events
     ADD COLUMN IF NOT EXISTS attack_mode TEXT,
     ADD COLUMN IF NOT EXISTS attack_rules_refused INTEGER;
 
 CREATE INDEX IF NOT EXISTS idx_events_attacks
-    ON events (ban_admission_pop, ingested_at)
+    ON events (ingested_at)
     WHERE attack_mode IS NOT NULL;
 
 -- The ends of attacks. What ends an attack adds a row and leaves its event alone:

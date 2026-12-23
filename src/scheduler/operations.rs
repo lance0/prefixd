@@ -99,8 +99,9 @@ pub(crate) struct Snapshot {
     pub token_expiry_ok: Option<bool>,
     pub token_expiry: Option<TokenExpirySample>,
     pub peers: Option<prometheus::GaugeVec>,
-    /// Open attacks by coverage; `None` until read and after a failed read.
-    pub attacks: Option<[(crate::domain::AttackCoverage, usize); 4]>,
+    /// Open attacks by coverage; `None` until read and after a failed read. One
+    /// coverage is missing if only its attacks could not be read.
+    pub attacks: Option<Vec<(crate::domain::AttackCoverage, usize)>>,
     /// Bans without a final answer that the last successful pass saw while no
     /// ban was running.
     pub unanswered_attacks: Arc<std::collections::HashSet<Uuid>>,
