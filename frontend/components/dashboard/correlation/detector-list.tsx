@@ -26,6 +26,7 @@ export function trustWords(row: DetectorRow, config: CorrelationConfig): string 
 }
 
 const OUTGOING = { outgoing: "Yes", given: "Yes", missing: "No", unknown: "Not known" }
+const DETECTOR_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/README.md#start-by-task"
 
 export const outgoingWords = (row: DetectorRow) => (isConfirming(row) ? MISSING : OUTGOING[row.activity.direction])
 
@@ -73,7 +74,7 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
         </div>
       ) : null}
       {rows.length === 0 ? (
-        <EmptyState title="No detectors" description={`None is set up${isOld ? "" : ", and none reported in the last 24 hours"}. A report of a new one counts with the default weight.${canEdit ? "" : " An admin can add detectors here."}`} />
+        <EmptyState title="No detectors" description={`None is set up${isOld ? "" : ", and none reported in the last 24 hours"}. A report of a new one counts with the default weight.${canEdit ? "" : " An admin can add detectors here."}`} action={<a href={DETECTOR_GUIDE} target="_blank" rel="noopener noreferrer" className="rounded-sm underline underline-offset-4">Detector guides<span className="sr-only"> (opens in a new tab)</span></a>} />
       ) : (
         <div className="@container">
           <div aria-hidden="true" className={cn("hidden gap-x-4 px-4 pt-2.5 pb-1 text-xs text-muted-foreground @2xl:grid", COLUMNS)}>
