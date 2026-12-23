@@ -279,7 +279,16 @@ async fn incoming_extension_wins(state: &Arc<AppState>) {
     assert_ne!(extended.last_event_id, original.last_event_id);
     let err = state
         .repo
-        .begin_unban_plan(&event, pop, &[target], &[], &[id], chrono::Utc::now(), None)
+        .begin_unban_plan(
+            &event,
+            pop,
+            &[target],
+            &[],
+            &[id],
+            chrono::Utc::now(),
+            None,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code(), prefixd::error::ApiErrorCode::ConflictUnbanState);

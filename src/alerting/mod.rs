@@ -8,6 +8,9 @@ mod teams;
 mod telegram;
 #[cfg(test)]
 mod timestamp_tests;
+mod unprotected;
+
+pub(crate) use unprotected::UnprotectedWindow;
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
 use crate::observability::{ActorType, CreationActor};
@@ -88,6 +91,9 @@ pub enum AlertEventType {
     /// A stored ban for an address outside the customer inventory.
     #[serde(rename = "event.not_owned")]
     NotOwned,
+    /// Open attacks of one customer without a rule, or with one refused.
+    #[serde(rename = "attack.unprotected")]
+    AttackUnprotected,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -119,6 +125,7 @@ impl AlertEventType {
         Self::MitigationExpired,
         Self::OutgoingOnly,
         Self::NotOwned,
+        Self::AttackUnprotected,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -130,6 +137,7 @@ impl AlertEventType {
         "mitigation.expired",
         "event.outgoing_only",
         "event.not_owned",
+        "attack.unprotected",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -143,6 +151,7 @@ impl std::fmt::Display for AlertEventType {
             Self::MitigationExpired => write!(f, "mitigation.expired"),
             Self::OutgoingOnly => write!(f, "event.outgoing_only"),
             Self::NotOwned => write!(f, "event.not_owned"),
+            Self::AttackUnprotected => write!(f, "attack.unprotected"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
@@ -1844,7 +1853,8 @@ impl AlertingService {
     /// Fire an alert to all destinations (non-blocking, spawns one task per
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
-    pub fn notify(self: &Arc<Self>, alert: Alert) {
+    /// Returns whether at least one destination took the alert into its queue.
+    pub fn notify(self: &Arc<Self>, alert: Alert) -> bool {
         #[cfg(test)]
         self.lock_notified().push(alert.clone());
         let resolve = is_resolve_alert(&alert);
@@ -1859,8 +1869,9 @@ impl AlertingService {
             }
         }
         if self.config.destinations.is_empty() || !self.has_any_recipient(&alert.event_type) {
-            return;
+            return false;
         }
+        let mut queued = false;
         let alert = Arc::new(alert);
         // A request that starts the alert keeps its ID on each delivery's log
         // lines. The span covers only the spawned future.
@@ -1872,6 +1883,7 @@ impl AlertingService {
             let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
                 continue;
             };
+            queued = true;
             let this = Arc::clone(self);
             let alert = Arc::clone(&alert);
             let span = span.clone();
@@ -1894,10 +1906,9 @@ impl AlertingService {
                 .instrument(span),
             );
         }
+        queued
     }
 
-    /// Reserve one delivery slot without waiting. A full destination drops only
-    /// that delivery and is counted and logged without naming its URL or secret.
     fn reserve_delivery(
         &self,
         index: usize,

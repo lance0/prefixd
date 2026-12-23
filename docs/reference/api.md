@@ -1251,6 +1251,7 @@ Authorization: Bearer <token>
 | `source` | string | Exact case-sensitive source, 1–256 UTF-8 bytes without NUL; omit for all sources. `All` and `all` are literal identifiers. |
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
+| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -1311,7 +1312,15 @@ also retains loaded rows for the app lifetime. Large-history memory and
       "outcome": "mitigated",
       "outcome_reason": null,
       "port_coverage": {"omitted": [], "refused": [], "unknown": []},
-      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
+      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+      "attack": {
+        "state": "open",
+        "coverage": "all",
+        "rules_refused": 0,
+        "rules_live": 1,
+        "rule_expires_at": "2026-01-18T10:32:00Z",
+        "closes_at": "2026-01-18T16:30:00Z"
+      }
     }
   ],
   "count": 1,
@@ -1325,6 +1334,27 @@ any repeats; `"[]"` means no ports were reported.
 
 `top_src_ports_json` appears only on events whose detector sent
 `top_src_ports`, in the detector's order (`"[]"` when it sent an empty list).
+
+#### Open attacks
+
+`attack` describes the attack that a ban opened when its source has
+[`reports_end: true`](configuration.md#open-attacks). It is computed when the
+list is read. It shows what prefixd wants installed, not what a router enforces.
+This version only shows and alerts; it keeps no rule alive.
+
+| Field | Meaning |
+|-------|---------|
+| `state` | `open`, `ended`, or `unknown` when the ban has no final answer: its outcome is `not_recorded` or `failed` |
+| `coverage` | `all`: every rule is live and none was refused. `some`: at least one rule is live. `none`: no rule is live. `unknown`: as for `state`. Absent once ended |
+| `rules_refused` | Rules refused when the ban was answered |
+| `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
+| `rule_expires_at` | The earliest deadline of the live rules; absent without one |
+| `closes_at` | When the attack closes if no end arrives |
+| `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
+
+`attack` is `null` for an event that opened no attack, for an event of another
+POP, and for a ban whose processing may still run. A standby controller shows
+`null` instead of `unknown`, and `attack=unknown` matches nothing there.
 
 #### Event outcomes
 
@@ -4519,6 +4549,7 @@ its own POP, and a token that is bound to another POP is refused.
 | `active_mitigations` | Mitigations still active at this POP |
 | `expiring_soon` | Active mitigations that expire within 15 minutes |
 | `deferred_unbans` | Active mitigations whose detector unban waits for the end of its hold |
+| `unprotected_attacks_total`, `unprotected_attacks` | Rules of [open attacks](#open-attacks) that ended during this pause; the list has the 100 that ended last. Each entry has `event_id`, `source`, `victim_ip`, `vector`, `opened_at`, `mitigation_id` and `rule_ended_at`, and the `match`, `action_type` and `rate_bps` that a manual mitigation needs. A rule past its deadline counts as ended |
 | `notice` | What resume does not do |
 
 Resume does not act on the listed events. An attack that is still running under
@@ -4887,6 +4918,10 @@ rule. The rule reports `ttl_out_of_bounds` just as on creation.
 `observing_playbooks` lists the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
 no rules. It does not change `status`.
+
+`open_attacks` has `sources`, which maps each source to its effective
+[`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
+`police` and `discard`. It does not change `status`.
 
 `automation` is this POP's [pause state](#automation-pause): `active`, `paused`
 or `unknown` when the read failed. A pause is a choice, not a fault: it does not
@@ -5807,7 +5842,12 @@ Validation rules (rejected with 400 on failure):
 - `default_weight` must be >= 0.0
 - `confidence_decay_half_life_seconds` must be <= 10 × `window_seconds`
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
+- Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+
+Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
+that are still open from the last time it was on. If that cannot be stored, the
+request answers `503` and nothing is saved.
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
@@ -6412,6 +6452,7 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
 | `prefixd_automation_paused{pop}` | Automatic mitigations are [paused](#automation-pause) (`1`) or were read as active (`0`). Absent on a standby controller, before the first read and after a failed read: no series is unknown, not active. |
+| `prefixd_open_attacks{pop,coverage}` | [Open attacks](#open-attacks) by `coverage`: `all`, `some`, `none` or `unknown`. Read every five seconds. Absent on a standby controller, before the first read and after a failed read, so zero always means none. Only `unknown` is absent while a long-running ban or a slow read hides whether attacks without an answer are unknown. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |

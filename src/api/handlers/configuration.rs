@@ -969,7 +969,7 @@ pub struct UpdateCorrelationRequest {
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
-        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
+        (status = 503, description = "The controller is in standby or lost the fence before saving, or `reports_end` was turned on for a source and the end of its earlier attacks could not be stored; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
@@ -1004,26 +1004,43 @@ pub async fn update_correlation_config(
 
     // Hold the write guard across save and publish, as reload does, so a
     // concurrent reload cannot publish the file this edit replaced.
-    let mut correlation_guard = state.correlation_config.write().await;
     let correlation_path = state.correlation_path();
-    if let Err(error) = state.check_config_revision(
-        "correlation",
-        &revision,
-        &correlation_guard,
-        &correlation_path,
-    ) {
-        return Ok(config_revision_refused("correlation", error));
-    }
+    let mut ended = None;
+    let mut correlation_guard = loop {
+        let guard = state.correlation_config.write().await;
+        if let Err(error) =
+            state.check_config_revision("correlation", &revision, &guard, &correlation_path)
+        {
+            return Ok(config_revision_refused("correlation", error));
+        }
 
-    // Validate config
-    let errors = new_config.validate(&state.settings.ingest_authorization());
-    if !errors.is_empty() {
-        return Ok(validation_failed(errors));
-    }
+        // Validate config
+        let errors = new_config.validate(&state.settings.ingest_authorization());
+        if !errors.is_empty() {
+            return Ok(validation_failed(errors));
+        }
 
-    if let Err(error) = turn.ensure_request() {
-        return Ok(AppError(error).into_response());
-    }
+        if let Err(error) = turn.ensure_request() {
+            return Ok(AppError(error).into_response());
+        }
+        let turned_on = crate::scheduler::sources_turned_on(&state, &guard.value, &new_config);
+        let loaded_at = *state.correlation_loaded_at.read().await;
+        // A change since then can have opened attacks, also if it was undone.
+        if ended == Some(loaded_at) || turned_on.is_empty() {
+            break guard;
+        }
+        let off_at = chrono::Utc::now();
+        // Not under the guard: every ban reads this configuration. The checks
+        // above then run again.
+        drop(guard);
+        if let Err(error) =
+            crate::scheduler::end_attacks_of_sources(&state, &turn, &turned_on, off_at).await
+        {
+            tracing::warn!(target: "prefixd::api::handlers", %error, "the earlier attacks of a source to be turned on were not ended");
+            return Ok(AppError(error).into_response());
+        }
+        ended = Some(loaded_at);
+    };
 
     // Atomic save to correlation.yaml
     let bytes = match new_config.save_with_bytes(&correlation_path) {

@@ -71,6 +71,9 @@ async fn main() -> anyhow::Result<()> {
         }
         if check.is_ok() {
             println!("{}", check.summary());
+            for source in &check.open_attacks {
+                println!("{source}");
+            }
             for skipped in prefixd::config::CHECK_SKIPPED {
                 println!("skipped: {skipped}");
             }
@@ -351,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
     tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
+    tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
 
     // Start reconciliation loop
     let reconciler = ReconciliationLoop::new(
