@@ -866,6 +866,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The blackhole dialog asks for the address again after Cancel.** It kept both
   entries, so the next blackhole could be sent without typing the address twice.
+- **Aborted rustbgpd reads report a changed speaker view** instead of blaming
+  local intent. `prefixd_rustbgpd_read_aborts_total` separates aborts that
+  a restart recovered from those that ended in a failed read.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially

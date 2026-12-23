@@ -34,7 +34,13 @@ recorded owner, `allow_missing` and never `override_owner`: `DELETED` and
 `NOT_PRESENT` are success, while `NOT_FOUND`, an unreported outcome and
 `FAILED_PRECONDITION` (another owner, or none, holds the key) are errors, and
 reads `ListReceivedRoutes(neighbor 0.0.0.0)` for each unicast family to the
-last page. Each page sets `accept_releasing`, so a startup selection release
+last page. Both the full inventory and the exact-prefix check request 100
+routes per page and never restart a failed walk. Before rustbgpd 0.86.0,
+an UPDATE from any peer could abort this read. Since 0.86.0, the fence for
+one peer covers changes to that peer's routes, a session reset, and the
+start or end of startup selection release for a family shown in the reply.
+For `0.0.0.0`, unrelated peers' UPDATEs no longer break the walk.
+Each page sets `accept_releasing`, so a startup selection release
 after a rustbgpd restart does not hold the read; injected routes are not part
 of that release, and the reported release state is ignored. Each route carries its `injection_owner`, so a desired route
 matches only a row held by its recorded owner. A leased row with
@@ -572,15 +578,17 @@ a repeated token or a page error also fails
 the whole read; no partial set is returned or reconciled. `ABORTED` between
 pages discards the rows and restarts the family's read from the first page, at
 most three attempts with a jittered backoff of 50-200 ms. A family with more
-than 1000 rules needs a continuation. rustbgpd uses one version for the
-received FlowSpec table, so each of these can invalidate a continuation:
+than 1000 rules needs a continuation. Since rustbgpd 0.86.0, paged
+`ListFlowSpecRoutes` reads use a version shared by the received and selected
+FlowSpec views, separate from unicast. Each of these can invalidate a continuation:
 any local FlowSpec add or delete, including prefixd's own during
 an attack; a FlowSpec selection change from any peer; a peer coming up, being
 deleted or being rebound; and injection lease expiry. With rustbgpd's
 `[flowspec] validation = "rfc9117"`, unicast churn can also abort a read even
-when no FlowSpec rule changed. Repeated "inventory read failed" errors during
-attack churn or a session flap mean the three attempts ran out; the read fails
-closed and the next pass reads again. One deadline covers every page, attempt
+when no FlowSpec rule changed, if validation rechecks a covered destination.
+The error reports a changed speaker view, not which change caused it.
+A failed inventory never supplies rows for repair or cleanup.
+One deadline covers every page, attempt
 and backoff of a family's read: 90 s for the reader and 3 s for the guarded
 inventory. A row's `pending` flag is live status that `page_version` does not
 fence; neither reader uses it.
@@ -1274,6 +1282,22 @@ observations leave it null. A successful session read also supplies unbound
 contains a bound address on that interface. The two reads are separate snapshots.
 For a failed export read or an absent local route, only the optional session
 snapshot supplies this diagnostic list; null means membership was not observed.
+
+Reconciliation uses the 1,000-row batch RPCs for both blackholes
+(`BatchListPathExportDispositions`, rustbgpd 0.80.0) and FlowSpec
+(`BatchListFlowSpecExportDispositions`, 0.83.0). Each listed peer can cost
+one export explanation per key. The single-key RPCs request 100 peers per
+page: scrubber scope checks use `ListFlowSpecExportDispositions` (0.80.0);
+`ListPathExportDispositions` (0.79.0) has no production caller in prefixd.
+
+Since 0.80.0 the export fence checks the requested route, the Established
+peer roster (including flaps), export policy, its datasets and outbound
+settings, and the managed roster with `include_configured`. A batch checks
+every requested key, including changes in presence. An unrelated route
+UPDATE alone does not abort the read. A dataset refresh or outbound encoding
+change during evaluation can abort even the first page. Single-key reads
+also discard all pages and restart at most once. Only on a first page does
+`NOT_FOUND` mean the key is absent.
 
 The opaque continuation token binds the ordered keys, `include_configured`
 and the daemon's version checks. There is no separate `page_version` on

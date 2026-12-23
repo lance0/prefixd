@@ -62,6 +62,29 @@ pub static SCRUBBER_LIFECYCLE_FAILURES: Lazy<Counter> = Lazy::new(|| {
     .unwrap()
 });
 
+pub(crate) static RUSTBGPD_READ_ABORTS: Lazy<CounterVec> = Lazy::new(|| {
+    let aborts = register_counter_vec!(
+        "prefixd_rustbgpd_read_aborts_total",
+        "Paged rustbgpd read attempts aborted by a changed speaker view, by read and final walk outcome",
+        &["read", "outcome"]
+    )
+    .unwrap();
+    for read in [
+        "ListFlowSpecRoutes",
+        "GuardedListFlowSpecRoutes",
+        "ListReceivedRoutes",
+        "ListPathExportDispositions",
+        "ListFlowSpecExportDispositions",
+        "BatchListPathExportDispositions",
+        "BatchListFlowSpecExportDispositions",
+    ] {
+        for outcome in ["failed", "recovered"] {
+            aborts.with_label_values(&[read, outcome]);
+        }
+    }
+    aborts
+});
+
 // Event metrics
 const BUILTIN_SOURCES: &[&str] = &["fastnetmon", "fastnetmon-hostgroup", "alertmanager"];
 
@@ -1022,6 +1045,7 @@ pub fn init_metrics(pop: &str) {
     BUILD_INFO
         .with_label_values(&[env!("CARGO_PKG_VERSION")])
         .set(1.0);
+    Lazy::force(&RUSTBGPD_READ_ABORTS);
     Lazy::force(&EVENTS_INGESTED);
     // Give increase() a baseline before the first missing prefix is reported.
     for source in BUILTIN_SOURCES.iter().copied().chain(["other"]) {

@@ -1056,7 +1056,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
         }
         if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(crate::error::PrefixdError::BgpAnnouncementFailed(
-                "ABORTED: local intent changed during the read".into(),
+                "ABORTED: speaker's view changed during the read".into(),
             ));
         }
         self.before_blackhole_read.run();
