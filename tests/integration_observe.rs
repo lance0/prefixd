@@ -320,7 +320,7 @@ async fn a_restarted_controller_keeps_and_adds_records() {
         assert_eq!(page["count"], run, "{page}");
         assert_eq!(page["observations"][0]["result"], "would_apply", "{page}");
         let own: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'prefixd-observe'",
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'prefixd-observe' AND datname = current_database()",
         )
         .fetch_one(&ctx.pool)
         .await

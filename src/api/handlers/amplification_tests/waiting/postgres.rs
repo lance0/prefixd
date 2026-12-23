@@ -2,7 +2,8 @@
 //! write wins, and a lost COMMIT is never reported as a decision.
 use super::*;
 use crate::db::turn_tests::{
-    configure_synchronous_standby, lock_waiter, postgres, wait_sync_rep, while_waiting,
+    configure_synchronous_standby, lock_waiter, postgres, postgres_own, wait_sync_rep,
+    while_waiting,
 };
 use crate::db::{DbBudget, Repository, RepositoryTrait};
 use crate::error::ApiErrorCode;
@@ -564,7 +565,8 @@ async fn a_change_committed_during_a_refusal_wins() {
 async fn a_lost_renewal_commit_is_unconfirmed() {
     const APP: &str = "prefixd-refused-renewal-test";
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    let (_container, pool) = postgres().await;
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let (_container, pool) = postgres_own().await;
     let app_pool = sqlx::postgres::PgPoolOptions::new()
         .connect_with(
             pool.connect_options()
