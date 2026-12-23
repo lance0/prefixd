@@ -1,6 +1,7 @@
 mod protection;
 use crate::config::protection::Impact;
 pub use protection::ProtectionReview;
+pub(crate) use protection::warn_protection;
 
 use chrono::{DateTime, Utc};
 use std::ops::{Deref, DerefMut};
