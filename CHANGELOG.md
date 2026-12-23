@@ -1640,6 +1640,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+- **FRR 10.7.1 redirect actions.** The [FRR redirect receipt](docs/reference/qualification/redirect-frr-2026-12-23.md) and vendor matrix record that IPv4 redirect-to-IP and global redirect-to-VRF rules are received but not enforced, IPv6 redirect-to-IP is unrecognized, and prefixd's VPN FlowSpec redirect-to-VRF is not negotiated.
 
 ## [0.30.0] - 2026-12-20
 
