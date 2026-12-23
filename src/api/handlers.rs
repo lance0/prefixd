@@ -2155,7 +2155,7 @@ type BanPolicy = (
 #[derive(Default)]
 struct BanTrace {
     event: Option<AttackEvent>,
-    /// Only a pending owner before any write by this attempt permits re-entry.
+    wait_until: Option<tokio::time::Instant>,
     waiting_for_withdrawal: bool,
     stored: bool,
     /// The guardrail label of a detector prefix refusal before storage.
@@ -2238,17 +2238,21 @@ async fn handle_ban_with_adapter(
     let mut mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(AppError)?;
     let mut input = AttackEvent::from_input(input.validated().map_err(AppError)?);
-    let started = tokio::time::Instant::now();
-    // Leave the finishing reserve and PostgreSQL cleanup margin intact.
-    let deadline = started + crate::db::DbBudget::BAN_RECHECK;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut delay = std::time::Duration::from_millis(25);
     let (repo, mut trace, result) = loop {
         let repo = state
             .repo
             .clone()
-            .for_lifecycle(crate::db::DbBudget::ban(started))
+            .for_lifecycle(crate::db::DbBudget::new(
+                None,
+                std::time::Duration::from_secs(1),
+            ))
             .map_err(AppError)?;
-        let mut trace = BanTrace::default();
+        let mut trace = BanTrace {
+            wait_until: Some(deadline),
+            ..Default::default()
+        };
         let result = admit_ban(
             state.clone(),
             repo.as_ref(),
@@ -2260,7 +2264,7 @@ async fn handle_ban_with_adapter(
         )
         .await
         .map_err(|AppError(error)| AppError(ban_storage_error(error)));
-        if !trace.waiting_for_withdrawal || tokio::time::Instant::now() + delay >= deadline {
+        if !trace.waiting_for_withdrawal {
             break (repo, trace, result);
         }
         // A withdrawal needs this lock. Discard this read-only decision and
@@ -2268,15 +2272,10 @@ async fn handle_ban_with_adapter(
         input = trace.event.take().expect("pending owner has an event");
         drop(trace);
         drop(mitigation_guard);
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + delay)).await;
         delay = (delay * 2).min(std::time::Duration::from_millis(250));
-        mitigation_guard = tokio::time::timeout_at(deadline, state.mitigation_lock.lock())
-            .await
-            .map_err(|_| AppError(PrefixdError::BanAdmissionChanged))?;
+        mitigation_guard = state.mitigation_lock.lock().await;
         turn.ensure().map_err(AppError)?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(AppError(PrefixdError::BanAdmissionChanged));
-        }
     };
     let (Some(event), Some(policy)) = (&trace.event, &trace.policy) else {
         return result;
@@ -2695,7 +2694,7 @@ async fn admit_ban(
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
-    // Read once, so a save that lands during the ban applies to the next event.
+    // One policy snapshot per acquisition, including a recheck after a withdrawal.
     // Both guards at once, in the order reload takes them.
     let (snapshot, observers) = {
         let playbooks = state.playbooks.read().await;
@@ -2762,6 +2761,8 @@ async fn admit_ban(
         event
     } else {
         let mut event = input;
+        // Open-attack age and ordering start on the pass that stores the ban.
+        event.ingested_at = Utc::now();
         event.ban_admission_pop = Some(state.settings.pop.clone());
         event.attack_mode = None;
         // ADR 045: without an ID, a replay could open the same attack forever.
@@ -2923,9 +2924,13 @@ async fn admit_ban(
     if let Ok(decision) = &decision {
         for selected in &decision.intents {
             let owner = rule_owner(&state, repo, &selected.intent).await;
-            // Even one committed sibling makes the event ID terminal. Wait
-            // before inserting the event or counting it toward correlation.
-            if matches!(owner, Err(PrefixdError::BanAdmissionChanged)) {
+            // Give a queued withdrawal a turn before storage or correlation.
+            // After the wait, admit free siblings and report missing rules.
+            if matches!(owner, Err(PrefixdError::BanAdmissionChanged))
+                && trace
+                    .wait_until
+                    .is_some_and(|end| tokio::time::Instant::now() < end)
+            {
                 turn.ensure().map_err(AppError)?;
                 trace.waiting_for_withdrawal = true;
                 return Err(AppError(PrefixdError::BanAdmissionChanged));
@@ -9091,6 +9096,82 @@ playbooks:
             assert_eq!(f.repo.count_active_global().await.unwrap(), 1);
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn stuck_withdrawal_admits_free_sibling_after_wait_with_original_inputs() {
+            let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+                .lock()
+                .await;
+            let f = fixture(OperationMode::Enforced, |_, _| {});
+            let seed = fixture_on(
+                f.repo.clone(),
+                f.speaker.clone(),
+                OperationMode::Enforced,
+                |_, books| {
+                    books.playbooks[1].steps[0].rules.truncate(1);
+                },
+            );
+            let first = ban(&seed, event("seed", "udp_amplification", Some(&[53])))
+                .await
+                .unwrap();
+            let rule = get(&f, first.mitigation_ids[0]).await;
+            let request = crate::domain::WithdrawalRequest::new(
+                &rule,
+                false,
+                "operator",
+                "test",
+                "stuck".into(),
+                false,
+            )
+            .unwrap();
+
+            let pause = Arc::new(MockPause::default());
+            *f.repo.after_event_insert.lock().unwrap() = Some(pause.clone());
+            let interrupted = spawn_ban(&f, event("restart", "udp_amplification", Some(&[53])));
+            entered(&pause).await;
+            let original = stored(&f, "restart").await;
+            interrupted.abort();
+            assert!(interrupted.await.unwrap_err().is_cancelled());
+            f.repo.begin_withdrawal(&request, None).await.unwrap();
+
+            let mut changed = event("restart", "udp_flood", None);
+            changed.victim_ip = "203.0.113.11".into();
+            let start = tokio::time::Instant::now();
+            let mut retry = std::pin::pin!(ban(&f, changed.clone()));
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            assert!(f.state.mitigation_lock.try_lock().is_ok());
+            let answer = tokio::time::timeout(Duration::from_secs(4), &mut retry)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                (Duration::from_secs(3)..Duration::from_millis(3100)).contains(&start.elapsed())
+            );
+            assert_eq!(answer.event_id, original.event_id);
+            assert_eq!(
+                outcomes(&answer),
+                [RuleOutcome::Rejected, RuleOutcome::Created]
+            );
+            assert_eq!(
+                answer.rules[0].code,
+                Some(crate::error::ApiErrorCode::BanAdmissionChanged)
+            );
+            assert!(answer.warning.unwrap().contains("missing rules"));
+            let sibling = get(&f, answer.mitigation_ids[0]).await;
+            assert_eq!(sibling.victim_ip, original.victim_ip);
+            assert_eq!(sibling.triggering_event_id, original.event_id);
+            let completed = stored(&f, "restart").await;
+            assert_eq!(completed.ingested_at, original.ingested_at);
+            assert_eq!(
+                completed.outcome.outcome_mitigation_ids,
+                [sibling.mitigation_id]
+            );
+            assert_eq!(
+                duplicate(ban(&f, changed).await.unwrap_err()),
+                completed.outcome
+            );
+            assert_eq!(f.speaker.announced_count().await, 2);
+        }
+
         async fn permanent_first_transient_later(pending_owner: bool) {
             let f = fixture(OperationMode::Enforced, |_, _| {});
             let input = event("mixed-retry", "udp_amplification", Some(&[53]));
@@ -9145,7 +9226,7 @@ playbooks:
                 let started = tokio::time::Instant::now();
                 let error = tokio::time::timeout(Duration::from_secs(4), &mut retry)
                     .await
-                    .expect("one budget for all owner checks")
+                    .expect("pending withdrawal wait must end")
                     .unwrap_err();
                 assert!(matches!(error, PrefixdError::BanAdmissionChanged));
                 assert!(started.elapsed() >= Duration::from_secs(3));

@@ -22,22 +22,6 @@ impl DbBudget {
         }
     }
 
-    pub(crate) const STATEMENT_MARGIN: Duration = Duration::from_millis(500);
-    const BAN_RESERVE: Duration = Duration::from_secs(1);
-    pub(crate) const BAN_RECHECK: Duration = TOTAL
-        .saturating_sub(Self::BAN_RESERVE)
-        .saturating_sub(Self::STATEMENT_MARGIN);
-
-    /// Re-entering ban preflight charges prior reads, backoff and queue time
-    /// once. Speaker calls and COMMIT after preflight still cost no DB time.
-    pub(crate) fn ban(start: Instant) -> Self {
-        Self {
-            left: Mutex::new(Some(TOTAL.saturating_sub(start.elapsed()))),
-            cap: None,
-            reserve: Self::BAN_RESERVE,
-        }
-    }
-
     pub(crate) fn phase(&self, finishing: bool) -> Result<DbPhase<'_>> {
         let left = self.left.lock().unwrap().take().ok_or_else(|| {
             PrefixdError::Internal("overlapping lifecycle database phases".into())

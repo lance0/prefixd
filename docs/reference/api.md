@@ -495,22 +495,11 @@ renew the rule again.
 
 ### Interrupted ban retries
 
-When any selected rule has a pending withdrawal, prefixd waits before
-storing a new ban, counting a correlation signal or admitting a sibling.
-It releases the rule lock between checks. The checks and waits share the
-four seconds available for admission, including half a second for
-PostgreSQL cleanup. A ban that still has a pending owner
-returns `503 ban_admission_changed`. Retry with the same event ID. Manual
-creation still returns `409 conflict_pending_withdrawal`.
-
-- The bundled FastNetMon script retries this code within its retry limit.
-- Alertmanager receives `503` for the notification and retries it. A generic
-  webhook sender also receives `503` and must retry the payload. Both
-  responses identify the failed item. Use stable IDs for all siblings.
-- Native FastNetMon receives `503`. Arrange redelivery with the same
-  `attack_uuid` if the sender does not retry.
-- `/v1/events/batch` returns `207`. Retry the rejected items with this code,
-  not the accepted ones.
+A detector ban waits up to three seconds for pending withdrawals before
+admitting available rules. A partial `202` names the missing rules. Resending
+the same ID cannot add them. If all rules are still pending, retry
+`503 ban_admission_changed` with the same ID (the rejected item in a batch
+`207`). Manual creation still returns `409` for a pending withdrawal.
 
 Ban deduplication is per source and external `event_id`. An `outgoing_only`
 resend on the original POP returns the original `202` without another alert.

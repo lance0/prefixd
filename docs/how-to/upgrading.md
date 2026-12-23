@@ -1,13 +1,5 @@
 # Upgrade Guide
 
-## Retry detector bans blocked by withdrawal
-
-If a selected rule is still withdrawing after the admission wait, a detector
-ban now returns `503 ban_admission_changed` instead of admitting just the
-other rules. Retry the same event ID. For a batch `207`, retry only rejected
-items with that code. Check [sender retry behavior](../reference/api.md#interrupted-ban-retries)
-before upgrading. Manual creation still returns `409` for a pending withdrawal.
-
 ## Open attacks and migration 035
 
 prefixd can now keep an attack open until its detector ends it, show the open
