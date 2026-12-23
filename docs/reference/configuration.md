@@ -1236,6 +1236,11 @@ that time. Shutdown does not withdraw rules from the independent speaker.
 Controller-driven TTL cleanup requires the controller to run; unleased rules
 can remain while prefixd is stopped.
 
+The default drain is 30 seconds. The shipped Compose configuration files set
+5 seconds because the stack runs one controller and has no load balancer to
+drain from. Raise it when a load balancer routes traffic to prefixd, so it has
+time to move traffic off a draining controller.
+
 For the shutdown log, prefixd counts active mitigations during the first and
 last two seconds of the drain. Neither count extends the drain. With a drain
 under four seconds, prefixd samples only at the start. With no drain, it skips
@@ -1243,9 +1248,10 @@ both counts. If a count fails or times out, prefixd logs a warning and omits
 `active_mitigations` rather than reporting zero.
 
 The service manager must wait longer than the drain plus those 30 seconds
-before it kills prefixd. With the shipped 30-second drain, that is up to 60
-seconds. The Compose controller services set `stop_grace_period: 65s`, and
-systemd's default `TimeoutStopSec` is 90 seconds. Raise them with
+before it kills prefixd. With the 30-second default drain, that is up to 60
+seconds; the shipped Compose configs' 5-second drain needs up to 35. The
+Compose controller services set `stop_grace_period: 65s`, which covers the
+default, and systemd's default `TimeoutStopSec` is 90 seconds. Raise them with
 `drain_timeout_seconds`. Lease renewal continues during the drain, so the
 drain does not shorten the time leased rules survive after prefixd exits.
 
