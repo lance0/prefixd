@@ -14,6 +14,8 @@ mod doctor;
 mod event_preview;
 #[path = "prefixdctl/history.rs"]
 mod history;
+#[path = "prefixdctl/inventory.rs"]
+mod inventory;
 #[path = "prefixdctl/rollback.rs"]
 mod rollback;
 #[path = "shared/router_rules.rs"]
@@ -114,6 +116,10 @@ enum Commands {
     /// Manage API tokens (direct DB access; requires DATABASE_URL)
     #[command(subcommand)]
     Tokens(TokenCommands),
+
+    /// Check customer inventory against announced prefixes
+    #[command(subcommand)]
+    Inventory(inventory::Command),
 
     /// Show BGP peer status
     Peers,
@@ -1682,6 +1688,7 @@ async fn main() -> ExitCode {
             Commands::Safelist(cmd) => cmd_safelist(&client(cli.api)?, cmd, format).await,
             Commands::Operators(cmd) => cmd_operators(cmd, format).await,
             Commands::Tokens(cmd) => cmd_tokens(cmd, format).await,
+            Commands::Inventory(cmd) => inventory::run(&client(cli.api)?, cmd, format).await,
             Commands::Peers => cmd_peers(&client(cli.api)?, format).await,
             Commands::Doctor { expect_peer } => {
                 doctor::cmd_doctor(&client(cli.api)?, expect_peer, format).await

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
+  Check `min_bps` and `min_pps` against the new Community rates.
+  Add `event.outgoing_only` to explicit alert filters. Before downgrading,
+  remove it from filters and saved mutes and stop retries of skipped reports.
+- **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
+  18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
+  the base file. The first full `up` recreates the database container. The move
+  lists extra databases, roles, settings, extensions and schemas and stops
+  before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
+  shows how to carry roles and settings before the restore. Changing the
+  selector alone does not migrate data.
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
   Older controllers ignore new filters.
   Allow two extra PostgreSQL connections per controller for searches.
@@ -295,6 +306,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
+  `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
+  announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`
+  counter and [Prometheus warning](docs/how-to/grafana.md#bans-outside-customer-inventory)
+  flag bans that matched no customer and created no rule.
 - **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
   Chat shows who acted, for example `By alice (operator)`. Webhooks and
   incident details include `actor_type` and `actor_id` with searchable names.
@@ -344,7 +360,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   added up and the total. A report counts until the next one, an unban or 15
   minutes. These are detector reports, not measured traffic.
 - **Choose observe or enforce for a playbook in the dashboard.** In
-  **Configuration → Playbooks**, Admins choose **Mode** per playbook; new
+  **Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
   Viewers see the mode and an **Observe** badge but cannot change it. The page
   counts observing playbooks and notes that their records are only in the API.
@@ -369,7 +385,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists observing playbooks; reload status reports observe switches and an
   incomplete switch list, and the correlation settings label observing
   overrides.
-- **Test playbooks before you save them.** In **Configuration → Playbooks**,
+- **Test playbooks before you save them.** In **Playbooks**,
   Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
   against their draft or the loaded playbooks. The panel shows the winning
   playbook, its rules and why the others didn't win. Operators can test the
@@ -418,7 +434,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   destination ports that the service's allowed UDP or TCP ports in the inventory
   leave out. The dashboard and `prefixdctl` explain a sample refused because none
   are allowed.
-- In **Configuration → Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
+- In **Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
   and move playbooks up or down. The first match wins. Switching between the
   form and YAML keeps unsaved values.
 - **Choose playbooks by detector, customer and attack size.** `match` accepts
@@ -473,7 +489,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Rotate an API token](docs/reference/api.md#rotate-api-token)** with an
   Admin session. The replacement keeps the same scope, source and POP. Save
   its secret when issued and revoke the original after switching clients.
-  The original expiry still applies. In **Administration → API tokens**,
+  The original expiry still applies. In **Settings → Access → API tokens**,
   choose **Rotate** to review the bindings, name and replacement expiry.
   The dialog shows the new secret once and never revokes the original.
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
@@ -599,6 +615,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The prefixd bat is the logo of the dashboard** and its browser icon.
+- **The dashboard has a new look, menu and main page.** The menu at the side
+  has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
+  **Settings**. A click on an empty part of it, or the button in the top bar,
+  folds it to icons; on a phone it opens as a drawer. The main page has two
+  views, **Overview** and **Live**; the browser remembers the last one, and
+  `/?view=live` opens Live directly.
+  - Both views list what needs a person first: rules that are missing in the
+    speaker or not removed, attacks that wait for another detector, and attacks
+    whose rule failed, was refused by a limit, had a conflict or came while
+    automation was paused. If that could not be read, the page says so.
+  - **Overview** has the reported traffic, the attacks, the active rules and
+    the connected routers as numbers, a chart by attack, and a table of rules.
+    **Live** is for a screen on a wall: the traffic across the whole page with a
+    marker for each added rule, a card for each attack, and the rules on a time
+    line.
+  - A click, or `J` and `K`, opens the details of a rule beside the list with
+    everything that its own page shows. `Enter` opens that page and `W`
+    withdraws the rule.
+  - The chart shows the rates that detectors reported. If the loaded reports do
+    not cover the whole time, the chart is shorter and says where it begins. The
+    charts for 24 hours and 7 days and the activity feed are gone from the main
+    page; **History → Reports** has all reports.
+  - One line under the top bar shows the most serious controller warning on
+    every page, and how many more there are. It now also says that automation is
+    paused, who paused it and why, or that the state is unknown. The connection
+    status opens the state of the speaker, routers, database and automation.
+  - Old links keep working. Signal groups are now **Attacks**, events, the audit
+    log and the address history are in **History**, alerting is **Settings →
+    Alerts**, and the running settings, the speaker and its peers are in
+    **Settings → System**.
+- **Clearer forms to add a rule.** **Add rule**, the custom rule and the
+  blackhole say in plain words what will be added, for how long, and what
+  happens to the traffic. **Mitigate now** is now **Add rule**.
+- **Dashboard shortcuts.** `/` opens the search as well as `Ctrl K`, `n` opens
+  the rule form on every page, and `g s` and `g y` open Scrubbers and System.
+  `Ctrl B` is gone; the button at the left of the top bar folds the menu.
+- **The withdrawal dialog names the address and says what withdrawing does.**
+  Its buttons are now **Withdraw rule** and **Keep rule**. Dashboard errors and
+  warnings stay on screen until they are dismissed.
 - **Compose ships rustbgpd 0.89.1.** After a planned speaker restart with
   Graceful Restart on, a removed FlowSpec rule or blackhole no longer stays at a
   slow or reconnecting router until the restart wait ends. prefixd still starts
@@ -813,6 +869,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
+  the sender** when incoming traffic is below a tenth of outgoing traffic in
+  both packets and bits. Check the warning: FastNetMon Community may not
+  report another attack on the host until its ban ends.
+- **The blackhole dialog asks for the address again after Cancel.** It kept both
+  entries, so the next blackhole could be sent without typing the address twice.
+- **The dashboard shows a rule change at once.** After a withdrawal or a message
+  from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially
   fail.** When an amplification step had equal matches, a healthy database
   still answered `202` with a partial-admission warning and rejected one rule

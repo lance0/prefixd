@@ -11900,7 +11900,7 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
                 "203.0.113.90/32",
                 "empty-unban-pop",
                 "alertmanager",
-                false
+                prefixd::db::LiveRules::All
             )
             .await
             .unwrap()

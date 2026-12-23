@@ -283,7 +283,7 @@ it("shows users their own name with the audit ID in the account menu", async () 
   const me = { operator_id: ANN, username: `oidc:${ANN}`, role: "viewer" as const, display_name: "ann" }
   signIn(controller, "credentials", me)
   controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
-  renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+  renderApp(<TimeZoneProvider><UserMenu onShortcuts={() => {}} /></TimeZoneProvider>)
   const trigger = await screen.findByRole("button", { name: "Operator menu for ann" })
 
   // jsdom does not synthesize a native button click from Enter.

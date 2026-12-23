@@ -6,11 +6,12 @@ import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { StatusPill, Tag, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
+import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-session-list"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
-import { useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
+import { useConfigSettings, useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
 import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
@@ -89,6 +90,57 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   )
 }
 
+
+/** The configuration that the controller runs, without its secrets. Loaded when somebody opens it. */
+function RunningSettings() {
+  const { formatTime } = useTimeFormat()
+  const contentId = useId()
+  const [open, setOpen] = useState(false)
+
+  return (
+    <section aria-labelledby={`${contentId}-title`} className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 id={`${contentId}-title`} className="text-sm font-semibold">Running settings</h2>
+        <Button variant="outline" size="sm" aria-expanded={open} aria-controls={contentId} onClick={() => setOpen(!open)}>
+          {open ? "Hide" : "Show"} running settings
+        </Button>
+      </div>
+      <div id={contentId}>{open ? <SettingsText formatTime={formatTime} /> : null}</div>
+    </section>
+  )
+}
+
+function SettingsText({ formatTime }: { formatTime: (value: string) => string }) {
+  const { data, error, mutate } = useConfigSettings()
+
+  if (error) {
+    return (
+      <Card>
+        <ErrorState
+          title="Unable to load settings"
+          detail={apiErrorMessage(error, "The controller keeps its running configuration; retry, or check that it is reachable.")}
+          onRetry={() => { void mutate() }}
+        />
+      </Card>
+    )
+  }
+
+  if (!data) return <Card><LoadingRows label="Loading settings" /></Card>
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+        <CardTitle className="font-mono">prefixd.yaml</CardTitle>
+        <span className="text-xs text-muted-foreground tabular-nums">Loaded {formatTime(data.loaded_at)}</span>
+      </CardHeader>
+      <CardContent>
+        <pre tabIndex={0} aria-label="Running settings" className="max-h-[600px] overflow-auto whitespace-pre-wrap rounded-md bg-muted/50 p-4 font-mono text-xs">
+          {JSON.stringify(data.settings, null, 2)}
+        </pre>
+      </CardContent>
+    </Card>
+  )
+}
 
 const USER_HEADINGS = ["Username", "Role", "Created", "Created by", "Last login"] as const
 const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
@@ -420,6 +472,8 @@ export default function AdminPage() {
                 </Card>
               ) : null}
             </div>
+            {/* The cards above already say when there is no health. */}
+            {health && !healthError ? <BgpSessionStatus /> : null}
           </section>
 
           <section aria-labelledby="points-of-presence" className="space-y-3">
@@ -448,6 +502,8 @@ export default function AdminPage() {
               </Card>
             )}
           </section>
+
+          <RunningSettings />
         </TabsContent>
 
         {/* Safelist Tab */}
@@ -460,7 +516,7 @@ export default function AdminPage() {
             </CardHeader>
             <CardContent className="space-y-4">
               {/* Add new entry */}
-              <div className="flex gap-2">
+              <div className="flex gap-2 max-sm:flex-wrap">
                 <Input
                   aria-label="Safelist prefix"
                   placeholder="Prefix (e.g., 10.0.0.1/32)"
@@ -530,7 +586,7 @@ export default function AdminPage() {
               ) : safelistError ? (
                 <ErrorState title="Unable to load the safelist" detail="Safelist entries still apply; this view could not be refreshed. Retry before adding or removing prefixes." onRetry={() => { void mutateSafelist() }} />
               ) : safelist && safelist.length > 0 ? (
-                <div className="overflow-x-auto">
+                <div className="relative overflow-x-auto">
                   <table className="w-full text-sm">
                     <thead>
                       <tr className="border-b border-border">
@@ -538,7 +594,7 @@ export default function AdminPage() {
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Reason</th>
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added by</th>
                         <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Added ({timeZone})</th>
-                        <th className="w-10"></th>
+                        <th className="w-10"><span className="sr-only">Actions</span></th>
                       </tr>
                     </thead>
                     <tbody>
@@ -686,7 +742,7 @@ export default function AdminPage() {
                 ) : operatorsError ? (
                   <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutateOperators() }} />
                 ) : operators && operators.length > 0 ? (
-                  <div className="overflow-x-auto">
+                  <div className="relative overflow-x-auto">
                     <table className="w-full text-sm" aria-label="Operator accounts">
                       <thead>
                         <tr className="border-b border-border">

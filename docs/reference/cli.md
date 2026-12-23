@@ -353,6 +353,35 @@ BGP session row and shows `unknown` for a peer missing from the map; an older
 controller keeps the previous rows. Status JSON includes the map unchanged
 under `router_sessions`, while `bgp_sessions` stays the raw FSM state map.
 
+### Inventory coverage
+
+```bash
+prefixdctl inventory coverage --prefixes announced.txt
+prefixdctl inventory coverage --prefixes announced.txt --json
+```
+
+Export the prefixes announced at this POP to a file, one IPv4 or IPv6
+network per line. Blank lines and text after `#` are ignored. For example:
+
+```text
+192.0.2.0/24
+2001:db8::/32 # customer networks
+```
+
+The command subtracts all customer prefixes from the announced space using
+[the running inventory](api.md#config-inventory). Two customers can cover a
+network between them. If only `192.0.2.0/25` is covered in the IPv4 example,
+the gap is `192.0.2.128/25`. Adjacent gaps combine where possible, even across
+input lines. This checks address coverage, not detector visibility or whether
+a single customer can authorize a rule for the entire network.
+
+Both formats show the file name and seconds since its last modification.
+Check the export date before acting. `--json` (or `-f json`) returns
+`file`, `age_seconds` and `uncovered` (an array of CIDRs). Exit 0 means
+complete coverage. Gaps produce a report on stdout and exit 1. An empty
+list or malformed input also exits 1, without a report. Errors identify
+the file and, for a bad prefix or host bits set, the line number.
+
 ### Doctor
 
 ```bash
@@ -898,6 +927,7 @@ event ID.
 ### Preview an Event
 
 `events preview` tests one sample ban against the loaded playbooks or a draft.
+An `outgoing_only` sample prints `outgoing only: no destination rule` and exits 1.
 It needs the Operator role or above. `--file` takes the JSON body of
 [`POST /v1/events/preview`](api.md#preview-an-attack-event), or `-` for standard
 input:

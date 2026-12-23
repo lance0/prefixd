@@ -239,11 +239,14 @@ grants anonymous Admin access.
 ```
 
 Supply `source`, `victim_ip` and `vector`. Optional fields are `pps`, `bps`,
+`direction`, `outgoing_pps`, `outgoing_bps`,
 `confidence`, `top_src_ports` and `top_dst_ports`, with the same
 [refused values](#refused-values) as a ban. Omit unknown measurements: zero is a measured
 value. Send at most 256 ports combined, including at most 64 source ports.
 Use a host or a canonical prefix. Don't send an event ID, action, timestamp,
 raw payload, scope or inventory overrides.
+For an [outgoing-only ban](#outgoing-reports), `policy.status` is
+`outgoing_only` and there are no candidate rules, including in a draft.
 
 `policy` names the playbooks to test:
 
@@ -347,14 +350,56 @@ Content-Type: application/json
 | `source` | string | yes | Detector source, for example `fastnetmon`; it must be the source the credential is bound to (see [source binding](#source-binding)) |
 | `victim_ip` | string | yes | IPv4 or IPv6 address under attack, or a canonical CIDR for an opted-in detector prefix event. Stored in canonical form: IPv6 lowercase and zero-compressed, an IPv4-mapped IPv6 host as its IPv4 address. An IPv4-mapped prefix returns 400 |
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
-| `bps` | integer | no | Bits per second, zero or more. See [refused values](#refused-values) |
-| `pps` | integer | no | Packets per second, zero or more |
+| `bps` | integer | no | Incoming bits per second, zero or more. See [refused values](#refused-values) |
+| `pps` | integer | no | Incoming packets per second, zero or more |
+| `direction` | string | no | `incoming` or `outgoing`, on bans and unbans |
+| `outgoing_pps` | integer | no | Outgoing packets per second, zero or more |
+| `outgoing_bps` | integer | no | Outgoing bits per second, zero or more |
 | `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0. With the shipped settings, a first ban without it returns `awaiting_corroboration` with a `reason` and null `mitigation_id` |
 | `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
-| `raw_details` | object | no | Raw detector payload for forensics |
+| `raw_details` | JSON | no | Detector payload for forensics; `_prefixd` is reserved |
+
+#### Outgoing reports
+
+Single events, batches and preview accept `incoming` and `outgoing` in
+any letter case. Other values, including nonstrings, mean no direction.
+A negative or noninteger `outgoing_pps` or `outgoing_bps` counts as missing.
+These fields alone never cause a ban or unban to be rejected.
+
+Single and batch bans use the same test. Only an explicit `outgoing` ban
+with both incoming rates strictly below a tenth of their outgoing counterparts
+returns `202` with status `outgoing_only`, both rate pairs in `reason` and
+no mitigation. Missing measurements, a zero outgoing rate or only one zero
+incoming rate leave the ordinary policy in effect. Two measured incoming
+zeros qualify if both outgoing rates are positive. A pause takes precedence.
+The skipped report creates no group, confirms no other report and extends
+nothing. A matching observing playbook records `not_evaluated` with event
+outcome `outgoing_only`. After the database confirms the insert, prefixd
+sends an `event.outgoing_only` warning, including in dry-run. A lost reply
+can leave a stored event without a warning.
+See [FastNetMon](../how-to/detectors/fastnetmon.md#outgoing-reports).
+
+An outgoing unban by address checks each selected rule separately. It
+leaves the rule active if `last_event_id` names an explicitly incoming
+report from the same source. If another source extended the rule, the
+triggering report decides instead. A renewal while a ban waits keeps the
+previous `last_event_id`. A skipped or paused report changes neither ID.
+Rules that stay active still expire at their TTL.
+
+Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
+An extension between selection and commit invalidates the plan. An exact
+episode resolution uses the episode ID instead of direction. An incoming
+or undirected unban works as before. Each observation uses its own event;
+without that event, the ordinary unban mark applies.
+
+`GET /v1/events` shows the controller's `raw_details._prefixd` object with
+`direction`, `outgoing_pps` and `outgoing_bps` when direction was supplied.
+The controller removes any sender value at that key even without direction.
+Other object members stay in place. With direction, a non-object payload
+is kept under `payload` (null for absent or null). Old rows are not rewritten.
 
 #### Refused values
 
@@ -446,7 +491,9 @@ renew the rule again.
 
 ### Interrupted ban retries
 
-Ban deduplication is per source and external `event_id`. A final outcome or
+Ban deduplication is per source and external `event_id`. An `outgoing_only`
+resend on the original POP returns the original `202` without another alert.
+Otherwise a final outcome or
 any durably admitted mitigation returns `409` on resend. That response adds
 `event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
@@ -1252,6 +1299,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `safelisted` | The destination is safelisted |
 | `no_playbook` | No playbook matched the event, or the matching playbook has no usable step |
 | `not_owned` | The destination is not in the inventory |
+| `outgoing_only` | [Outgoing report](#outgoing-reports) stored without a destination rule |
 | `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its effective source count or confidence threshold at ingestion, with the reason in `outcome_reason` and no mitigation. Final for this event ID; a later event that meets the thresholds has its own outcome |
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
@@ -1891,8 +1939,8 @@ Content-Type: application/json
 ```
 
 Directly create a mitigation with the exact parameters provided, skipping playbook
-evaluation. The dashboard's "Rule" and "Mitigate now" forms post here; "Mitigate
-now" prefills the form from the first playbook for the chosen attack vector that sets
+evaluation. The dashboard's "Add rule" and "Custom rule" forms post here; "Add
+rule" is filled in from the first playbook for the chosen attack vector that sets
 no source, customer, service or size matcher, and posts no event, so the rule is audited under the operator who submitted it.
 
 **Request:**
@@ -3083,6 +3131,9 @@ Accepts FastNetMon's native JSON notify payload. Extracts attack vector from tra
 | `total_incoming_pps` | integer | Total incoming packets per second |
 | `total_incoming_traffic_bits` | integer | Total incoming bits per second |
 | `total_incoming_flows` | integer | Total incoming flow count |
+| `attack_detection_threshold_direction` | string | Trigger direction for host and total-hostgroup reports; unknown or missing means undirected |
+| `total_outgoing_pps` | integer | Total outgoing packets per second |
+| `total_outgoing_traffic_bits` | integer | Total outgoing bits per second |
 
 **Confidence Mapping:**
 
@@ -3889,7 +3940,7 @@ delivery before [revoking the original](#revoke-api-token). A last-use stamp
 does not prove every client switched. A failed rollout can use the old
 credential only while it is valid. Rotating an expired credential does not
 reactivate it. Revoke a compromised credential immediately instead of
-waiting for overlap. In the dashboard, use **Administration → API tokens →
+waiting for overlap. In the dashboard, use **Settings → Access → API tokens →
 Rotate**. See [dashboard cutover](../how-to/deployment.md#create-api-tokens).
 
 | Status | Meaning |
@@ -6025,6 +6076,20 @@ This endpoint is unauthenticated on the API listener, for trusted-network
 scrapes. Default Compose does not publish that listener; nginx and the dashboard
 proxy do not forward metrics. Prometheus scrapes `prefixd:8080` internally.
 See [monitoring access](../how-to/deployment.md#monitoring).
+
+`prefixd_outgoing_only_total` counts newly stored [outgoing-only bans](#outgoing-reports)
+without labels. A resend does not increment it. A lost database reply at
+commit can leave a stored event uncounted; use the events list for the record.
+
+`prefixd_events_not_owned_total{source}` counts bans recorded with outcome
+`not_owned`, not attempts. Resending a completed event ID does not count
+again. A report without an ID can create a new event on every submission.
+A lost database reply when the outcome commits can leave a stored event
+uncounted, so the events list is the full record.
+The controller exports zero at startup for `fastnetmon`,
+`fastnetmon-hostgroup`, `alertmanager` and `other`. All other source names
+share `other`; filter `GET /v1/events?outcome=not_owned` to see the original
+source and destination. The counter resets on restart.
 
 Returns Prometheus text format:
 

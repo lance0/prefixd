@@ -79,8 +79,9 @@ prefixdctl safelist list
 
 ### Automatic Mitigations Are Paused
 
-**Symptoms:** bans answer `202` or `200` with `paused`, the Events page shows
-"Automation paused", or the `PrefixdAutomationPaused` alert fires.
+**Symptoms:** bans answer `202` or `200` with `paused`, the dashboard shows
+"Automation is paused" above every page, or the `PrefixdAutomationPaused` alert
+fires.
 
 An Admin paused automatic mitigations at this POP. Detector bans are recorded and
 create or extend nothing. Unbans, expiry, reconciliation and manual actions

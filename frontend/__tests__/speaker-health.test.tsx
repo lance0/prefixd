@@ -9,6 +9,9 @@ import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, u
 
 const controller = useFakeController()
 
+/** The System page has the same peers in its status line. */
+const peerCard = () => within(screen.getByText("BGP peers").closest<HTMLElement>("[data-slot='card']")!)
+
 /** What /v1/health/detail answers; undefined keeps the first poll in flight. */
 let served: HealthResponse | undefined
 
@@ -163,7 +166,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     if (reader === false) expect(annotation).toBeInTheDocument()
     else expect(annotation).not.toBeInTheDocument()
     expect(screen.getByText("router")).toBeInTheDocument()
-    expect(screen.getByText("established")).toBeInTheDocument()
+    expect(peerCard().getByText("established")).toBeInTheDocument()
   })
 
   it("labels version and uptime as controller data, with backend and session counts separate", async () => {
@@ -263,18 +266,18 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     ] as const
 
     for (const [text, count] of visible) {
-      expect(screen.getAllByText(text)).toHaveLength(count)
+      expect(peerCard().getAllByText(text)).toHaveLength(count)
     }
 
-    expect(screen.getByText("edge max")).toBeInTheDocument()
-    expect(screen.getAllByText("FSM established")).toHaveLength(8)
-    expect(screen.getAllByText("established")).toHaveLength(2)
+    expect(peerCard().getByText("edge max")).toBeInTheDocument()
+    expect(peerCard().getAllByText("FSM established")).toHaveLength(8)
+    expect(peerCard().getAllByText("established")).toHaveLength(2)
 
-    for (const healthy of screen.getAllByText("established")) {
+    for (const healthy of peerCard().getAllByText("established")) {
       expect(healthy).toHaveAttribute("data-tone", "success")
     }
 
-    expect(screen.queryByText(/operator_disabled|config_admin_down|max_prefix_latched|session_crash_latched|pfx_ct|admin_disabled/)).not.toBeInTheDocument()
+    expect(peerCard().queryByText(/operator_disabled|config_admin_down|max_prefix_latched|session_crash_latched|pfx_ct|admin_disabled/)).not.toBeInTheDocument()
   })
 
   it("shows disabled, GoBGP and held peer reasons on the overview without a healthy pill", async () => {
@@ -346,7 +349,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(screen.queryByLabelText("Peer administrative state")).not.toBeInTheDocument()
     view.unmount()
     await show(<AdminPage />)
-    expect(screen.getByText("established")).toHaveAttribute("data-tone", "success")
+    expect(peerCard().getByText("established")).toHaveAttribute("data-tone", "success")
   })
 
   it("shows a peer missing from a present admin_state map as unknown, never healthy", async () => {
@@ -359,10 +362,10 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(screen.getByLabelText("Peer administrative state")).toHaveTextContent("Admin state unknown")
     view.unmount()
     await show(<AdminPage />)
-    expect(screen.getByText("Admin state unknown")).toBeInTheDocument()
-    expect(screen.getByText("FSM established")).toBeInTheDocument()
+    expect(peerCard().getByText("Admin state unknown")).toBeInTheDocument()
+    expect(peerCard().getByText("FSM established")).toBeInTheDocument()
     // The healthy FSM pill reads exactly "established"; a held peer shows the FSM as a tag.
-    expect(screen.queryByText("established")).not.toBeInTheDocument()
+    expect(peerCard().queryByText("established")).not.toBeInTheDocument()
   })
 
   it("keeps an observed empty roster without admin notices", async () => {
@@ -393,7 +396,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(screen.getByText("Max-prefix latched")).toBeInTheDocument()
     expect(screen.getByText("Held down after reaching the maximum-prefix limit.")).toBeInTheDocument()
     // The healthy FSM pill reads exactly "established"; a held peer shows the FSM as a tag.
-    expect(screen.queryByText("established")).not.toBeInTheDocument()
+    expect(peerCard().queryByText("established")).not.toBeInTheDocument()
     expect(screen.queryByText("max_prefix_latched")).not.toBeInTheDocument()
   })
 
@@ -560,11 +563,11 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
   it.each(["stale", "error"])("hides Admin established badges for %s cached health", async (state) => {
     observed()
     const view = await show(<AdminPage />)
-    expect(screen.getByText("established")).toBeInTheDocument()
+    expect(peerCard().getByText("established")).toBeInTheDocument()
 
     if (state === "stale") ageSnapshot(view, <AdminPage />)
     else await failNextPoll(view)
-    expect(screen.queryByText("established")).not.toBeInTheDocument()
+    expect(peerCard().queryByText("established")).not.toBeInTheDocument()
     expect(screen.queryByText("router")).not.toBeInTheDocument()
   })
 

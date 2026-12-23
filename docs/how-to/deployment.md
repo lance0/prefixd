@@ -187,7 +187,7 @@ prefixdctl operators list
 Usernames match `^[A-Za-z0-9_-]{1,64}$`.
 
 An Admin signed in to the dashboard can also create and delete accounts and set
-passwords under **Administration → Users**. In `none` mode that tab is read-only.
+passwords under **Settings → Access**. In `none` mode that tab is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
 
@@ -209,7 +209,7 @@ See [API tokens](../reference/cli.md#api-tokens) for listing, revocation and
 rotation.
 
 An Admin signed in to the dashboard can manage tokens under
-**Administration → API tokens**: the table shows each token's scope, bound
+**Settings → Access → API tokens**: the table shows each token's scope, bound
 source, POP, creator, creation, last use, expiry and revocation, and can be
 filtered by creator. Times use the display timezone. A state label marks each
 token:
@@ -325,24 +325,25 @@ Next.js by itself cannot upgrade this connection: this includes `bun run dev`,
 `PREFIXD_API` configures the server-side HTTP API proxy, not a browser WebSocket
 destination. Setting it does not add a feed upgrade route to Next.js.
 
-The top bar combines the feed with the age of the last successful API
+The status at the right of the top bar combines the feed with the age of the last successful API
 response, measured from browser receipt:
 
 | Status | Meaning |
 | --- | --- |
 | **Connecting** | No API response yet, for up to 15 seconds after the page opens. |
-| **Live** | The feed is connected and an API response arrived within 15 seconds. |
-| **Polling (Ns ago)** | The feed is unavailable and an API response arrived within 15 seconds. |
-| **Stale (Ns ago)** | No API response for more than 15 seconds, for example while requests hang. |
-| **Offline (Ns ago)** | No API response for more than 15 seconds and the latest request failed. |
+| **Connected** | The feed is connected and an API response arrived within 15 seconds. |
+| **Polling** | The feed is unavailable and an API response arrived within 15 seconds. |
+| **Stale** | No API response for more than 15 seconds, for example while requests hang. |
+| **No answer** | No API response for more than 15 seconds and the latest request failed. |
 
-While the status is **Stale** or **Offline**, every dashboard page also shows
+While the status is **Stale** or **No answer**, every dashboard page also shows
 a notice with the time of the last update, because lists, counts and expiry
-times on screen have not refreshed. A connected feed never shows **Live** over
+times on screen have not refreshed. A connected feed never shows **Connected** over
 failing requests for more than 15 seconds: a failure after a recent success
-keeps the current status until that success is 15 seconds old, so **Live** and
-**Polling** do not prove that the latest request succeeded. Focus or hover the status for the feed requirements and
-fallback details. Failed handshakes, including ones pending
+keeps the current status until that success is 15 seconds old, so **Connected** and
+**Polling** do not prove that the latest request succeeded. Select the status for the time of the last update, the
+state of the speaker, routers, database and automation, and the feed
+requirements. Failed handshakes, including ones pending
 for 10 seconds, switch to polling while the feed keeps retrying, at most 30
 seconds apart, for as long as the page is open. A hidden tab does not reconnect;
 returning to it starts another attempt. Network and authentication
@@ -674,18 +675,35 @@ We publish configuration to paste only for a router we have tested. See [Router 
 
 ### Docker (Included)
 
-The `docker-compose.yml` includes PostgreSQL:
+`scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`) selects PostgreSQL
+18 on a fresh project. For manual setup, put `PREFIXD_POSTGRES_MAJOR=18` in
+`.env` before starting. Without that line Compose selects 16, including for
+a password-only manual setup. Keep the line with the project, not in your shell.
 
-```yaml
-postgres:
-  image: postgres:16-alpine
-  environment:
-    POSTGRES_DB: prefixd
-    POSTGRES_USER: prefixd
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
-  volumes:
-    - postgres-data:/var/lib/postgresql/data
-```
+| Major | Named volume | Data directory |
+| --- | --- | --- |
+| 16 | `postgres-data` | `/var/lib/postgresql/data` |
+| 18 | `postgres18-data` | `/var/lib/postgresql/18/docker` |
+
+18 mounts the parent `/var/lib/postgresql`. Both versions also inspect the
+volumes read-only before startup. Keep `docker-compose.postgres.yml` and
+`scripts/postgres-guard.sh` with `docker-compose.yml`. The templates pin
+both images so checkout updates bring minor fixes without changing majors.
+16 stays supported through its [last upstream release](https://www.postgresql.org/support/versioning/)
+on November 9, 2028. [Move an existing 16 database](upgrading.md#postgresql-16-to-18)
+before then. Changing the selector alone does not transfer data.
+
+Existing clusters can keep their bind mounts and `PGDATA`. Only mounts at or
+below `/var/lib/postgresql` or the configured `PGDATA` count as PostgreSQL
+storage; an init script, certificate or configuration file does not. If an
+override changes PostgreSQL storage, bootstrap requires the password in `.env`
+and leaves an absent major selector unset (16). For a new installation with
+custom storage, choose the major explicitly and mount the **same directory twice**: for
+16, at `/var/lib/postgresql/data` and read-only at `/pg16`; for 18, at
+`/var/lib/postgresql` and read-only at `/pg18`. Keep the opposite major's
+read-only mount, too. Use the default `PGDATA` and no nested mounts during
+initialization or restore. Keep both read-only views pointed at the real
+storage before switching majors so the guard can see the other cluster.
 
 There is no default password: Compose refuses to start until `.env` sets
 `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`)
@@ -1358,6 +1376,7 @@ scrape_configs:
 |--------|-------------|
 | `prefixd_mitigations_active` | Active mitigations |
 | `prefixd_events_ingested_total` | Events received |
+| `prefixd_events_not_owned_total{source}` | Stored bans outside customer inventory |
 | `prefixd_announcements_total` | FlowSpec announcements |
 | `prefixd_bgp_session_up` | BGP session status |
 | `prefixd_guardrail_rejections_total` | Rejected events |

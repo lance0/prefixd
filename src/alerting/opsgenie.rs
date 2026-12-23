@@ -234,7 +234,12 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
     });
 
     serde_json::json!({
-        "message": format!("{}: {}", alert.title, alert.message),
+        // The message is limited to 130 characters. Keep the full report in description.
+        "message": if alert.event_type == AlertEventType::OutgoingOnly {
+            format!("{}: {}", alert.title, alert.victim_ip.as_deref().unwrap_or_default())
+        } else {
+            format!("{}: {}", alert.title, alert.message)
+        },
         "alias": alias(alert),
         "description": alert.message,
         "source": alert.source,

@@ -960,8 +960,9 @@ impl Repository {
             INSERT INTO events (
                 event_id, external_event_id, source, event_timestamp, ingested_at,
                 victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop,
+                schema_version, outcome, outcome_reason
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21)
             "#,
         )
         .bind(event.event_id)
@@ -983,6 +984,8 @@ impl Repository {
         .bind(unban.map(|(_, targets, _)| targets))
         .bind(unban.map(|(_, _, deferred)| deferred))
         .bind(&event.ban_admission_pop)
+        .bind((event.outcome.outcome != crate::domain::EventOutcome::NotRecorded).then(|| event.outcome.outcome.as_str()))
+        .bind(&event.outcome.outcome_reason)
         .execute(connection)
         .await?;
         Ok(())
@@ -2903,7 +2906,11 @@ impl RepositoryTrait for Repository {
                        AND result = 'would_apply' AND unban_reported_at IS NULL
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
-                       AND ($6::text IS NULL OR external_event_id = $6)",
+                       AND ($6::text IS NULL OR external_event_id = $6)
+                       AND (NOT $7 OR NOT EXISTS (
+                           SELECT 1 FROM events e WHERE e.event_id = observed_rules.event_id
+                             AND e.schema_version = 2
+                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'))",
                 )
                 .bind(&unban.pop)
                 .bind(&unban.source)
@@ -2911,6 +2918,7 @@ impl RepositoryTrait for Repository {
                 .bind(unban.at)
                 .bind(unban.vectors())
                 .bind(&unban.episode)
+                .bind(unban.outgoing)
                 .execute(&mut *tx)
                 .await?;
                 Ok(())
@@ -4005,7 +4013,7 @@ impl RepositoryTrait for Repository {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        resolvable: bool,
+        selection: super::LiveRules,
     ) -> Result<Vec<Mitigation>> {
         self.read_phase("list_live_by_victim_and_source", async |db| {
             let mut connection = db.bounded_read_connection().await?;
@@ -4022,12 +4030,17 @@ impl RepositoryTrait for Repository {
                    m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision
             FROM mitigations m
             JOIN events e ON e.event_id = m.triggering_event_id
+            LEFT JOIN events l ON ($5 OR $6) AND l.event_id = m.last_event_id AND l.source = $3
             WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
               AND m.pop = $2 AND e.source = $3
               AND m.status IN ('active', 'escalated')
-              AND (NOT $5 OR EXISTS (
-                  SELECT 1 FROM events l
-                  WHERE l.event_id = m.last_event_id AND l.source = $3
+              -- Fall back to the triggering report only for a different writer,
+              -- not for an undirected report from this source.
+              AND (NOT $6 OR (CASE WHEN l.event_id IS NULL
+                  THEN e.schema_version = 2 AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'
+                  ELSE l.schema_version = 2 AND l.raw_details #>> '{_prefixd,direction}' = 'incoming'
+                  END) IS NOT TRUE)
+              AND (NOT $5 OR (l.event_id IS NOT NULL
                     AND (l.vector IN ('unknown', m.vector)
                       OR (l.vector IN ('udp_flood', 'udp_amplification')
                         AND m.vector IN ('udp_flood', 'udp_amplification')))
@@ -4043,7 +4056,8 @@ impl RepositoryTrait for Repository {
             .bind(pop)
             .bind(source)
             .bind(crate::domain::victim_lookup_keys(victim_ip))
-            .bind(resolvable)
+            .bind(selection == super::LiveRules::Resolvable)
+            .bind(selection == super::LiveRules::OutgoingUnban)
             .fetch_all(&mut *connection)
             .await?;
             rows.into_iter().map(Mitigation::from_row).collect()
@@ -6646,6 +6660,9 @@ mod unban_plan_under_lock {
     fn unban(source: &str, victim: &str) -> AttackEvent {
         AttackEvent::from_input(AttackEventInput {
             event_id: Some(format!("unban-{}", Uuid::new_v4())),
+            direction: None,
+            outgoing_pps: None,
+            outgoing_bps: None,
             timestamp: micros(Utc::now()),
             source: source.into(),
             victim_ip: victim.into(),

@@ -13,6 +13,11 @@
 #   COMPOSE_PROFILES=PROFILE, so plain `docker compose` commands, `down`
 #   included, act on the controller and speaker too. It keeps a matching value
 #   and refuses a different one: a deployment runs one speaker profile.
+#   It checks both PostgreSQL volume names even when it keeps a password: an
+#   existing database keeps whatever PREFIXD_POSTGRES_MAJOR .env selects (with
+#   none set, Compose keeps PostgreSQL 16), while a fresh project with no
+#   selector records PREFIXD_POSTGRES_MAJOR=18. It preserves an explicit valid
+#   selector and refuses an empty, invalid, duplicate or shell-exported one.
 #
 # Both modes refuse a .env with a quote left open on its line (a multiline
 # value), and require `docker compose config --services` to select the
@@ -138,6 +143,24 @@ read_recorded_profile() {
     recorded=$value
 }
 
+# Sets $selected_major to the PostgreSQL major .env selects, or to nothing when
+# no line sets it (Compose defaults to 16); dies on an empty or invalid value,
+# and on a shell value that would override .env for every Compose command.
+read_selected_major() {
+    [[ -z "${PREFIXD_POSTGRES_MAJOR+set}" ]] ||
+        die "PREFIXD_POSTGRES_MAJOR is set in your environment, and it overrides .env for every Compose command; run 'unset PREFIXD_POSTGRES_MAJOR', rerun this, and keep it unset for later Compose commands"
+    read_env PREFIXD_POSTGRES_MAJOR
+    selected_major=
+    [[ -n "$found" ]] || return 0
+    [[ -n "$value" ]] ||
+        die "PREFIXD_POSTGRES_MAJOR in $env_file is empty; set it to 16 or 18, or delete the line"
+    case "$value" in
+        16 | 18) ;;
+        *) die "PREFIXD_POSTGRES_MAJOR in $env_file is '$value', not 16 or 18; set it to exactly 16 or 18" ;;
+    esac
+    selected_major=$value
+}
+
 # Dies unless Compose itself, given no --profile and no shell COMPOSE_PROFILES,
 # selects the controller and speaker of $profile from .env, or from the file
 # named by `--env-file FILE` in $@. The line reading above is not a full .env
@@ -172,6 +195,25 @@ write_env() {
     env_temporary=
 }
 
+# Labels cannot identify a bind mount or external volume. Compare only storage
+# mounts (at or below /var/lib/postgresql) and the volume definitions they use.
+# Init scripts, certificates and other unrelated mounts are ignored. Compare
+# with the shipped 16 layout, not the selector in .env. Never print the model.
+postgres_storage() {
+    POSTGRES_PASSWORD=unused PREFIXD_POSTGRES_MAJOR=16 docker compose config --format yaml postgres |
+        awk '
+            /^      PGDATA:/ { print; seen = 1 }
+            /^      - type:/ { mount = $0; next }
+            /^        source:/ { mount = mount "\n" $0; volume = $2 ":" }
+            /^        target: \/var\/lib\/postgresql(\/|$)/ { print mount; print; used[volume]; seen = 1 }
+            /^volumes:$/ { definitions = 1; next }
+            /^[^ ]/ { definitions = 0 }
+            definitions && /^  [^ ]/ { keep = $1 in used }
+            definitions && keep { print }
+            END { if (!seen) exit 1 }
+        '
+}
+
 if [[ "$mode" == env ]]; then
     # The shell environment beats .env for every Compose command, so an
     # exported value would initialize PostgreSQL with a password .env lacks.
@@ -188,8 +230,10 @@ if [[ "$mode" == env ]]; then
     fi
     env_temporary=
     trap 'rm -f "$env_temporary"; rmdir "$env_lock"' EXIT
-    # Check the profile before writing anything, so a refusal changes nothing.
+    # Check the profile and selector before writing anything, so a refusal
+    # changes nothing.
     read_recorded_profile
+    read_selected_major
     additions=()
     read_env POSTGRES_PASSWORD
     if [[ -n "$found" ]]; then
@@ -203,24 +247,58 @@ if [[ "$mode" == env ]]; then
         esac
         kept_password=1
     else
-        # A database created earlier keeps its password; a new one would lock the
-        # controller out of it. Compose needs some value only to name the project.
-        project=$(POSTGRES_PASSWORD=unused docker compose config --format yaml | sed -n '1s/^name: //p') ||
-            die "cannot read the Compose project name; check that Docker runs and that you may use it"
-        [[ -n "$project" ]] || die "cannot read the Compose project name"
-        # A failed listing is not an empty one: it must never lead to a new password.
-        volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project" \
-            --filter label=com.docker.compose.volume=postgres-data) ||
+        kept_password=
+    fi
+    # A database created earlier keeps its password and may live on either the
+    # PostgreSQL 16 or 18 volume, so resolve both even when .env has a password.
+    # Compose needs some password only to render the project name.
+    project=$(POSTGRES_PASSWORD=unused docker compose config --format yaml | sed -n '1s/^name: //p') ||
+        die "cannot read the Compose project name; check that Docker runs and that you may use it"
+    [[ -n "$project" ]] || die "cannot read the Compose project name"
+    existing_volumes=()
+    for volume in postgres-data postgres18-data; do
+        # A failed listing is not an empty one: it must never lead to a new
+        # password or a selector that pretends the project is fresh.
+        names=$(docker volume ls -q --filter "label=com.docker.compose.project=$project" \
+            --filter "label=com.docker.compose.volume=$volume") ||
             die "cannot list Docker volumes, so cannot tell whether a database already exists; check that Docker runs and that you may use it, then rerun"
-        if [[ -n "$volumes" ]]; then
-            die "Compose project $project already has a PostgreSQL volume, created with an earlier password. Set POSTGRES_PASSWORD in $env_file to that password (prefixd_secret if it was never set) instead"
+        [[ -n "$names" ]] || continue
+        if [[ "$names" == *$'\n'* ]]; then
+            die "Docker returned multiple volumes for Compose project $project volume $volume: ${names//$'\n'/, }. Refusing to guess which storage belongs to this project; check the volume's Compose labels"
         fi
+        existing_volumes+=("$volume")
+    done
+    if ((${#existing_volumes[@]} == 0)); then
+        storage=$(postgres_storage) || die "cannot read the PostgreSQL storage configuration"
+        expected=$(
+            printf '%s\n' \
+                '      - type: volume' \
+                '        source: postgres-data' \
+                '        target: /var/lib/postgresql/data' \
+                '  postgres-data:' \
+                "    name: ${project}_postgres-data"
+        )
+        if [[ "$storage" != "$expected" ]]; then
+            [[ -n "$kept_password" ]] ||
+                die "custom PostgreSQL storage may already contain a database; set POSTGRES_PASSWORD in $env_file to its password before rerunning"
+            existing_volumes+=("custom storage")
+        fi
+    fi
+    if ((${#existing_volumes[@]})); then
+        if [[ -z "$kept_password" ]]; then
+            die "Compose project $project already has a PostgreSQL volume (${existing_volumes[*]}), created with an earlier password. Set POSTGRES_PASSWORD in $env_file to that password (prefixd_secret if it was never set) instead"
+        fi
+    elif [[ -z "$kept_password" ]]; then
         password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
         [[ ${#password} -eq 64 ]] || die "could not read 32 random bytes"
         additions+=("POSTGRES_PASSWORD=$password")
-        kept_password=
     fi
     [[ -n "$recorded" ]] || additions+=("COMPOSE_PROFILES=$profile")
+    recorded_major=
+    if [[ -z "$selected_major" && ${#existing_volumes[@]} -eq 0 ]]; then
+        recorded_major=18
+        additions+=("PREFIXD_POSTGRES_MAJOR=18")
+    fi
     if ((${#additions[@]})); then
         write_env
     else
@@ -237,6 +315,13 @@ if [[ "$mode" == env ]]; then
     else
         echo "Recorded COMPOSE_PROFILES=$profile in $env_file, so plain docker compose commands, down included, also cover the controller and speaker."
     fi
+    if [[ -n "$recorded_major" ]]; then
+        echo "Recorded PREFIXD_POSTGRES_MAJOR=18 in $env_file for a new PostgreSQL 18 database."
+    elif [[ -n "$selected_major" ]]; then
+        echo "Kept PREFIXD_POSTGRES_MAJOR=$selected_major in $env_file."
+    else
+        echo "Left PREFIXD_POSTGRES_MAJOR unset in $env_file so the existing database keeps PostgreSQL 16."
+    fi
     exit 0
 fi
 
@@ -245,6 +330,7 @@ fi
 read_recorded_profile
 [[ -n "$recorded" ]] ||
     die "$env_file does not record the speaker profile, so plain docker compose commands, down included, would miss the controller and speaker. Run 'scripts/compose-bootstrap.sh env $profile', which keeps the password .env sets, or add the line COMPOSE_PROFILES=$profile to $env_file; then rerun this"
+read_selected_major
 confirm_compose_profile
 
 service="prefixd-$mode"

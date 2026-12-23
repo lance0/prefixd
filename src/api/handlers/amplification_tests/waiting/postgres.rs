@@ -379,7 +379,7 @@ async fn the_last_event_must_be_from_the_same_source() {
     let pop = &state.settings.pop;
     let live = state
         .repo
-        .list_live_by_victim_and_source(VICTIM, pop, "a", false)
+        .list_live_by_victim_and_source(VICTIM, pop, "a", crate::db::LiveRules::All)
         .await
         .unwrap();
     assert_eq!(live.len(), 1);
@@ -423,7 +423,7 @@ async fn sql_and_unbans_agree_on_every_vector_pair() {
             let pop = &state.settings.pop;
             let live = state
                 .repo
-                .list_live_by_victim_and_source(VICTIM, pop, "a", true)
+                .list_live_by_victim_and_source(VICTIM, pop, "a", crate::db::LiveRules::Resolvable)
                 .await
                 .unwrap();
             assert_eq!(live.len() == 1, last.unban_selects(rule), "{last} {rule}");
@@ -447,7 +447,7 @@ async fn the_candidate_read_ends_with_the_budget() {
     let repo = Arc::new(Repository::new(pool.clone()))
         .for_lifecycle(budget)
         .unwrap();
-    let read = repo.list_live_by_victim_and_source(VICTIM, "pop", "a", false);
+    let read = repo.list_live_by_victim_and_source(VICTIM, "pop", "a", crate::db::LiveRules::All);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), read)
         .await
         .expect("the read is bounded");

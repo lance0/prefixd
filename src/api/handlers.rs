@@ -1432,7 +1432,7 @@ pub(crate) async fn handle_unban(
 
 pub(crate) enum UnbanSelection {
     Victim,
-    /// Native Alertmanager resolves only the firing that last changed a rule.
+    /// Resolve only the exact episode that last changed a rule.
     Episode,
 }
 
@@ -1493,6 +1493,7 @@ pub(crate) async fn handle_unban_with_selection(
         owners,
         refusal,
         now,
+        outgoing,
     } = match plan {
         UnbanDecision::Replay(replay) => {
             return answer_unban_replay(&state, replay, &turn).await;
@@ -1522,6 +1523,7 @@ pub(crate) async fn handle_unban_with_selection(
                         victim_ip: event.victim_ip,
                         vector,
                         episode: event.external_event_id.filter(|_| episode),
+                        outgoing,
                         at: now,
                     });
             }
@@ -1638,6 +1640,7 @@ struct UnbanReplayPlan {
 
 /// A new unban's complete decision, read but not yet written.
 struct UnbanPlan {
+    outgoing: bool,
     event: AttackEvent,
     prepared: Vec<crate::domain::PreparedDetectorWithdrawal>,
     deferrals: Vec<crate::domain::PreparedDetectorDeferral>,
@@ -1778,8 +1781,15 @@ async fn plan_unban(
     // whole victim, as the FastNetMon unbans, which carry no reliable attack
     // details, need.
     let vector = input.vector;
+    let outgoing = matches!(selection, UnbanSelection::Victim)
+        && input.direction == Some(crate::domain::Direction::Outgoing);
+    let filter = if outgoing {
+        crate::db::LiveRules::OutgoingUnban
+    } else {
+        crate::db::LiveRules::All
+    };
     let mitigations: Vec<_> = repo
-        .list_live_by_victim_and_source(victim, pop, grant.source(), false)
+        .list_live_by_victim_and_source(victim, pop, grant.source(), filter)
         .await?
         .into_iter()
         .filter(|mitigation| match selection {
@@ -1861,6 +1871,7 @@ async fn plan_unban(
         }
     }
     Ok(UnbanDecision::Plan(Box::new(UnbanPlan {
+        outgoing,
         event,
         prepared,
         deferrals,
@@ -2227,7 +2238,11 @@ async fn handle_ban_with_adapter(
                     reason.push_str(&format!("; the renewal of {id} is unconfirmed"));
                 }
             }
-            record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await;
+            if record_event_outcome(repo.as_ref(), event.event_id, record, &turn).await
+                && record.outcome == EventOutcome::NotOwned
+            {
+                crate::observability::metrics::count_not_owned(&event.source);
+            }
         }
     }
     drop(mitigation_guard);
@@ -2250,7 +2265,11 @@ async fn handle_ban_with_adapter(
     // decision to do nothing, read in a turn that ended is not this controller's
     // to give: the detector resends it to the active one.
     let undecided = match &result {
-        Ok((_, Json(response))) => response.mitigation_ids.is_empty() && !trace.paused,
+        Ok((_, Json(response))) => {
+            response.mitigation_ids.is_empty()
+                && !trace.paused
+                && response.status != "outgoing_only"
+        }
         Err(AppError(error)) => {
             trace.retired.is_none()
                 && (EventOutcome::of_refusal(error).is_some() || trace.refusal.is_some())
@@ -2480,9 +2499,9 @@ async fn record_event_outcome(
     event_id: Uuid,
     record: &EventOutcomeRecord,
     turn: &Turn,
-) {
+) -> bool {
     if turn.ensure().is_err() {
-        return;
+        return false;
     }
     if let Err(error) = repo
         .record_event_outcome(event_id, record, Some(turn.held()))
@@ -2494,7 +2513,9 @@ async fn record_event_outcome(
             %error,
             "failed to record event outcome"
         );
+        return false;
     }
+    true
 }
 
 /// Commit this ban as `paused` and answer it. A failure leaves the answer
@@ -2526,6 +2547,17 @@ async fn finish_paused_ban(
             None,
         )),
     ))
+}
+
+fn outgoing_answer(event: AttackEvent) -> (StatusCode, Json<EventResponse>) {
+    let mut response = EventResponse::new(
+        event.event_id,
+        event.external_event_id,
+        "outgoing_only",
+        None,
+    );
+    response.reason = event.outcome.outcome_reason;
+    (StatusCode::ACCEPTED, Json(response))
 }
 
 async fn admit_ban(
@@ -2567,7 +2599,7 @@ async fn admit_ban(
         .await
         .map_err(AppError)?;
     let retry = previous.is_some();
-    let event = if let Some(event) = previous {
+    let mut event = if let Some(event) = previous {
         if event
             .ban_admission_pop
             .as_deref()
@@ -2577,6 +2609,9 @@ async fn admit_ban(
                 ConflictCause::WrongPop,
                 "ban event belongs to another POP; retry on its original POP or use a new event ID for a separate admission",
             )));
+        }
+        if event.outcome.outcome == EventOutcome::OutgoingOnly {
+            return Ok(outgoing_answer(event));
         }
         if !matches!(
             event.outcome.outcome,
@@ -2649,6 +2684,34 @@ async fn admit_ban(
         let now = state.clock.now();
         Observing::begin(reserved, &event, context.as_ref(), correlation_config, now)
     });
+    if !retry && let Some(reason) = event.outgoing_only() {
+        if state.is_shutting_down() {
+            return Err(AppError(PrefixdError::ShuttingDown));
+        }
+        event.outcome = EventOutcomeRecord::new(EventOutcome::OutgoingOnly, Some(reason), vec![]);
+        repo.insert_event_fenced(&event, Some(turn.held()))
+            .await
+            .map_err(AppError)?;
+        crate::observability::metrics::OUTGOING_ONLY.inc();
+        crate::observability::metrics::EVENTS_INGESTED
+            .with_label_values(&[&event.source, &event.vector])
+            .inc();
+        state
+            .alerting
+            .read()
+            .await
+            .notify(crate::alerting::Alert::outgoing_only(
+                &event,
+                event.outcome.outcome_reason.as_deref().unwrap(),
+            ));
+        // The insert already committed the final outcome. Only observation remains.
+        trace.outcome = Some(EventOutcomeRecord::new(
+            EventOutcome::OutgoingOnly,
+            None,
+            vec![],
+        ));
+        return Ok(outgoing_answer(event));
+    }
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
     turn.ensure().map_err(AppError)?;
@@ -3915,8 +3978,13 @@ async fn live_rules(
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
 ) -> crate::error::Result<Vec<Mitigation>> {
-    repo.list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
-        .await
+    repo.list_live_by_victim_and_source(
+        &event.victim_ip,
+        &state.settings.pop,
+        &event.source,
+        crate::db::LiveRules::Resolvable,
+    )
+    .await
 }
 
 /// While the selected playbook waits for corroboration or after its rule was
@@ -4241,7 +4309,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
@@ -7599,6 +7667,27 @@ mod tests {
                 "confidence": 0.9,
                 "raw_details": {"raw": "incoming udp traffic: 900 mbps", "direction": "incoming", "original_action": "ban"},
             })
+        }
+
+        #[tokio::test]
+        async fn outgoing_only_skips_blackhole_but_a_reply_per_packet_does_not() {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let state = detector_state(OperationMode::DryRun, repo.clone(), speaker.clone()).await;
+            let app = crate::api::create_test_router(state);
+            for (pps, expected) in [(300, "outgoing_only"), (200000, "accepted")] {
+                let mut event = fastnetmon_ban("fastnetmon", "203.0.113.10");
+                event["direction"] = json!("outgoing");
+                event["pps"] = json!(pps);
+                event["bps"] = json!(300000);
+                event["outgoing_pps"] = json!(200000);
+                event["outgoing_bps"] = json!(200000000);
+                let (status, body) = send(&app, "/v1/events", None, event).await;
+                assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+                assert_eq!(body["status"], expected);
+            }
+            assert_eq!(repo.count_active_global().await.unwrap(), 1);
+            assert_eq!(speaker.adds.load(SeqCst), 0);
         }
 
         /// The discard-based FlowSpec lease fixtures observe UDP destination port 53.

@@ -759,7 +759,7 @@ describe("switching to observe", () => {
     await startSwitch(loaded, () => json({ ...loaded, observe_switches: [report] }))
     const dialog = await screen.findByRole("dialog")
     expect(dialog).toHaveAccessibleName(`Switch "${longName}" to observe?`)
-    expect(within(dialog).getByRole("heading", { name: `Switch "${longName}" to observe?` }).className).toContain("[overflow-wrap:anywhere]")
+    expect(within(dialog).getByRole("heading", { name: `Switch "${longName}" to observe?` })).toHaveClass("wrap-anywhere")
     expect(within(dialog).getByText("100 active rules recorded under this name.")).toBeVisible()
     expect(within(dialog).getByRole("region", { name: "Switch details" })).toHaveAttribute("tabindex", "0")
     const details = within(dialog).getByRole("region", { name: "Switch details" })

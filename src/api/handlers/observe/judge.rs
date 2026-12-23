@@ -183,6 +183,11 @@ fn judge_playbook(
         observation_id: Uuid::new_v4(),
         ..blank.clone()
     };
+    if ban.outcome == EventOutcome::OutgoingOnly {
+        let mut skipped = row();
+        skipped.reason = Some("outgoing_only: no destination rule".into());
+        return vec![skipped];
+    }
     const STALE: Stopped = Stopped::Unknown(
         "recording was more than 10 seconds behind, so live rules and quotas were not compared",
     );

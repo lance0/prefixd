@@ -2,9 +2,9 @@
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react"
 import useSWR, { useSWRConfig, type Arguments } from "swr"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
-import { getNotificationPreferences, type NotificationPreferences } from "@/lib/api"
+import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 
@@ -104,10 +104,10 @@ function isLiveKey(key: Arguments): boolean {
 
   return k !== null && (
     k.startsWith("mitigations") ||
+    k === "live-rules" ||
     k.startsWith("events") ||
     k.startsWith("scrubber-") ||
     k === "stats" ||
-    k === "dashboard" ||
     k === "health-detail" ||
     k.startsWith("signal-groups")
   )
@@ -157,6 +157,12 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
     }
 
     setConnectionState(reconnectAttemptsRef.current === 0 ? "connecting" : "polling")
+
+    const refresh = (matches: (key: Arguments) => boolean) => {
+      // A list that is still on its way can be from before the change that the feed reports.
+      invalidateMitigationRequestCache()
+      void mutate(matches)
+    }
 
     // Browsers report a refused upgrade (401 included) exactly like an outage, so every failure
     // retries. An ended session stops here by unmounting: the next poll gets the coded 401 and
@@ -217,7 +223,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
         // Missed frames are gone: this updates the data and raises no toasts.
         if (gapRef.current) {
           gapRef.current = false
-          void mutate(isLiveKey)
+          refresh(isLiveKey)
         }
       }
 
@@ -233,7 +239,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
-            mutate(isLiveKey)
+            refresh(isLiveKey)
 
             if (showToast) toast.info("Refreshing live data after missed updates")
           }
@@ -246,29 +252,35 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
             message.type === "mitigation_expired" ||
             message.type === "mitigation_withdrawn"
           ) {
-            // Toast notifications (filtered by preferences)
-            if (showToast) {
+            // The main page shows these changes itself, and the toasts would cover them.
+            if (showToast && !document.querySelector("[data-shows-rules]")) {
               if (message.type === "mitigation_created" && message.mitigation) {
                 toast.error(`Mitigation Created: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`
+                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
+                  subject: message.mitigation.mitigation_id,
+                  brief: true,
                 })
               } else if (message.type === "mitigation_updated" && message.mitigation) {
                 toast.warning(`Mitigation Updated: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`
+                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
+                  subject: message.mitigation.mitigation_id,
+                  brief: true,
                 })
               } else if (message.type === "mitigation_withdrawn" && message.mitigation_id) {
                 toast.success(`Mitigation Withdrawn`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`
+                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
+                  subject: message.mitigation_id,
                 })
               } else if (message.type === "mitigation_expired" && message.mitigation_id) {
                 toast.info(`Mitigation Expired`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`
+                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
+                  subject: message.mitigation_id,
                 })
               }
             }
 
             // Invalidate all mitigation-related keys (including those with params)
-            mutate((key) => swrResource(key)?.startsWith("mitigations") ?? false)
+            refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
             mutate("stats")
           }
 
@@ -286,9 +298,9 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
             if (raise && shouldShowOperationsToast(incident.status, prefs)) {
               if (incident.status === "resolved") {
-                toast.success("Operations incident resolved", { description: `POP ${incident.pop}` })
+                toast.success("Operations incident resolved", { subject: "operations", description: `POP ${incident.pop}` })
               } else {
-                toast.warning("Operations incident opened or changed", { description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
+                toast.warning("Operations incident opened or changed", { subject: "operations", brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
               }
             }
           }

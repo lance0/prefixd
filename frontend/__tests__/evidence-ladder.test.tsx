@@ -453,7 +453,7 @@ describe("evidence ladder rungs", () => {
 
   it("compact form shows every rung with a state label and a screen-reader detail", () => {
     render(<EvidenceLadder mitigation={base} compact />)
-    const trigger = screen.getByRole("button", { name: /^Evidence for 203\.0\.113\.10: Intent Confirmed, Sent Not reported, Seen Not reported, Exported Not reported, Router Not confirmed by the router$/ })
+    const trigger = screen.getByRole("button", { name: /^Evidence for 203\.0\.113\.10:\s*Intent:\s*Confirmed\s*Sent:\s*Not reported\s*Seen:\s*Not reported\s*Exported:\s*Not reported\s*Router:\s*Not confirmed by the router$/ })
     expect(trigger.querySelectorAll("[data-rung]")).toHaveLength(5)
     expect(screen.queryByText("Sent to the router")).not.toBeInTheDocument()
     expect(within(trigger).getByText("Not confirmed by the router")).toBeInTheDocument()
@@ -474,7 +474,7 @@ describe("evidence ladder rungs", () => {
     const row = screen.getByRole("row")
     const tabStops = row.querySelectorAll('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])')
     expect(tabStops).toHaveLength(1)
-    const trigger = within(row).getByRole("button", { name: /^Evidence for 203\.0\.113\.10: .*Seen Unknown/ })
+    const trigger = within(row).getByRole("button", { name: /^Evidence for 203\.0\.113\.10:.*Seen:\s*Unknown/ })
     expect(tabStops[0]).toBe(trigger)
     expect(trigger).toHaveClass("focus-visible:ring-2")
 

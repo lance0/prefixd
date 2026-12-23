@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { SWRResponse } from "swr"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useCorrelationConfig } from "@/hooks/use-api"
 import { detectorSources } from "@/lib/detector-sources"

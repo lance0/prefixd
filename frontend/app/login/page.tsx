@@ -3,6 +3,7 @@
 import { Suspense, useState, useEffect } from "react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
+import { Bat } from "@/components/bat"
 import { useAuth } from "@/hooks/use-auth"
 import { useHealth } from "@/hooks/use-api"
 import { Button } from "@/components/ui/button"
@@ -70,11 +71,11 @@ function LoginForm() {
   }
 
   return (
-    <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+    <main className="min-h-dvh flex items-center justify-center bg-background p-4">
       <Card className="w-full max-w-sm">
         <CardHeader>
           <div className="mb-2 flex items-center gap-2.5">
-            <span className="flex size-7 items-center justify-center rounded-md bg-primary font-mono text-xs font-semibold text-primary-foreground" aria-hidden="true">P</span>
+            <Bat />
             <span className="font-semibold">prefixd</span>
           </div>
           <CardTitle>
@@ -168,7 +169,7 @@ function LoginForm() {
           )}
         </CardContent>
       </Card>
-    </div>
+    </main>
   )
 }
 

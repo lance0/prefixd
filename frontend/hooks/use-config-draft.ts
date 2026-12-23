@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useSWRConfig, type ScopedMutator, type SWRResponse } from "swr"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { useAuth } from "@/hooks/use-auth"
 import { refreshConfiguration } from "@/hooks/use-api"
 import { reloadConfig, reloadStatus, requestOutcomeUnknown, type ReloadResponse } from "@/lib/api"

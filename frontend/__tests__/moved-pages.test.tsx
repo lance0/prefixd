@@ -1,0 +1,70 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { beforeEach, describe, expect, it } from "vitest"
+import AdminPage from "@/app/(dashboard)/admin/page"
+import ConfigPage from "@/app/(dashboard)/config/page"
+import SignalGroupsPage from "@/app/(dashboard)/correlation/groups/page"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
+import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { sampleGroups, setupCorrelation } from "./support/correlation"
+
+const controller = useFakeController()
+
+setupCorrelation(controller)
+
+describe("running settings, now under System", () => {
+  beforeEach(() => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    controller.route("GET", "/v1/stats", () => json({ total_active: 0, total_mitigations: 0, total_events: 0, pops: [] }))
+    controller.route("GET", "/v1/safelist", () => json([]))
+    controller.route("GET", "/v1/pops", () => json([]))
+  })
+
+  it("load when a person opens them, for every role, and can be tried again", async () => {
+    controller.route("GET", "/v1/config/settings", () => failure(500))
+    renderApp(<AdminPage />, { url: "/admin" })
+    const button = await screen.findByRole("button", { name: "Show running settings" })
+    await settle()
+    expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(0)
+    fireEvent.click(button)
+    expect(await screen.findByText("Unable to load settings")).toBeInTheDocument()
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { pop: "iad1" }, loaded_at: "2026-12-22T12:00:00Z" }))
+    const alert = screen.getByText("Unable to load settings").closest("[data-slot=card]")
+
+    if (!(alert instanceof HTMLElement)) throw new Error("no card")
+    await act(async () => { fireEvent.click(within(alert).getByRole("button", { name: "Retry" })) })
+    expect(await screen.findByLabelText("Running settings", { selector: "pre" })).toHaveTextContent('"pop": "iad1"')
+    fireEvent.click(screen.getByRole("button", { name: "Hide running settings" }))
+    expect(screen.queryByLabelText("Running settings", { selector: "pre" })).not.toBeInTheDocument()
+  })
+})
+
+describe("signal groups, now under History", () => {
+  it.each([[sampleGroups, false, "2 open"], [sampleGroups, true, "2 or more open"], [[], false, null]] as const)("counts the open groups: %#", async (groups, more, shown) => {
+    controller.route("GET", "/v1/signal-groups", ({ query }) => {
+      const page = groups.slice(0, Number(query.get("limit") ?? 50))
+
+      return json({ groups: page, count: page.length, next_cursor: null, has_more: more || page.length < groups.length })
+    })
+    renderApp(<SignalGroupsPage />, { url: "/correlation/groups" })
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Signal groups")
+    await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").length).toBeGreaterThan(1))
+    await settle()
+    expect(screen.queryByText(/\d+ (or more )?open$/)?.textContent ?? null).toBe(shown)
+  })
+
+  it("are no tab of the old page any more", async () => {
+    renderApp(<CorrelationPage />, { url: "/correlation" })
+    await settle()
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Signals", "Cache", "Configuration"])
+  })
+})
+
+describe("the configuration page", () => {
+  it.each(["/config", "/config?tab=nothing"])("opens playbooks at %s", async (url) => {
+    signIn(controller, "credentials", operatorResponse("admin"))
+    renderApp(<ConfigPage />, { url })
+    await settle()
+    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(/^Playbooks/)
+    expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument()
+  })
+})

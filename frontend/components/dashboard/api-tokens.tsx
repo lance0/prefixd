@@ -2,7 +2,7 @@
 
 import { useId, useRef, useState, type FormEvent } from "react"
 import { Copy, Plus, RefreshCw, Ban } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -238,8 +238,8 @@ export function tokenSnippets(token: Pick<ApiToken, "name" | "scope" | "source">
 async function copy(text: string, what: string): Promise<boolean> {
   const copied = await copyText(text)
 
-  if (copied) toast.success(`${what} copied`)
-  else toast.error("Copy failed: clipboard unavailable. Select the text and copy it instead.")
+  if (copied) toast.success(`${what} copied`, { subject: "copy" })
+  else toast.error("Copy failed: clipboard unavailable. Select the text and copy it instead.", { subject: "copy" })
 
   return copied
 }
@@ -714,7 +714,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
 
       if (!next) requestClose()
     }}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl" showCloseButton={!created} finalFocus={restoreFocus}>
+      <DialogContent className="max-w-2xl" showCloseButton={!created} finalFocus={restoreFocus}>
         {created ? (
           // min-w-0 lets the snippets scroll inside the dialog instead of widening it.
           <div className="grid min-w-0 gap-4 [&>*]:min-w-0">
