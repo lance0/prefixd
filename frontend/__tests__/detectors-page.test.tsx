@@ -55,7 +55,7 @@ describe("the list of the detectors", () => {
     expect(row("netflow")).toHaveTextContent("No report stored")
     expect(row("netflow")).toHaveTextContent("Counts: 50%")
     expect(row("radware")).toHaveTextContent("Webhook off")
-    expect(row("cpu")).toHaveTextContent("Not in 24 h")
+    expect(row("cpu")).toHaveTextContent("No signal kept")
     expect(row("cpu")).toHaveTextContent("Counts: Only confirms")
     expect(row("kentik")).toHaveTextContent("Not set up")
     expect(screen.getByText(/5 detectors/)).toHaveTextContent("5 detectors, 2 reported in the last 24 hours, 1 not set up")
@@ -71,6 +71,40 @@ describe("the list of the detectors", () => {
     expect(screen.queryByText(/none reported/)).not.toBeInTheDocument()
     fireEvent.click(itemButton("fastnetmon"))
     expect(details()).toHaveTextContent("Not known when it last reported")
+  })
+
+  it("does not take a report of last week for one of today, once the day can't be read again", async () => {
+    const old = { ...recentEvent, source: "netflow", event_id: "e-old", ingested_at: new Date(Date.now() - 7 * 86_400_000).toISOString() }
+    serveDetectorReads(controller, [...reports, old])
+    // The controller filters by time, the fake one does not.
+    controller.route("GET", "/v1/events", ({ query }) => json({ events: query.get("source") === "netflow" ? [old] : query.get("source") ? [] : reports, count: 1, next_cursor: null, has_more: false }))
+    const { mutate } = await open()
+    await waitFor(() => expect(row("netflow")).toHaveTextContent("7d ago"))
+    expect(row("netflow")).toHaveTextContent("None")
+    controller.route("GET", "/v1/events", () => failure(503))
+    await mutate()("detector-day").catch(() => {})
+    expect(await screen.findByText("Not everything that the detectors reported could be read.")).toBeVisible()
+    expect(row("netflow")).not.toHaveTextContent(/1 or more|7d ago/)
+    expect(row("netflow")).toHaveTextContent("Not known")
+  })
+
+  it("does not take deleted signals of a confirming one for silence, nor count the rest", async () => {
+    serve({ sources: { cpu: config.sources.cpu }, webhook_adapters: [] })
+    serveDetectorReads(controller)
+    await open("/correlation?id=cpu")
+    await waitFor(() => expect(row("cpu")).toHaveTextContent("No signal kept"))
+    expect(row("cpu")).toHaveTextContent("In 24 hours: Not known")
+    expect(screen.queryByText(/none reported/)).not.toBeInTheDocument()
+    expect(details()).toHaveTextContent("So it may have reported, and the controller does not tell.")
+  })
+
+  it("shows the last signal of a confirming one, without a number", async () => {
+    serveDetectorReads(controller, reports)
+    controller.route("GET", "/v1/signals/corroborator/activity", () => json({ sources: [{ source: "cpu", count: 12, last_seen: new Date(Date.now() - 60_000).toISOString() }] }))
+    await open("/correlation?id=cpu")
+    await waitFor(() => expect(details()).toHaveTextContent("Last known signal 1m ago"))
+    expect(row("cpu")).not.toHaveTextContent("12")
+    expect(screen.getByText(/5 detectors/)).toHaveTextContent("3 reported in the last 24 hours")
   })
 
   it("says that the numbers are cut off, and from when they count", async () => {
@@ -167,6 +201,8 @@ describe("when the detectors agree", () => {
     serveDetectorReads(controller, [recentEvent])
     await open()
     expect(screen.getByText("Only one detector is known")).toBeVisible()
+    // A detector without settings counts as well.
+    expect(screen.getByText("Until more of them report, only a playbook with its own setting can make a rule.")).toBeVisible()
   })
 })
 

@@ -36,7 +36,8 @@ export function useDetectors(config: CorrelationConfig): Detectors {
   const seen = new Set(today?.events.map(({ source }) => source))
   const silent = today ? detectors.filter((detector) => !isConfirming(detector) && !seen.has(detector.name)).map(({ name }) => name) : NONE
   const newest = useNewestReports(silent.length > 0 ? silent : null)
-  const reads = { day: today, confirming: signals, newest: newest.error ? undefined : newest.data }
+  // Without the day an earlier answer is still there, and nothing says how old it is.
+  const reads = { day: today, confirming: signals, newest: today && !newest.error ? newest.data : undefined }
 
   return {
     rows: detectors.map((detector) => ({ ...detector, activity: activityOf(detector, reads, today?.start ?? 0) })),

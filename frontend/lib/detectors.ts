@@ -42,17 +42,19 @@ export interface DetectorReads {
   day: EventsResponse | undefined
   /** The newest stored report of a detector that is not among them, or null when none is stored. */
   newest: ReadonlyMap<string, Event | null> | undefined
-  /** What came in the last 24 hours from those that only confirm. */
+  /** What is left of the last 24 hours from those that only confirm. A signal that confirmed nothing is deleted. */
   confirming: CorroboratorActivityEntry[] | undefined
 }
 
 export interface Activity {
-  /** "older": nothing in 24 hours, and the controller does not tell what was before. */
-  last: { kind: "at"; at: string } | { kind: "none" } | { kind: "older" } | { kind: "unknown" }
+  /** "not kept": no signal of the last 24 hours is left, which does not say that none came. */
+  last: { kind: "at"; at: string } | { kind: "none" } | { kind: "not kept" } | { kind: "unknown" }
+  /** It is known to have reported in the last 24 hours. */
+  isRecent: boolean
   /** In 24 hours. Null is not known. */
   count: number | null
-  /** The number is not exact: there can be more, or some were counted twice. */
-  bound: "exact" | "at least" | "at most"
+  /** The number is not exact: there can be more. */
+  bound: "exact" | "at least"
   /** Whether its reports say which way an attack goes. */
   direction: "outgoing" | "given" | "missing" | "unknown"
 }
@@ -74,20 +76,17 @@ export function activityOf(detector: Detector, { day, newest, confirming }: Dete
   const direction = directions.has("outgoing") ? "outgoing" : directions.has("incoming") ? "given"
     : seen.length > 0 || hasNoDirection(detector) ? "missing" : "unknown"
 
-  if (isConfirming(detector)) {
-    const last: Activity["last"] = at ? { kind: "at", at } : confirming ? { kind: "older" } : { kind: "unknown" }
-
-    // One signal can be counted once where it waits and once for each attack that it confirms.
-    return { last, count: confirming ? signals?.count ?? 0 : null, bound: signals?.count ? "at most" : "exact", direction }
-  }
-
   const isRecent = at !== undefined && Date.parse(at) >= dayStart
+
+  // The controller deletes a signal that confirmed nothing, and counts one twice that waits and confirmed.
+  if (isConfirming(detector)) return { last: at ? { kind: "at", at } : { kind: confirming ? "not kept" : "unknown" }, isRecent, count: null, bound: "exact", direction }
+
   // The list ended before it, so it reported and nobody knows how often.
   const count = reports.length > 0 ? reports.length : isRecent ? 1 : day && (before !== undefined || !day.has_more) ? 0 : null
 
   return {
     last: at ? { kind: "at", at } : before === null ? { kind: "none" } : { kind: "unknown" },
-    count, bound: reports.length > 0 ? (day?.has_more ? "at least" : "exact") : count ? "at least" : "exact", direction,
+    isRecent, count, bound: reports.length > 0 ? (day?.has_more ? "at least" : "exact") : count ? "at least" : "exact", direction,
   }
 }
 
@@ -97,7 +96,7 @@ export function countWords({ count, bound }: Activity): string {
   if (count === 0) return "None"
   const number = count.toLocaleString("en-US")
 
-  return bound === "at least" ? `${number} or more` : bound === "at most" ? `Up to ${number}` : number
+  return bound === "at least" ? `${number} or more` : number
 }
 
 /* How much it counts --------------------------------------------------------- */
@@ -170,13 +169,14 @@ export function connectionOf(detector: Detector): Connection {
 
   if (isConfirming(detector)) return { route: "/v1/signals/corroborator", guide: { label: "Guide for confirming signals", href: guide("corroborating-signals") } }
 
-  if (name === "fastnetmon" || name === "fastnetmon-hostgroup") return { route: "/v1/signals/fastnetmon", note: "Its notify script uses /v1/events instead.", guide: { label: "Guide for FastNetMon", href: guide("fastnetmon") } }
-
+  // A webhook can have any name, also that of a route.
   if (webhook) {
     const own = ["kentik", "wanguard"].find((product) => name.includes(product))
 
     return { route: `/v1/signals/webhook/${name}`, guide: own ? { label: `Guide for ${own === "kentik" ? "Kentik" : "Wanguard"}`, href: guide(own) } : { label: "Guide for webhooks", href: guide("generic-webhook") } }
   }
+
+  if (name === "fastnetmon" || name === "fastnetmon-hostgroup") return { route: "/v1/signals/fastnetmon", note: "Its notify script uses /v1/events instead.", guide: { label: "Guide for FastNetMon", href: guide("fastnetmon") } }
 
   if (name === "alertmanager") return { route: "/v1/signals/alertmanager", guide: { label: "Guide for Alertmanager", href: `${DOCS}reference/api.md#alertmanager-webhook` } }
 

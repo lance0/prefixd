@@ -44,7 +44,7 @@ export function AgreementCard({ config, detectors, onEdit }: {
           <Statement
             icon={<TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />}
             lead={`${detectors === 0 ? "No detector is" : detectors === 1 ? "Only one detector is" : `Only ${numberWord(detectors).toLowerCase()} detectors are`} known`}
-            rest="So this can never be reached, and only a playbook with its own setting makes a rule."
+            rest="Until more of them report, only a playbook with its own setting can make a rule."
           />
         ) : null}
       </div>

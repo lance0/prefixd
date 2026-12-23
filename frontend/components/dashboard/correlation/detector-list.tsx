@@ -29,16 +29,14 @@ const OUTGOING = { outgoing: "Yes", given: "Yes", missing: "No", unknown: "Not k
 
 export const outgoingWords = (row: DetectorRow) => (isConfirming(row) ? MISSING : OUTGOING[row.activity.direction])
 
-export const hasReportedToday = ({ activity: { count } }: DetectorRow) => count !== null && count > 0
-
 function LastReport({ row, isLoading }: { row: DetectorRow; isLoading: boolean }) {
   const { last } = row.activity
 
-  if (last.kind === "at") return <span className="flex min-w-0 items-center gap-2"><StatusDot tone={hasReportedToday(row) ? "ok" : "muted"} /><Ago at={last.at} /></span>
+  if (last.kind === "at") return <span className="flex min-w-0 items-center gap-2"><StatusDot tone={row.activity.isRecent ? "ok" : "muted"} /><Ago at={last.at} /></span>
 
   if (last.kind === "unknown") return isLoading ? <Skeleton className="h-4 w-16" /> : <span className="text-muted-foreground">Not known</span>
 
-  return <span className="flex min-w-0 items-center gap-2"><StatusDot tone="muted" /><span className="truncate">{last.kind === "none" ? "No report stored" : "Not in 24 h"}</span></span>
+  return <span className="flex min-w-0 items-center gap-2"><StatusDot tone="muted" /><span className="truncate">{last.kind === "none" ? "No report stored" : "No signal kept"}</span></span>
 }
 
 const COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)] @4xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,.8fr)_minmax(0,.8fr)_minmax(0,.8fr)]"
@@ -54,7 +52,8 @@ interface DetectorListProps {
 /** One line for each detector: whether it reports, and how much it counts. */
 export function DetectorList({ config, detectors: { rows, isLoading, isCut, reports, error, retry }, selected, onSelect, canEdit }: DetectorListProps) {
   const { formatMoment } = useTimeFormat()
-  const reporting = rows.filter(hasReportedToday).length
+  const reporting = rows.filter(({ activity }) => activity.isRecent).length
+  const isSilenceKnown = rows.length > 0 && rows.every(({ activity }) => activity.count === 0)
   const others = rows.filter((row) => !isSetUp(row)).length
   const oldest = reports?.at(-1)?.ingested_at
 
@@ -63,7 +62,7 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
       <div className="flex min-h-12 flex-wrap items-center gap-x-1.5 border-b px-4 py-2">
         <p>
           {rows.length} {rows.length === 1 ? "detector" : "detectors"}
-          {reports && !isLoading && !error && rows.length > 0 ? <span className="text-muted-foreground">, {reporting === rows.length ? "all reported" : reporting === 0 ? "none reported" : `${reporting} reported`} in the last 24 hours</span> : null}
+          {reports && !isLoading && !error && (reporting > 0 || isSilenceKnown) ? <span className="text-muted-foreground">, {reporting === rows.length ? "all reported" : reporting === 0 ? "none reported" : `${reporting} reported`} in the last 24 hours</span> : null}
           {others > 0 ? <span className="text-muted-foreground">, {others} not set up</span> : null}
         </p>
       </div>

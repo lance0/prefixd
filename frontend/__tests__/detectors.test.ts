@@ -51,12 +51,12 @@ describe("what a detector reported", () => {
     expect(countWords(activity(one(), reads([], true, new Map([["zeta", report("zeta", 30)]]))))).toBe("None")
   })
 
-  it("knows of a confirming one only the last 24 hours, and at most how many", () => {
+  it("knows of a confirming one only what is kept, and never how many came", () => {
     const cpu = one({ name: "cpu", settings: confirming })
-    expect(activity(cpu, reads([]))).toMatchObject({ last: { kind: "older" }, count: 0 })
+    expect(activity(cpu, reads([]))).toMatchObject({ last: { kind: "not kept" }, isRecent: false, count: null })
     expect(activity(cpu, { ...reads([]), confirming: undefined })).toMatchObject({ last: { kind: "unknown" }, count: null })
     const seen = { ...reads([]), confirming: [{ source: "cpu", count: 4, last_seen: "2026-12-23T11:00:00Z" }] }
-    expect(countWords(activity(cpu, seen))).toBe("Up to 4")
+    expect(activity(cpu, seen)).toMatchObject({ last: { kind: "at" }, isRecent: true, count: null })
   })
 
   it("says about the direction only what the reports or the way in tell", () => {
@@ -103,5 +103,7 @@ it("knows where each kind of detector sends its reports", () => {
   expect(connectionOf(one({ name: "alertmanager" })).route).toBe("/v1/signals/alertmanager")
   expect(connectionOf(one({ name: "radware", webhook })).route).toBe("/v1/signals/webhook/radware")
   expect(connectionOf(one({ name: "my-wanguard", webhook })).guide.label).toBe("Guide for Wanguard")
+  // The name of a route is free for a webhook.
+  expect(connectionOf(one({ name: "fastnetmon", webhook }))).toMatchObject({ route: "/v1/signals/webhook/fastnetmon", guide: { label: "Guide for webhooks" } })
   expect(connectionOf(one({ name: "script" })).route).toBe("/v1/events")
 })

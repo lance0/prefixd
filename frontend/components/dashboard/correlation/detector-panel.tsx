@@ -32,7 +32,7 @@ function hintOf(kind: Activity["last"]["kind"]): string {
 
 /** What the last read proves about its reports, and no more. */
 function Reporting({ row, isLoading }: { row: DetectorRow; isLoading: boolean }) {
-  const { last, count } = row.activity
+  const { last, isRecent, count } = row.activity
   const icon = <CircleDashed aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
 
   if (isLoading && last.kind === "unknown") return <div role="status" aria-label="Loading its reports"><Skeleton className="h-10" /></div>
@@ -41,9 +41,9 @@ function Reporting({ row, isLoading }: { row: DetectorRow; isLoading: boolean })
 
   if (last.kind === "none") return <Statement icon={icon} lead="No report of it is stored" rest={hintOf(last.kind)} />
 
-  if (last.kind === "older") return <Statement icon={icon} lead="Nothing in the last 24 hours" rest={`When it reported before that is not known. ${hintOf(last.kind)}`} />
+  if (last.kind === "not kept") return <Statement icon={icon} lead="No signal of it is kept" rest="A signal that confirms no attack is deleted when its time is over. So it may have reported, and the controller does not tell." />
 
-  return count ? <Statement icon={<StatusIcon tone="ok" className="mt-0.5" />} lead={<>Last report <Ago at={last.at} /></>} rest={`${countWords(row.activity)} in the last 24 hours.`} />
+  return isRecent ? <Statement icon={<StatusIcon tone="ok" className="mt-0.5" />} lead={<>{isConfirming(row) ? "Last known signal" : "Last report"} <Ago at={last.at} /></>} rest={count === null ? "Signals that confirm no attack are deleted, so their number is not known." : `${countWords(row.activity)} in the last 24 hours.`} />
     : <Statement icon={icon} lead={<>Last report <Ago at={last.at} /></>} rest={`${count === 0 ? "None in the last 24 hours. " : ""}${hintOf(last.kind)}`} />
 }
 
