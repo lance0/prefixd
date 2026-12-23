@@ -143,16 +143,38 @@ that run, and was restarted with the old value.
 An inventory change, a changed playbook or a pause does not end an attack. The rule
 is not renewed while that lasts, and an expired rule never comes back.
 
-**An end before its ban.** Alertmanager and host JSON store the end under the same
-ID. A ban that arrives later still creates its rule, as today, but its attack is
-ended from the start and is never renewed. Reads pair the two rows, so the order of
-the commits does not matter and the ban takes no lock for it. They pair an unban and
-a ban of the same source, ID and POP only for the same address, and only if the unban
-was received at most 24 hours before the ban: a detector can use an ID again. The script uses two
-IDs, so prefixd cannot order them; the attack then runs until the next unban for that
-victim or its maximum age. A hostgroup unban without a known ban is not stored at
-all. `fastnetmon-hostgroup` therefore cannot have the setting until that is fixed and
-a live pair shows one `attack_uuid`.
+**An end before its ban (amended 2026-12-23).** On every route, even with
+`reports_end` off, a stored unban with a target list (including an empty one)
+ends a ban of the same source, nonempty external ID, POP and canonical destination
+if received no more than 24 hours before the ban. Use the original receipt on
+retry. For a stored ban, an `attack_ends` row for that event caused by an
+unban also counts, even when the detector used another ID or none. Other
+causes do not say the detector saw the attack stop.
+Read the end after deduplication on every admission pass, including after
+a withdrawal wait. Skip the read for paused and outgoing-only reports.
+Apply the result after prefix checks and before observing or evaluating policy.
+Store `attack_already_ended` and its audit together. A resend gets the same
+success. No attack opens, rule changes, signal counts or observer runs.
+
+The lifecycle mutex orders admission against unban planning, but a canceled
+COMMIT can outlive it. Ban dedup locks the ban event and reads control without
+locking it. A miss holds no event lock and reuses that transaction. A retry
+releases the event lock and starts another transaction. Both take the unban
+replay lock and read the end with a fresh READ COMMITTED snapshot. Unban takes
+replay before rules and its own event, never control. A ban write that needs
+control takes it before rules or events; pause takes control then only its audit.
+No path holds an event or control lock while acquiring replay, or an event lock
+while acquiring control. A failed lookup stops admission with 503.
+
+**Known limit.** If the first ban was never stored but its end was, recycling
+its ID for the same destination within a day suppresses the new attack. Use a
+fresh ID for each attack. The Community script uses separate IDs, so its end
+cannot match a late ban. An unban with another ID or none shares no lock with the
+ban, so a retry of a failed ban that runs while that unban's COMMIT is still in
+flight can create a rule, which ends at its TTL. Closing this would make every
+unban wait for ban events, which section 3 avoids. An unmatched total-hostgroup end is not stored;
+`fastnetmon-hostgroup` cannot enable the setting until that changes and a live
+pair shows one `attack_uuid`.
 
 ### 4. Maximum age and settings
 
@@ -335,9 +357,10 @@ change.
 stop, `attack.ending` in all its cases, also for blackholes, `rule_kept`, and both refusals that depend on the age: a late
 retry and a playbook TTL above it. The age only closes attacks for display. Bars:
 
-- Rules, deadlines, answers and speaker calls equal those of the previous release
-  for the same input, with the setting on and off. This includes an end before its
-  ban, a hostgroup end without one and the recovery of a failed ban.
+- Turning the setting on or off does not change admission of a new ban. A
+  matching end before its ban prevents the rule either way (section 3,
+  amended 2026-12-23). An unmatched hostgroup end still stores nothing.
+  A failed ban without a rule can recover unless its detector ended it.
 - Each ingest route opens an attack once. A duplicate of a final answer writes
   nothing. A report without an ID opens none, on every route.
 - Each end in section 3 survives its own undo before the next pass.

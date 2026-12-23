@@ -2292,6 +2292,16 @@ impl ReconciliationLoop {
         deleted?;
         tracing::warn!(mitigation_id = %row.mitigation_id, prefix = %route.prefix(),
             "withdrew blackhole route orphaned after controller downtime");
+        let communities: Vec<String> = route
+            .communities()
+            .iter()
+            .map(|community| format!("{}:{}", community >> 16, community & 0xFFFF))
+            .collect();
+        let large_communities: Vec<String> = route
+            .large_communities()
+            .iter()
+            .map(|[global, first, second]| format!("{global}:{first}:{second}"))
+            .collect();
         let audit = crate::observability::AuditEntry::new(
             crate::observability::ActorType::System,
             Some("reconciler".into()),
@@ -2300,8 +2310,14 @@ impl ReconciliationLoop {
             Some(row.mitigation_id.to_string()),
             serde_json::json!({
                 "reason": ORPHANED_AFTER_DOWNTIME,
+                // No withdrawal request exists; this cleanup is not one.
+                "operation_id": serde_json::Value::Null,
+                "pop": row.pop,
                 "prefix": route.prefix().to_string(),
                 "next_hop": route.next_hop().to_string(),
+                "owner": route.owner(),
+                "communities": communities,
+                "large_communities": large_communities,
             }),
         );
         repo.insert_speaker_audit(&audit, row.mitigation_id, turn.held()).await.inspect_err(|error| {
@@ -2365,7 +2381,7 @@ mod tests {
             BlackholeSpeaker, ExportObserver, FaultyBlackholes, FlowSpecReader, FlowSpecWriter,
             MockAnnouncer, PeerObserver, PeerStatus,
         },
-        db::MockRepository,
+        db::{MockRepository, postgres_server::EVENT_WAIT},
         domain::{
             ActionParams, ActionType, AttackVector, FlowSpecAction, MatchCriteria, Mitigation,
             MitigationIntent, execute_withdrawal, request_withdrawal,
@@ -4593,7 +4609,7 @@ mod tests {
             .with_app_state(state.clone());
             let mut repair = Box::pin(reconciler.sync_announcements());
             assert!(futures_util::poll!(&mut repair).is_pending());
-            tokio::time::timeout(Duration::from_secs(5), speaker.observed.notified())
+            tokio::time::timeout(EVENT_WAIT, speaker.observed.notified())
                 .await
                 .unwrap();
             let guard = state.mitigation_lock.lock().await;
@@ -4661,9 +4677,7 @@ mod tests {
                 "repair must wait for lifecycle lock: {change}"
             );
             drop(guard);
-            let result = tokio::time::timeout(Duration::from_secs(5), repair)
-                .await
-                .unwrap();
+            let result = tokio::time::timeout(EVENT_WAIT, repair).await.unwrap();
             assert_eq!(result.is_err(), change == "invalid", "{change}");
             assert_eq!(
                 inner.announcements.load(SeqCst),
@@ -6458,9 +6472,26 @@ mod tests {
             .await
             .unwrap();
         let orphan_id = orphan.mitigation_id.to_string();
-        assert!(audit.iter().any(|entry| entry.action == "withdraw"
-            && entry.target_id.as_deref() == Some(orphan_id.as_str())
-            && entry.details["reason"] == ORPHANED_AFTER_DOWNTIME));
+        let orphan_audit = audit
+            .iter()
+            .find(|entry| {
+                entry.action == "withdraw" && entry.target_id.as_deref() == Some(orphan_id.as_str())
+            })
+            .expect("the orphan deletion is audited");
+        assert_eq!(orphan_audit.details["reason"], ORPHANED_AFTER_DOWNTIME);
+        assert!(orphan_audit.details["operation_id"].is_null());
+        assert_eq!(orphan_audit.details["pop"], "test");
+        assert_eq!(orphan_audit.details["prefix"], "192.0.2.1/32");
+        assert_eq!(orphan_audit.details["next_hop"], "192.0.2.66");
+        assert_eq!(orphan_audit.details["owner"], "");
+        assert_eq!(
+            orphan_audit.details["communities"],
+            serde_json::json!(["64512:1", "65535:666"])
+        );
+        assert_eq!(
+            orphan_audit.details["large_communities"],
+            serde_json::json!([])
+        );
         // Converged: a second pass sends nothing more.
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);
@@ -6707,12 +6738,9 @@ mod tests {
             let reconciler = reconciler.clone();
             async move { reconciler.reconcile().await }
         });
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            speaker.blackhole_read_entered.notified(),
-        )
-        .await
-        .expect("the inventory snapshot is ready");
+        tokio::time::timeout(EVENT_WAIT, speaker.blackhole_read_entered.notified())
+            .await
+            .expect("the inventory snapshot is ready");
         speaker
             .inner
             .announce_blackhole(&changed, crate::fence::fixture::auth())
@@ -7818,7 +7846,7 @@ mod tests {
         speaker.inner.restart().await;
         lease.renew_once(speaker.as_ref()).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), lease.readd_requested())
+            tokio::time::timeout(EVENT_WAIT, lease.readd_requested())
                 .await
                 .is_ok(),
             "a refused renewal must wake the reconciler, not wait for its poll"
@@ -8015,7 +8043,7 @@ mod tests {
 
         speaker.inner.restart().await;
         lease.probe_restart(speaker.as_ref()).await;
-        tokio::time::timeout(Duration::from_millis(100), lease.readd_requested())
+        tokio::time::timeout(EVENT_WAIT, lease.readd_requested())
             .await
             .expect("incarnation change wakes reconciliation without waiting for its poll");
         assert_eq!(speaker.renewals.load(SeqCst), 0);

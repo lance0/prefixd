@@ -199,6 +199,18 @@ describe("protection loss request bodies", () => {
     expect(status.text).toContain("IPv4: addresses added 0, addresses removed 1024, customers added 0, customers removed 1")
     expect(status.text).toContain("IPv6: addresses added 0, addresses removed 65536, customers added 0, customers removed 1")
   })
+
+  it("reports next-start limit warnings in reload status", () => {
+    const status = reloadStatus({
+      reloaded: ["playbooks"],
+      restart_required: [],
+      warnings: ['after the next restart (prefixd.yaml): playbook "rtbh" exceeds timers.max_ttl_seconds 100'],
+      timestamp: "2026-12-22T08:00:00Z",
+    })
+
+    expect(status.tone).toBe("warning")
+    expect(status.text).toContain("after the next restart (prefixd.yaml):")
+  })
 })
 
 describe("safelist protection loss confirmation", () => {

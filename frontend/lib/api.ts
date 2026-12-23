@@ -897,7 +897,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "unban_deferred", "paused", "not_recorded",
+  "no_active_mitigation", "attack_already_ended", "unban_deferred", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]
@@ -2507,6 +2507,8 @@ export interface ReloadResponse {
   observe_switches?: ObserveSwitchReport[]
   /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
   observe_switches_incomplete?: boolean
+  /** Limit issues the next start would only warn about. */
+  warnings?: string[]
   /** Address and customer protection counts for the applied reload; absent from older controllers. */
   protection?: ProtectionLossImpact
   timestamp: string
@@ -2579,6 +2581,8 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
   const notes: string[] = []
 
   if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  for (const warning of outcome.warnings ?? []) notes.push(warning)
 
   const switches = outcome.observe_switches ?? []
 
@@ -2899,6 +2903,8 @@ export interface ConfigPlaybooksResponse {
   revision: string
   /** Present when the save or check moves an enforced playbook to observe. */
   observe_switches?: ObserveSwitchReport[]
+  /** Limit issues that only warn, such as unreadable next-start limits. */
+  warnings?: string[]
 }
 
 // Editors save against these answers, so a read must not join one that started before a save.

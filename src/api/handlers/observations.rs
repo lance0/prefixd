@@ -282,7 +282,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     path = "/v1/stats",
     tag = "multi-pop",
     responses(
-        (status = 200, description = "Global statistics", body = crate::db::repository::GlobalStats)
+        (status = 200, description = "Global statistics", body = crate::db::repository::GlobalStats),
+        (status = 401, description = "Authentication required")
     )
 )]
 pub async fn get_stats(
@@ -305,7 +306,8 @@ pub async fn get_stats(
     path = "/v1/pops",
     tag = "multi-pop",
     responses(
-        (status = 200, description = "List of POPs", body = Vec<crate::db::repository::PopInfo>)
+        (status = 200, description = "List of POPs", body = Vec<crate::db::repository::PopInfo>),
+        (status = 401, description = "Authentication required")
     )
 )]
 pub async fn list_pops(
@@ -380,7 +382,8 @@ fn parse_duration_minutes(s: &str) -> Option<u32> {
         ("bucket" = Option<String>, Query, description = "Bucket size, e.g. 1h, 30m (default: 1h)"),
     ),
     responses(
-        (status = 200, description = "Timeseries data", body = TimeseriesResponse)
+        (status = 200, description = "Timeseries data", body = TimeseriesResponse),
+        (status = 401, description = "Authentication required")
     )
 )]
 pub async fn get_timeseries(
@@ -446,7 +449,8 @@ pub struct IpHistoryResponse {
         ("limit" = Option<u32>, Query, description = "Max results per type (default 100)"),
     ),
     responses(
-        (status = 200, description = "IP history", body = IpHistoryResponse)
+        (status = 200, description = "IP history", body = IpHistoryResponse),
+        (status = 401, description = "Authentication required")
     )
 )]
 pub async fn get_ip_history(

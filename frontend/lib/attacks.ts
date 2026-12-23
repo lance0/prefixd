@@ -154,7 +154,8 @@ const lastOpen = new WeakMap<Event[], { now: number; open: Event[] }>()
 /**
  * The reports of attacks that a detector made in the last 15 minutes and has not
  * called off since. A report counts whatever came of it, also without a recorded
- * outcome, and only the same detector can call its own attack off.
+ * outcome, and only the same detector can call its own attack off. A late report
+ * of an attack that had already ended does not open one.
  */
 export function openReports(events: Event[], now: number): Event[] {
   const last = lastOpen.get(events)
@@ -173,8 +174,9 @@ export function openReports(events: Event[], now: number): Event[] {
   let open: Event[] = []
 
   for (const { event } of oldestFirst) {
-    if (event.action === "ban") open.push(event)
-    else {
+    if (event.action === "ban") {
+      if (event.outcome !== "attack_already_ended") open.push(event)
+    } else {
       const ended = endedBy(event, open)
       open = open.filter((ban) => !ended.has(ban))
     }

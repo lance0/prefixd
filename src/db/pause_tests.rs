@@ -1379,12 +1379,12 @@ async fn pause_never_overwrites_a_final_outcome_or_a_committed_mitigation() {
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     set(&ban, true).await;
     let repo = Repository::new(ban.pool.clone());
-    let (control, event) = repo
-        .begin_ban_admission(POP, "detector-a", Some("acted"))
-        .await
-        .unwrap();
-    assert!(control.paused);
-    let event = event.expect("the stored ban");
+    let input = crate::domain::AttackEvent::from_input(
+        serde_json::from_value(udp_event("acted", "203.0.113.90")).unwrap(),
+    );
+    let admission = repo.begin_ban_admission(POP, &input).await.unwrap();
+    assert!(admission.control.paused);
+    let event = admission.previous.expect("the stored ban");
     for (seeded, ids) in [("mitigated", 1), ("failed", 1), ("no_playbook", 0)] {
         sqlx::query(
             "UPDATE events SET outcome = $1,

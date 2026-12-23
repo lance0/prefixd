@@ -107,7 +107,7 @@ async fn blocked_pass(table: &str) {
     loop {
         tokio::select! {
             () = &mut pass => break,
-            wait = tokio::time::timeout(Duration::from_secs(2), next_wait(&pool, blocker, &waits)) => {
+            wait = tokio::time::timeout(EVENT_WAIT, next_wait(&pool, blocker, &waits)) => {
                 let key = wait.unwrap_or_else(|_| panic!("{table}: pass stalled after {waits:?}"));
                 if !ledger && waits.is_empty() {
                     // Becomes due after the full pass's initial expiry sweep.
@@ -124,7 +124,7 @@ async fn blocked_pass(table: &str) {
                 while speaker.all_deletes() == 0 { tokio::task::yield_now().await; }
             }, if !ledger => {
                 stop.send(()).unwrap();
-                tokio::time::timeout(Duration::from_secs(2), &mut pass).await.unwrap();
+                tokio::time::timeout(EVENT_WAIT, &mut pass).await.unwrap();
                 break;
             }
         }

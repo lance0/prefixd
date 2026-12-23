@@ -8,7 +8,9 @@ pub use blackhole::{
     check_blackhole_startup, check_detector_source, check_lease_startup,
     check_lease_startup_snapshot, detector_unleased, extend_blackhole,
 };
-pub(crate) use blackhole::{admit_manual_blackhole, check_intent as check_blackhole_intent};
+pub(crate) use blackhole::{
+    admit_manual_blackhole, blackhole_playbook_errors, check_intent as check_blackhole_intent,
+};
 
 use std::net::IpAddr;
 

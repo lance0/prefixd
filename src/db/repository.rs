@@ -620,7 +620,11 @@ impl Repository {
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
+                   action,
+                   -- Only version 2 reserved _prefixd for controller metadata.
+                   CASE WHEN schema_version <> 2 AND jsonb_typeof(raw_details) = 'object'
+                        THEN raw_details - '_prefixd' ELSE raw_details END AS raw_details,
+                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop
             FROM events
             WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
             ORDER BY ingested_at DESC, event_id DESC
@@ -978,6 +982,45 @@ impl Repository {
         .await
     }
 
+    fn replay_key(pop: &str, source: &str, external_id: &str) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            "prefixd:unban",
+            pop,
+            source,
+            external_id,
+        ))?)
+    }
+
+    /// On a dedup miss there is no event lock. Take the replay lock in
+    /// the pause read's round trip, only for a ban that could act. The
+    /// outer join also takes it for a POP that has never been paused.
+    async fn fresh_ban_control(
+        connection: &mut PgConnection,
+        pop: &str,
+        source: &str,
+        id: &str,
+    ) -> Result<AutomationControl> {
+        let row = sqlx::query(
+            "SELECT c.*, CASE WHEN c.paused IS NOT TRUE THEN
+                 pg_advisory_xact_lock(hashtextextended($1, 0)) END AS replay_lock
+             FROM (VALUES ($2::text)) AS p(pop)
+             LEFT JOIN automation_controls c USING (pop)",
+        )
+        .bind(Self::replay_key(pop, source, id)?)
+        .bind(pop)
+        .fetch_one(connection)
+        .await?;
+        if row.try_get::<Option<&str>, _>("pop")?.is_none() {
+            return Ok(AutomationControl::never_paused(pop));
+        }
+        AutomationControl::from_row(&row).map_err(|error| {
+            tracing::error!(%pop, %error, "automation control row could not be decoded");
+            PrefixdError::AutomationStateUnavailable(
+                "the automation pause state could not be read; see controller logs",
+            )
+        })
+    }
+
     async fn lock_unban_replay(
         connection: &mut PgConnection,
         pop: &str,
@@ -985,9 +1028,8 @@ impl Repository {
         external_id: Option<&str>,
     ) -> Result<()> {
         if let Some(external_id) = external_id.filter(|id| !id.is_empty()) {
-            let key = serde_json::to_string(&("prefixd:unban", pop, source, external_id))?;
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(key)
+                .bind(Self::replay_key(pop, source, external_id)?)
                 .execute(connection)
                 .await?;
         }
@@ -2529,9 +2571,9 @@ impl RepositoryTrait for Repository {
     async fn begin_ban_admission(
         &self,
         pop: &str,
-        source: &str,
-        external_id: Option<&str>,
-    ) -> Result<(AutomationControl, Option<AttackEvent>)> {
+        input: &AttackEvent,
+    ) -> Result<super::BanAdmission> {
+        use super::DetectorEnd;
         // The operation label of the lookup it extends. Nothing is written, so
         // dropping the transaction releases the event lock: no COMMIT.
         self.prepare_write(
@@ -2540,20 +2582,126 @@ impl RepositoryTrait for Repository {
             "ban lookup timed out",
             async |db| {
                 let mut tx = db.write_transaction(3000, 4000).await?;
-                let previous = match external_id {
-                    Some(id) => Self::lock_ban_event_on(&mut tx, source, id).await?,
+                let previous = match input.external_event_id.as_deref() {
+                    Some(id) => Self::lock_ban_event_on(&mut tx, &input.source, id).await?,
                     None => None,
                 };
                 // A later statement, so it sees a pause that committed while the
                 // event lock waited. It takes no row lock: the event is already
                 // locked, and the lock order is control row first. The writes of
                 // this ban check the revision again under that lock.
-                let control =
-                    Self::read_automation_control(&mut tx, automation_control_sql!(""), pop)
+                let outgoing = previous.is_none().then(|| input.outgoing_only()).flatten();
+                let control = match input.external_event_id.as_deref() {
+                    Some(id) if !id.is_empty() && previous.is_none() && outgoing.is_none() => {
+                        Self::fresh_ban_control(&mut tx, pop, &input.source, id).await?
+                    }
+                    _ => Self::read_automation_control(&mut tx, automation_control_sql!(""), pop)
                         .await?
-                        .unwrap_or_else(|| AutomationControl::never_paused(pop));
-                Ok((control, previous))
+                        .unwrap_or_else(|| AutomationControl::never_paused(pop)),
+                };
+                let mut admission = super::BanAdmission {
+                    control,
+                    previous,
+                    outgoing,
+                    end: None,
+                };
+                if let Some(event) = admission.candidate(input) {
+                    // A miss locked no event: reuse this transaction. For a
+                    // retry release the event before waiting for replay.
+                    if admission.previous.is_some() {
+                        drop(tx);
+                        tx = db.write_transaction(3000, 4000).await?;
+                        Self::lock_unban_replay(
+                            &mut tx,
+                            pop,
+                            &event.source,
+                            event.external_event_id.as_deref(),
+                        )
+                        .await?;
+                    }
+                    // A fresh statement after the lock sees a late COMMIT.
+                    let unban = sqlx::query_scalar::<_, Uuid>(concat!(
+                        "SELECT u.event_id FROM events u CROSS JOIN
+                         (VALUES ($1::text, $2::text, $3::text, $4::text, $5::timestamptz))
+                         AS e(source, external_event_id, ban_admission_pop, victim_ip, ingested_at)
+                         WHERE ",
+                        own_unban_sql!(),
+                        " LIMIT 1"
+                    ))
+                    .bind(&event.source)
+                    .bind(&event.external_event_id)
+                    .bind(pop)
+                    .bind(&event.victim_ip)
+                    .bind(event.ingested_at)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    // A different or absent unban ID can only have ended a
+                    // stored attack. Never make a fresh ban wait on attack_ends.
+                    admission.end = if let Some(id) = unban {
+                        Some(DetectorEnd::Paired(id))
+                    } else if admission.previous.is_some() {
+                        let ended: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM attack_ends
+                             WHERE event_id = $1 AND ended_by = 'unban')",
+                        )
+                        .bind(event.event_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        ended.then_some(DetectorEnd::Recorded)
+                    } else {
+                        None
+                    };
+                }
+                Ok(admission)
             },
+        )
+        .await
+    }
+
+    async fn store_ended_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        audit: &AuditEntry,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let tx = self
+            .prepare_write(
+                "store_ended_ban",
+                false,
+                "late ban storage timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    if stored {
+                        let finished = sqlx::query(
+                            "UPDATE events SET outcome = $3, outcome_reason = $4,
+                                 port_coverage = NULL, attack_mode = NULL, attack_rules_refused = NULL
+                             WHERE event_id = $1 AND ban_admission_pop = $2 AND action = 'ban'
+                               AND (outcome IS NULL OR outcome = 'failed')
+                               AND outcome_mitigation_ids = '{}'",
+                        )
+                        .bind(event.event_id)
+                        .bind(&event.ban_admission_pop)
+                        .bind(event.outcome.outcome.as_str())
+                        .bind(&event.outcome.outcome_reason)
+                        .execute(&mut *tx)
+                        .await?;
+                        if finished.rows_affected() != 1 {
+                            return Err(PrefixdError::BanAdmissionChanged);
+                        }
+                    } else {
+                        Self::insert_event_on(&mut tx, event, None).await?;
+                    }
+                    Self::insert_audit_on(&mut tx, audit).await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "store_ended_ban",
+            CommitContext::Event(event.event_id),
+            tx,
+            fence,
         )
         .await
     }
@@ -3239,10 +3387,10 @@ impl RepositoryTrait for Repository {
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
                        AND ($6::text IS NULL OR external_event_id = $6)
-                       AND (NOT $7 OR NOT EXISTS (
+                       AND (NOT $7 OR COALESCE(direction <> 'incoming', NOT EXISTS (
                            SELECT 1 FROM events e WHERE e.event_id = observed_rules.event_id
                              AND e.schema_version = 2
-                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'))",
+                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming')))",
                 )
                 .bind(&unban.pop)
                 .bind(&unban.source)
@@ -3360,50 +3508,101 @@ impl RepositoryTrait for Repository {
     ) -> Result<Vec<super::AuditListEntry>> {
         let params = &filters.pagination;
         let db = self.at_deadline(Instant::now() + Duration::from_secs(5));
-        let rows = sqlx::query_as::<_, AuditRow>(
+        // Add only the conditions that are set, so the planner can use the
+        // matching index instead of scanning for an `($n IS NULL OR ...)` plan.
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             r#"
             SELECT audit_id, timestamp, schema_version, actor_type, actor_id, action, target_type, target_id, details_json,
                    CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
                         THEN (SELECT victim_ip FROM mitigations WHERE mitigation_id = audit_log.target_id::uuid)
                    END AS mitigation_ip
             FROM audit_log
-            WHERE ($2::timestamptz IS NULL OR (timestamp, audit_id) < ($2, $5))
-              AND ($3::timestamptz IS NULL OR timestamp >= $3)
-              AND ($4::timestamptz IS NULL OR timestamp < $4)
-              AND ($6::text IS NULL OR target_type = $6)
-              AND ($7::text IS NULL OR target_id = $7)
-              AND ($8::text IS NULL OR action = $8)
-              AND ($9::text IS NULL OR actor_type = $9)
-              AND ($10::text IS NULL OR actor_id = $10)
-              AND ($11::text IS NULL OR details_json::json ->> 'operation_id' = $11)
-              AND ($12::inet[] IS NULL OR prefixd_victim_inet(details_json::json ->> 'victim_ip') = ANY($12::inet[])
-                   OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
-                           THEN target_id::uuid END IN
-                       (SELECT mitigation_id FROM mitigations WHERE prefixd_victim_inet(victim_ip) = ANY($12::inet[])))
-              AND ($13::text IS NULL OR strpos(audit_id::text, $13) > 0
-                   OR strpos(lower(action COLLATE "C"), $13) > 0
-                   OR strpos(actor_type, $13) > 0
-                   OR strpos(lower(actor_id COLLATE "C"), $13) > 0
-                   OR strpos(lower(target_type COLLATE "C"), $13) > 0
-                   OR strpos(lower(target_id COLLATE "C"), $13) > 0)
-            ORDER BY timestamp DESC, audit_id DESC LIMIT $1
             "#,
-        )
-        .bind(params.limit as i64)
-        .bind(params.cursor.map(|c| c.timestamp))
-        .bind(params.start)
-        .bind(params.end)
-        .bind(params.cursor.map(|c| c.id))
-        .bind(filters.target_type.as_deref())
-        .bind(filters.target_id.as_deref())
-        .bind(filters.action.as_deref())
-        .bind(filters.actor_type.as_deref())
-        .bind(filters.actor_id.as_deref())
-        .bind(filters.operation_id.as_deref())
-        .bind(filters.victim_ip.as_deref().map(crate::domain::victim_lookup_keys))
-        .bind(filters.query.as_ref().map(|q| q.to_ascii_lowercase()))
-        .fetch_all(&mut *db.bounded_read_connection().await?)
-        .await?;
+        );
+        let mut has_condition = false;
+        let mut condition = |query: &mut sqlx::QueryBuilder<sqlx::Postgres>, sql: &str| {
+            query.push(if has_condition { " AND " } else { " WHERE " });
+            has_condition = true;
+            query.push(sql);
+        };
+        if let Some(cursor) = params.cursor {
+            condition(&mut query, "(timestamp, audit_id) < (");
+            query.push_bind(cursor.timestamp);
+            query.push(", ");
+            query.push_bind(cursor.id);
+            query.push(")");
+        }
+        if let Some(start) = params.start {
+            condition(&mut query, "timestamp >= ");
+            query.push_bind(start);
+        }
+        if let Some(end) = params.end {
+            condition(&mut query, "timestamp < ");
+            query.push_bind(end);
+        }
+        if let Some(target_type) = filters.target_type.as_deref() {
+            condition(&mut query, "target_type = ");
+            query.push_bind(target_type);
+        }
+        if let Some(target_id) = filters.target_id.as_deref() {
+            condition(&mut query, "target_id = ");
+            query.push_bind(target_id);
+        }
+        if let Some(action) = filters.action.as_deref() {
+            condition(&mut query, "action = ");
+            query.push_bind(action);
+        }
+        if let Some(actor_type) = filters.actor_type.as_deref() {
+            condition(&mut query, "actor_type = ");
+            query.push_bind(actor_type);
+        }
+        if let Some(actor_id) = filters.actor_id.as_deref() {
+            condition(&mut query, "actor_id = ");
+            query.push_bind(actor_id);
+        }
+        if let Some(operation_id) = filters.operation_id.as_deref() {
+            condition(&mut query, "details_json::json ->> 'operation_id' = ");
+            query.push_bind(operation_id);
+        }
+        if let Some(victim_ip) = filters.victim_ip.as_deref() {
+            let keys = crate::domain::victim_lookup_keys(victim_ip);
+            condition(
+                &mut query,
+                "(prefixd_victim_inet(details_json::json ->> 'victim_ip') = ANY(",
+            );
+            query.push_bind(keys.clone());
+            query.push(
+                r#"::inet[])
+                OR CASE WHEN target_type = 'mitigation' AND pg_input_is_valid(target_id, 'uuid')
+                        THEN target_id::uuid END IN
+                    (SELECT mitigation_id FROM mitigations WHERE prefixd_victim_inet(victim_ip) = ANY("#,
+            );
+            query.push_bind(keys);
+            query.push("::inet[])))");
+        }
+        if let Some(search) = filters.query.as_deref() {
+            let needle = search.to_ascii_lowercase();
+            condition(&mut query, "(");
+            query.push("strpos(audit_id::text, ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(action COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(actor_type, ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(actor_id COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(target_type COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0 OR strpos(lower(target_id COLLATE \"C\"), ");
+            query.push_bind(needle.as_str());
+            query.push(") > 0)");
+        }
+        query.push(" ORDER BY timestamp DESC, audit_id DESC LIMIT ");
+        query.push_bind(params.limit as i64);
+        let rows = query
+            .build_query_as::<AuditRow>()
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
 
         rows.into_iter()
             .map(|mut row| {

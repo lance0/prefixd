@@ -86,6 +86,13 @@ pub(crate) static RUSTBGPD_READ_ABORTS: Lazy<CounterVec> = Lazy::new(|| {
 });
 
 // Event metrics
+pub static ATTACK_ALREADY_ENDED: Lazy<Counter> = Lazy::new(|| {
+    register_counter!(
+        "prefixd_attack_already_ended_total",
+        "Bans recorded after the matching detector unban, excluding replays"
+    )
+    .unwrap()
+});
 pub static OUTGOING_ONLY: Lazy<Counter> = Lazy::new(|| {
     register_counter!(
         "prefixd_outgoing_only_total",
@@ -1072,6 +1079,7 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&RUSTBGPD_READ_ABORTS);
     Lazy::force(&EVENTS_INGESTED);
     Lazy::force(&OUTGOING_ONLY);
+    Lazy::force(&ATTACK_ALREADY_ENDED);
     // Give increase() a baseline before the first missing prefix is reported.
     for source in BUILTIN_SOURCES.iter().copied().chain(["other"]) {
         EVENTS_NOT_OWNED.with_label_values(&[source]);

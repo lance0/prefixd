@@ -789,7 +789,9 @@ async fn migration_035_leaves_stored_events_without_an_attack() {
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
 
     let ctx = common::TestContext::connect(fixture.url).await;
-    assert_eq!(recorded(&pool).await.last().unwrap().1, "open_attacks");
+    let migrations = recorded(&pool).await;
+    assert_eq!(migrations[34].1, "open_attacks");
+    assert_eq!(migrations[35].1, "observed_direction");
     let (_, _, sql) = MIGRATIONS[34];
     sqlx::raw_sql(sql).execute(&pool).await.expect("replay 035");
     let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
