@@ -137,6 +137,20 @@ describe("what an observing playbook would have done", () => {
     expect(section()).toHaveTextContent("None of its records is among the newest ones that are loaded.")
   })
 
+  it("shows the VPN scope of an observed rule", async () => {
+    records = [{
+      ...record(4),
+      match_criteria: {
+        scope: { name: "TRANSIT", identity: { family: "ipv4", rd: "64500:40" }, route_targets: ["64500:777"] },
+        dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53],
+      },
+    }]
+
+    await open()
+
+    expect(section()).toHaveTextContent("TRANSIT · VPNv4 · RD 64500:40 · RT 64500:777")
+  })
+
   it("says what is not checked, all of it on demand", async () => {
     await open()
     expect(section()).toHaveTextContent("Whether the speaker and the routers would take a rule is not checked.")

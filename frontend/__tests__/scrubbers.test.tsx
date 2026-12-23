@@ -26,6 +26,10 @@ function committed(peer_address: string): PeerExport {
   return { peer_address, disposition: "committed", reason: "", explain_code: "", detail: "", advertised_path_id: 0 }
 }
 
+function notEstablished(peer_address: string): PeerExport {
+  return { peer_address, disposition: "not_established", reason: "not_established", explain_code: "", detail: "", advertised_path_id: 0 }
+}
+
 function profiles(armed: boolean, ready: boolean): ScrubberProfiles {
   return { enabled: true, profiles: { a: { armed, ready, readiness: ready ? "ready" : "unknown", observed_at: null, latch_reason: null } }, configuration: [{ id: "a", revision: "v1", ipv4_target: "192.0.2.99", ipv6_target: null }] }
 }
@@ -547,6 +551,21 @@ describe("scrubber re-arm and access", () => {
     expect(line).toHaveTextContent(/It ends by itself in 10m, at \d{2} \w{3} \d{2}:\d{2}:\d{2} UTC/)
     expect(line).not.toHaveTextContent(expiresAt)
     expect(screen.getByText("Active")).toHaveAttribute("data-tone", "ok")
+  })
+
+  it("names a router without a session in plain words and still counts it", async () => {
+    const peers = [committed("192.0.2.2"), notEstablished("192.0.2.3")]
+
+    await render({ rows: [{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers } }] })
+
+    const table = await screen.findByRole("list", { name: "What was sent to the routers" })
+
+    expect(table.closest("li")?.querySelector("summary")).toHaveTextContent("Sent to: 1 of 2 routers")
+
+    expect(within(table).getByText("192.0.2.2")).toBeInTheDocument()
+    expect(within(table).getByText("192.0.2.3")).toBeInTheDocument()
+    expect(within(table).getByText("No session, so sent nothing")).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain("not_established")
   })
 
   it("shows retained rows as historical after a failed diversions refresh", async () => {

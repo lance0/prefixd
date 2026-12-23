@@ -1169,6 +1169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Plain words for a router without a session.** The export list of a diversion
+  showed the code `not_established`; it now says "No session, so sent nothing". A
+  report without a recorded detector shows "Unknown detector", not an empty link.
 - **API description accuracy.** Watch enums use their wire values, VPN create
   responses document the mitigation with `202`, the config read and
   alerting-test responses have schemas, and a playbook rule action lists only
