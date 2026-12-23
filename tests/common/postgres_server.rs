@@ -45,6 +45,8 @@ pub fn postgres_tag() -> String {
 }
 
 const TEMPLATE_DATABASE: &str = "prefixd_template";
+// Allow for slow template copies and serialized cleanup on loaded CI runners.
+const DATABASE_COMMAND_WAIT: Duration = Duration::from_secs(60);
 
 fn max_connections() -> u64 {
     let threads = std::env::var("RUST_TEST_THREADS")
@@ -115,7 +117,7 @@ async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
         &base_url,
         &copy_lock,
         format!("CREATE DATABASE \"{TEMPLATE_DATABASE}\""),
-        EVENT_WAIT,
+        DATABASE_COMMAND_WAIT,
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));
@@ -151,7 +153,7 @@ async fn database_command(
         Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => Err(format!("{sql} failed while {phase}: {error}")),
         Err(_) => {
-            let activity = admin_activity(&url).await;
+            let activity = client_activity(&url).await;
             Err(format!(
                 "{sql} timed out after {limit:?} while {phase}\npg_stat_activity:\n{activity}"
             ))
@@ -159,25 +161,34 @@ async fn database_command(
     }
 }
 
-async fn admin_activity(url: &str) -> String {
-    // Both CREATE and DROP run in postgres. Never reuse the stalled session
-    // or let collecting evidence become another unbounded wait.
+async fn client_activity(url: &str) -> String {
+    // A backend in any database can delay DROP's server-wide barrier.
+    // Use a separate, bounded connection so the stalled session can't hide it.
     let snapshot = async {
         let mut admin = PgConnection::connect(url).await?;
         sqlx::query_scalar::<_, String>(
-            "SELECT format('pid=%s db=%s state=%s wait_event_type=%s wait_event=%s blockers=%s query=%s',
-                           pid, datname, state, wait_event_type, wait_event, pg_blocking_pids(pid),
-                           left(query, 256))
-             FROM pg_stat_activity
-             WHERE datname = current_database() AND pid <> pg_backend_pid()
-             ORDER BY pid",
+            r#"WITH clients AS (
+                   SELECT pid, datname, state, state_change, wait_event_type, wait_event, query
+                   FROM pg_stat_activity
+                   WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
+               ), oldest AS (
+                   SELECT * FROM clients WHERE state <> 'idle'
+                   ORDER BY state_change, pid LIMIT 40
+               )
+               SELECT coalesce(
+                   string_agg(format(
+                       'pid=%s db=%s state=%s age=%s wait_event_type=%s wait_event=%s blockers=%s query=%s',
+                       pid, datname, state, clock_timestamp() - state_change,
+                       wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 256)
+                   ), E'\n' ORDER BY state_change, pid),
+                   (SELECT format('idle client sessions: %s', count(*)) FROM clients WHERE state = 'idle')
+               ) FROM oldest"#,
         )
-        .fetch_all(&mut admin)
+        .fetch_one(&mut admin)
         .await
     };
     match timeout(Duration::from_secs(3), snapshot).await {
-        Ok(Ok(rows)) if rows.is_empty() => "no other admin sessions".into(),
-        Ok(Ok(rows)) => rows.join("\n"),
+        Ok(Ok(report)) => report,
         Ok(Err(error)) => format!("snapshot failed: {error}"),
         Err(_) => "snapshot timed out after 3s".into(),
     }
@@ -261,9 +272,12 @@ impl Drop for SharedDatabase {
                     .build()
                     .expect("failed to build database drop runtime");
                 let sql = format!("DROP DATABASE \"{name}\" WITH (FORCE)");
-                if let Err(error) =
-                    runtime.block_on(database_command(&base_url, &DROP_LOCK, sql, EVENT_WAIT))
-                {
+                if let Err(error) = runtime.block_on(database_command(
+                    &base_url,
+                    &DROP_LOCK,
+                    sql,
+                    DATABASE_COMMAND_WAIT,
+                )) {
                     // libtest hides captured stderr for otherwise passing tests.
                     let _ = writeln!(std::io::stderr().lock(), "{error}");
                 }
@@ -285,7 +299,7 @@ pub async fn database(migrate: MigrateTemplate) -> SharedDatabase {
         &server.base_url,
         &server.copy_lock,
         format!("CREATE DATABASE \"{name}\" TEMPLATE \"{TEMPLATE_DATABASE}\""),
-        EVENT_WAIT,
+        DATABASE_COMMAND_WAIT,
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));
