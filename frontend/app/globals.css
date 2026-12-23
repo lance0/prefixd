@@ -169,6 +169,17 @@
   }
 }
 
+/* The wall fits any screen: a rem is a sixtieth of the width of a 16:9 one, 32 px
+   at 1920x1080, and a part of a tall one that gives letters of the same size. */
+html:has([data-wall]) {
+  font-size: max(min(100vw / 60, 100vh / 33.75), min(100vw / 33.75, 100vh / 60));
+}
+
+/* Nobody is there to dismiss a message from before. */
+html:has([data-wall]) [data-slot="toast"] {
+  display: none;
+}
+
 /* For content that waits before it shows; use it with a delay. */
 @keyframes appear {
   from {
