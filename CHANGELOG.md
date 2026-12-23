@@ -943,6 +943,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `port_zero_reported` when a destination-port outcome is stored and cannot
   cover non-first fragments. Manual rules on port 0 are unchanged. See
   [upgrade notes](docs/how-to/upgrading.md#destination-port-0).
+- IP history and incident reports name the customer of an address from its
+  configured prefix as well as from listed service assets. A report by
+  mitigation ID follows the saved customer and keeps a saved service ID; the
+  service name appears only when the inventory lists that ID under that saved
+  customer.
 - A standby no longer adds its configured safelist to the active controller's
   database at startup. It imports once before accepting bans or reconciling
   on takeover, skipping entries deleted since the standby started. A later

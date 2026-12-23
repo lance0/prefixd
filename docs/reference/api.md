@@ -5162,9 +5162,11 @@ Authorization: Bearer <token>
 ```
 
 Returns events and mitigations for a given IP, plus customer/service context from
-inventory. Rows are matched by address, so events and mitigations stored under
-any spelling of it, including history from before victims were canonical, are
-included; the response's `ip` is the canonical form. Incident reports
+inventory. Customer context comes from a listed asset or a customer prefix;
+service context comes only from a listed asset. Rows are matched by address, so
+events and mitigations stored under any spelling of it, including history from
+before victims were canonical, are included; the response's `ip` is the
+canonical form. Incident reports
 (`GET /v1/reports/incident`) match the same way. Each type is limited to the newest `limit` rows (default 100, maximum
 1000). An undecodable mitigation within that selection returns `500`; the response
 does not silently omit it. Rows for other IPs or outside the selected limit do not
@@ -6512,8 +6514,12 @@ provided; `ip` does not accept CIDRs. Source-only VPN mitigations have no
 destination target and return `400`. For a CIDR mitigation, the report selects
 only rows with that exact canonical destination. It does not substitute the
 network address, include host events, or aggregate hosts and overlapping
-prefixes. Customer context follows the mitigation's saved owner; no service is
-inferred from the first address.
+prefixes. Customer context follows the mitigation's saved owner when recorded;
+a saved service ID is always reported, with its name only when the inventory
+lists that ID under that customer, and no service is inferred from the first
+address. A removed customer prints its saved ID in place of a name. For a host
+report by IP, customer context comes from a listed asset or a customer prefix
+and service context comes only from a listed asset.
 
 The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
