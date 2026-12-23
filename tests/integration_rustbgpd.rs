@@ -1283,7 +1283,7 @@ async fn live_rustbgpd_native_mtls_lifecycle_and_rejected_credentials() {
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() {
     use prefixd::{
-        config::{Customer, Inventory, PolicyProfile},
+        config::{Customer, Inventory},
         db::{MockRepository, RepositoryTrait},
         domain::{ActionParams, ActionType, MatchCriteria, MitigationIntent, MitigationStatus},
         scheduler::ReconciliationLoop,
@@ -1319,7 +1319,6 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
         customer_id: "blackhole-live".into(),
         name: "Blackhole live test".into(),
         prefixes: vec!["192.0.2.0/24".into(), "2001:db8::/48".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let routes = || async {
@@ -1555,7 +1554,7 @@ fn leased_config() -> prefixd::config::BlackholeConfig {
 async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     use prefixd::{
         bgp::InjectionLeases,
-        config::{Customer, Inventory, PolicyProfile},
+        config::{Customer, Inventory},
         db::RepositoryTrait,
         domain::{ActionParams, ActionType, MatchCriteria, MitigationIntent, MitigationStatus},
     };
@@ -1566,7 +1565,6 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
         customer_id: "leased-live".into(),
         name: "Leased live test".into(),
         prefixes: vec!["192.0.2.0/24".into(), "2001:db8::/48".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
 
@@ -2754,7 +2752,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
         bgp::{FlowSpecReader, check_vpn_startup},
         config::{
             Customer, EventScope, Inventory, OperationMode, Playbook, PlaybookAction,
-            PlaybookMatch, PlaybookStep, PolicyProfile, Settings,
+            PlaybookMatch, PlaybookStep, Settings,
         },
         db::{MockRepository, RepositoryTrait},
         domain::{ActionType, AttackVector, mitigation_rule},
@@ -2807,7 +2805,6 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
         customer_id: "prefix-owner".into(),
         name: "Prefix owner".into(),
         prefixes: vec!["203.0.113.0/24".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let mut playbooks = common::test_playbooks();

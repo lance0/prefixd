@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
+  Upgrade the dashboard with the controller and update inventory and IP history
+  clients that require `policy_profile`. Delete the key from `inventory.yaml`
+  to clear the warning.
 - **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
   Detector reports no longer create a rule for port 0. A report with only port
   0 now skips playbooks with `require_top_ports: true` and can match a later,
@@ -656,6 +660,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Inventory and IP history no longer return `policy_profile`. The dashboard
+  no longer displays or searches it. The setting never affected mitigation.
 - **The prefixd bat is the logo of the dashboard** and its browser icon.
 - **The dashboard has a new look, menu and main page.** The menu at the side
   has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and

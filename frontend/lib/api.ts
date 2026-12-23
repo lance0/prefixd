@@ -2716,7 +2716,6 @@ export interface ConfigCustomer {
   customer_id: string
   name: string
   prefixes: string[]
-  policy_profile: "strict" | "normal" | "relaxed"
   services: ConfigService[]
 }
 
@@ -2995,7 +2994,7 @@ export async function previewEvent(event: SampleBan, policy: PreviewPolicy): Pro
 
 export interface IpHistoryResponse {
   ip: string
-  customer: { customer_id: string; name: string; policy_profile: string } | null
+  customer: { customer_id: string; name: string } | null
   service: { service_id: string; name: string } | null
   events: IpHistoryEvent[]
   mitigations: Mitigation[]

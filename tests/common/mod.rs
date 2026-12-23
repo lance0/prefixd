@@ -292,7 +292,6 @@ pub fn test_inventory() -> Inventory {
         customer_id: "cust_integration".to_string(),
         name: "Integration Test Customer".to_string(),
         prefixes: vec!["203.0.113.0/24".to_string()],
-        policy_profile: prefixd::config::PolicyProfile::Normal,
         services: vec![Service {
             service_id: "svc_web".to_string(),
             name: "Web Server".to_string(),

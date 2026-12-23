@@ -323,6 +323,48 @@ fn startup_warns_about_an_unknown_key_instead_of_refusing() {
     assert!(!stderr.contains("failed to load"), "{stderr}");
 }
 
+#[test]
+fn obsolete_profiles_warn_once_at_startup_and_check_without_echoing_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let inventory = r#"customers:
+  - {customer_id: first, name: A, prefixes: [203.0.113.0/24], policy_profile: strict}
+  - {customer_id: second, name: B, prefixes: [], policy_profile: normal}
+  - {customer_id: third, name: C, prefixes: [], policy_profile: relaxed}
+  - {customer_id: fourth, name: D, prefixes: [], policy_profile: secret-canary}
+  - {customer_id: fifth, name: E, prefixes: [], policy_profile: null}
+"#;
+    for checking in [true, false] {
+        write_directory(directory.path(), if checking { SHIPPED } else { STARTUP });
+        std::fs::write(directory.path().join("inventory.yaml"), inventory).unwrap();
+        let output = if checking {
+            check(directory.path())
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_prefixd"))
+                .arg("--config")
+                .arg(directory.path())
+                .env_remove("DATABASE_URL")
+                .output()
+                .unwrap()
+        };
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.success(), checking, "{stdout}\n{stderr}");
+        if checking {
+            assert!(stdout.contains("0 unknown key(s) ignored"), "{stdout}");
+        } else {
+            assert!(stderr.contains("set DATABASE_URL"), "{stderr}");
+        }
+        let logs = format!("{stdout}\n{stderr}");
+        assert_eq!(logs.matches("policy_profile").count(), 1, "{logs}");
+        let warning = logs.lines().find(|l| l.contains("policy_profile")).unwrap();
+        for part in ["first", "second", "third", "and 2 more", "Delete"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert!(!warning.contains("fourth"));
+        assert!(!logs.contains("secret-canary"));
+    }
+}
+
 /// Startup warns about an unknown inventory key with its full path and keeps
 /// loading, reaching the database gate instead of refusing the file.
 #[test]

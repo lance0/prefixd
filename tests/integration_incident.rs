@@ -8,7 +8,7 @@ use prefixd::{
     AppState,
     api::create_test_router,
     bgp::MockAnnouncer,
-    config::{Asset, AuthMode, Customer, Inventory, PolicyProfile, Service},
+    config::{Asset, AuthMode, Customer, Inventory, Service},
     db::{MockRepository, Repository, RepositoryTrait},
     domain::{ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent},
 };
@@ -39,7 +39,6 @@ fn ownership_inventory() -> Inventory {
             customer_id: "asset-owner".into(),
             name: "Asset Owner".into(),
             prefixes: vec!["203.0.113.0/24".into()],
-            policy_profile: PolicyProfile::Strict,
             services: vec![Service {
                 service_id: "web-api".into(),
                 name: "Web API".into(),
@@ -55,7 +54,6 @@ fn ownership_inventory() -> Inventory {
             customer_id: "prefix-owner".into(),
             name: "Prefix Owner".into(),
             prefixes: vec!["198.51.100.0/24".into(), "2001:db8:113::/48".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         },
     ])
@@ -195,7 +193,6 @@ async fn ip_history_names_customer_from_asset_or_prefix() {
             json!({
                 "customer_id": "asset-owner",
                 "name": "Asset Owner",
-                "policy_profile": "strict",
             }),
             json!({ "service_id": "web-api", "name": "Web API" }),
         ),
@@ -204,7 +201,6 @@ async fn ip_history_names_customer_from_asset_or_prefix() {
             json!({
                 "customer_id": "prefix-owner",
                 "name": "Prefix Owner",
-                "policy_profile": "normal",
             }),
             Value::Null,
         ),
@@ -213,7 +209,6 @@ async fn ip_history_names_customer_from_asset_or_prefix() {
             json!({
                 "customer_id": "prefix-owner",
                 "name": "Prefix Owner",
-                "policy_profile": "normal",
             }),
             Value::Null,
         ),
