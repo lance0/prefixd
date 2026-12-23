@@ -161,7 +161,7 @@ function Content() {
 
   const details = subject && (subject.rule
     ? <RulePanel key={subject.rule.id} row={subject.rule} attack={subject.attack} Title={isWide ? "h2" : SheetTitle} onClose={close} />
-    : <AttackPanel key={subject.id} address={subject.address} vector={subject.vector} service={data.namesOf(subject.address)?.service ?? null} attack={subject.attack} need={subject.need} Title={isWide ? "h2" : SheetTitle} onClose={close} />)
+    : <AttackPanel key={subject.id} address={subject.address} vector={subject.vector} service={data.namesOf(subject.address)?.service ?? null} attack={subject.attack} need={subject.need} isRuleDue={data.due.has(subject.key)} Title={isWide ? "h2" : SheetTitle} onClose={close} />)
 
   const panel = details && <div className="contents" style={color}>{details}</div>
 

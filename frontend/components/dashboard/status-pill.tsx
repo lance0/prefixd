@@ -92,6 +92,7 @@ export const EVENT_OUTCOME_LABELS: Record<EventOutcome, string> = {
   safelisted: "Safelisted",
   no_playbook: "No playbook",
   not_owned: "Not in inventory",
+  outgoing_only: "Outgoing attack",
   awaiting_corroboration: "Corroboration not met",
   conflict: "Conflict",
   failed: "Failed",
@@ -115,6 +116,7 @@ export function eventOutcomeTone(outcome: string): StatusTone {
       return "danger"
     case "safelisted":
     case "no_playbook":
+    case "outgoing_only":
     case "paused":
       return "warning"
     case "mitigated":

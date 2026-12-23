@@ -164,8 +164,26 @@ export function openReports(events: Event[], now: number): Event[] {
   return open
 }
 
+/** The controller found that the address sends the attack, so it is not attacked and gets no rule. */
+export const isOutgoing = ({ outcome }: Pick<Event, "outcome">) => outcome === "outgoing_only"
+
 export function reportedAddresses(events: Event[], now: number): Set<string> {
-  return new Set(openReports(events, now).map((ban) => ban.victim_ip))
+  return new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [] : [ban.victim_ip])))
+}
+
+export function sendingAddresses(events: Event[], now: number): Set<string> {
+  return new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [ban.victim_ip] : [])))
+}
+
+const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "dry_run"])
+
+/**
+ * Whether the rule of a report can be missing only because the rules were read before it: the
+ * report made or extended one, and arrived just before that read or after it. Both are
+ * controller times.
+ */
+export function ruleIsDue({ outcome, ingested_at }: Pick<Event, "outcome" | "ingested_at">, rulesAskedAt: number): boolean {
+  return MADE_A_RULE.has(outcome ?? "") && Date.parse(ingested_at) > rulesAskedAt - ONE_REQUEST_MS
 }
 
 /** A rule was due and did not come. What the configuration leaves out on purpose needs nobody. */
@@ -220,9 +238,15 @@ export type NowTitle =
       rows: NowRow[]
       /** From `reportedAddresses`; also those that have a rule. */
       reported: ReadonlySet<string>
+      /** From `sendingAddresses`. */
+      sending?: ReadonlySet<string>
+      /** Reported addresses whose rule can be newer than `rows`. */
+      due?: ReadonlySet<string>
       /** True only when the groups are loaded and `reportsCover` the last 15 minutes. */
       reportsKnown: boolean
     }
+
+const NOBODY: ReadonlySet<string> = new Set()
 
 function addressWords(count: number): string {
   return `${count} address${count === 1 ? "" : "es"}`
@@ -261,25 +285,27 @@ export function nowTitle(view: NowTitle): string {
     return `Last known at ${view.at}. ${attacked.size > 0 ? `Attacks were reported on ${addressWords(attacked.size)}.` : others}`
   }
 
-  const { reportsKnown } = view
+  const { reportsKnown, sending = NOBODY, due = NOBODY } = view
+  const attacksOn = (count: number, where: "on" | "from") => `${count === 1 && reportsKnown ? "An attack is" : "Attacks"} reported ${where} ${reportsKnown ? "" : "at least "}${addressWords(count)}.`
+  const from = sending.size > 0 ? attacksOn(sending.size, "from") : null
   const reported = new Set([...attacked, ...view.reported])
 
   if (reported.size > 0) {
-    const attacks = `${reported.size === 1 && reportsKnown ? "An attack is" : "Attacks"} reported on ${reportsKnown ? "" : "at least "}${addressWords(reported.size)}.`
     // A waiting attack is a row of its own and says there that it has no rule.
     const listed = new Set(live.map((row) => row.address))
-    const missing = [...reported].filter((address) => !listed.has(address)).length
+    const unlisted = [...reported].filter((address) => !listed.has(address))
+    const missing = unlisted.filter((address) => !due.has(address)).length
 
     const without = missing === 0
-      ? null
+      ? reported.size === 1 && unlisted.length === 1 ? "Its rule is not known yet." : null
       : missing === reported.size
         ? missing === 1 ? "It has no rule." : "None of them has a rule."
         : `${countWords(missing)} ${missing === 1 ? "has" : "have"} no rule.`
 
-    return [attacks, without, needWords(live, reported)].filter(Boolean).join(" ")
+    return [attacksOn(reported.size, "on"), without, needWords(live, reported), from].filter(Boolean).join(" ")
   }
 
-  const none = reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown."
+  const none = from ?? (reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown.")
   const needing = live.filter((row) => row.group === "needs_you").length
 
   if (needing > 0) return `${none} ${countWords(needing)} rule${needing === 1 ? " needs" : "s need"} you.`

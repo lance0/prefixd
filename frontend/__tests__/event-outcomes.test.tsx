@@ -127,7 +127,7 @@ describe("event outcomes", () => {
   it("maps every outcome to a labeled tone and unknown values to not recorded", () => {
     expect(EVENT_OUTCOMES.map(eventOutcomeTone)).toEqual([
       "info", "info", "info", "danger", "warning", "warning",
-      "neutral", "info", "danger", "danger", "neutral", "neutral", "neutral", "warning", "neutral",
+      "neutral", "warning", "info", "danger", "danger", "neutral", "neutral", "neutral", "warning", "neutral",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     render(<EventOutcomePill outcome="unban_deferred" />)

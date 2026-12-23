@@ -8,7 +8,7 @@ import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use
 import type { NowView } from "@/hooks/use-now"
 import type { HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { nowTitle, reportedAddresses, reportsCover, RECENT_REPORT_MS, ruleOrigin, type NowRow, type ReportPage } from "@/lib/attacks"
+import { nowTitle, reportedAddresses, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAddresses, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -50,6 +50,8 @@ export interface OverviewData {
   attackOf: (rule: Pick<Mitigation, "victim_ip" | "vector">) => Attack | null
   /** The live rule for an attack. */
   ruleOf: (attack: Pick<Attack, "key">) => RuleRow | null
+  /** The attacks without a live rule whose rule can be newer than the list of rules, by key. */
+  due: ReadonlySet<string>
   namesOf: (address: string) => { customer: string; service: string } | null
   /** All rates added up, or null when none of the open attacks was reported with one. */
   total: number | null
@@ -115,6 +117,13 @@ function useSteady<T extends object>(list: T[]): T[] {
   setHeld(list)
 
   return list
+}
+
+/** The same set as long as it has the same items. */
+function useSteadySet(items: string[]): ReadonlySet<string> {
+  const text = items.join("\n")
+
+  return useMemo(() => new Set(text === "" ? [] : text.split("\n")), [text])
 }
 
 /** A slow answer does not hold back the others for longer than this. */
@@ -193,12 +202,16 @@ export function useOverview(): OverviewData {
       id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
     })),
     ...refused.map((last): Need => ({
-      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last })}.`,
+      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last }, false)}.`,
       detail: `Reported by ${last.source}.`, rule: null, group: null,
     })),
   ].toSorted((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad")))
 
   const reported = useMemo(() => reportedAddresses(page?.events ?? [], end), [page, end])
+  const sending = useMemo(() => sendingAddresses(page?.events ?? [], end), [page, end])
+
+  const isDue = ({ key, open, last }: Attack) => open && view.rulesAskedAt !== null && ruleIsDue(last, view.rulesAskedAt) && !ruleOf({ key })
+  const due = useSteadySet(attacks.filter(isDue).map(({ key }) => key))
 
   const lines: NowRow[] = [
     ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, origin: originOf(mitigation, page), group: state.group })),
@@ -207,12 +220,12 @@ export function useOverview(): OverviewData {
   ]
 
   const reportsKnown = view.attacks === "known" && rates.status === "current" && page !== undefined && reportsCover(page, end - RECENT_REPORT_MS)
-  const isQuiet = status === "current" && reportsKnown && lines.length === 0 && reported.size === 0
+  const isQuiet = status === "current" && reportsKnown && lines.length === 0 && reported.size === 0 && sending.size === 0
 
   const title = nowTitle(status === "stale"
     ? { state: "stale", at: formatClock(controllerNow() - (view.context.freshness.rowsAgeMs ?? 0)), rows: lines }
     : status === "current"
-      ? { state: "current", rows: lines, reported, reportsKnown }
+      ? { state: "current", rows: lines, reported, sending, due: new Set(attacks.flatMap(({ key, address }) => (due.has(key) ? [address] : []))), reportsKnown }
       : { state: status })
 
   const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
@@ -222,6 +235,6 @@ export function useOverview(): OverviewData {
   const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && endedIs !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
 
   return useMemo(() => ({
-    isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health,
-  }), [isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, namesOf, total, highest, health])
+    isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health,
+  }), [isSettled, status, title, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health])
 }

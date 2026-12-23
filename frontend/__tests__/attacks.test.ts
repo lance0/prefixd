@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { EVENT_OUTCOMES, type Event, type SignalGroup } from "@/lib/api"
-import { nowTitle, reportedAddresses, reportsCover, ruleOrigin, waitingAttack, type NowRow } from "@/lib/attacks"
+import { nowTitle, reportedAddresses, reportsCover, ruleIsDue, ruleOrigin, sendingAddresses, waitingAttack, type NowRow } from "@/lib/attacks"
 import type { CorroborationRequirement } from "@/lib/corroboration"
 
 const now = Date.parse("2026-12-01T12:00:00Z")
@@ -83,10 +83,16 @@ describe("reported addresses", () => {
   const unban = { action: "unban", outcome: "no_active_mitigation", ingested_at: at(-20) } as const
   const here = ["198.51.100.40"]
 
-  it("counts a report whatever came of it", () => {
-    for (const outcome of EVENT_OUTCOMES) expect(reported({ outcome }), outcome).toEqual(here)
+  it("counts a report whatever came of it, but not one of an address that sends the attack", () => {
+    for (const outcome of EVENT_OUTCOMES) expect(reported({ outcome }), outcome).toEqual(outcome === "outgoing_only" ? [] : here)
     expect(reported({ outcome: undefined })).toEqual(here)
     expect(reported({ outcome: "not_recorded" }, { ...ban, outcome: "mitigated" })).toEqual(here)
+  })
+
+  it("lists the addresses that send an attack apart", () => {
+    const sending = (...changes: Partial<Event>[]) => [...sendingAddresses(changes.map((change) => ({ ...event, ...change })), now)]
+    for (const outcome of EVENT_OUTCOMES) expect(sending({ outcome }), outcome).toEqual(outcome === "outgoing_only" ? here : [])
+    expect(sending(unban, { ...ban, outcome: "outgoing_only" })).toEqual([])
   })
 
   it("never counts an unban, whatever came of it", () => {
@@ -114,6 +120,15 @@ describe("reported addresses", () => {
   it("looks back 15 minutes", () => {
     expect(reported({ ...ban, ingested_at: at(-900) })).toEqual(here)
     expect(reported({ ...ban, ingested_at: at(-901) })).toEqual([])
+  })
+})
+
+describe("a rule that the list can miss", () => {
+  it.each<[string, Event["outcome"], number, boolean]>([
+    ["newer than the list", "mitigated", 1, true], ["stored while the list was read", "extended", -4, true], ["a dry run", "dry_run", 1, true],
+    ["older than the list", "mitigated", -6, false], ["without a rule", "no_playbook", 1, false], ["without an outcome", undefined, 1, false],
+  ])("%s", (_name, outcome, seconds, isDue) => {
+    expect(ruleIsDue({ outcome, ingested_at: at(seconds) }, now)).toBe(isDue)
   })
 })
 
@@ -188,6 +203,22 @@ describe("the title of the Now page", () => {
 
   it("leaves it to the row of a waiting attack to say that it has no rule", () => {
     expect(current([...rows(7), row(8, need)], ["203.0.113.8"])).toBe("Attacks reported on 8 addresses. One needs you.")
+  })
+
+  it("tells the addresses that send an attack from the attacked ones", () => {
+    const sending = (list: NowRow[], on: string[], from: string[], reportsKnown = true) => nowTitle({ state: "current", rows: list, reported: new Set(on), sending: new Set(from), reportsKnown })
+    expect(sending([], [], ["203.0.113.1"])).toBe("An attack is reported from 1 address.")
+    expect(sending([], [], ["203.0.113.1", "203.0.113.2"])).toBe("Attacks reported from 2 addresses.")
+    expect(sending([], [], ["203.0.113.1"], false)).toBe("Attacks reported from at least 1 address.")
+    expect(sending([row(1, manual)], [], ["203.0.113.1"])).toBe("An attack is reported from 1 address. 1 rule added by hand is active.")
+    expect(sending([], ["203.0.113.2"], ["203.0.113.1"])).toBe("An attack is reported on 1 address. It has no rule. An attack is reported from 1 address.")
+  })
+
+  it("does not say that a rule is missing when the list can be older than it", () => {
+    const due = (list: NowRow[], reported: string[], late: string[]) => nowTitle({ state: "current", rows: list, reported: new Set(reported), due: new Set(late), reportsKnown: true })
+    expect(due([], ["203.0.113.1"], ["203.0.113.1"])).toBe("An attack is reported on 1 address. Its rule is not known yet.")
+    expect(due([row(2)], ["203.0.113.1"], ["203.0.113.1"])).toBe("Attacks reported on 2 addresses.")
+    expect(due([row(2)], ["203.0.113.1", "203.0.113.3"], ["203.0.113.1"])).toBe("Attacks reported on 3 addresses. One has no rule.")
   })
 
   it("does not deny attacks when the reports could not be read", () => {

@@ -31,7 +31,7 @@ import type { Need } from "@/hooks/use-overview"
 import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
-import { canEnd, noRuleWords, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, ruleState } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
@@ -308,12 +308,14 @@ export function attackHref(address: string, need: Need | null): string {
 }
 
 /** An attack that has no rule. `need` says what it waits for. */
-export function AttackPanel({ address, vector, service, attack, need, Title, onClose }: PanelProps & {
+export function AttackPanel({ address, vector, service, attack, need, isRuleDue, Title, onClose }: PanelProps & {
   address: string
   vector: string
   service: string | null
   attack: Attack | null
   need: Need | null
+  /** Its rule can be newer than the list of rules. */
+  isRuleDue: boolean
 }) {
   const { canWithdraw } = usePermissions()
   const { status } = useNowView()
@@ -331,7 +333,8 @@ export function AttackPanel({ address, vector, service, attack, need, Title, onC
       {need
         ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={need.problem} rest={need.detail} />
         : status !== "current" ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`${RULE_UNKNOWN}.`} rest={status === "loading" ? "The rules are still loading." : "The rules could not be read."} />
-        : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="No rule" rest={attack ? `${noRuleWords(attack)}.` : null} />}
+        : isRuleDue ? <Statement icon={<StatusIcon tone="busy" className="mt-0.5" />} lead={`${RULE_DUE}.`} rest="The report is newer than the list of rules, which is read again in a few seconds." />
+        : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="No rule" rest={attack ? `${noRuleWords(attack, false)}.` : null} />}
       {attack ? <AttackReports attack={attack} /> : <p className="text-muted-foreground">No report of it is loaded.</p>}
       <Link href={history} className="flex w-fit items-center gap-2 rounded-sm text-muted-foreground hover:text-foreground"><History aria-hidden="true" className="size-3.5" />History of this address</Link>
     </PanelFrame>
