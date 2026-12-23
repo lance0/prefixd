@@ -5,7 +5,7 @@ import Link from "next/link"
 import { ActorBadge } from "@/components/dashboard/actor-badge"
 import { CopyButton, Fact, Id, MoreLink, PanelFrame, Statement, UnloadedPanel, WithDetails, type PanelProps } from "@/components/dashboard/details"
 import { AddressLinks } from "@/components/dashboard/event-detail-panel"
-import { ExportButton, FilterChip, Filters, List, Name, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
+import { ExportButton, FilterChip, Filters, List, Name, SelectFilter, SINCE_OPTIONS, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Address, StatusIcon } from "@/components/dashboard/rule-parts"
 import { EmptyState } from "@/components/dashboard/states"
@@ -24,6 +24,7 @@ import { cn } from "@/lib/utils"
 const LINKED = [["actor_id", "By"], ["victim_ip", "Address"], ["operation_id", "Operation"], ["target_type", "Kind of target"], ["target_id", "Target"]] as const
 
 const FILTERS = ["q", "action", "actor_type", "since", "actor_id", "victim_ip", "operation_id", "target_type", "target_id"] as const
+const CHOICES = { since: SINCE_OPTIONS }
 
 type Values = Record<(typeof FILTERS)[number], string>
 
@@ -129,9 +130,9 @@ function ChangePanelById({ id, ...props }: PanelProps & { id: string }) {
 /** Who changed what, and why. It needs the operator role, so nobody else sends a request. */
 export function AuditLogContentLive() {
   const { isOperator } = usePermissions()
-  const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
+  const { values, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const { data: actions, error: actionsError, mutate: readActions } = useAuditActions(isOperator)
-  const list = useList(sourceOf(values), isOperator ? values : null)
+  const list = useList(sourceOf(values), isOperator && refusal === null ? values : null)
   const shown = list.rows?.find((entry) => entry.audit_id === selected)
   const note = "What people, detectors and prefixd itself changed, and why."
 
@@ -165,7 +166,7 @@ export function AuditLogContentLive() {
         {LINKED.map(([name, label]) => (values[name] ? <FilterChip key={name} label={label} value={values[name]} onRemove={() => change({ [name]: "" })} /> : null))}
       </Filters>
       <List
-        name="changes" list={list} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
+        name="changes" list={list} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         empty={{ title: "No changes are recorded", detail: "Rules that are added or withdrawn, protected addresses and changed settings appear here." }}
         failure={(error) => apiErrorMessage(error, "No recorded change is lost.")}
         elsewhere="A filter can find them, and the export has them all."

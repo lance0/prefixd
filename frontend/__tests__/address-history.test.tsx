@@ -133,6 +133,14 @@ describe("One address", () => {
     expect(await details.findByText("There is no entry with this ID.")).toBeInTheDocument()
   })
 
+  it("withdraws with W, as the panel says", async () => {
+    rules[1] = { ...rules[1], withdrawal_pending: null }
+    open("&id=rule-120")
+    expect((await details()).getByRole("button", { name: "Withdraw" })).toHaveTextContent("W")
+    fireEvent.keyDown(document.body, { key: "w" })
+    expect(await screen.findByRole("alertdialog")).toHaveAccessibleName("Withdraw the rule for 203.0.113.10?")
+  })
+
   it("does not show a rule of another address, and offers the way there", async () => {
     controller.route("GET", "/v1/mitigations/rule-b", () => json(rule("rule-b", 5, { victim_ip: "198.51.100.7" })))
     const { router } = open("&id=rule-b")

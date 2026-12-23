@@ -4,7 +4,7 @@ import { useMemo } from "react"
 import { useRouter } from "next/navigation"
 import { GroupPanel, groupState } from "@/components/dashboard/correlation/group-details"
 import { WithDetails } from "@/components/dashboard/details"
-import { Filters, List, Name, SelectFilter, SinceFilter, sinceTime, type Column, type Option } from "@/components/dashboard/list"
+import { Filters, List, Name, SelectFilter, SINCE_OPTIONS, SinceFilter, sinceTime, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Confidence } from "@/components/dashboard/report-parts"
 import { Address, StatusDot } from "@/components/dashboard/rule-parts"
@@ -20,6 +20,7 @@ import { timeLeftWords } from "@/lib/rule-words"
 
 const FILTERS = ["status", "vector", "since"] as const
 const DEFAULTS = { status: "open" }
+const CHOICES = { since: SINCE_OPTIONS }
 
 const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, { value: "open", label: "Open" }, { value: "resolved", label: "Resolved" }, { value: "expired", label: "Expired" }]
 
@@ -64,12 +65,12 @@ const columnsOf = (names: Names): Column<SignalGroup>[] => [
 
 /** What the detectors reported together, attack by attack. */
 export function GroupsTab() {
-  const { values, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
+  const { values, refusal, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS, CHOICES)
   const router = useRouter()
   const names = useNames()
   const { data: open, error: openError } = useSignalGroups(OPEN_GROUPS)
   const columns = useMemo(() => columnsOf(names), [names])
-  const list = useList(sourceOf(values), values)
+  const list = useList(sourceOf(values), refusal === null ? values : null)
 
   return (
     <WithDetails
@@ -85,7 +86,7 @@ export function GroupsTab() {
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />
       </Filters>
       <List
-        name={values.status === "open" ? "open attacks" : "attacks"} list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
+        name={values.status === "open" ? "open attacks" : "attacks"} list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         empty={{ title: "No attack is open now", detail: "An attack is open while more reports of it can arrive.", action: <Button variant="outline" size="sm" onClick={() => change({ status: "all" })}>Show all attacks</Button> }}
         failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
       />

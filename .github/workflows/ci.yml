@@ -311,6 +311,24 @@ jobs:
       - name: Check and test Prometheus alert rules
         run: just alerts
 
+  formal:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true'
+    name: Open attack model
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+        with:
+          just-version: "1"
+
+      # The runner image has a JDK; formal/tlc.sh pins the TLA+ tools.
+      - name: Check how long an attack keeps its rule
+        run: just check-open-attacks
+
   build:
     needs: scope
     if: needs.scope.outputs.docs_only != 'true'

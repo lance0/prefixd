@@ -7,6 +7,7 @@ import { StaleState } from "@/components/dashboard/states"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -15,7 +16,7 @@ import type { ListState } from "@/hooks/use-list"
 import { apiErrorMessage } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { downloadCsv } from "@/lib/csv"
-import { isSearchable, SEARCH_MAX_BYTES } from "@/lib/search-text"
+import { SEARCH_MAX_BYTES, searchProblem } from "@/lib/search-text"
 import { cn } from "@/lib/utils"
 
 // How every list page looks: one row of filters, and one card with the rows.
@@ -51,7 +52,8 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
   const isTyping = useRef(false)
   const note = useId()
   const wanted = text.trim()
-  const isValid = isSearchable(wanted)
+  const problem = searchProblem(wanted)
+  const isValid = problem === null
 
   // Changed from elsewhere, such as by Back; an answer to what was typed here changes nothing.
   if (last.value !== value) {
@@ -95,7 +97,7 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
           className="pl-9 [&::-webkit-search-cancel-button]:hidden"
         />
       </div>
-      {isValid ? null : <p id={note} role="alert" className="pt-1.5 text-destructive">This text is too long to search for. The list shows the search before it.</p>}
+      {isValid ? null : <p id={note} role="alert" className="pt-1.5 text-destructive">{problem} {text === value ? "So nothing is shown." : "The list shows the search before it."}</p>}
     </div>
   )
 }
@@ -132,7 +134,7 @@ export function sinceTime(since: string): string | undefined {
 }
 
 export function SinceFilter({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-  return <SelectFilter label="Time" value={SINCE_OPTIONS.some((option) => option.value === value) ? value : ""} options={SINCE_OPTIONS} onChange={onChange} />
+  return <SelectFilter label="Time" value={value} options={SINCE_OPTIONS} onChange={onChange} />
 }
 
 /** A filter that comes from a link or from the details, and can only be taken away. */
@@ -235,22 +237,35 @@ export interface Column<T> {
   below?: (row: T) => ReactNode
 }
 
-interface RowProps<T> {
+/** The boxes to pick several rows for one action. Give functions that stay the same. */
+export interface Picking<T> {
+  picked: ReadonlySet<string>
+  canPick: (row: T) => boolean
+  onPick: (ids: string[], isPicked: boolean) => void
+  /** "Select the rule for 203.0.113.10" */
+  label: (row: T) => string
+  allLabel: string
+}
+
+interface RowProps<T> extends Partial<Pick<Picking<T>, "onPick" | "label">> {
   row: T
   id: string
   columns: Column<T>[]
   at: string
   isSelected: boolean
   onSelect: (id: string) => void
+  /** Null for a row that cannot be picked. */
+  isPicked: boolean | null
 }
 
-function Row<T>({ row, id, columns, at, isSelected, onSelect }: RowProps<T>) {
+function Row<T>({ row, id, columns, at, isSelected, onSelect, isPicked, onPick, label: nameOf }: RowProps<T>) {
   const { formatTime } = useTimeFormat()
 
   return (
-    <tr onClick={() => onSelect(id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-16", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
+    <tr onClick={() => onSelect(id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-16", (isSelected || isPicked) && "bg-foreground/5 hover:bg-foreground/5")}>
+      {onPick && nameOf ? <td className="w-10 pl-4" onClick={(event) => event.stopPropagation()}>{isPicked === null ? null : <Checkbox checked={isPicked} onCheckedChange={(next) => onPick([id], next)} aria-label={nameOf(row)} className="block" />}</td> : null}
       {columns.map(({ label, cell, className, isMain, says, after, below }) => (isMain ? (
-        <td key={label} className={cn("max-w-0 min-w-0 px-4", className)}>
+        <td key={label} className={cn("max-w-0 min-w-0 px-4 @max-2xl:py-2", className)}>
           <span className="flex min-w-0 items-center gap-2.5">
             <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}<span className="sr-only">, {says ? `${says(row)}, ` : null}{formatTime(at)}</span></button>
             {after?.(row)}
@@ -303,6 +318,11 @@ function Message({ icon: Icon, isFailure = false, title, children, action }: { i
   )
 }
 
+/** In the place of the rows when the address asks for something that no list can show. */
+export function Refusal({ children, onClear }: { children: string; onClear: () => void }) {
+  return <Message icon={SearchX} title="Nothing is shown for these filters" action={<Button variant="outline" size="sm" onClick={onClear}>Clear filters</Button>}>{children}</Message>
+}
+
 export interface ListProps<T extends object> {
   /** "reports": what the rows are, in the plural. */
   name: string
@@ -312,6 +332,8 @@ export interface ListProps<T extends object> {
   timeOf: (row: T) => string
   selected: string | null
   onSelect: (id: string) => void
+  /** Of the filters in the address. */
+  refusal: string | null
   /** Clears the filters, or null when none is set. */
   onClear: (() => void) | null
   /** Nothing exists and no filter is set. */
@@ -322,6 +344,7 @@ export interface ListProps<T extends object> {
   elsewhere?: string
   /** What the list leaves out besides older rows. */
   note?: ReactNode
+  picking?: Picking<T>
 }
 
 /** How much of everything the rows are. Only an answer that had more says for certain that there is more. */
@@ -335,12 +358,14 @@ function extentWords(name: string, count: number, { hasMore, isFull }: Pick<List
  * The columns that are given, and the time as the last one. The rows, and what stands in their place: loading, nothing there, nothing for
  * these filters, not readable. Rows that could not be read again stay, and say so.
  */
-export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, onClear, empty, failure, elsewhere = "A filter can find them.", note }: ListProps<T>) {
+export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, refusal, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
   const { isOld, hasMore, isFull, error, readAt, retry, loadMore, more } = list
   // That there was nothing for the filters from before says nothing about these ones.
   const rows = isOld && list.rows?.length === 0 ? undefined : list.rows
   const days = useDays(rows ?? NOTHING, timeOf)
   const { timeZone } = useTimeFormat()
+  const pickable = offered ? (rows ?? []).filter(offered.canPick).map(idOf) : []
+  const picking = pickable.length > 0 ? offered : undefined
 
   const loadAndGoOn = async (button: HTMLElement) => {
     const first = await loadMore()
@@ -349,6 +374,8 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
     // Goes on where the button was, which is gone after the last rows, but not when somebody already went elsewhere.
     if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
   }
+
+  if (refusal !== null && onClear) return <Card className="gap-0 py-0"><Refusal onClear={onClear}>{refusal}</Refusal></Card>
 
   return (
     <Card role="region" aria-label={name[0].toUpperCase() + name.slice(1)} aria-busy={isOld || undefined} className="@container gap-0 py-0">
@@ -369,14 +396,15 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
         <table inert={isOld} className={cn("w-full transition-opacity", isOld && "opacity-60")}>
           <thead>
             <tr className="h-9 bg-muted/40 text-xs text-muted-foreground @max-2xl:sr-only">
+              {picking ? <th scope="col" className="w-10 pl-4"><span className="sr-only @2xl:hidden">Pick</span><Checkbox checked={pickable.every((id) => picking.picked.has(id))} indeterminate={pickable.some((id) => picking.picked.has(id)) && !pickable.every((id) => picking.picked.has(id))} onCheckedChange={(next) => picking.onPick(pickable, next)} aria-label={picking.allLabel} className="block @max-2xl:hidden" /></th> : null}
               {columns.map(({ label, className, isMain }) => <th key={label} scope="col" className={cn("px-4 text-left font-normal whitespace-nowrap", !isMain && "@max-2xl:hidden", className)}>{label}</th>)}
               <th scope="col" aria-sort="descending" className="w-28 px-4 text-right font-normal whitespace-nowrap @max-2xl:hidden">Time ({timeZone === "UTC" ? "UTC" : "local"})</th>
             </tr>
           </thead>
           {days.map((day, index) => (
             <tbody key={day.key} className={cn(index === 0 && "@max-2xl:[&>tr:first-child]:border-t-0")}>
-              {day.label ? <tr className="border-t"><th scope="rowgroup" colSpan={columns.length + 1} className="h-9 px-4 pt-1 text-left text-xs font-medium">{day.label}</th></tr> : null}
-              {day.rows.map((row) => <MemoRow key={idOf(row)} row={row} id={idOf(row)} columns={columns} at={timeOf(row)} isSelected={idOf(row) === selected} onSelect={onSelect} />)}
+              {day.label ? <tr className="border-t"><th scope="rowgroup" colSpan={columns.length + (picking ? 2 : 1)} className="h-9 px-4 pt-1 text-left text-xs font-medium">{day.label}</th></tr> : null}
+              {day.rows.map((row) => <MemoRow key={idOf(row)} row={row} id={idOf(row)} columns={columns} at={timeOf(row)} isSelected={idOf(row) === selected} onSelect={onSelect} isPicked={picking?.canPick(row) ? picking.picked.has(idOf(row)) : null} onPick={picking?.onPick} label={picking?.label} />)}
             </tbody>
           ))}
         </table>
