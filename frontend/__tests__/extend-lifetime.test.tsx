@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react"
+import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { Dialog } from "@/components/ui/dialog"
@@ -56,6 +56,20 @@ describe("operator lifetime extension", () => {
     }} now={now} onUpdated={vi.fn(async () => {})} />)
     fireEvent.click(await screen.findByRole("button", { name: "Extend lifetime" }))
     expect(await screen.findByLabelText("Remaining lifetime (seconds)")).toHaveAttribute("max", "60")
+  })
+
+  it("rejects a source-only rule whose VPN scope has no policy", async () => {
+    setup("operator", {
+      customer_id: null,
+      victim_ip: "any",
+      dst_prefix: "",
+      src_prefix: "198.51.100.0/24",
+      vpn_scope: { name: "TRANSIT", identity: { family: "ipv4", rd: "64500:40" }, route_targets: ["64500:777"] },
+    })
+    const button = await screen.findByRole("button", { name: "Extend lifetime" })
+    expect(button).toHaveAttribute("aria-disabled", "true")
+    expect(button).toHaveAccessibleDescription("This rule's VPN scope has no source-only policy.")
+    expect(screen.getByText("This rule's VPN scope has no source-only policy.")).toBeVisible()
   })
 
   it("previews exact target and expiry, requires a reason and confirms the bounded remaining lifetime", async () => {
@@ -169,8 +183,7 @@ describe("operator lifetime extension", () => {
     await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
     view.rerender(<Dialog><ExtendLifetimeDialog mitigation={mitigation} now={Date.parse(mitigation.expires_at) + 1} onUpdated={view.onUpdated} /></Dialog>)
     expect(screen.getByRole("dialog")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveTextContent("can no longer be extended")
-    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+    expect(screen.getByRole("status")).toHaveTextContent("This rule's end time has passed.")
     response.resolve(json({ code: "conflict_lifetime_state", error: "mitigation has expired" }, 409))
     expect(await screen.findByRole("alert")).toHaveTextContent("mitigation has expired")
     expect(screen.getByRole("dialog")).toBeVisible()
@@ -181,7 +194,7 @@ describe("operator lifetime extension", () => {
     expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1)
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Extend lifetime" })).toHaveAccessibleDescription("This rule's end time has passed.")
   })
 
   it("retains an uncertain update warning when error refresh discovers withdrawal", async () => {
@@ -200,7 +213,7 @@ describe("operator lifetime extension", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/may be saved|Nobody knows/)
     expect(view.onUpdated).toHaveBeenCalledOnce()
     expect(screen.getByRole("dialog")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveTextContent("Look at its state and its changes first.")
+    expect(screen.getByRole("status")).toHaveTextContent("This rule has already ended.")
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
     const confirm = screen.getByRole("button", { name: "Extend" })
     expect(confirm).toBeDisabled()
@@ -277,7 +290,7 @@ describe("operator lifetime extension", () => {
     expect(screen.getByRole("button", { name: "Check again" })).toBeDisabled()
   })
 
-  it("hides extension when timer bounds are missing", async () => {
+  it("disables extension when timer bounds are missing", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     controller.route("GET", "/v1/config/settings", () => json({ settings: {
       pop: "test-pop", mode: "enforced",
@@ -285,7 +298,7 @@ describe("operator lifetime extension", () => {
     }, loaded_at: new Date(now).toISOString() }))
     renderApp(<ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={vi.fn(async () => {})} />)
     await waitFor(() => expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(1))
-    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+    expect(await screen.findByRole("button", { name: "Extend lifetime" })).toHaveAccessibleDescription("No valid lifetime range is available.")
   })
 
   it("offers positive remaining lifetime when the general policy minimum is zero", async () => {
@@ -303,13 +316,55 @@ describe("operator lifetime extension", () => {
     expect(screen.getByRole("button", { name: "Check again" })).toBeDisabled()
   })
 
+  it("shows the specific reason when an open rule becomes a mark action", async () => {
+    const view = setup()
+    await open()
+    view.rerender(<Dialog><ExtendLifetimeDialog mitigation={{ ...mitigation, action_type: "mark" }} now={now} onUpdated={view.onUpdated} /></Dialog>)
+    const dialog = screen.getByRole("dialog")
+    expect(within(dialog).getByRole("status")).toHaveTextContent("A mark action cannot be extended.")
+    expect(screen.getByRole("button", { name: "Extend" })).toBeDisabled()
+  })
+
+  it("shows the specific reason when an open rule becomes terminal", async () => {
+    const view = setup()
+    await open()
+    view.rerender(<Dialog><ExtendLifetimeDialog mitigation={{ ...mitigation, status: "withdrawn", withdrawn_at: new Date(now).toISOString() }} now={now} onUpdated={view.onUpdated} /></Dialog>)
+    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent("This rule has already ended.")
+    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+  })
+
   it.each([
-    ["viewer", {}, "enforced"], ["operator", { action_type: "blackhole" }, "enforced"],
-    ["operator", { status: "pending" }, "enforced"], ["operator", { origin_mode: null }, "enforced"],
-    ["operator", { expires_at: new Date(now - 1).toISOString() }, "enforced"],
-    ["operator", {}, "dry-run"],
-  ] as const)("hides ineligible extension %s %j %s", async (role, fields, mode) => {
-    setup(role, fields, mode)
+    ["dry run", {}, "dry-run", "This controller is in dry run, so rules cannot be extended."],
+    ["another POP", { pop: "other-pop" }, "enforced", "This rule belongs to another POP (other-pop)."],
+    ["mark action", { action_type: "mark" }, "enforced", "A mark action cannot be extended."],
+    ["blackhole", { action_type: "blackhole" }, "enforced", "Only drop and rate limit rules can be extended."],
+    ["dry-run origin", { origin_mode: "dry-run" }, "enforced", "This rule was created in dry run."],
+    ["elapsed deadline", { expires_at: new Date(now).toISOString() }, "enforced", "This rule's end time has passed."],
+    ["invalid deadline", { expires_at: "not-a-date" }, "enforced", "This rule's end time cannot be read."],
+    ["no customer", { customer_id: null }, "enforced", "This rule has no customer and cannot be extended."],
+    ["pending status", { status: "pending" }, "enforced", "This rule is not active, so it cannot be extended."],
+    ["unknown origin", { origin_mode: null }, "enforced", "Enforced mode could not be confirmed."],
+  ] as const)("disables extension for %s with the reason", async (_label, fields, mode, reason) => {
+    setup("operator", fields, mode)
+    const button = await screen.findByRole("button", { name: "Extend lifetime" })
+    button.focus()
+    expect(button).toHaveFocus()
+    expect(button).toHaveAttribute("aria-disabled", "true")
+    expect(button).toHaveAccessibleDescription(reason)
+    expect(screen.getByText(reason)).toBeVisible()
+  })
+
+  it.each([
+    ["expired while dry-run", { status: "expired" }, "dry-run"],
+    ["withdrawn in another POP", { status: "withdrawn", pop: "other-pop" }, "enforced"],
+  ] as const)("shows no button for a terminal rule %s", async (_label, fields, mode) => {
+    setup("operator", fields, mode)
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(1))
+    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
+  })
+
+  it("hides extension from a viewer", async () => {
+    setup("viewer")
     await waitFor(() => expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(1))
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
   })

@@ -107,9 +107,7 @@ export function withoutMapping(network: Network): Network {
     : network
 }
 
-/** Keep CIDRs on their mitigation details, never substitute a base-IP history. */
-export function mitigationTargetHref(mitigation: { victim_ip: string; mitigation_id: string }): string {
-  return mitigation.victim_ip === "any" || mitigation.victim_ip.includes("/")
-    ? `/mitigations/${mitigation.mitigation_id}`
-    : `/ip-history?ip=${encodeURIComponent(mitigation.victim_ip)}`
+/** Neither a network nor a source-only rule has a single destination history. */
+export function mitigationTargetHref({ victim_ip }: { victim_ip: string }): string | null {
+  return victim_ip === "any" || victim_ip.includes("/") ? null : `/ip-history?ip=${encodeURIComponent(victim_ip)}`
 }
