@@ -9,7 +9,7 @@ import { controllerNow } from "@/lib/controller-clock"
 /** Rows that are read at first, and how many more with each "Load more". */
 export const PAGE_ROWS = 100
 
-/** The controller sends no more in one answer, so no list gets longer. */
+/** The controller sends no more in one answer. Lists with a cursor can continue. */
 export const MOST_ROWS = 1000
 
 /** Between two reads. A long answer costs the controller more, so it is asked for less often. */
@@ -18,6 +18,8 @@ export const refreshInterval = (size: number) => (size > PAGE_ROWS ? 15_000 : 5_
 export interface ListPage<T> {
   rows: T[]
   has_more: boolean
+  /** An append-only history keeps its place across refreshes. Null marks its last page. */
+  next?: (() => Promise<ListPage<T>>) | null
 }
 
 interface Loaded<T> extends ListPage<T> {
@@ -47,6 +49,7 @@ export interface ListState<T> {
   /** Makes the list longer. Answers with the ID of the first older row, or null when that is of no use any more. */
   loadMore: () => Promise<string | null>
   more: "idle" | "loading" | "failed"
+  showLatest?: () => void
 }
 
 export interface ListSource<T> {
@@ -87,7 +90,7 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   const read = async (size: number, known: Loaded<T> | undefined): Promise<Loaded<T>> => {
     const page = await source.read(size)
 
-    return { rows: keepRows(page.rows, known?.rows ?? [], source.idOf), has_more: page.has_more, size, of, readAt: new Date(controllerNow()).toISOString() }
+    return { ...page, rows: keepRows(page.rows, known?.rows ?? [], source.idOf), size, of, readAt: new Date(controllerNow()).toISOString() }
   }
 
   // SAFETY: only this hook writes under its key.
@@ -105,17 +108,46 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   // A longer list is read less often, which alone does not make it old. Rows for other filters go on aging, by how often they were read.
   const isLate = useIsLate(data?.of ?? of, () => (data ? controllerNow() - Date.parse(data.readAt) - ((source.interval ?? refreshInterval(data.size)) - refreshInterval(0)) : 0))
   // Rows for other filters are no answer to these ones.
-  const shown = key === null || (isOld && error) ? undefined : data
+  const latest = key === null || (isOld && error) ? undefined : data
+  // SWR polls only the first page. Keep the reader's rows and cursor together, outside the cache.
+  const [history, setHistory] = useState<Loaded<T> | null>(null)
+  if (history && history.of !== of) {
+    setHistory(null)
+    setMore(null)
+  } else if (!history && !isOld && latest?.next !== undefined && latest.rows.length) {
+    setHistory(latest)
+  }
+  const shown = history ?? latest
+  // A rolling time filter can also lose rows from the end without a new first row.
+  const changed = history && latest && (latest.rows.length === 0 ||
+    source.idOf(history.rows[0]) !== source.idOf(latest.rows[0]) ||
+    (!latest.has_more && latest.rows.length !== history.rows.length))
   const state = more?.of === of ? more.state : "idle"
 
   const loadMore = async () => {
     if (!data || isOld || state === "loading") return null
-    const before = new Set(data.rows.map(source.idOf))
+    const before = new Set((history ?? data).rows.map(source.idOf))
     // Another list can be loading by now.
     const settle = (next: typeof more) => setMore((last) => (last?.of === of ? next : last))
     setMore({ of, state: "loading" })
 
     try {
+      if (history?.next) {
+        const page = await history.next()
+        const rows = history.rows.slice()
+        for (const row of page.rows) {
+          const id = source.idOf(row)
+          if (!before.has(id)) {
+            before.add(id)
+            rows.push(row)
+          }
+        }
+        setHistory((current) => current === history ? { ...history, ...page, rows } : current)
+        settle(null)
+        const first = rows[history.rows.length]
+
+        return first && shownNow.current === of ? source.idOf(first) : null
+      }
       const longer = await mutate((known) => read(Math.min(MOST_ROWS, sizeOf(known) + PAGE_ROWS), known), { revalidate: false })
       settle(null)
       const rows = longer?.rows ?? []
@@ -130,7 +162,8 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   }
 
   return {
-    rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: (shown?.size ?? 0) >= MOST_ROWS,
-    error, readAt: shown?.readAt ?? null, isStale: error !== undefined || isLate, retry: () => { void mutate() }, loadMore, more: state,
+    rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: !history && (shown?.size ?? 0) >= MOST_ROWS,
+    error, readAt: latest?.readAt ?? null, isStale: error !== undefined || isLate, retry: () => { void mutate() }, loadMore, more: state,
+    showLatest: changed && state !== "loading" ? () => { setHistory(null); setMore(null) } : undefined,
   }
 }

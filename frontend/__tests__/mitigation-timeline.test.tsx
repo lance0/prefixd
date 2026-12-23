@@ -122,6 +122,35 @@ describe("Mitigation timeline", () => {
     expect(within(timeline).queryByText(/Rule set to/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ["withdraw", null, false],
+    ["withdraw", 4999, false],
+    ["withdraw", 5000, true],
+    ["expire", 90_000, true],
+  ] as const)("shows the request for %s with a gap of %s ms only after five seconds", async (action, gap, delayed) => {
+    const ended = "2026-10-22T12:00:00Z"
+    const requested = gap === null ? undefined : new Date(Date.parse(ended) - gap).toISOString()
+    const change = entry(action, "2026-10-22T12:00:02Z", { actor_type: "operator", actor_id: "alice" },
+      { ...(requested ? { requested_at: requested } : null), ended_at: ended, operation_id: "op-1" })
+    serve(() => json({ entries: [change], count: 1, next_cursor: null, has_more: false }))
+    const timeline = await renderPage()
+    const step = (await within(timeline).findByText("op-1")).closest("li")!
+    expect(step).toHaveTextContent("alice")
+    expect(step.querySelector(`time[datetime="${ended}"]`)).toBeInTheDocument()
+    if (delayed) {
+      expect(step).toHaveTextContent(/Requested .* by alice/)
+      expect(step.querySelector(`time[datetime="${requested}"]`)).toBeInTheDocument()
+    } else {
+      expect(step).not.toHaveTextContent("Requested")
+    }
+  })
+
+  it("names both actions of an escalation", async () => {
+    const change = entry("escalate", extendedAt, { actor_type: "system", actor_id: null }, { from_action: "police", to_action: "discard" })
+    serve(() => json({ entries: [change], count: 1, next_cursor: null, has_more: false }))
+    expect(steps(await renderPage())).toContain("Limit to drop")
+  })
+
   it("shows the operation ID and ended lifetime of a withdrawal", async () => {
     const withdrawnAt = new Date(Date.now() - 60_000).toISOString()
 
@@ -181,7 +210,9 @@ describe("Mitigation timeline", () => {
   it("does not let an orphan cleanup entry stand in for the lifetime's end", async () => {
     const withdrawnAt = new Date(Date.now() - 120_000).toISOString()
     // A reconciler cleanup after the fact carries no operation ID and does not end the lifetime.
-    const cleanup = entry("withdraw", new Date(Date.now() - 30_000).toISOString(), { actor_type: "system", actor_id: "reconciler" }, { reason: "orphaned after downtime" })
+    const cleanup = entry("withdraw", new Date(Date.now() - 30_000).toISOString(), { actor_type: "system", actor_id: "reconciler" }, {
+      reason: "orphaned after downtime", operation_id: null, prefix: "203.0.113.10/32", next_hop: "192.0.2.66", owner: "prefixd.pop.example",
+    })
 
     signIn(controller, "none", null)
     controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: new Date().toISOString() }))
@@ -189,8 +220,8 @@ describe("Mitigation timeline", () => {
     controller.route("GET", "/v1/audit", () => json({ entries: [cleanup], count: 1, next_cursor: null, has_more: false }))
     const timeline = await renderPage()
 
-    await waitFor(() => expect(within(timeline).getByText("orphaned after downtime")).toBeInTheDocument())
-    expect(steps(timeline)).toEqual(["Rule added", "Rule withdrawn", "Rule expired"])
+    expect(timeline).toHaveTextContent("prefixd removed its own route for 203.0.113.10/32 via 192.0.2.66. No one requested a withdrawal.")
+    expect(steps(timeline)).toEqual(["Rule added", "Leftover route removed", "Rule expired"])
     const expiredStep = within(timeline).getAllByRole("listitem")[2]
     expect(expiredStep.querySelector("time")?.getAttribute("dateTime")).toBe(withdrawnAt)
   })

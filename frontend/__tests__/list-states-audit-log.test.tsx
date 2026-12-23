@@ -99,6 +99,72 @@ describe("Changes", () => {
     expect(screen.queryByText(/the filter has only those/)).not.toBeInTheDocument()
   })
 
+  it("keeps the cursor and the reader's place when newer changes arrive", async () => {
+    let first = entries.slice(0, 2)
+    controller.route("GET", "/v1/audit", ({ query }) => query.has("cursor")
+      ? json({ entries: entries.slice(1), count: 3, next_cursor: null, has_more: false })
+      : json({ entries: first, count: 2, next_cursor: "a1.older", has_more: true }))
+    const app = renderApp(<AuditLogContentLive />, { url: "/audit-log?since=1h" })
+    const more = await screen.findByRole("button", { name: "Load more" })
+    const initial = asked()
+    first = [{ ...entries[0], audit_id: "a5" }, entries[0]]
+    await act(async () => { await app.mutate()((key) => Array.isArray(key) && key[0] === "audit" && key[1] === "list") })
+    expect(itemIds()).toEqual(["a4", "a3"])
+    more.focus()
+    fireEvent.click(more)
+    await waitFor(() => expect(asked()).toEqual({ ...initial, cursor: "a1.older" }))
+    await waitFor(() => expect(itemIds()).toEqual(["a4", "a3", "a2", "a1"]))
+    await waitFor(() => expect(itemButton("a2")).toHaveFocus())
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Show latest changes" }))
+    expect(itemIds()).toEqual(["a5", "a4"])
+  })
+
+  it("keeps loaded changes on failure and retries the same cursor", async () => {
+    let failed = true
+    controller.route("GET", "/v1/audit", ({ query }) => {
+      if (!query.has("cursor")) return json({ entries: entries.slice(0, 2), count: 2, next_cursor: "a1.retry", has_more: true })
+      return failed ? json({ error: "unavailable" }, 503) : json({ entries: entries.slice(2), count: 2, next_cursor: null, has_more: false })
+    })
+    renderApp(<AuditLogContentLive />, { url: "/audit-log" })
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("The older changes could not be loaded")
+    expect(itemIds()).toEqual(["a4", "a3"])
+    failed = false
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toEqual(["a4", "a3", "a2", "a1"]))
+    expect(calls().slice(-2).map(({ query }) => query.get("cursor"))).toEqual(["a1.retry", "a1.retry"])
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+  })
+
+  it("starts a changed filter at its first page without the old rows", async () => {
+    controller.route("GET", "/v1/audit", ({ query }) => {
+      const filtered = query.has("q")
+      const more = !filtered && !query.has("cursor")
+      const rows = filtered ? [entries[3]] : more ? [entries[0]] : [entries[1]]
+      return json({ entries: rows, count: 1, next_cursor: more ? "a1.next" : null, has_more: more })
+    })
+    renderApp(<AuditLogContentLive />, { url: "/audit-log" })
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toEqual(["a4", "a3"]))
+    typeAndEnter("Search changes", "a1")
+    await waitFor(() => expect(itemIds()).toEqual(["a1"]))
+    expect(asked()).toEqual({ limit: "100", q: "a1" })
+  })
+
+  it("identifies leftover route cleanup in the list and details", async () => {
+    const cleanup = { ...entries[0], actor_type: "system", actor_id: "reconciler", details: {
+      operation_id: null, prefix: "203.0.113.10/32", next_hop: "192.0.2.66", owner: "prefixd.pop.example",
+    } }
+    controller.route("GET", "/v1/audit", () => json({ entries: [cleanup], count: 1, next_cursor: null, has_more: false }))
+    renderApp(<AuditLogContentLive />, { url: "/audit-log" })
+    await waitFor(() => expect(itemButton("a4")).toHaveAccessibleName(/^Leftover route removed/))
+    fireEvent.click(itemButton("a4"))
+    const panel = screen.getByRole("complementary", { name: "Details" })
+    expect(panel).toHaveTextContent("No one requested a withdrawal.")
+    expect(panel).not.toHaveTextContent("Rule withdrawn")
+  })
+
   it("asks every 15 seconds", async () => {
     vi.useFakeTimers()
 
