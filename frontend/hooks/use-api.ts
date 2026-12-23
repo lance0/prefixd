@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react"
 import { useSWRConfig, type ScopedMutator } from "swr"
 import { useSWR } from "@/hooks/use-swr"
-import { refreshInterval } from "@/hooks/use-list"
+import { refreshInterval, type ListPage } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
 
@@ -174,9 +174,10 @@ export function useWithdrawalCache() {
     if (revalidate) api.invalidateMitigationRequestCache()
 
     return Promise.allSettled([
-      mutate<api.MitigationsResponse>(
+      // One page of rules, or a list that is read as a whole.
+      mutate<api.MitigationsResponse | ListPage<api.Mitigation>>(
         (key) => key === "mitigations" || (Array.isArray(key) && key[0] === "mitigations"),
-        (page) => page && { ...page, mitigations: page.mitigations.map(patch) },
+        (page) => page && ("rows" in page ? { ...page, rows: page.rows.map(patch) } : { ...page, mitigations: page.mitigations.map(patch) }),
         { revalidate },
       ),
       mutate<api.Mitigation>(

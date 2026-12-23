@@ -765,6 +765,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
+- **Rules is one list like the others**, with the details beside it.
+  - The filters for status, customer and location are in the address of the page.
+    Without a filter the list shows every rule that can still be in effect, so
+    also one that is being removed; its number is the one in the menu. Old links
+    keep working.
+  - **Add by hand** has the custom rule and the blackhole.
+  - Up to 100 rules can be selected and withdrawn together, also after **Load
+    more**. The buttons of a single rule moved from its row to its details, and
+    the five states of evidence are there under **What is proven**.
+  - Links from a customer, a playbook or a report open the rules of any status.
+- **A filter in the address that a list cannot use shows no rows.** An invalid
+  search in a link to Rules showed and exported every active rule. An unknown time
+  or **Show** choice did the same on Reports, Attacks, Changes, Customers, Access
+  and the history of an address. The page now says why it is empty.
 - **Playbooks has the new look.** The list shows the playbooks in the order they
   are tried, each with the attack it answers and what it does, in one line.
   - The details of a playbook open beside the list and have their own address.

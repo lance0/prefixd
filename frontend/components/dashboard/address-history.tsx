@@ -11,7 +11,7 @@ import { Filters, List, Name, SelectFilter, type Column, type Option } from "@/c
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
-import { RulePanel } from "@/components/dashboard/rule-details"
+import { RulePanel, useRuleKeys } from "@/components/dashboard/rule-details"
 import { StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { EmptyState } from "@/components/dashboard/states"
 import { WithdrawProvider } from "@/components/dashboard/withdraw-provider"
@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils"
 const FILTERS = ["ip", "show"] as const
 
 const SHOW_OPTIONS: Option[] = [{ value: "", label: "Reports and rules" }, { value: "reports", label: "Only reports" }, { value: "rules", label: "Only rules" }]
+const CHOICES = { show: SHOW_OPTIONS }
 
 /** A rule, or a report. The history has a report without its result until the list of reports is read too. */
 type Entry = RuleRow | Event | IpHistoryEvent
@@ -207,9 +208,10 @@ function IncidentReport({ address }: { address: string }) {
 }
 
 function History() {
-  const { values: { ip: address, show }, change, selected, select } = useUrlFilters(FILTERS)
+  const { values: { ip: address, show }, refusal, change, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const router = useRouter()
   const { data, list, rule, active, looking, resultsFailed } = useHistory(address, show, selected)
+  const onRuleKey = useRuleKeys(rule)
   const { attacks } = useAttackRates(HOUR)
   const about = [data?.service?.name, data?.customer?.name].filter(Boolean).join(" · ")
   const isOther = rule !== undefined && data !== undefined && !isSameAddress(rule.mitigation.victim_ip, data.ip)
@@ -220,6 +222,7 @@ function History() {
       id={selected}
       onSelect={select}
       onOpenPage={rule && !isOther ? () => router.push(`/mitigations/${rule.id}`) : undefined}
+      onOtherKey={isOther ? undefined : onRuleKey}
       panel={selected === null ? null : (props) => (rule && isOther ? <OtherAddressPanel id={selected} name="rule" address={rule.mitigation.victim_ip} {...props} /> : rule ? <RulePanel key={selected} row={rule} attack={attacks.find(({ key }) => key === attackKey(rule.mitigation)) ?? null} {...props} />
         : looking ? <UnloadedPanel name="entry" id={selected} isMissing={false} missing="" error={looking.error} onRetry={looking.retry} {...props} />
           : <EventPanelById key={selected} id={selected} address={data?.ip} {...props} />)}
@@ -244,7 +247,7 @@ function History() {
       {address ? (
         <>
           <List
-            key={address} name="entries" list={list} columns={show === "rules" ? RULE_COLUMNS : COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={showAll}
+            key={address} name="entries" list={list} columns={show === "rules" ? RULE_COLUMNS : COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={showAll}
             empty={{ title: "Nothing is recorded for this address", detail: "There is no report and no rule for it. Older ones can have been removed." }}
             failure={(error) => (apiErrorCode(error) === "validation_failed" && apiErrorStatus(error) === 400 ? "Enter one valid IP address, without a prefix length." : apiErrorMessage(error, "Its rules stay as they are."))}
             elsewhere="Reports and Rules can find them."
