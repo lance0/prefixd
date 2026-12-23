@@ -93,8 +93,9 @@ Start the clock on becoming active or enabling a watch, even if no beat
 ever arrives. Show fresh evidence at once, but allow a full interval before
 opening either fault. At the limit a gap is overdue. Changing the interval
 keeps the evidence and applies the new limit. For maintenance remove the
-interval or source and reload. Restoring the watch starts over. Turning off
-traffic monitoring retires only the traffic check.
+interval, and `heartbeat_traffic` with it, or the whole source, and reload.
+Restoring the watch starts over. Turning off traffic monitoring retires only
+the traffic check.
 
 Standby returns `503`. Fence loss discards samples; reject late results from
 the old [tenure](042-controller-fence.md) or a retired watch. While token
