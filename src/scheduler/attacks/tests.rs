@@ -1256,9 +1256,9 @@ async fn an_expired_or_withdrawing_rule_is_not_live(db: Db) {
         AttackCoverage::All
     );
 
-    let review = review().await;
-    assert_eq!(review["unprotected_attacks_total"], 2, "{review}");
-    let lost = &review["unprotected_attacks"][0];
+    let shown = review().await;
+    assert_eq!(shown["unprotected_attacks_total"], 2, "{shown}");
+    let lost = &shown["unprotected_attacks"][0];
     assert_eq!(lost["victim_ip"], VICTIM);
     assert_eq!(lost["source"], FNM);
     assert_eq!(lost["vector"], "udp_flood");
@@ -1267,6 +1267,12 @@ async fn an_expired_or_withdrawing_rule_is_not_live(db: Db) {
     assert_eq!(lost["match"], json!(expired.match_criteria));
     assert_eq!(lost["mitigation_id"], json!(expired.mitigation_id));
     assert_eq!(lost["rule_ended_at"], json!(expired.expires_at));
+
+    // The source is turned off, and no pass has stored the ends yet.
+    w.state.correlation_config.write().await.value = correlation(&["alertmanager"]);
+    let shown = review().await;
+    assert_eq!(shown["unprotected_attacks_total"], 0, "{shown}");
+    assert_eq!(shown["unprotected_attacks"], json!([]));
 }
 
 /// Bar 7.

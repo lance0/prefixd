@@ -2973,8 +2973,7 @@ impl RepositoryTrait for Repository {
     async fn lost_rules(
         &self,
         pop: &str,
-        mode: crate::config::OperationMode,
-        opened_after: DateTime<Utc>,
+        policy: &crate::domain::AttackPolicy,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
         limit: u32,
@@ -3004,18 +3003,19 @@ impl RepositoryTrait for Repository {
                      COALESCE(w.requested_at, m.withdrawn_at, m.expires_at)) AS at) ended
                  WHERE ",
                 open_attack_sql!("$3"),
-                " AND e.attack_mode = $2 AND e.ban_admission_pop = $1
+                " AND e.attack_mode = $2 AND e.ban_admission_pop = $1 AND e.source = ANY($7)
                    AND e.outcome IN ('mitigated', 'extended', 'dry_run')
                    AND ended.at >= $4 AND NOT ",
                 live_rule_sql!("$5"),
                 " ORDER BY ended.at DESC, m.mitigation_id, e.event_id LIMIT $6"
             ))
             .bind(pop)
-            .bind(mode.as_str())
-            .bind(opened_after)
+            .bind(policy.mode.as_str())
+            .bind(now - policy.max_age)
             .bind(since)
             .bind(now)
             .bind(i64::from(limit))
+            .bind(policy.sources.iter().collect::<Vec<_>>())
             .fetch_all(&mut *connection)
             .await?;
             let total = rows.first().map_or(0, |row| row.total);

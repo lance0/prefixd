@@ -217,6 +217,11 @@ mod tests {
         let slack = crate::alerting::slack::build_payload(&alert, None).to_string();
         assert!(alert.message.len() < 3000, "{}", alert.message.len());
         assert!(slack.contains("60 open attacks at iad1"));
+        let opsgenie = crate::alerting::opsgenie::build_payload(&alert.mark_dry_run(true));
+        let title = opsgenie["message"].as_str().unwrap();
+        assert!(title.starts_with("Dry Run: Attack Without a Rule: \u{20ac}"));
+        assert!((128..=130).contains(&title.len()), "{title}");
+        assert_eq!(opsgenie["details"]["customer_id"], long);
 
         let short: Vec<_> = (0..12).map(|index| attack(index, "udp_flood")).collect();
         let alert = warning("iad1", None, &short);

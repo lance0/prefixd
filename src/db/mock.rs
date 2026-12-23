@@ -1904,8 +1904,7 @@ impl RepositoryTrait for MockRepository {
     async fn lost_rules(
         &self,
         pop: &str,
-        mode: crate::config::OperationMode,
-        opened_after: DateTime<Utc>,
+        policy: &crate::domain::AttackPolicy,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
         limit: u32,
@@ -1918,7 +1917,8 @@ impl RepositoryTrait for MockRepository {
         let mut lost = Vec::new();
         for event in events.iter().filter(|event| {
             event.ban_admission_pop.as_deref() == Some(pop)
-                && event.ingested_at > opened_after
+                && event.ingested_at > now - policy.max_age
+                && policy.sources.contains(&event.source)
                 && matches!(
                     event.outcome.outcome,
                     crate::domain::EventOutcome::Mitigated
@@ -1926,7 +1926,7 @@ impl RepositoryTrait for MockRepository {
                         | crate::domain::EventOutcome::DryRun
                 )
                 && (attacks.get(&event.event_id)).is_some_and(|attack| {
-                    attack.mode == mode
+                    attack.mode == policy.mode
                         && Self::attack_end(attack, event, &events, &unbans).is_none()
                 })
         }) {
