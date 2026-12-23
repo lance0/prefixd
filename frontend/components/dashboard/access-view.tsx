@@ -213,8 +213,8 @@ function Access() {
           >
             {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[13px]">prefixdctl operators</span> on the host of the controller.</p> : null}
             {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
-            {!people.data ? (people.error ? <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
-              : sorted.length === 0 ? <EmptyState title="No operators configured" description="Create an operator account to give someone access to this dashboard." />
+            {!people.data ? (people.error ? <ErrorState title="The accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
+              : sorted.length === 0 ? <EmptyState title="No accounts" description="Add an account to give someone access to this dashboard." />
                 : shownPeople.length === 0 ? <EmptyState title="No person matches" description={show === "idle" && q === "" ? "Each account has a sign-in recorded in the last 30 days, or is newer than that." : undefined} />
                   : (
                     <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>
@@ -253,7 +253,7 @@ function Access() {
                 action={<Button variant="outline" size="sm" onClick={() => begin({ kind: "create" })}><Plus aria-hidden="true" />Create token</Button>}
               >
                 {list.isLoading ? <LoadingRows label="Loading API tokens" />
-                  : !shownTokens || !rows ? <ErrorState title="Unable to load API tokens" detail="Tokens keep working; this view could not be refreshed. Retry before creating or revoking one." onRetry={() => { void list.mutate() }} />
+                  : !shownTokens || !rows ? <ErrorState title="The API tokens could not be loaded" detail="They keep working. Retry before you add or revoke one." onRetry={() => { void list.mutate() }} />
                     : rows.length === 0 ? <EmptyState title="No API tokens" description="Create one token per detector and per automation. A token is shown once, when it is created." />
                       : <TokenRows key={`${q} ${show}`} rows={shownTokens} isSearch={isFiltered} isIdleList={show === "idle" && q === ""} tokens={tokens} selected={selected} onSelect={select} />}
                 {rows && rows.length > 0 || signed.length > 0 ? (
@@ -363,7 +363,7 @@ function TokenNews({ rows = [], hidden, receivedAt, now, isOld, onRetry, onSelec
         <div className="flex gap-2.5">
           <StatusIcon tone="warn" className="mt-0.5" />
           <div>
-            <p className="font-medium">This token list is stale. It could not be refreshed.</p>
+            <p className="font-medium">The list of tokens is from an earlier read.</p>
             <p className="text-muted-foreground">Last received {receivedAt ? formatTime(receivedAt, now) : MISSING}. Tokens may have been used, created or revoked since, so a missing warning does not mean all is well.</p>
             <Button variant="outline" size="sm" className="mt-2" onClick={onRetry}>Retry</Button>
           </div>
@@ -443,7 +443,7 @@ function Directory({ query: { data: accounts, error, mutate }, shown, isForChang
     <Block title="Directory accounts" note="People who signed in with SSO; each sign-in brings the role" action={null}>
       {accounts && error ? <Stale what="directory accounts" onRetry={() => { void mutate() }} /> : null}
       {isForChanges && shown.length > 0 ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Whether these people can change rules is not known here, because the directory gives the role with each sign-in.</p> : null}
-      {!accounts ? (error ? <ErrorState title="Unable to load directory accounts" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutate() }} /> : <LoadingRows label="Loading directory accounts" />)
+      {!accounts ? (error ? <ErrorState title="The directory accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void mutate() }} /> : <LoadingRows label="Loading directory accounts" />)
         : accounts.length === 0 ? <EmptyState title="No directory accounts" description="An account appears here the first time someone signs in with SSO." />
           : shown.length === 0 ? <EmptyState title="No directory account matches" />
             : (

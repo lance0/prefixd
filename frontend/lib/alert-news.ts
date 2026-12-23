@@ -10,7 +10,7 @@ export const NEWS: { group: string; news: News[] }[] = [
     news: [
       { event: "mitigation.created", label: "New rule" },
       { event: "mitigation.withdrawn", label: "Rule ended early" },
-      { event: "mitigation.expired", label: "Rule ran out" },
+      { event: "mitigation.expired", label: "Rule expired" },
     ],
   },
   {
@@ -31,9 +31,6 @@ export const OPERATIONS_NEWS: News[] = [
 
 /** prefixd never sends these, but a stored choice can still have them. */
 export const NEVER_SENT = new Set(["config.reloaded", "guardrail.rejected"])
-
-/** The test message goes to every destination and is no choice. */
-export const TEST_EVENT = "test"
 
 const CHOICES = NEWS.flatMap(({ news }) => news)
 const LABELS = new Map([...CHOICES, ...OPERATIONS_NEWS].map(({ event, label }) => [event, label]))

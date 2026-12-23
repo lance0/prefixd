@@ -396,7 +396,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     if (state === "stale") ageSnapshot(view, <AdminPage />)
     else await failNextPoll(view)
 
-    expect(screen.getByRole("alert")).toHaveTextContent(state === "stale" ? "Health observation is stale" : "Unable to reach the controller")
+    expect(screen.getByRole("alert")).toHaveTextContent(state === "stale" ? "Health observation is stale" : "The controller could not be reached")
     expect(screen.getByRole("alert")).toHaveTextContent("Retrying automatically")
     expect(screen.queryByText("cached-version")).not.toBeInTheDocument()
     expect(screen.queryByText("router")).not.toBeInTheDocument()

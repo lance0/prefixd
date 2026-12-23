@@ -15,18 +15,15 @@ const WithdrawContext = createContext<OpenWithdraw>(() => {})
 export const useWithdraw = () => useContext(WithdrawContext)
 
 interface WithdrawProviderProps {
-  /** Gets the focus once the rule, and its button, are gone. */
-  fallback: () => HTMLElement | null
   /** The rule of this page, which reads it already. Any other is read when the dialog opens. */
   rule?: Mitigation
   children: ReactNode
 }
 
 /** The withdrawal of one rule, for a page and everything on it. */
-export function WithdrawProvider({ fallback, rule, children }: WithdrawProviderProps) {
+export function WithdrawProvider({ rule, children }: WithdrawProviderProps) {
   const [target, setTarget] = useState<Mitigation | null>(null)
   const trigger = useRef<HTMLElement | null>(null)
-  const after = useRef<HTMLElement | null>(null)
   const { mutate } = useSWRConfig()
   const { data: fresh = rule } = useMitigation(rule ? null : target?.mitigation_id ?? null)
 
@@ -50,7 +47,6 @@ export function WithdrawProvider({ fallback, rule, children }: WithdrawProviderP
   function open(rule: Mitigation, from: HTMLElement | null) {
     withdrawal.reset()
     trigger.current = from
-    after.current = fallback()
     setTarget(rule)
   }
 
@@ -72,7 +68,6 @@ export function WithdrawProvider({ fallback, rule, children }: WithdrawProviderP
         error={withdrawal.error}
         errorDetail={withdrawal.errorDetail}
         trigger={trigger}
-        fallback={after}
       />
     </WithdrawContext.Provider>
   )

@@ -1,11 +1,13 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { useSWRConfig, type ScopedMutator } from "swr"
+import { unstable_serialize, useSWRConfig, type Key, type ScopedMutator } from "swr"
 import { useSWR } from "@/hooks/use-swr"
+import { useEverySecond } from "@/hooks/use-controller-now"
 import { refreshInterval, type ListPage } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -116,7 +118,7 @@ export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapsho
   return { ...routes, requestedAt }
 }
 
-/** The evidence ladder passes a slower interval; the inventory view keeps the default. */
+/** The evidence for rules passes a slower interval; the inventory view keeps the default. */
 export function useSpeakerRoutes(refreshInterval = REFRESH_INTERVAL) {
   return useSWR("speaker-routes", fetchSpeakerRoutesSnapshot, {
     refreshInterval,
@@ -136,28 +138,36 @@ export function useControllerPop(): string | null | undefined {
   return data ? data.pop || null : undefined
 }
 
+const answeredAt = new Map<string, number>()
+
+/** A read of what changes by itself, with whether its answer can still be about now. No other read says that for it. */
+function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval = REFRESH_INTERVAL) {
+  const of = unstable_serialize(key)
+
+  const fetcher = read && (async () => {
+    const answer = await read()
+    // SWR keeps the last object when nothing changed, so the time cannot be a part of it.
+    answeredAt.set(of, performance.now())
+
+    return answer
+  })
+
+  const { data, error, isLoading, mutate } = useSWR(key, fetcher, { refreshInterval: interval, revalidateOnFocus: true })
+  // A longer time between two reads does not make the answer old. A read that takes long does, before it fails.
+  const isLate = useEverySecond(() => (performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
+
+  return { data, error, isLoading, mutate, isOld: error !== undefined || (data !== undefined && isLate === 1) }
+}
+
 /** `null` fetches nothing, for a query that depends on data still loading. */
 export function useMitigations(params?: Parameters<typeof api.getMitigations>[0] | null) {
   const key = params === null ? null : params ? ["mitigations", JSON.stringify(params)] : "mitigations"
 
-  const fetcher = () => api.getMitigations(params ?? undefined)
-
-  return useSWR(key, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(key, () => api.getMitigations(params ?? undefined))
 }
 
 export function useMitigation(id: string | null) {
-  const fetcher = id ? () => api.getMitigation(id) : null
-
-  return useSWR(
-    id ? ["mitigation", id] : null,
-    fetcher,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-    }
-  )
+  return useOwnRead(id ? ["mitigation", id] : null, id ? () => api.getMitigation(id) : null)
 }
 
 type WithdrawalPatch = (row: api.Mitigation) => api.Mitigation
@@ -213,12 +223,7 @@ export function usePops() {
 export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
   const key = params === null ? null : params ? ["events", JSON.stringify(params)] : "events"
 
-  const fetcher = () => api.getEvents(params ?? undefined)
-
-  return useSWR(key, fetcher, {
-    refreshInterval: refreshInterval(params?.limit ?? 0),
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(key, () => api.getEvents(params ?? undefined), refreshInterval(params?.limit ?? 0))
 }
 
 /** It is written with the report, so it is read once. */
@@ -349,10 +354,7 @@ export function useDiversions() {
 
 /** `limit` is for the reports and for the rules, each. */
 export function useIpHistory(ip: string | null, limit: number) {
-  return useSWR(ip ? ["ip-history", ip, limit] : null, ip ? () => api.getIpHistory(ip, limit) : null, {
-    refreshInterval: refreshInterval(limit),
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(ip ? ["ip-history", ip, limit] : null, ip ? () => api.getIpHistory(ip, limit) : null, refreshInterval(limit))
 }
 
 export function useNotificationPreferences() {
@@ -386,15 +388,7 @@ export function useSignalGroups(params?: {
 }
 
 export function useSignalGroupDetail(id: string | null) {
-  const fetcher = id ? () => api.getSignalGroupDetail(id) : null
-
-  return useSWR(
-    id ? ["signal-group", id] : null,
-    fetcher,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-    }
-  )
+  return useOwnRead(id ? ["signal-group", id] : null, id ? () => api.getSignalGroupDetail(id) : null)
 }
 
 const DETECTOR_READS = { refreshInterval: 30_000, revalidateOnFocus: true }

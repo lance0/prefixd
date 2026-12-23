@@ -65,8 +65,8 @@ export default function ConfigPage() {
           ) : data ? <LoadedPlaybooks data={data} error={error} onRetry={retry} header={playbooksHeader} /> : (
             <div className="space-y-4">
               {playbooksHeader()}
-              <Card className="px-4 py-0">
-                {error ? <ErrorState title="Unable to load playbooks" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading playbooks" />}
+              <Card className="py-0">
+                {error ? <ErrorState title="The playbooks could not be loaded" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading playbooks" />}
               </Card>
             </div>
           )}

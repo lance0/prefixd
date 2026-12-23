@@ -121,6 +121,21 @@ describe("a linked rule", () => {
   })
 })
 
+describe("details whose own read fails", () => {
+  it.each([["active", "Out of date"], ["withdrawn", "This rule has ended"]] as const)("say of a rule that is %s: %s", async (status, words) => {
+    rows[0] = rule("one", { status })
+    let reads = 0
+    controller.route("GET", "/v1/mitigations/one", () => (reads++ === 0 ? json(rows[0]) : failure(502)))
+    const { mutate } = renderLive(<RulesView />, "/mitigations?id=one&status=all")
+    const details = within(await screen.findByRole("complementary", { name: "Details" }))
+    await waitFor(() => expect(details.queryByText("Out of date")).not.toBeInTheDocument())
+    await waitFor(() => expect(reads).toBe(1))
+    await act(async () => { await mutate()(["mitigation", "one"]).catch(() => {}) })
+    expect(await details.findByText("This rule could not be read again.")).toBeInTheDocument()
+    expect(details.getByText(words)).toBeInTheDocument()
+  })
+})
+
 describe("W", () => {
   it("does what the button of the details can do, also when the list is behind", async () => {
     controller.route("GET", "/v1/mitigations/one", () => json({ ...rows[0], status: "withdrawn", withdrawn_at: new Date().toISOString(), updated_at: new Date().toISOString() }))

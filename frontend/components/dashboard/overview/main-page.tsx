@@ -2,7 +2,7 @@
 
 import { useDeferredValue, useMemo, useState, type CSSProperties } from "react"
 import { useRouter } from "next/navigation"
-import { mainContent, WithDetails, type PanelProps } from "@/components/dashboard/details"
+import { WithDetails, type PanelProps } from "@/components/dashboard/details"
 import { LiveView } from "@/components/dashboard/overview/live-view"
 import { OverviewView } from "@/components/dashboard/overview/overview-view"
 import { Needs, type Selection } from "@/components/dashboard/overview/parts"
@@ -110,7 +110,7 @@ function Content() {
       isWide={view === "live"}
       className="pt-5"
     >
-      <h1 className="min-h-7 text-xl font-semibold tracking-tight text-balance">{data.title}</h1>
+      <h1 tabIndex={-1} className="min-h-7 text-xl font-semibold tracking-tight text-balance">{data.title}</h1>
       {data.isSettled ? (
         <>
           <Needs data={data} selection={selection} />
@@ -123,5 +123,5 @@ function Content() {
 
 /** The first page, as the Overview or as the Live view. Both show the same data and open the same details. */
 export function MainPage() {
-  return <WithdrawProvider fallback={mainContent}><Content /></WithdrawProvider>
+  return <WithdrawProvider><Content /></WithdrawProvider>
 }
