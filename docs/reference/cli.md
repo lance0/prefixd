@@ -1301,6 +1301,26 @@ entry may still be saved; check `prefixdctl safelist list`. A transport failure
 while reading the success body, such as a cut-off response, exits 3 with the
 same hint.
 
+An addition that removes protection from all protected addresses of a customer,
+or that covers a whole customer prefix, is refused with `409
+protection_loss_unconfirmed` and exit code 12 unless it carries the digest of
+the reviewed change:
+
+```bash
+prefixdctl safelist add 198.51.100.0/24 --reason "provider block" \
+  --confirm-protection-loss <digest>
+```
+
+Nothing is saved on the refusal. The command names the reason, the IPv4 and
+IPv6 changes, the affected customers (capped at ten names and identifiers,
+escaped for the terminal, with an omitted count) and the exact shell-safe
+command that confirms the same request. The retry command repeats the endpoint,
+format, prefix and reason, but never a token, session cookie or URL userinfo;
+run it with the same credentials still available in the environment. With
+`-f json`, the controller's refusal body stays on stdout and the same error goes
+to stderr. A later change to the inventory, safelist or files changes the digest;
+preview again and confirm the new digest. Older controllers do not ask.
+
 ### Remove from Safelist
 
 ```bash
@@ -1331,6 +1351,31 @@ When the reload switched a playbook to
 `Now observing:` line names what may answer its reports instead and how many of
 its live rules stay in place. If more than one playbook moved, or others
 changed in the same edit, a line says that the list may be incomplete.
+
+`Protection IPv4:` and `Protection IPv6:` lines report the addresses and
+customers added to and removed from protected eligibility by the reload;
+`Affected customers:` lists at most ten names and identifiers, escaped for the
+terminal, and `Affected customers omitted:` gives the rest. JSON carries the
+same values under `protection`. Older controllers omit both.
+
+A reload that would remove protection from a large share of addresses or
+customers, or empty the inventory, is refused with `409
+protection_loss_unconfirmed` and exit code 12 until confirmed with the digest
+from the refusal:
+
+```bash
+prefixdctl reload --confirm-protection-loss <digest>
+```
+
+The whole reload is refused: inventory, playbooks, correlation and alerting
+files stay as they were running, including unrelated edits, while the files on
+disk keep the operator's edits. The error names the reason, the changes, the
+affected customers and the exact shell-safe retry command with the endpoint and
+format, without repeating credentials or URL userinfo. `-f json` keeps the
+controller's refusal body on stdout. A reload initiated by a scheduled script
+therefore exits 12 instead of 0 or 1, and must confirm the printed digest or
+investigate the change. A file edit or another operator's change invalidates
+the digest; preview again.
 
 When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 
@@ -1557,6 +1602,7 @@ prefixdctl -f json mitigations list
 | 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
+| 12 | `reload` or `safelist add` was refused with `409 protection_loss_unconfirmed`; nothing changed, and stderr names the impact and the exact confirming command |
 
 [Doctor](#doctor) uses the report verdict even on HTTP 200. Otherwise the
 codes come from the command's own failure, the HTTP response status, or the
@@ -1581,6 +1627,11 @@ distinguishes the pending answer from an unknown `503` and from other failures.
 `withdrawal_error` says covered mitigations were not all withdrawn. Stderr
 carries the warning, stdout lists withdrawn mitigation IDs, and `-f json`
 prints the response body.
+
+`safelist add` and `reload` exit 12 only for a `409` whose body carries the
+documented `protection_loss_unconfirmed` code with a complete digest, reason and
+impact. A different conflict keeps exit 1, and a malformed refusal keeps the
+ordinary failure code without printing a confirming command.
 
 `prefixdctl rollback` uses only exit codes 0, 1 and 2. It exits 0 only for a
 successful safe preview, `rollback applied`, `already applied; 0 changes`, or

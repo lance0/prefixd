@@ -1,5 +1,18 @@
 # Upgrade Guide
 
+## Review protection loss
+
+Upgrade the controller before relying on confirmation in the dashboard or
+`prefixdctl`. Run `prefixd --check --config <dir>` and inspect stored safelist
+entries too. Startup warns but still loads a valid empty inventory.
+
+Alert on exit 12 from `prefixdctl reload` or `prefixdctl safelist add`, or
+HTTP `409 protection_loss_unconfirmed`. Check the [affected addresses and
+customers](../reference/configuration.md#protection-loss) before using the
+printed retry command. Do not feed the digest back automatically. If a
+reload was unintended, repair the files **before restarting**. The running
+configuration stayed unchanged, but a restart reads the edited files.
+
 ## FastNetMon restart retries
 
 On each Community host, replace the script at `notify_script_path` after

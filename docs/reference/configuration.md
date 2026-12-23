@@ -2606,6 +2606,31 @@ and must not contain removed keys or events.
 
 ---
 
+## Protection loss
+
+For new detector host rules, count addresses in customer prefixes and service
+assets, including assets outside prefixes. Count overlaps once and exclude
+stored safelist entries. These numbers say nothing about installed rules.
+
+A reload needs confirmation if it empties inventory or, in either IPv4 or
+IPv6, removes at least 10% of eligible addresses or all eligible addresses of
+at least 10% of previously eligible customers. Count a customer as removed
+only when none of its eligible addresses remain anywhere in that family.
+Count additions in reverse. Renaming customers does not count as loss.
+Moving a /24 to a disjoint /24 loses 256 addresses and adds 256.
+
+Review [broad safelist additions](api.md#add-to-safelist) and
+[reloads](api.md#reload-configuration) in the dashboard or with `prefixdctl`.
+Scripts must check for refusal. There is no SIGHUP reload. Several small
+changes can pass without a prompt. Unchanged addresses can still have the
+wrong owner or policy.
+
+`prefixd --check` uses only `safelist.prefixes`. Startup and authenticated
+health detail use stored rows, including earlier imports. An empty inventory
+or a customer with every address in one family exempt produces a warning,
+not a startup refusal. Reload does not import configured entries. Review
+those changes before restarting, even after confirming a reload.
+
 ## Hot Reload
 
 `POST /v1/config/reload` reloads exactly these sections, all or nothing:

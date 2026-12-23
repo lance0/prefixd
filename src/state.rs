@@ -1,3 +1,7 @@
+mod protection;
+use crate::config::protection::Impact;
+pub use protection::ProtectionReview;
+
 use chrono::{DateTime, Utc};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -635,7 +639,7 @@ impl AppState {
     /// same order the handlers use. Inventory has no editor, so it is parsed before the locks are taken.
     pub async fn reload_config(&self) -> std::result::Result<ReloadReport, ReloadError> {
         let turn = self.fence.begin_turn()?;
-        self.reload_config_in(&turn).await
+        self.reload_config_in(&turn, None).await
     }
 
     /// [`Self::reload_config`] for a request that began in `turn`. It publishes
@@ -643,6 +647,7 @@ impl AppState {
     pub(crate) async fn reload_config_in(
         &self,
         turn: &crate::fence::Turn,
+        confirmation: Option<&str>,
     ) -> std::result::Result<ReloadReport, ReloadError> {
         let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
         let required = |name: &'static str| {
@@ -651,10 +656,11 @@ impl AppState {
         let optional = |name: &'static str| {
             crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
-        let (inventory, inventory_keys) = Inventory::from_yaml(&required(inventory_file)?)
-            .map_err(|e| invalid(inventory_file, e))?;
-
         let _mitigation_guard = self.mitigation_lock.lock().await;
+        turn.ensure_request()?;
+        let inventory_content = required(inventory_file)?;
+        let (inventory, inventory_keys) =
+            Inventory::from_yaml(&inventory_content).map_err(|e| invalid(inventory_file, e))?;
         let mut playbooks_guard = self.playbooks.write().await;
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
@@ -679,12 +685,12 @@ impl AppState {
             }
         };
         let alerting_file = optional("alerting.yaml")?;
-        let correlation_file = optional("correlation.yaml")?;
+        let correlation_content = optional("correlation.yaml")?;
         let main_content = required(main_file)?;
         let (settings, keys) =
             Settings::from_yaml(&main_content).map_err(|e| invalid(main_file, e))?;
         let errors =
-            settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
+            settings.validate_for_load(alerting_file.is_none(), correlation_content.is_none());
         if !errors.is_empty() {
             return Err(invalid(main_file, errors.join("; ")));
         }
@@ -701,27 +707,29 @@ impl AppState {
             ));
         }
         warn_unknown(main_file, keys);
-        let correlation_file = correlation_file
+        let correlation_file = correlation_content
+            .as_ref()
             .map(|content| {
                 let revision = self.config_revision_key.revision(
                     "correlation",
                     ConfigSourceKind::Standalone,
                     content.as_bytes(),
                 );
-                let (correlation, keys) = CorrelationConfig::from_yaml(&content)
+                let (correlation, keys) = CorrelationConfig::from_yaml(content)
                     .map_err(|e| invalid("correlation.yaml", e))?;
                 warn_unknown("correlation.yaml", keys);
                 Ok::<_, ReloadError>((correlation, revision, self.correlation_path()))
             })
             .transpose()?;
         let alerting = alerting_file
+            .as_ref()
             .map(|content| {
                 let revision = self.config_revision_key.revision(
                     "alerting",
                     ConfigSourceKind::Standalone,
                     content.as_bytes(),
                 );
-                let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(&content)
+                let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(content)
                     .map_err(|e| invalid("alerting.yaml", e))?;
                 let errors = alerting.load_errors();
                 if !errors.is_empty() {
@@ -791,9 +799,44 @@ impl AppState {
             ),
         };
 
-        // Everything validated. Take the remaining guards, then publish with no
-        // further await, so a canceled reload cannot publish only some sections.
+        // Both the reviewed files and the baseline belong to this lifecycle
+        // turn. Never reopen a file to publish what the operator reviewed.
+        let repo = self
+            .repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))?;
+        let mut snapshot = protection::Snapshot::read(repo.as_ref()).await?;
         let mut inventory_guard = self.inventory.write().await;
+        let old = snapshot.coverage(&inventory_guard);
+        let new = snapshot.coverage(&inventory);
+        let protection = old.delta(&new);
+        let emptied = !inventory_guard.customers.is_empty() && inventory.customers.is_empty();
+        if confirmation.is_some() || emptied || old.risky_reload(&new, &protection) {
+            let candidate = (
+                "reload",
+                &main_content,
+                &inventory_content,
+                &playbooks_content,
+                &correlation_content,
+                &alerting_file,
+            );
+            if let Some(review) = snapshot.review(
+                self,
+                &inventory_guard,
+                candidate,
+                confirmation,
+                if new.empty() {
+                    "empty_inventory"
+                } else {
+                    "coverage_loss"
+                },
+                &protection,
+            )? {
+                turn.ensure_request()?;
+                return Err(ReloadError::Unconfirmed(review));
+            }
+        }
+        // Take the remaining guards, then publish without any further await.
         let mut inventory_loaded_at = self.inventory_loaded_at.write().await;
         let mut playbooks_loaded_at = self.playbooks_loaded_at.write().await;
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
@@ -853,6 +896,7 @@ impl AppState {
             tracing::warn!(keys = ?restart_required, "prefixd.yaml changes need a restart");
         }
         Ok(ReloadReport {
+            protection,
             reloaded,
             restart_required,
             mode_changes,
@@ -910,6 +954,7 @@ impl AppState {
 /// What a successful reload published and what still needs a restart.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReloadReport {
+    pub protection: Impact,
     pub reloaded: Vec<String>,
     pub restart_required: Vec<String>,
     /// Playbooks whose mode this reload changed, with the new mode.
@@ -923,6 +968,8 @@ pub struct ReloadReport {
 /// Why a reload failed. Nothing was published either way.
 #[derive(Debug, thiserror::Error)]
 pub enum ReloadError {
+    #[error("confirmation required for the reviewed protection change")]
+    Unconfirmed(Box<ProtectionReview>),
     /// A required file is absent or a file failed to load or validate.
     #[error("{file}: {detail}")]
     Invalid { file: &'static str, detail: String },
@@ -935,6 +982,7 @@ impl ReloadError {
     /// no secrets: `prefixd.yaml` and `alerting.yaml` errors can quote values.
     pub fn public_message(&self) -> String {
         match self {
+            Self::Unconfirmed(_) => "review protection loss and retry with confirm_protection_loss; running configuration unchanged".into(),
             Self::Invalid { file, detail }
                 if matches!(*file, "inventory.yaml" | "playbooks.yaml") =>
             {

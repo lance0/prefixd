@@ -233,6 +233,7 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
           <CorrelationAlerts draft={doc} mine={base} onLoad={handleLoad} />
         ) : null}
         {review.dialog}
+        {doc.protectionDialog}
         <p className="text-xs text-muted-foreground">
           Generic webhook endpoints at{" "}
           <code className="px-1 py-0.5 bg-muted rounded">

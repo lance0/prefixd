@@ -50,7 +50,7 @@ fn inventory() -> Inventory {
         "customers": [{
             "customer_id": "owner",
             "name": "Owner",
-            "prefixes": ["203.0.113.0/24", "2001:db8::/32"],
+            "prefixes": ["203.0.112.0/23", "2001:db8::/32"],
             "services": []
         }]
     }))
@@ -369,7 +369,8 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
             .fetch_one(&mut *blocker)
             .await
             .unwrap();
-        sqlx::query("LOCK TABLE safelist IN ACCESS EXCLUSIVE MODE")
+        // Let the coverage SELECT through; block the upsert itself.
+        sqlx::query("LOCK TABLE safelist IN SHARE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();

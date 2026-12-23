@@ -140,7 +140,11 @@ enum Commands {
     Speaker(SpeakerCommands),
 
     /// Reload configuration (inventory, playbooks)
-    Reload,
+    Reload {
+        /// Confirm a protection-loss refusal with the digest it printed
+        #[arg(long, value_name = "DIGEST")]
+        confirm_protection_loss: Option<String>,
+    },
 
     /// Show applied database migrations (requires DATABASE_URL)
     Migrations,
@@ -520,6 +524,10 @@ enum SafelistCommands {
         /// Ignored and accepted for compatibility; the authenticated API identity is the actor
         #[arg(short, long)]
         operator: Option<String>,
+
+        /// Confirm a protection-loss refusal with the digest it printed
+        #[arg(long, value_name = "DIGEST")]
+        confirm_protection_loss: Option<String>,
     },
 
     /// Remove prefix from safelist
@@ -1137,6 +1145,15 @@ struct AddSafelistResponse {
     withdrawal_error: Option<String>,
 }
 
+use prefixd::config::protection::{Delta as ProtectionDelta, Impact as ProtectionImpact};
+
+#[derive(Debug, Deserialize)]
+struct ProtectionLossDetails {
+    digest: String,
+    reason: String,
+    impact: ProtectionImpact,
+}
+
 /// Status controls the process exit. Only a matching API code establishes
 /// the cause. A bare HTTP response has no controller envelope to interpret.
 struct HttpFailure {
@@ -1192,6 +1209,7 @@ enum ExitCategory {
     PartialSuccess,
     DoctorFail,
     DoctorUnobserved,
+    ProtectionLossUnconfirmed,
 }
 
 impl ExitCategory {
@@ -1205,6 +1223,7 @@ impl ExitCategory {
             Self::PartialSuccess => 9,
             Self::DoctorFail => 10,
             Self::DoctorUnobserved => 11,
+            Self::ProtectionLossUnconfirmed => 12,
         }
     }
 }
@@ -1698,7 +1717,16 @@ async fn main() -> ExitCode {
             Commands::Speaker(SpeakerCommands::ListRoutes) => {
                 cmd_speaker_routes(&client(cli.api)?, format).await
             }
-            Commands::Reload => cmd_reload(&client(cli.api)?, format).await,
+            Commands::Reload {
+                confirm_protection_loss,
+            } => {
+                cmd_reload(
+                    &client(cli.api)?,
+                    format,
+                    confirm_protection_loss.as_deref(),
+                )
+                .await
+            }
             Commands::Migrations => cmd_migrations(format).await,
             Commands::Rollback { commit, command } => {
                 let mode = if command.is_some() {
@@ -2747,15 +2775,34 @@ async fn cmd_safelist(
             }
         }
 
-        SafelistCommands::Add { prefix, reason, .. } => {
+        SafelistCommands::Add {
+            prefix,
+            reason,
+            confirm_protection_loss,
+            ..
+        } => {
             const HOST_FLOWSPEC_NOTE: &str = "Covered host FlowSpec rules are not withdrawn.";
-            let body = serde_json::json!({
-                "prefix": prefix,
-                "reason": reason
+            let mut body = serde_json::json!({
+                "prefix": &prefix,
+                "reason": &reason
             });
+            if let Some(digest) = &confirm_protection_loss {
+                body["confirm_protection_loss"] = serde_json::json!(digest);
+            }
             let resp = client.post_response("/v1/safelist", &body).await?;
             if !resp.status().is_success() {
-                return Err(response_error(resp, client.credential()).await);
+                return Err(
+                    protection_loss_or_http_error(resp, client, format, |digest| {
+                        safelist_add_retry_command(
+                            client,
+                            format,
+                            &prefix,
+                            reason.as_deref(),
+                            digest,
+                        )
+                    })
+                    .await,
+                );
             }
             const MAY_BE_SAVED: &str =
                 "The safelist entry may be saved; check `prefixdctl safelist list`.";
@@ -2924,6 +2971,8 @@ async fn cmd_speaker_routes(client: &Client, format: OutputFormat) -> Result<(),
 #[derive(Debug, Deserialize, Serialize)]
 struct ReloadResponse {
     reloaded: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protection: Option<ProtectionImpact>,
     #[serde(default)]
     restart_required: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2931,6 +2980,207 @@ struct ReloadResponse {
     #[serde(default)]
     observe_switches_incomplete: bool,
     timestamp: String,
+}
+
+const PROTECTION_CUSTOMERS_SHOWN: usize = 10;
+const PROTECTION_NAME_CHARS: usize = 80;
+
+/// Quote one argument for a POSIX shell. Single quotes preserve every
+/// character literally, including spaces, quotes, expansion and newlines.
+fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Remove userinfo from an endpoint before printing it in a retry command.
+/// The rest of the endpoint stays verbatim so the command targets the same API.
+fn endpoint_without_credentials(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return endpoint.to_owned();
+    };
+    format!("{scheme}://{}", &rest[at + 1..])
+}
+
+/// Escape display characters and cap an inventory name or identifier.
+fn bounded_human_text(value: &str, max_chars: usize) -> String {
+    let mut bounded = String::new();
+    let mut chars = value.chars();
+    for ch in chars.by_ref().take(max_chars) {
+        if prefixd::observability::is_unsafe_display_char(ch) {
+            bounded.extend(ch.escape_default());
+        } else {
+            bounded.push(ch);
+        }
+    }
+    if chars.next().is_some() {
+        bounded.push_str("...");
+    }
+    bounded
+}
+
+fn protection_delta_line(label: &str, delta: &ProtectionDelta) -> String {
+    format!(
+        "Protection {label}: addresses added {}, removed {}; customers added {}, removed {}",
+        human_text(&delta.addresses_added),
+        human_text(&delta.addresses_removed),
+        delta.customers_added,
+        delta.customers_removed,
+    )
+}
+
+fn protection_impact_lines(impact: &ProtectionImpact) -> Vec<String> {
+    let mut lines = vec![
+        protection_delta_line("IPv4", &impact.ipv4),
+        protection_delta_line("IPv6", &impact.ipv6),
+    ];
+    let customers: Vec<String> = impact
+        .customers
+        .iter()
+        .take(PROTECTION_CUSTOMERS_SHOWN)
+        .map(|customer| {
+            format!(
+                "{} ({})",
+                bounded_human_text(&customer.name, PROTECTION_NAME_CHARS),
+                bounded_human_text(&customer.id, PROTECTION_NAME_CHARS),
+            )
+        })
+        .collect();
+    if customers.is_empty() {
+        lines.push("Affected customers: none".to_string());
+    } else {
+        lines.push(format!("Affected customers: {}", customers.join(", ")));
+    }
+    let hidden = impact
+        .customers
+        .len()
+        .saturating_sub(PROTECTION_CUSTOMERS_SHOWN);
+    let omitted = impact.omitted.saturating_add(hidden);
+    if omitted > 0 {
+        lines.push(format!("Affected customers omitted: {omitted}"));
+    }
+    lines
+}
+
+/// Command prefix for confirming a refused change. Credential flags, tokens,
+/// cookies and URL userinfo are never repeated.
+fn retry_command_prefix(client: &Client, format: OutputFormat) -> String {
+    let mut command = format!(
+        "prefixdctl --api {}",
+        shell_quote(&endpoint_without_credentials(&client.base_url))
+    );
+    if matches!(format, OutputFormat::Json) {
+        command.push_str(" --format json");
+    }
+    command
+}
+
+fn reload_retry_command(client: &Client, format: OutputFormat, digest: &str) -> String {
+    format!(
+        "{} reload --confirm-protection-loss {}",
+        retry_command_prefix(client, format),
+        shell_quote(digest)
+    )
+}
+
+fn safelist_add_retry_command(
+    client: &Client,
+    format: OutputFormat,
+    prefix: &str,
+    reason: Option<&str>,
+    digest: &str,
+) -> String {
+    let mut command = format!(
+        "{} safelist add {}",
+        retry_command_prefix(client, format),
+        shell_quote(prefix)
+    );
+    if let Some(reason) = reason {
+        command.push_str(&format!(" --reason {}", shell_quote(reason)));
+    }
+    command.push_str(&format!(
+        " --confirm-protection-loss {}",
+        shell_quote(digest)
+    ));
+    command
+}
+
+fn http_error_from_body(client: &Client, status: StatusCode, body: &serde_json::Value) -> CliError {
+    let message = body["error"].as_str().map(human_text);
+    format_http_error(HttpFailure::new(status, body), message, client.credential())
+}
+
+/// Build the unconfirmed protection-loss refusal when the controller names
+/// one (a 409 carrying its digest, reason and impact). In JSON output the
+/// controller's refusal body stays on stdout; all formats name the impact and
+/// the exact confirming command.
+fn protection_loss_refusal(
+    status: StatusCode,
+    body: &serde_json::Value,
+    format: OutputFormat,
+    retry: impl FnOnce(&str) -> String,
+) -> Option<CliError> {
+    if status != StatusCode::CONFLICT
+        || body["code"].as_str() != Some("protection_loss_unconfirmed")
+    {
+        return None;
+    }
+    let details = serde_json::from_value::<ProtectionLossDetails>(body["details"].clone()).ok()?;
+    if details.digest.is_empty() || details.digest.contains('\0') {
+        return None;
+    }
+    if matches!(format, OutputFormat::Json) {
+        println!("{}", serde_json::to_string_pretty(body).unwrap());
+    }
+    let error_text = body["error"]
+        .as_str()
+        .map(human_text)
+        .unwrap_or_else(|| "protection loss requires confirmation".to_string());
+    let mut message = format!(
+        "{status}: {error_text}\nReason: {}",
+        human_text(&details.reason)
+    );
+    for line in protection_impact_lines(&details.impact) {
+        message.push('\n');
+        message.push_str(&line);
+    }
+    message.push_str("\nConfirm the exact change with:\n");
+    message.push_str(&retry(&details.digest));
+    Some(CliError::new(
+        ExitCategory::ProtectionLossUnconfirmed,
+        message,
+    ))
+}
+
+/// Return the unconfirmed protection-loss refusal when the controller names
+/// one (a 409 carrying its digest, reason and impact). Anything else keeps the
+/// ordinary status mapping. In JSON output the controller's refusal body stays
+/// on stdout; all formats name the impact and the exact confirming command.
+async fn protection_loss_or_http_error(
+    resp: reqwest::Response,
+    client: &Client,
+    format: OutputFormat,
+    retry: impl FnOnce(&str) -> String,
+) -> CliError {
+    let status = resp.status();
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    protection_loss_refusal(status, &body, format, retry)
+        .unwrap_or_else(|| http_error_from_body(client, status, &body))
 }
 
 /// What a playbook that stopped enforcing leaves behind.
@@ -2959,10 +3209,25 @@ fn observe_switch_line(switch: &serde_json::Value) -> Option<String> {
     ))
 }
 
-async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliError> {
-    let resp: ReloadResponse = client
-        .post("/v1/config/reload", &serde_json::json!({}))
-        .await?;
+async fn cmd_reload(
+    client: &Client,
+    format: OutputFormat,
+    confirm_protection_loss: Option<&str>,
+) -> Result<(), CliError> {
+    let body = match confirm_protection_loss {
+        Some(digest) => serde_json::json!({ "confirm_protection_loss": digest }),
+        None => serde_json::json!({}),
+    };
+    let resp = client.post_response("/v1/config/reload", &body).await?;
+    if !resp.status().is_success() {
+        return Err(
+            protection_loss_or_http_error(resp, client, format, |digest| {
+                reload_retry_command(client, format, digest)
+            })
+            .await,
+        );
+    }
+    let resp: ReloadResponse = response_json(resp).await?;
 
     match format {
         OutputFormat::Json => {
@@ -2970,6 +3235,11 @@ async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliErro
         }
         OutputFormat::Table => {
             println!("Reloaded: {}", resp.reloaded.join(", "));
+            if let Some(protection) = &resp.protection {
+                for line in protection_impact_lines(protection) {
+                    println!("{line}");
+                }
+            }
             if !resp.restart_required.is_empty() {
                 println!("Restart required: {}", resp.restart_required.join(", "));
             }
@@ -5535,6 +5805,84 @@ mod tests {
                 .unwrap()
                 .ends_with("stay: unknown")
         );
+    }
+
+    #[test]
+    fn protection_loss_retry_commands_quote_arguments_and_hide_credentials() {
+        let client = Client::new(
+            "http://operator:secret@127.0.0.1:8080/prefix?x=1&y=2".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reload_retry_command(&client, OutputFormat::Json, "digest'quote"),
+            "prefixdctl --api 'http://127.0.0.1:8080/prefix?x=1&y=2' --format json reload --confirm-protection-loss 'digest'\\''quote'"
+        );
+        let add = safelist_add_retry_command(
+            &client,
+            OutputFormat::Table,
+            "203.0.113.0/24",
+            Some("router 'loop' $(id)"),
+            "digest",
+        );
+        assert_eq!(
+            add,
+            "prefixdctl --api 'http://127.0.0.1:8080/prefix?x=1&y=2' safelist add '203.0.113.0/24' --reason 'router '\\''loop'\\'' $(id)' --confirm-protection-loss 'digest'"
+        );
+        assert!(!add.contains("secret") && !add.contains("operator"));
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("plain"), "'plain'");
+    }
+
+    #[test]
+    fn protection_impact_lines_bound_escape_and_count_omitted_customers() {
+        let long_name = format!("\u{1b}[31m{}", "a".repeat(90));
+        use prefixd::config::protection::Sample as ProtectionCustomer;
+        let mut customers: Vec<ProtectionCustomer> = (0..12)
+            .map(|index| ProtectionCustomer {
+                id: format!("cust-{index}"),
+                name: if index == 0 {
+                    long_name.clone()
+                } else {
+                    format!("Customer {index}")
+                },
+            })
+            .collect();
+        customers[0].id = "id\nnext".into();
+        let impact = ProtectionImpact {
+            ipv4: ProtectionDelta {
+                addresses_added: "18446744073709551616".into(),
+                addresses_removed: "65536".into(),
+                customers_added: 2,
+                customers_removed: 3,
+            },
+            ipv6: ProtectionDelta {
+                addresses_added: "0".into(),
+                addresses_removed: "340282366920938463463374607431768211456".into(),
+                customers_added: 0,
+                customers_removed: 1,
+            },
+            customers,
+            omitted: 4,
+        };
+        let lines = protection_impact_lines(&impact);
+        assert_eq!(
+            lines[0],
+            "Protection IPv4: addresses added 18446744073709551616, removed 65536; customers added 2, removed 3"
+        );
+        assert_eq!(
+            lines[1],
+            "Protection IPv6: addresses added 0, removed 340282366920938463463374607431768211456; customers added 0, removed 1"
+        );
+        assert!(lines[2].starts_with("Affected customers: "), "{lines:?}");
+        assert!(!lines[2].contains('\u{1b}'), "{lines:?}");
+        assert!(lines[2].contains("\\u{1b}"), "{lines:?}");
+        assert!(!lines[2].contains('\n'), "{lines:?}");
+        assert!(lines[2].contains("... (id\\nnext)"), "{lines:?}");
+        assert!(!lines[2].contains(&long_name), "{lines:?}");
+        assert!(lines[2].contains("Customer 9 (cust-9)"), "{lines:?}");
+        assert!(!lines[2].contains("Customer 10"), "{lines:?}");
+        assert_eq!(lines[3], "Affected customers omitted: 6");
     }
 
     #[test]

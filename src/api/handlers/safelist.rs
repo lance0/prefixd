@@ -33,6 +33,8 @@ pub struct AddSafelistRequest {
     /// Optional explanation, at most 1,024 UTF-8 bytes without NUL
     #[serde(default)]
     reason: Option<String>,
+    /// Digest returned by a protection_loss_unconfirmed refusal.
+    confirm_protection_loss: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -312,6 +314,7 @@ pub async fn list_safelist(
     responses(
         (status = 201, description = "Safelist entry created; lists overlapping mitigations this request finished withdrawing and reports incomplete work in withdrawal_error", body = AddSafelistResponse),
         (status = 400, description = "Invalid prefix or a NUL in prefix or reason"),
+        (status = 409, description = "Review details.impact and retry with details.digest in confirm_protection_loss. Nothing was saved", body = super::ErrorResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions"),
         (status = 500, description = "Storage error or unknown safelist commit outcome; check the safelist and active mitigations before retrying"),
@@ -361,6 +364,23 @@ pub async fn add_safelist(
                     "add_safelist storage unavailable");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
+        match state
+            .review_safelist(
+                repo.as_ref(),
+                &req.prefix,
+                prefix,
+                req.reason.as_deref(),
+                req.confirm_protection_loss.as_deref(),
+            )
+            .await
+        {
+            Ok(Some(review)) => {
+                turn.ensure().map_err(|error| error.status_code())?;
+                return Ok(super::configuration::protection_refused(&review));
+            }
+            Ok(None) => {}
+            Err(error) => return Ok(super::AppError(error).into_response()),
+        }
         if let Err(error) = repo
             .insert_safelist_fenced(
                 &req.prefix,

@@ -3563,6 +3563,16 @@ Content-Type: application/json
 }
 ```
 
+**409 `protection_loss_unconfirmed`:** both default routes, including on an
+empty inventory, require [confirmation](#confirm-protection-loss). So does a
+non-host entry that contains a whole customer prefix or covers all assets of a
+customer with no prefix in that family. Host bits do not narrow a network:
+`203.0.113.10/2` covers `192.0.0.0/2`. A single host needs no confirmation.
+Neither does a smaller subnet unless it covers another whole prefix or
+asset-only customer. A refusal saves nothing and starts no withdrawals.
+Repeat the same `prefix` and `reason` with `confirm_protection_loss` after review.
+Re-adding a broad entry still requires confirmation.
+
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
 IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
 `reason` returns `400 validation_failed` naming that field.
@@ -4782,6 +4792,11 @@ non-dry-run mitigations for this POP, `status` does not change, but
 exist but none is Established. Standby reports `standby` with empty `reasons`;
 dry-run and no-peer configurations do not add `router_session_down`.
 
+`protection_warnings` lists warnings for an empty inventory or customers
+whose addresses in one family are all safelisted. `[]` means neither condition
+holds. `null` means coverage is unknown. These warnings do not change
+health status, readiness or public liveness.
+
 `playbook_ttl_warnings` lists strings naming loaded playbooks whose FlowSpec
 first step would fail the running TTL or total lifetime limits, including
 observing playbooks. These warnings do not change `status` or readiness.
@@ -5746,11 +5761,34 @@ Authorization: Bearer <token>
 ]
 ```
 
+### Confirm protection loss
+
+On `409 protection_loss_unconfirmed`, read `details.impact` before retrying.
+It has the shape of `protection` below. `details.reason` is `whole_prefix`,
+`empty_inventory`, `coverage_loss` or `review_changed`. Include the opaque
+`details.digest` as `confirm_protection_loss` in the JSON request. Never
+automate approval. Both routes require Admin on each request.
+
+The digest covers the operation, the exact change (including all reload files
+or the safelist prefix and reason), running inventory and stored safelist.
+After a change or controller restart a stale digest gets another 409, even
+if the change now falls below the threshold. Review the new proposal. An
+invalid file still fails validation. If the controller cannot read coverage,
+it returns `503 storage_unavailable` without applying the proposal.
+
 ### Reload Configuration
 
 ```http
 POST /v1/config/reload
 ```
+
+Send an empty body or `{}` for an ordinary reload. To accept a
+[reviewed change](#confirm-protection-loss), send
+`{"confirm_protection_loss":"<digest>"}` with `Content-Type: application/json`.
+
+**409 `protection_loss_unconfirmed`:** the inventory would become empty or
+[loss reaches 10%](configuration.md#protection-loss) in either family.
+Nothing reloads, including unrelated playbook edits. Files on disk stay edited.
 
 **Response (200 OK):**
 
@@ -5758,11 +5796,24 @@ POST /v1/config/reload
 {
   "reloaded": ["inventory", "playbooks", "correlation", "alerting"],
   "restart_required": ["timers.reconciliation_interval_seconds"],
+  "protection": {
+    "ipv4": {"addresses_added": "256", "addresses_removed": "0", "customers_added": 1, "customers_removed": 0},
+    "ipv6": {"addresses_added": "0", "addresses_removed": "0", "customers_added": 0, "customers_removed": 0},
+    "customers": [], "omitted": 0
+  },
   "observe_switches": [],
   "observe_switches_incomplete": false,
   "timestamp": "2026-02-22T21:00:00Z"
 }
 ```
+
+Address counts are exact decimal strings, including for IPv6. `customers`
+samples up to ten customers losing any eligible address, sorted by ID, with
+escaped `id` and `name` limited to 80 characters each. `omitted` counts
+the rest. The log and `config.reload` audit entry record proposed and applied
+counts, outcome and confirmation without names or digest. A failed validation
+has unknown proposed counts and zero applied changes. An audit write failure
+logs a warning and cannot undo publication.
 
 **Admin only.** Loads and validates every present file before publishing any,
 so a failed reload leaves the running configuration unchanged.
@@ -5781,7 +5832,7 @@ restart the controller, to recover.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A
-reload never asks for confirmation. `needs_confirmation` marks a switch that a
+mode switch alone needs no reload confirmation. `needs_confirmation` marks a switch that a
 `PUT` would have refused without one. `observe_switches_incomplete` is true when
 the file moved more than one playbook, or also changed others in a way a `PUT`
 refuses. A renamed or edited playbook that now observes, or a playbook that takes
@@ -6606,6 +6657,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `conflict_resource_exists` | 409 | Username, token name or identity already exists |
 | `conflict_config_revision` | 409 | A configuration write's revision does not match the running copy or its file; `details.reason` is `version_changed`, `file_changed` or `restart_required`; nothing was written |
 | `takeover_unconfirmed` | 409 | A playbook save would let a discard or blackhole playbook take over from one switched to observe; `details.observe_switches` names them; nothing was written |
+| `protection_loss_unconfirmed` | 409 | [Review protection loss](#confirm-protection-loss) before retrying the reload or safelist addition. Nothing changed. |
 | `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
 | `acknowledgment_rejected` | 409 | Bulk acknowledgment item missing or ineligible |
 

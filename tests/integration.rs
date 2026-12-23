@@ -9712,7 +9712,11 @@ async fn reload_warns_about_unknown_keys() {
     )
     .unwrap();
     std::fs::write(&correlation, "enabled: true\n").unwrap();
-    std::fs::write(&inventory, "customers: []\n").unwrap();
+    std::fs::write(
+        &inventory,
+        serde_saphyr::to_string(&test_inventory()).unwrap(),
+    )
+    .unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     tracing::warn!(target: "prefixd::test_support", "capture probe");
@@ -9756,7 +9760,7 @@ async fn reload_and_put_warn_about_customers_missing_from_the_inventory() {
     // Only the file on disk holds cust_new until the reload publishes it.
     std::fs::write(
         directory.path().join("inventory.yaml"),
-        "customers:\n  - {customer_id: cust_new, name: New, prefixes: [198.51.100.0/24]}\n",
+        "customers:\n  - {customer_id: cust_new, name: New, prefixes: [203.0.113.0/24]}\n",
     )
     .unwrap();
     let playbook = |name: &str, customer: &str| {
@@ -20258,6 +20262,17 @@ mod manual_destination_cidr {
         inventory
     }
 
+    // Keep every address but split the /22, so it no longer has one covering prefix.
+    fn split_inventory_yaml() -> String {
+        let mut split = owned_inventory();
+        split.customers[0].prefixes = vec![
+            "203.0.112.0/23".into(),
+            "203.0.114.0/23".into(),
+            "2001:db8:1::/48".into(),
+        ];
+        serde_saphyr::to_string(&split).unwrap()
+    }
+
     fn payload(target: &str) -> Value {
         json!({"victim_ip": target, "protocol":"udp", "dst_ports":[53], "action":"discard", "ttl_seconds":120, "reason":"subnet under attack"})
     }
@@ -20501,7 +20516,9 @@ mod manual_destination_cidr {
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         reload::complete(dir.path(), &state.settings);
         let inventory = dir.path().join("inventory.yaml");
-        fs::write(&inventory, "customers: []\n").unwrap();
+        let mut changed = owned_inventory();
+        changed.customers[0].name = "Published".into();
+        fs::write(&inventory, serde_saphyr::to_string(&changed).unwrap()).unwrap();
         let private = dir.path().join("private");
         fs::create_dir(&private).unwrap();
         let target = private.join("secret");
@@ -20552,7 +20569,7 @@ mod manual_destination_cidr {
         }
         fs::remove_file(link).unwrap();
         state.reload_config().await.unwrap();
-        assert!(state.inventory.read().await.customers.is_empty());
+        assert_eq!(state.inventory.read().await.customers[0].name, "Published");
     }
 
     #[tokio::test]
@@ -20649,7 +20666,11 @@ mod manual_destination_cidr {
     async fn failed_playbook_reload_keeps_previous_inventory() {
         let dir = tempfile::tempdir().unwrap();
         let inventory = dir.path().join("inventory.yaml");
-        std::fs::write(&inventory, "customers: []\ncustomerz: []\n").unwrap();
+        std::fs::write(
+            &inventory,
+            format!("{}\ncustomerz: []\n", split_inventory_yaml()),
+        )
+        .unwrap();
         std::fs::write(
             dir.path().join("playbooks.yaml"),
             r#"{"playbooks":[{"name":"broken"}]}"#,
@@ -20805,7 +20826,7 @@ mod manual_destination_cidr {
     #[tokio::test]
     async fn unsafe_inline_alerting_reload_keeps_previous_sections() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
+        std::fs::write(dir.path().join("inventory.yaml"), split_inventory_yaml()).unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         reload::complete(dir.path(), &state.settings);
@@ -20893,7 +20914,7 @@ mod manual_destination_cidr {
         use std::future::Future;
         use std::task::Poll;
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
+        std::fs::write(dir.path().join("inventory.yaml"), split_inventory_yaml()).unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
         reload::complete(dir.path(), &state.settings);

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
+  Broad safelist additions and large inventory losses now need confirmation.
+  Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
+  unchanged but does not revert files on disk.
 - **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
   Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
 - **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
@@ -323,6 +327,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Protection loss review.** Reload reports addresses and customers gained
+  and lost by family. Startup, health detail and `--check` warn about empty
+  inventory and customers fully covered by the safelist.
 - **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
   `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
   announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`

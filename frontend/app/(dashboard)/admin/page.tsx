@@ -11,6 +11,7 @@ import { PeerStateRow, peerSessionRows } from "@/components/dashboard/peer-sessi
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
+import { ProtectionLossSamples, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 import { useConfigSettings, useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
 import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorCode, apiErrorMessage, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -175,6 +176,8 @@ export default function AdminPage() {
 
   const [isReloading, setIsReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
+  const safelistProtection = useProtectionLossConfirmation()
+  const reloadProtection = useProtectionLossConfirmation()
 
   // User management state
   const [showCreateUser, setShowCreateUser] = useState(false)
@@ -195,23 +198,34 @@ export default function AdminPage() {
     if (!newPrefix.trim()) return
 
     const prefix = newPrefix.trim()
+    const reason = newReason.trim()
     setIsAddingSafelist(true)
     setSafelistError2(null)
     setSafelistNotice(null)
-    
+
     try {
-      const result = await addSafelist(prefix, newReason.trim())
-      // Show the answer before the list refresh, which can stall.
-      setNewPrefix("")
-      setNewReason("")
-      setSafelistNotice({
-        prefix,
-        withdrawn: result.withdrawn_mitigation_ids,
-        warning: result.withdrawal_error,
+      await safelistProtection.run({
+        action: (confirmProtectionLoss) => addSafelist(
+          prefix,
+          reason,
+          confirmProtectionLoss !== undefined ? { confirmProtectionLoss } : undefined,
+        ),
+        confirmLabel: "Confirm add",
+        onResult: async (result) => {
+          // Show the answer before the list refresh, which can stall.
+          setNewPrefix("")
+          setNewReason("")
+          setSafelistNotice({
+            prefix,
+            withdrawn: result.withdrawn_mitigation_ids,
+            warning: result.withdrawal_error,
+          })
+          await mutateSafelist()
+        },
+        onError: (error) => {
+          setSafelistError2(apiErrorMessage(error))
+        },
       })
-      await mutateSafelist()
-    } catch (error) {
-      setSafelistError2(error instanceof Error ? apiErrorMessage(error) : "Failed to add prefix")
     } finally {
       setIsAddingSafelist(false)
     }
@@ -231,15 +245,22 @@ export default function AdminPage() {
     setReloadResult(null)
 
     try {
-      const result = reloadStatus(await reloadConfig())
-      setReloadResult(result)
-      // Refresh all data
-      void mutate(() => true)
+      await reloadProtection.run({
+        action: (confirmProtectionLoss) => reloadConfig(confirmProtectionLoss !== undefined ? { confirmProtectionLoss } : undefined),
+        confirmLabel: "Confirm reload",
+        onResult: (outcome) => {
+          const result = reloadStatus(outcome)
+          setReloadResult(result)
+          // Refresh all data
+          void mutate(() => true)
 
-      // Keys waiting on a restart stay visible until the next reload.
-      if (result.tone === "ok") setTimeout(() => setReloadResult(null), 3000)
-    } catch (error) {
-      setReloadResult(reloadStatus(error instanceof Error ? error : new Error(String(error))))
+          // Keys waiting on a restart stay visible until the next reload.
+          if (result.tone === "ok") setTimeout(() => setReloadResult(null), 3000)
+        },
+        onError: (error) => {
+          setReloadResult(reloadStatus(error))
+        },
+      })
     } finally {
       setIsReloading(false)
     }
@@ -311,12 +332,15 @@ export default function AdminPage() {
         actions={
           <>
             {reloadResult && (
-              <span role="status" className={reloadStatusClass[reloadResult.tone]}>
-                {reloadResult.text}
-              </span>
+              <div className="flex max-w-md min-w-0 flex-col items-end gap-1">
+                <span role="status" className={reloadStatusClass[reloadResult.tone]}>
+                  {reloadResult.text}
+                </span>
+                {reloadResult.protection ? <ProtectionLossSamples impact={reloadResult.protection} /> : null}
+              </div>
             )}
             {permissions.canReloadConfig && (
-              <Button variant="outline" size="sm" onClick={handleReloadConfig} disabled={isReloading}>
+              <Button variant="outline" size="sm" onClick={handleReloadConfig} disabled={isReloading || reloadProtection.busy}>
                 <RefreshCw className={isReloading ? "size-4 animate-spin" : "size-4"} aria-hidden="true" />
                 Reload configuration
               </Button>
@@ -324,6 +348,8 @@ export default function AdminPage() {
           </>
         }
       />
+      {safelistProtection.dialog}
+      {reloadProtection.dialog}
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
@@ -533,7 +559,7 @@ export default function AdminPage() {
                 />
                 <Button
                   onClick={handleAddSafelist}
-                  disabled={!newPrefix.trim() || isAddingSafelist}
+                  disabled={!newPrefix.trim() || isAddingSafelist || safelistProtection.busy}
                   size="sm"
                 >
                   {isAddingSafelist ? (
