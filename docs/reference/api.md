@@ -971,19 +971,24 @@ keeps no state.
   withdrawal intents commit together before any delete. A storage read or write
   failure returns `503` and leaves no partial unban. Definitive refusals, such
   as another live owner, stay outside the accepted set.
-- **Time limits.** Each unban has 13 seconds from the start of planning,
-  not per rule or per HTTP batch. That allows five seconds to queue, select
-  and save the plan (including FastNetMon hostgroup lookup) and one full
-  withdrawal attempt, with two seconds to spare under the bundled sender's
-  15-second timeout. Each saved operation takes the
+- **Time limits.** Each unban has 13 seconds from the start of planning for
+  waiting for its withdrawals, not per rule or per HTTP batch. That allows
+  five seconds to queue, select and save the plan (including FastNetMon
+  hostgroup lookup). Each saved operation takes the
   lifecycle lock separately. It gets five seconds of database reads and write
   preparation combined, including one second reserved for finishing, and one
-  three-second speaker attempt. A completion COMMIT already in flight keeps the
-  lock until it returns, even if the HTTP waiter has timed out.
-  The first failed or unconfirmed withdrawal or exhaustion of the shared
-  window stops dispatch with `503 withdrawal_incomplete`. Reconciliation
-  finishes outstanding operations. Batch and webhook responses keep their
-  per-item results. If every
+  three-second speaker attempt, whether or not the waiting request still has
+  time. The request stops waiting at its 13-second deadline; a running delete
+  or completion COMMIT keeps the lock until it returns. Before starting
+  another target, two seconds of the deadline are reserved for the event
+  outcome and any refusal audit; a last delete that finishes after the
+  deadline gets a short grace for that work, so the whole answer stays below
+  14 seconds, under the bundled sender's 15-second timeout.
+  The first failed or unconfirmed withdrawal or exhaustion of the window
+  stops dispatch with `503 withdrawal_incomplete`, after storing the event
+  outcome and any refusal audit. Reconciliation finishes outstanding
+  operations. A permanent refusal remains the answer when every other target
+  is settled. Batch and webhook responses keep their per-item results. If every
   delete completed but an intent could not be recorded (`409`, for example
   because another live mitigation owns the same rule), the answer is that
   `409`, although the others were withdrawn; the conflict needs an operator,

@@ -231,7 +231,7 @@ async fn finish_recorded_mitigations(
             if turn.ensure().is_err() {
                 Completion::Failed
             } else {
-                match super::withdrawal_repo(state, None) {
+                match super::withdrawal_repo(state) {
                     Err(error) => {
                         tracing::error!(target: "prefixd::api::handlers",
                             mitigation_id = %request.mitigation_id, error = %error,

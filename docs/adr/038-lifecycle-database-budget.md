@@ -255,11 +255,17 @@ could finish and a new ban could claim the route between validation and the
 old delete. Skip operations that another turn finished. Write the event
 outcome and refusal audit outside the mutex.
 
-Give the sender 13 seconds per unban: planning plus one five-second database
-budget and one three-second delete. Additional targets share the remainder.
-Stop on the first unconfirmed operation. The HTTP waiter can leave without
-canceling a running delete or completion commit. Reconciliation retries
-pending operations with its own budget.
+Give the sender 13 seconds per unban: planning, then one five-second database
+budget including one second reserved for finishing, and one three-second
+delete for each target the request starts. Each running target keeps its own
+full budget even when the waiting request reaches its deadline; the request
+stops waiting there, and the operation finishes under the lock as it does when
+a client leaves. Before starting another target, the request reserves two
+seconds inside that deadline for the event outcome and any refusal audit. If
+the last delete finishes after the deadline, that end work gets a further
+short grace, so the whole answer stays below 14 seconds. Stop on the first
+unconfirmed operation. Reconciliation retries pending operations with its own
+budget.
 
 A detector ban can acquire the mutex between withdrawal turns. The first
 pending owner starts one three-second window for the entire HTTP request.

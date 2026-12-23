@@ -1355,14 +1355,11 @@ async fn publish_mitigation_created(
     }
 }
 
-fn withdrawal_repo(
-    state: &AppState,
-    deadline: Option<tokio::time::Instant>,
-) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
+fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
     // An unsaved request needs an operator retry. Once saved, reconciliation
-    // can finish it, so reserve just the last second for completion.
+    // can finish it, so reserve the last second for completion.
     state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
-        deadline.map(|end| tokio::time::Instant::now()..end),
+        None,
         std::time::Duration::from_secs(1),
     ))
 }
@@ -1567,11 +1564,13 @@ pub(crate) async fn handle_unban_with_selection(
         // Another controller recorded the same event after this plan's lookup.
         // Drop the plan and answer from the stored decision.
         crate::domain::UnbanPlanOutcome::AlreadyRecorded(original) => {
-            let guard = tokio::time::timeout_at(lookup, state.mitigation_lock.lock())
+            let replay_deadline =
+                (tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT).min(deadline);
+            let guard = tokio::time::timeout_at(replay_deadline, state.mitigation_lock.lock())
                 .await
                 .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
             let replay =
-                bounded_unban_reads(&state, lookup, |repo| {
+                bounded_unban_reads(&state, replay_deadline, |repo| {
                     let (state, event) = (&state, &event);
                     async move {
                         read_unban_replay(state, repo.as_ref(), &event.victim_ip, original).await
@@ -1600,7 +1599,14 @@ pub(crate) async fn handle_unban_with_selection(
     .map_err(AppError)?;
     if let Some(error) = failure {
         if let Some(entry) = build_refusal_audit(grant, &event, &error, None, true) {
-            write_refusal_audits(&state, event.event_id, &[entry], &turn, deadline).await;
+            write_refusal_audits(
+                &state,
+                event.event_id,
+                &[entry],
+                &turn,
+                unban_end_deadline(deadline),
+            )
+            .await;
         }
         // The audit write can wait too.
         turn.ensure().map_err(AppError)?;
@@ -1928,8 +1934,23 @@ async fn plan_unban(
 const UNBAN_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Lookup plus one full withdrawal (5 s database + 3 s speaker). The plan
-/// transaction and all additional targets share it. The bundled sender waits 15 s.
+/// transaction and the request's wait share it. The bundled sender waits 15 s.
 const UNBAN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(13);
+
+/// End work (event outcome, then any refusal audit) is reserved inside the
+/// request deadline before starting a new target. If the last delete finishes
+/// after the deadline, that work is bounded by a short grace that keeps the
+/// whole answer below 14 s.
+const UNBAN_END_RESERVE: std::time::Duration = std::time::Duration::from_secs(2);
+const UNBAN_END_GRACE: std::time::Duration = std::time::Duration::from_millis(900);
+
+fn unban_end_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    if tokio::time::Instant::now() < deadline {
+        deadline
+    } else {
+        deadline + UNBAN_END_GRACE
+    }
+}
 
 /// Commit one unban plan, then publish the lease bound its deferrals lower.
 /// The caller runs this detached and holds the lifecycle mutex throughout.
@@ -2047,8 +2068,18 @@ async fn complete_unban_targets(
     } = targets;
     let total = requests.len();
     let mut failure = None;
+    let deadline_failure = |completed: usize| {
+        PrefixdError::WithdrawalIncomplete(format!(
+            "{completed} of {total} deletes completed; the rest are pending: unban deadline elapsed"
+        ))
+    };
     for (completed, request) in requests.into_iter().enumerate() {
         turn.ensure()?;
+        // Reserve the end window inside the request deadline before starting a target.
+        if Instant::now() + UNBAN_END_RESERVE > deadline {
+            failure = Some(deadline_failure(completed));
+            break;
+        }
         let mitigation_id = request.mitigation_id;
         let attempt = async {
             let guard = state.mitigation_lock.clone().lock_owned().await;
@@ -2056,10 +2087,11 @@ async fn complete_unban_targets(
             if Instant::now() >= deadline {
                 return Err(PrefixdError::DatabaseBudgetExceeded);
             }
-            let repo = withdrawal_repo(state, Some(deadline))?;
+            let repo = withdrawal_repo(state)?;
             let turn = turn.clone();
             // The HTTP waiter can time out, but must not cancel a delete or
-            // COMMIT. Only this operation owns the guard, never the next one.
+            // COMMIT. The running operation keeps its own full database budget;
+            // only this operation owns the guard, never the next one.
             crate::api::detached(state, move |state| async move {
                 let _guard = guard;
                 complete_withdrawal(&state, repo.as_ref(), &request, &turn).await
@@ -2069,6 +2101,7 @@ async fn complete_unban_targets(
         match timeout_at(deadline, attempt).await {
             Err(_) => {
                 tracing::warn!(%event_id, %mitigation_id, "detector unban deadline elapsed");
+                failure = Some(deadline_failure(completed));
                 break;
             }
             Ok(Err(PrefixdError::Conflict { message, .. }))
@@ -2092,11 +2125,6 @@ async fn complete_unban_targets(
         }
     }
     turn.ensure()?;
-    if Instant::now() >= deadline {
-        return Err(PrefixdError::WithdrawalIncomplete(
-            "unban deadline elapsed; reconciliation will finish pending withdrawals".into(),
-        ));
-    }
     let failure = failure.or(refusal);
     let record = match &failure {
         Some(error) => EventOutcomeRecord::from_error(error, ids),
@@ -2107,8 +2135,9 @@ async fn complete_unban_targets(
         None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
+    let end_deadline = unban_end_deadline(deadline);
     if timeout_at(
-        deadline.min(Instant::now() + UNBAN_STORAGE_TIMEOUT),
+        end_deadline.min(Instant::now() + UNBAN_STORAGE_TIMEOUT),
         record_event_outcome(state.repo.as_ref(), event_id, &record, turn),
     )
     .await
