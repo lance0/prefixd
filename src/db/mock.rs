@@ -548,7 +548,9 @@ impl MockRepository {
         let unbans = self.unban_replays.lock().unwrap();
         let ending: Vec<_> = (events.iter())
             .filter(|ban| {
-                ends(ban) && (attacks.get(&ban.event_id)).is_some_and(|a| a.ended.is_none())
+                ends(ban)
+                    && ban.ingested_at > unban.at - crate::domain::MAX_ATTACK_AGE
+                    && (attacks.get(&ban.event_id)).is_some_and(|a| a.ended.is_none())
             })
             .map(|ban| ban.event_id)
             .collect();

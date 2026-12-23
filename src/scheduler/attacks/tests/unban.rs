@@ -782,6 +782,24 @@ pub(super) async fn an_empty_id_ends_no_ban(db: Db) {
     }
 }
 
+/// An attack that is older than any setting allows gets no end from an unban.
+pub(super) async fn an_unban_ends_only_attacks_of_the_last_day(db: Db) {
+    let w = World::new(&db, roomy);
+    let report = |victim: &str, id: &str, action: &str| {
+        let mut report = ban_for(id, victim);
+        report["action"] = json!(action);
+        report
+    };
+    let (young, old) = ("203.0.113.31", "203.0.113.32");
+    w.send(report(young, "young", "ban")).await;
+    w.send(report(old, "old", "ban")).await;
+    w.send(report(young, "end", "unban")).await;
+    w.advance(24 * 3600);
+    w.send(report(old, "end2", "unban")).await;
+    assert_eq!(w.ended_by("young").await.as_deref(), Some("unban"));
+    assert_eq!(w.ended_by("old").await, None);
+}
+
 pub(super) async fn a_new_rule_does_not_inherit_the_attacks_of_the_old_one(db: Db) {
     let w = World::new(&db, roomy);
     w.alert("first", "firing", VICTIM).await;
