@@ -52,5 +52,6 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [042](042-controller-fence.md) | PostgreSQL controller fence | Accepted; supersedes the controller fence section of [027](027-blackhole-mitigations.md) | 2026-12-21 |
 | [043](043-router-evidence.md) | Read FlowSpec installation evidence from the router | Accepted (design only) | 2026-12-22 |
 | [044](044-observe-playbooks.md) | Observe a playbook before enforcing it | Accepted (setting and recording built; totals planned) | 2026-12-22 |
+| [045](045-open-attacks.md) | Keep an attack open until its detector ends it | Accepted (not built yet) | 2026-12-22 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.
