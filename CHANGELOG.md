@@ -701,6 +701,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Changes can show older audit entries beyond the first 1,000.**
+  The first page updates automatically. After **Load more** adds older entries,
+  **Show latest changes** returns to the live list. For withdrawals and expiries that took
+  at least five seconds, the rule timeline shows the request time and actor
+  alongside the completion time. It also shows both actions in an escalation
+  and distinguishes leftover route cleanup from a requested withdrawal.
 - **A controller restart on Compose refuses reports for about 5 seconds, not 30.**
   prefixd answers new reports with `503` while it drains, so that a load
   balancer can move traffic away. The shipped `configs/prefixd.yaml` and
