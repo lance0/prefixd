@@ -503,7 +503,7 @@ sudo systemctl restart fastnetmon
 
 The notify script runs only on a ban or unban. To notice a stopped collector
 on a quiet day, run the separate [heartbeat sender](../../../scripts/prefixd-fastnetmon-heartbeat.py)
-on the Community host. It needs Linux, systemd and Python 3.11 or later.
+on the Community host. It needs Linux, systemd and Python 3.9 or later.
 For containers, use the [starter kit companion](../../tutorials/fastnetmon-starter.md#monitor-the-collector).
 
 ### Choose what to watch
