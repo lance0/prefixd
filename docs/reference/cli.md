@@ -1387,9 +1387,16 @@ response body on stdout and uses the same exit code. A response without
 `withdrawal_error` is a complete add. Controllers v0.20 and older answer with
 an empty body; that is also a complete add with no withdrawal details, and
 `-f json` prints `{}` on stdout. A malformed non-empty body exits 1, and the
-entry may still be saved; check `prefixdctl safelist list`. A transport failure
-while reading the success body, such as a cut-off response, exits 3 with the
-same hint.
+entry may still be saved; check `prefixdctl safelist list` and
+`prefixdctl mitigations list --status active --all`. A transport failure while
+reading the success body, such as a cut-off response, exits 3 with the same
+hint.
+
+A lost safelist `COMMIT` reply answers `500 mutation_outcome_unknown`. The
+command exits 1, says the outcome is unknown, and tells you to check the entries
+and covered rules first with `prefixdctl safelist list` and
+`prefixdctl mitigations list --status active --all` before retrying. Other
+failures keep the ordinary status and exit code.
 
 A non-host addition is refused with `409 protection_loss_unconfirmed` and exit
 code 12 unless it carries the digest of the reviewed change when it covers a
@@ -1434,6 +1441,12 @@ Requires an Admin token or session; an Operator or Viewer token gets `403`
 ```bash
 prefixdctl safelist remove 10.0.0.1/32
 ```
+
+A lost safelist delete `COMMIT` reply answers `500 mutation_outcome_unknown`.
+The command exits 1, says the outcome is unknown, and tells you to check the
+entries and covered rules first with `prefixdctl safelist list` and
+`prefixdctl mitigations list --status active --all` before retrying. Other
+failures keep the ordinary status and exit code.
 
 ---
 
@@ -1740,6 +1753,9 @@ failure or timeout there warns and leaves the exit code to the health request.
 `mitigations withdraw` is also an exception for a `202`: that response is
 saved work still pending, not completion, so the command exits 1 and its text
 distinguishes the pending answer from an unknown `503` and from other failures.
+`safelist add` and `safelist remove` exit 1 for a lost `COMMIT` reply
+(`500 mutation_outcome_unknown`) and name the entries and covered rules to
+check before retrying.
 
 `safelist add` exits 9 on partial success: the `201` may save the entry while
 `withdrawal_error` says covered mitigations were not all withdrawn. Stderr

@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
+import { getSafelist } from "@/lib/api"
 import { failure, json, operatorResponse, settle, signIn, useFakeController } from "./support/fake-controller"
 import { entry, renderLive, rule, serveInventory } from "./support/inventory"
 import { typeAndEnter } from "./support/list-page"
@@ -178,11 +179,52 @@ describe("removing an entry", () => {
     expect(screen.queryByText(/is no longer an entry/)).not.toBeInTheDocument()
   })
 
-  it("does not say that it is still there when the answer got lost", async () => {
+  it("treats a gateway timeout as a lost answer and reports the refreshed list", async () => {
     await open()
     controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => new Response("gateway timeout", { status: 504 }))
     const dialog = await removal("192.0.2.1/32")
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
-    expect(await screen.findByRole("alert")).toHaveTextContent("Whether 192.0.2.1/32 was removed is not known.")
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent("192.0.2.1/32 is in the list. The controller's answer to the change got lost."))
+    expect(alert).not.toHaveTextContent("could not be removed")
+  })
+
+  it("reads the list again and starts with the entry is gone", async () => {
+    await open()
+    controller.route("GET", "/v1/safelist", () => json(safelist.filter((item) => item.prefix !== "192.0.2.1/32")))
+    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    const dialog = await removal("192.0.2.1/32")
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => {
+      expect(alert).toHaveTextContent("192.0.2.1/32 is not in the list. The controller's answer to the change got lost.")
+      expect(screen.queryByRole("button", { name: "Remove 192.0.2.1/32" })).not.toBeInTheDocument()
+    })
+    expect(controller.calls("GET", "/v1/safelist").length).toBeGreaterThanOrEqual(2)
+  })
+
+  it("does not reuse a list request that started before the change", async () => {
+    await open()
+    let answer = (_: Response) => {}
+    controller.route("GET", "/v1/safelist", () => new Promise<Response>((resolve) => { answer = resolve }))
+    const before = getSafelist()
+    controller.route("GET", "/v1/safelist", () => json(safelist.filter((item) => item.prefix !== "192.0.2.1/32")))
+    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    const dialog = await removal("192.0.2.1/32")
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("192.0.2.1/32 is not in the list."))
+    answer(json(safelist))
+    await before
+  })
+
+  it("does not claim the entry is gone when the list cannot be read again", async () => {
+    await open()
+    controller.route("GET", "/v1/safelist", () => failure(503))
+    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    const dialog = await removal("192.0.2.1/32")
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent("The controller's answer to the change got lost. The list could not be read again, so whether 192.0.2.1/32 is there is not known."))
+    expect(alert).not.toHaveTextContent("is not in the list")
   })
 })

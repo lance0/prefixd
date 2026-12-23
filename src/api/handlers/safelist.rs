@@ -56,6 +56,27 @@ const NOT_WITHDRAWN: &str =
 const RECORDING_UNCONFIRMED: &str = "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches.";
 const LOOKUP_FAILED: &str = "overlapping mitigation lookup failed; nothing was withdrawn";
 
+/// Map a safelist storage failure to the handler's answer. Only a lost COMMIT
+/// reply answers with a coded 500; every other failure keeps the existing
+/// status-only answer.
+fn storage_failure(
+    error: PrefixdError,
+    context: &'static str,
+) -> Result<axum::response::Response, StatusCode> {
+    if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
+        return Err(error.status_code());
+    }
+    super::log_server_error(&error, context);
+    if matches!(error, PrefixdError::SafelistCommitUnknown(_)) {
+        return Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(super::ErrorResponse::from_error(&error)),
+        )
+            .into_response());
+    }
+    Err(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 fn append_withdrawal_error(response: &mut AddSafelistResponse, message: &str) {
     match &mut response.withdrawal_error {
         Some(existing) if existing.contains(message) => {}
@@ -393,11 +414,7 @@ pub async fn add_safelist(
             )
             .await
         {
-            if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
-                return Err(error.status_code());
-            }
-            super::log_server_error(&error, "add_safelist");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return storage_failure(error, "add_safelist");
         }
         tracing::info!(target: "prefixd::api::handlers", prefix = %req.prefix, operator = %operator_id, "safelist entry added");
         let mut response = AddSafelistResponse {
@@ -461,16 +478,13 @@ pub async fn remove_safelist(
                 "remove_safelist storage unavailable");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let removed = repo
+    let removed = match repo
         .remove_safelist_fenced(&prefix, &operator_id, turn.held())
         .await
-        .map_err(|error| {
-            if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
-                return error.status_code();
-            }
-            super::log_server_error(&error, "remove_safelist");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    {
+        Ok(removed) => removed,
+        Err(error) => return storage_failure(error, "remove_safelist"),
+    };
     if removed {
         tracing::info!(target: "prefixd::api::handlers", prefix = %prefix, operator = %operator_id, "safelist entry removed");
         Ok(StatusCode::NO_CONTENT.into_response())
