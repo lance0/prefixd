@@ -118,7 +118,7 @@ it("discards an in-flight test result when configuration is saved", async () => 
 
 describe("alerting panel options", () => {
   it.each(["event.not_owned", "event.outgoing_only"])("adds %s globally and removes it from an explicit destination filter", async (event) => {
-    const saved = [{ ...destinations[0]!, events: ["mitigation.expired", event] }]
+    const saved = [{ ...destinations[0], events: ["mitigation.expired", event] }]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: ["mitigation.created"], revision: "alerting-rev-1" }))
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
@@ -132,7 +132,7 @@ describe("alerting panel options", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
     expect(body.events).toEqual(["mitigation.created", event])
     expect(body.destinations[0].events).toEqual(["mitigation.expired"])
   })
