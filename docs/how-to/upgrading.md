@@ -1,18 +1,5 @@
 # Upgrade Guide
 
-## Customer policy profiles
-
-Remove `policy_profile` from each customer in `inventory.yaml`. The setting
-never changed mitigation decisions, even when set to `strict`. Existing files
-still load with any value. Startup, successful reload and `prefixd --check`
-warn once, listing up to three customer IDs and the number of others.
-The warning does not change the check's exit status.
-
-Update clients that expect `policy_profile` in `GET /v1/config/inventory`
-or `GET /v1/ip/{ip}/history`. Neither response includes the field anymore.
-Upgrade the dashboard with the controller: older inventory searches expect
-the field to be present.
-
 ## Destination port 0
 
 Detector reports with `0` in `top_dst_ports` no longer create a rule for
@@ -593,6 +580,19 @@ After a controller starts on 18, recover on 18: the 16 copy can now resurrect
 withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
+
+### Customer policy profiles
+
+Remove `policy_profile` from each customer in `inventory.yaml`. The setting
+never changed mitigation decisions, even when set to `strict`. Existing files
+still load with any value. Startup, successful reload and `prefixd --check`
+warn once, listing up to three customer IDs and the number of others.
+The warning does not change the check's exit status.
+
+Update clients that expect `policy_profile` in `GET /v1/config/inventory`
+or `GET /v1/ip/{ip}/history`. Neither response includes the field anymore.
+Upgrade the dashboard with the controller: older inventory searches expect
+the field to be present.
 
 ### Monitor rustbgpd read aborts
 
